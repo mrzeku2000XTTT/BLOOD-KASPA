@@ -1,0 +1,421 @@
+// Contextual v1 bounded script execution for pinned Rusty Kaspa 2.3.0.
+// Pure stack/control operations adapted from our previously tested public
+// script-validation module. Parser/number semantics reused from it directly.
+// All hashes/covenant opcodes/signature digests use the actual prior Blood packages.
+namespace kaspa.covenant_script
+
+@derive(Copy,Eq)
+pub enum Error {
+    LabLimit,NoScripts,DisabledOpcode(u8),ReservedOpcode(u8),UnsupportedOpcode(u8),
+    SignatureScriptNotPushOnly,UnsupportedVersion(u16),InvalidStackOperation(u64,u64),
+    EmptyStack,CleanStack(u64),EvalFalse,ConditionStackEmpty,UnbalancedConditional,
+    VerifyError,EarlyReturn,NumberTooBig,NumberEncoding,ArithmeticDomain,InvalidLocation,
+    ByteLengthMismatch,StackSizeExceeded(u64),ExceededCommittedScriptUnits(u64,u64),
+    Pure(kaspa.script.Error),Hash(kaspa.script_crypto.Error),Covenant(kaspa.covenant.Rule),
+    InvalidInputIndex(u64),UnsupportedCommit,InvalidHashType(u8),InvalidKey,
+    InvalidSignatureEncoding,SignatureArithmeticFailure,DigestFailure
+}
+pub struct Execution {
+    input_index:u64,stack:Vec<Vec<u8>>,used_script_units:u64,allowed_script_units:u64,non_push_ops:u64,used_sigops:u64
+}
+pub struct ProgramResult {fee:u64,storage_mass:u64,inputs:Vec<Execution>}
+struct State {
+    stack:Vec<Vec<u8>>,alt:Vec<Vec<u8>>,cond:Vec<u8>,used:u64,limit:u64,operations:u64,sigops:u64
+}
+fn script_limit()->u64 {kaspa.script.script_limit()}
+fn instruction_limit()->u64 {kaspa.script.instruction_limit()}
+fn stack_bytes_limit()->u64 {kaspa.script.stack_bytes_limit()}
+fn truthy(a:[u8])->bool {kaspa.script.truthy(a)}
+fn decode_number(a:[u8])->Result<i64,Error>{
+    let r=kaspa.script.decode_number(a)
+    if r is .Err(e){return .Err(.Pure(e))}
+    let .Ok(n)=r else{return .Err(.NumberEncoding)}
+    .Ok(n)
+}
+fn encode_number(n:i64)->Result<Vec<u8>,Error>{
+    let r=kaspa.script.encode_number(n)
+    if r is .Err(e){return .Err(.Pure(e))}
+    let .Ok(b)=r else{return .Err(.NumberEncoding)}
+    .Ok(move b)
+}
+fn boolbytes(v:bool) -> Vec<u8> { if v {[1u8]} else {[]} }
+fn equal(a:[u8],b:[u8]) -> bool {
+    if a.len()!=b.len() {return false}
+    for i in 0..a.len() {if a[i]!=b[i] {return false}}
+    true
+}
+fn disabled(code:u8) -> bool {
+    code==0x80 || code==0x81 || code==0x8d || code==0x8e || code==0x98 || code==0x99
+}
+fn reserved(code:u8) -> bool {code==0x50 || code==0x62 || code==0x89 || code==0x8a}
+fn is_hash(c:u8)->bool {c==0xa7||c==0xa8||c==0xaa||c==0xd9||c==0xda}
+fn is_covenant(c:u8)->bool {c==0xcb||c==0xcc||c==0xcf||c==0xd0||c==0xd1||c==0xd2||c==0xd3||c==0xd5||c==0xd6}
+fn is_signature(c:u8)->bool {c==0xab||c==0xac||c==0xad}
+fn supported(c:u8)->bool {
+    c<=0x7e||c==0x82||(c>=0x83&&c<=0x88)||(c>=0x89&&c<=0xa5)||is_hash(c)||is_covenant(c)||is_signature(c)
+}
+fn active(s:State) -> bool {s.cond.len()==0 || s.cond[s.cond.len()-1]==1}
+fn charge(mut s:State,n:u64) -> Result<(),Error> {
+    if n>s.limit-s.used {return .Err(.ExceededCommittedScriptUnits(s.used.saturating_add(n),s.limit))}
+    s.used+=n
+    .Ok(())
+}
+fn pop(mut stack:Vec<Vec<u8>>) -> Result<Vec<u8>,Error> {
+    let item=try { stack.pop()? } catch {std.NotFound {..}=>return .Err(.EmptyStack)}
+    .Ok(move item)
+}
+fn pushnum(mut s:State,n:i64) -> Result<u64,Error> {
+    let bytes=encode_number(n)?
+    let delta=bytes.len()
+    s.stack.push(move bytes)
+    .Ok(delta)
+}
+fn popnum(mut s:State) -> Result<i64,Error> {
+    let b=pop(mut s.stack)?
+    decode_number(b)
+}
+fn popcond(mut s:State) -> Result<u8,Error> {
+    let n=try {s.cond.pop()?} catch {std.NotFound{..}=>return .Err(.ConditionStackEmpty)}
+    .Ok(n)
+}
+fn popn(mut s:State,n:u64) -> Result<(),Error> {
+    if s.stack.len()<n {return .Err(.InvalidStackOperation(n,s.stack.len()))}
+    for i in 0..n {let _=pop(mut s.stack)?}
+    .Ok(())
+}
+fn clone_group(mut s:State,count:u64,back:u64) -> Result<u64,Error> {
+    if s.stack.len()<count+back {return .Err(.InvalidStackOperation(count+back,s.stack.len()))}
+    let start=s.stack.len()-count-back
+    let added:u64=0
+    for i in start..start+count {
+        let b=s.stack[i].clone()
+        added+=b.len()
+        s.stack.push(move b)
+    }
+    .Ok(added)
+}
+fn roll_group(mut s:State,count:u64,groups:u64) -> Result<u64,Error> {
+    if s.stack.len()<count*groups {return .Err(.InvalidStackOperation(count*groups,s.stack.len()))}
+    let start=s.stack.len()-count*groups
+    // adjacent swaps rotate one item to the top without cloning.
+    for shift in 0..count {
+        for i in start..s.stack.len()-1 {s.stack.swap(i,i+1)}
+    }
+    .Ok(0)
+}
+fn numeric(mut s:State,code:u8) -> Result<u64,Error> {
+    let n:u64=if code<=0x92 {1} else if code==0xa5 {3} else {2}
+    if s.stack.len()<n {return .Err(.InvalidStackOperation(n,s.stack.len()))}
+    if n==1 {
+        let a=popnum(mut s)?
+        let r=match code {
+            0x8b=>try {a.checked_add(1)?} catch {std.Overflow{..}=>return .Err(.NumberTooBig)},
+            0x8c=>try {a.checked_sub(1)?} catch {std.Overflow{..}=>return .Err(.NumberTooBig)},
+            0x8f=>-a,
+            0x90=>if a<0 {-a} else {a},
+            0x91=>if a==0 {1} else {0},
+            0x92=>if a!=0 {1} else {0},
+            _=>return .Err(.UnsupportedOpcode(code))
+        }
+        return pushnum(mut s,r)
+    }
+    let b=popnum(mut s)?
+    let a=popnum(mut s)?
+    if n==3 {
+        let x=popnum(mut s)?
+        return pushnum(mut s,if x>=a && x<b {1} else {0})
+    }
+    if code==0x9d {
+        if a!=b {return .Err(.VerifyError)}
+        return .Ok(0)
+    }
+    let r=match code {
+        0x93=>try {a.checked_add(b)?} catch {std.Overflow{..}=>return .Err(.NumberTooBig)},
+        0x94=>try {a.checked_sub(b)?} catch {std.Overflow{..}=>return .Err(.NumberTooBig)},
+        0x95=>try {a.checked_mul(b)?} catch {std.Overflow{..}=>return .Err(.NumberTooBig)},
+        0x96=>if b==0 {return .Err(.ArithmeticDomain)} else {a/b},
+        0x97=>if b==0 {return .Err(.ArithmeticDomain)} else {a%b},
+        0x9a=>if a!=0 && b!=0 {1} else {0},
+        0x9b=>if a!=0 || b!=0 {1} else {0},
+        0x9c=>if a==b {1} else {0},
+        0x9e=>if a!=b {1} else {0},
+        0x9f=>if a<b {1} else {0},
+        0xa0=>if a>b {1} else {0},
+        0xa1=>if a<=b {1} else {0},
+        0xa2=>if a>=b {1} else {0},
+        0xa3=>if a<b {a} else {b},
+        0xa4=>if a>b {a} else {b},
+        _=>return .Err(.UnsupportedOpcode(code))
+    }
+    pushnum(mut s,r)
+}
+
+// Returns *newly pushed bytes* for the reference 1:1 script unit charge.
+// Literal push and pure moves do not incur that charge in the pinned Rust VM.
+fn apply(mut s:State, op:kaspa.script.Opcode,tx:kaspa.validation.Tx,view:[kaspa.context_validation.UtxoEntry],ctx:kaspa.v1_context.V1Context,input:u64) -> Result<u64,Error> {
+    let c=op.code
+    if disabled(c) {return .Err(.DisabledOpcode(c))}
+    if c==0x65 || c==0x66 {return .Err(.ReservedOpcode(c))}
+    if !supported(c) {return .Err(.UnsupportedOpcode(c))}
+    if c==0x63 || c==0x64 {
+        if active(s) {
+            if s.stack.len()==0 {return .Err(.InvalidStackOperation(1,0))}
+            let b=pop(mut s.stack)?
+            let yes=truthy(b)
+            if c==0x64 {yes=!yes}
+            s.cond.push(if yes {1u8} else {0u8})
+        } else {s.cond.push(2)}
+        return .Ok(0)
+    }
+    if c==0x67 {
+        if s.cond.len()==0 {return .Err(.ConditionStackEmpty)}
+        let i=s.cond.len()-1
+        if s.cond[i]!=2 {s.cond[i]=1-s.cond[i]}
+        return .Ok(0)
+    }
+    if c==0x68 {let _=popcond(mut s)?;return .Ok(0)}
+    // Fail-closed on unsupported opcodes was intentional even in skipped
+    // branches. Known disabled/always illegal opcodes were checked above.
+    if !active(s) {return .Ok(0)}
+    if reserved(c) {return .Err(.ReservedOpcode(c))}
+    if c<=0x4e {s.stack.push(op.data.clone());return .Ok(0)}
+    if c==0x4f {s.stack.push([129u8]);return .Ok(0)}
+    if c>=0x51 && c<=0x60 {s.stack.push([c-0x50]);return .Ok(0)}
+    if c==0x61 {return .Ok(0)}
+    if c==0x69 {
+        if s.stack.len()==0 {return .Err(.InvalidStackOperation(1,0))}
+        let b=pop(mut s.stack)?
+        if !truthy(b) {return .Err(.VerifyError)}
+        return .Ok(0)
+    }
+    if c==0x6a {return .Err(.EarlyReturn)}
+    if c==0x6b {
+        if s.stack.len()==0 {return .Err(.InvalidStackOperation(1,0))}
+        let b=pop(mut s.stack)?; s.alt.push(move b); return .Ok(0)
+    }
+    if c==0x6c {let b=pop(mut s.alt)?; s.stack.push(move b); return .Ok(0)}
+    if c==0x6d || c==0x75 {
+        popn(mut s,if c==0x6d {2} else {1})?
+        return .Ok(0)
+    }
+    if c==0x6e {return clone_group(mut s,2,0)}
+    if c==0x6f {return clone_group(mut s,3,0)}
+    if c==0x70 {return clone_group(mut s,2,2)}
+    if c==0x71 {return roll_group(mut s,2,3)}
+    if c==0x72 {return roll_group(mut s,2,2)}
+    if c==0x73 {
+        if s.stack.len()==0 {return .Err(.InvalidStackOperation(1,0))}
+        if truthy(s.stack[s.stack.len()-1]) {return clone_group(mut s,1,0)}
+        return .Ok(0)
+    }
+    if c==0x74 {return pushnum(mut s,s.stack.len().to_i64())}
+    if c==0x76 {return clone_group(mut s,1,0)}
+    if c==0x77 {
+        if s.stack.len()<2 {return .Err(.InvalidStackOperation(2,s.stack.len()))}
+        let _=try {s.stack.remove(s.stack.len()-2)?} catch {std.NotFound{..}=>return .Err(.EmptyStack)}
+        return .Ok(0)
+    }
+    if c==0x78 {return clone_group(mut s,1,1)}
+    if c==0x79 || c==0x7a {
+        if s.stack.len()==0 {return .Err(.InvalidStackOperation(1,0))}
+        let i=popnum(mut s)?
+        if i< -2147483648 || i>2147483647 {return .Err(.NumberTooBig)}
+        if i<0 || i.to_u64()>=s.stack.len() {return .Err(.InvalidLocation)}
+        let from=s.stack.len()-1-i.to_u64()
+        if c==0x79 {
+            let b=s.stack[from].clone()
+            let delta=b.len()
+            s.stack.push(move b); return .Ok(delta)
+        }
+        for k in from..s.stack.len()-1 {s.stack.swap(k,k+1)}
+        return .Ok(0)
+    }
+    if c==0x7b {return roll_group(mut s,1,3)}
+    if c==0x7c {return roll_group(mut s,1,2)}
+    if c==0x7d {
+        if s.stack.len()<2 {return .Err(.InvalidStackOperation(2,s.stack.len()))}
+        let b=s.stack[s.stack.len()-1].clone()
+        let delta=b.len()
+        try {s.stack.insert(s.stack.len()-2,move b)?} catch {std.NotFound{..}=>return .Err(.EmptyStack)}
+        return .Ok(delta)
+    }
+    if c==0x7e {
+        let b=pop(mut s.stack)?
+        let a=pop(mut s.stack)?
+        a.push_bytes(b)
+        if a.len()>script_limit() {return .Err(.LabLimit)}
+        let delta=a.len();s.stack.push(move a)
+        return .Ok(delta)
+    }
+    if c==0x82 {
+        if s.stack.len()==0 {return .Err(.InvalidStackOperation(1,0))}
+        let n=s.stack[s.stack.len()-1].len().to_i64()
+        return pushnum(mut s,n)
+    }
+    if c>=0x83 && c<=0x86 {
+        let b=pop(mut s.stack)?
+        if c==0x83 {
+            for elem in mut b {elem=elem^255}
+            let delta=b.len();s.stack.push(move b);return .Ok(delta)
+        }
+        let a=pop(mut s.stack)?
+        if a.len()!=b.len() {return .Err(.ByteLengthMismatch)}
+        for i in 0..a.len() {
+            a[i]=if c==0x84 {a[i]&b[i]} else if c==0x85 {a[i]|b[i]} else {a[i]^b[i]}
+        }
+        let delta=a.len();s.stack.push(move a);return .Ok(delta)
+    }
+    if c==0x87 || c==0x88 {
+        if s.stack.len()<2 {return .Err(.InvalidStackOperation(2,s.stack.len()))}
+        let b=pop(mut s.stack)?
+        let a=pop(mut s.stack)?
+        let yes=equal(a,b)
+        if c==0x88 {
+            if !yes {return .Err(.VerifyError)}
+            return .Ok(0)
+        }
+        s.stack.push(boolbytes(yes))
+        return .Ok(if yes {1} else {0})
+    }
+    if c>=0x8b && c<=0xa5 {return numeric(mut s,c)}
+    if is_hash(c){
+        let r=kaspa.script_crypto.hash_step(c,s.stack,s.limit-s.used)
+        if r is .Err(e) {
+            if e is .ExceededCommittedScriptUnits(needed,_) {return .Err(.ExceededCommittedScriptUnits(s.used+needed,s.limit))}
+            return .Err(.Hash(e))
+        }
+        let .Ok(step)=r else{return .Err(.LabLimit)}
+        s.stack=step.stack.clone()
+        return .Ok(step.used_script_units)
+    }
+    if is_covenant(c){
+        let r=kaspa.covenant.covenant_step(tx,view,ctx,.Some(input),c,s.stack,s.limit-s.used)
+        if r is .Err(e) {
+            if e is .ExceededScriptUnits(needed,_) {return .Err(.ExceededCommittedScriptUnits(s.used+needed,s.limit))}
+            return .Err(.Covenant(e))
+        }
+        let .Ok(step)=r else{return .Err(.LabLimit)}
+        s.stack=step.stack.clone()
+        return .Ok(step.used_script_units)
+    }
+    if is_signature(c){return checksig(mut s,tx,view,ctx,input,c)}
+    .Err(.UnsupportedOpcode(c))
+}
+fn step_script(mut s:State,script:[u8],push_only:bool,tx:kaspa.validation.Tx,view:[kaspa.context_validation.UtxoEntry],ctx:kaspa.v1_context.V1Context,input:u64) -> Result<(),Error> {
+    let at:u64=0
+    let steps:u64=0
+    while at<script.len() {
+        if steps>=instruction_limit() {return .Err(.LabLimit)}
+        let parsed=kaspa.script.next_opcode(script,at)
+        if parsed is .Err(e){return .Err(.Pure(e))}
+        let .Ok(op)=parsed else{return .Err(.LabLimit)}
+        at=op.next;steps+=1
+        if disabled(op.code) {return .Err(.DisabledOpcode(op.code))}
+        if op.code==0x65 || op.code==0x66 {return .Err(.ReservedOpcode(op.code))}
+        if push_only && op.code>0x60 {return .Err(.SignatureScriptNotPushOnly)}
+        if op.code>0x60 {s.operations+=1}
+        let delta=apply(mut s,op,tx,view,ctx,input)?
+        charge(mut s,delta)?
+        let count=s.stack.len()+s.alt.len()
+        if count>244 {return .Err(.StackSizeExceeded(count))}
+        let bytes:u64=0
+        for b in s.stack {bytes+=b.len()}
+        for b in s.alt {bytes+=b.len()}
+        if bytes>stack_bytes_limit() {return .Err(.LabLimit)}
+    }
+    if s.cond.len()!=0 {return .Err(.UnbalancedConditional)}
+    s.alt.clear()
+    .Ok(())
+}
+fn checksig(mut s:State,tx:kaspa.validation.Tx,view:[kaspa.context_validation.UtxoEntry],ctx:kaspa.v1_context.V1Context,input:u64,code:u8)->Result<u64,Error>{
+    if s.stack.len()<2{return .Err(.InvalidStackOperation(2,s.stack.len()))}
+    let key=pop(mut s.stack)?
+    let sig=pop(mut s.stack)?
+    let valid=false
+    if sig.len()!=0 {
+        let mode=sig[sig.len()-1]
+        if !kaspa.script_crypto.valid_type(mode){return .Err(.InvalidHashType(mode))}
+        // Actual pinned sigop price, charged before native/public crypto dispatch.
+        charge(mut s,100000)?
+        s.sigops+=1
+        let d=kaspa.covenant.covenant_digest(tx,view,ctx,input,mode,code==0xab)
+        if d is .Err(e){return .Err(.Covenant(e))}
+        let .Ok(digest)=d else{return .Err(.DigestFailure)}
+        let raw=sig[0..sig.len()-1]
+        let verify=try{
+            if code==0xab{kaspa.sigverify.verify_ecdsa(key,digest,raw)?}
+            else{kaspa.sigverify.verify_schnorr(key,digest,raw)?}
+        }catch{std.DivByZero {..}=>return .Err(.SignatureArithmeticFailure)}
+        match verify {
+            .Valid=>{valid=true},
+            .Invalid=>{},
+            .InvalidPublicKey|.InvalidPublicKeyLength=>return .Err(.InvalidKey),
+            .InvalidSignatureLength|.InvalidSignatureEncoding=>return .Err(.InvalidSignatureEncoding),
+            .InvalidDigestLength=>return .Err(.DigestFailure)
+        }
+    }
+    // OpCheckSigVerify internally pushes then consumes the result; a true
+    // pushed byte is metered even if immediately popped. Empty signature
+    // produces false without consuming a sigop, as in pinned CHECKSIG.
+    if code==0xad {
+        if !valid{return .Err(.VerifyError)}
+        return .Ok(1)
+    }
+    s.stack.push(boolbytes(valid))
+    .Ok(if valid{1}else{0})
+}
+fn new_state(limit:u64)->State {State{stack:[],alt:[],cond:[],used:0,limit:limit,operations:0,sigops:0}}
+fn finish(s:State,input:u64)->Result<Execution,Error>{
+    if s.stack.len()>1{return .Err(.CleanStack(s.stack.len()-1))}
+    if s.stack.len()==0{return .Err(.EmptyStack)}
+    if !truthy(s.stack[0]){return .Err(.EvalFalse)}
+    .Ok(Execution{input_index:input,stack:s.stack.clone(),used_script_units:s.used,allowed_script_units:s.limit,
+      non_push_ops:s.operations,used_sigops:s.sigops})
+}
+fn run_checked(tx:kaspa.validation.Tx,view:[kaspa.context_validation.UtxoEntry],ctx:kaspa.v1_context.V1Context,
+    c:kaspa.covenant.Context,input:u64)->Result<Execution,Error>{
+    if input>=tx.inputs.len(){return .Err(.InvalidInputIndex(input))}
+    let p=c.dtx.inputs[input]
+    if p.utxo_script_version!=0{return .Err(.UnsupportedVersion(p.utxo_script_version))}
+    let .Budget(k)=tx.inputs[input].commit else{return .Err(.UnsupportedCommit)}
+    let spk=p.utxo_script
+    let witness=tx.inputs[input].signature_script
+    if witness.len()>script_limit()||spk.len()>script_limit(){return .Err(.LabLimit)}
+    if witness.len()==0&&spk.len()==0{return .Err(.EvalFalse)}
+    let s=new_state(kaspa.v1_context.budget_allowance(k))
+    if spk.len()>35{charge(mut s,(spk.len()-35)*100)?}
+    step_script(mut s,witness,true,tx,view,ctx,input)?
+    let p2sh=spk.len()==35&&spk[0]==0xaa&&spk[1]==32&&spk[34]==0x87
+    // The P2SH saved stack is an interpreter snapshot and restore, not a
+    // script DUP operation; only actual hash/equality pushes are metered.
+    let saved:Vec<Vec<u8>>=if p2sh{s.stack.clone()}else{[]}
+    step_script(mut s,spk,false,tx,view,ctx,input)?
+    if p2sh {
+        let result=pop(mut s.stack)?
+        if !truthy(result){return .Err(.EvalFalse)}
+        s.stack=move saved
+        let redeem=pop(mut s.stack)?
+        if redeem.len()>script_limit(){return .Err(.LabLimit)}
+        step_script(mut s,redeem,false,tx,view,ctx,input)?
+    }
+    finish(s,input)
+}
+// One actual script pair in validated caller-supplied context. Not a full
+// transaction decision when multiple inputs are present.
+pub fn execute_input(tx:kaspa.validation.Tx,view:[kaspa.context_validation.UtxoEntry],ctx:kaspa.v1_context.V1Context,input:u64)->Result<Execution,Error>{
+    let checked=kaspa.covenant.check_context(tx,view,ctx)
+    if checked is .Err(e){return .Err(.Covenant(e))}
+    let .Ok(c)=checked else{return .Err(.LabLimit)}
+    run_checked(tx,view,ctx,c,input)
+}
+// All supported script pairs must execute to a clean true stack. No fabricated
+// context, digest, script or supplied execution verdict accepted. This is a
+// bounded program proof against supplied state, not network authorization.
+pub fn validate_programs(tx:kaspa.validation.Tx,view:[kaspa.context_validation.UtxoEntry],ctx:kaspa.v1_context.V1Context)->Result<ProgramResult,Error>{
+    let checked=kaspa.covenant.check_context(tx,view,ctx)
+    if checked is .Err(e){return .Err(.Covenant(e))}
+    let .Ok(c)=checked else{return .Err(.LabLimit)}
+    let results:Vec<Execution>=[]
+    for input in 0..tx.inputs.len(){results.push(run_checked(tx,view,ctx,c,input)?)}
+    .Ok(ProgramResult{fee:c.fee,storage_mass:c.storage_mass,inputs:move results})
+}

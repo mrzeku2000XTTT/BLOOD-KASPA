@@ -1,0 +1,348 @@
+// Private bounded replay persistence, not chain authentication or RocksDB.
+// The actual prior journal stores one atomic batch for the complete chain
+// replay's net diff plus local ordered checkpoint metadata and receipt.
+namespace kaspa.replay_persistence
+
+pub const MAX_MARKER_RECEIPT:u64=8192
+pub const MAX_LOCAL_INDEX:u64=126
+
+@derive(Copy)
+pub enum Error {
+    MissingAuthority,InvalidCheckpoint,InvalidRoot,InvalidWitness,InvalidMarker,
+    BeforeRootMismatch,AfterRootMismatch,Stale,Bounds,ReceiptMismatch,
+    ChainRejected(kaspa.chain_replay.Error),StateRejected,JournalRejected,
+    Diverged,IncompleteTail,NeedsCheckpoint,CommitUnknown
+}
+pub struct Marker {
+    checkpoint:[u8;32],
+    root:[u8;32],
+    receipt:Vec<u8>,
+    digest:[u8;32]
+}
+// Only pure prepare/restore/inverse functions construct plans. Actual journal
+// mutation does not consume any unchecked caller-supplied diff or marker.
+pub struct Plan {
+    priv journal:kaspa.journalstate.Plan,
+    priv before:kaspa.journalstate.Witness,
+    priv old_marker:Marker,
+    priv new_marker:Marker,
+    priv diff:kaspa.utxostate.Diff,
+    priv revision:u64,
+    priv inverse:bool
+}
+pub struct Outcome {
+    status:kaspa.journalstate.Status,
+    snapshot:kaspa.persist.Snapshot,
+    marker:Marker
+}
+pub fn before_image(p:Plan)->Vec<u8>{kaspa.journalstate.before_image(p.journal)}
+pub fn after_image(p:Plan)->Vec<u8>{kaspa.journalstate.after_image(p.journal)}
+pub fn frame(p:Plan)->Vec<u8>{kaspa.journalstate.planned_frame(p.journal)}
+pub fn next_witness(p:Plan)->kaspa.journalstate.Witness {kaspa.journalstate.next_witness(p.journal)}
+pub fn previous_marker(p:Plan)->Marker {p.old_marker.clone()}
+pub fn next_marker(p:Plan)->Marker {p.new_marker.clone()}
+
+fn push(mut out:Vec<u8>,v:[u8]){for b in v {out.push(b)}}
+fn copy_bytes(v:[u8])->Vec<u8> {let out:Vec<u8>=[];push(mut out,v);move out}
+fn bytes32(v:[u8])->[u8;32]{let a:[u8;32]=[0u8;32];for i in 0..32 {a[i]=v[i]};a}
+fn number(mut out:Vec<u8>,v:u64){for i in 0..8 {out.push(((v>>(8*i))&255).to_u8())}}
+fn read(v:[u8],at:u64)->u64 {let n:u64=0;for i in 0..8 {n=n|(v[at+i].to_u64()<<(8*i))};n}
+fn le(n:u64)->Vec<u8> {let v:Vec<u8>=[];number(mut v,n);move v}
+fn id_valid(v:[u8;32])->bool{v!=[0u8;32] && v!=[254u8;32]}
+fn add(a:u64,b:u64)->Option<u64> {if b>std.u64.MAX-a {.None} else {.Some(a+b)}}
+fn hash_receipt(v:[u8])->Option<[u8;32]> {
+    let out:[u8;32]=[0u8;32]
+    if (try std.crypto.blake2b_keyed_into(b"BloodChainReplayV1",v,mut out)) is .Err {return .None}
+    .Some(out)
+}
+fn top_index(s:kaspa.persist.Snapshot)->Option<u64>{
+    let .Some(v)=kaspa.persist.get(s,[22]) else {return .None}
+    if v.len()!=8 {return .None}
+    let n=read(v,0)
+    if n>MAX_LOCAL_INDEX {return .None}
+    .Some(n)
+}
+fn checkpoint_at(s:kaspa.persist.Snapshot,n:u64)->Option<[u8;32]> {
+    let key:Vec<u8>=[20];push(mut key,le(n))
+    let .Some(v)=kaspa.persist.get(s,key) else {return .None}
+    if v.len()!=32 {return .None}
+    let id=bytes32(v)
+    if !id_valid(id) {return .None}
+    let reverse:Vec<u8>=[21];push(mut reverse,id)
+    if kaspa.persist.get(s,reverse)!=.Some(le(n)) {return .None}
+    .Some(id)
+}
+fn index_row(n:u64,id:[u8;32])->kaspa.persist.Row{
+    let key:Vec<u8>=[20];push(mut key,le(n))
+    kaspa.persist.Row {key:move key,value:copy_bytes(id)}
+}
+fn reverse_row(n:u64,id:[u8;32])->kaspa.persist.Row{
+    let key:Vec<u8>=[21];push(mut key,id)
+    kaspa.persist.Row {key:move key,value:le(n)}
+}
+fn top_row(n:u64)->kaspa.persist.Row {kaspa.persist.Row {key:[22],value:le(n)}}
+// BRCPERSIST01 | checkpoint | root | receipt byte count LE64 | digest | receipt
+// Empty (zero digest) is the sole initial-marker encoding. Otherwise bytes
+// are the full latest replay's BRCCHAIN01 receipt, not a consensus hash.
+pub fn marker_bytes(m:Marker)->Vec<u8>{
+    let out=copy_bytes(b"BRCPERSIST01")
+    push(mut out,m.checkpoint);push(mut out,m.root);number(mut out,m.receipt.len())
+    push(mut out,m.digest);push(mut out,m.receipt)
+    move out
+}
+fn marker_row(m:Marker)->kaspa.persist.Row{kaspa.persist.Row {key:[28,1],value:marker_bytes(m)}}
+fn initial_marker(cp:[u8;32],root:[u8;32])->Marker{
+    Marker {checkpoint:cp,root:root,receipt:[],digest:[0u8;32]}
+}
+// Parse existing public receipt layout, checking all widths, links, local
+// source roster, counters, ancestry suffix, exact consumption and its hash.
+// This is corruption detection (hash is unkeyed to any private authority).
+fn valid_receipt(s:kaspa.persist.Snapshot,top:u64,m:Marker)->bool {
+    let b=m.receipt
+    if b.len()==0 {return top==0 && m.digest==[0u8;32]}
+    if b.len()<154 || b.len()>MAX_MARKER_RECEIPT || b[0..10]!=b"BRCCHAIN01" {return false}
+    if hash_receipt(b)!=.Some(m.digest) || bytes32(b[74..106])!=m.checkpoint ||
+        bytes32(b[106..138])!=m.root {return false}
+    let roster=read(b,138)
+    if roster==0 || roster>kaspa.chain_replay.MAX_TOTAL_SOURCES {return false}
+    let roster_at:u64=146
+    let pos=roster_at+64*roster
+    if pos+8>b.len() {return false}
+    let steps=read(b,pos);pos+=8
+    if steps==0 || steps>kaspa.chain_replay.MAX_STEPS || steps>top {return false}
+    let prior=bytes32(b[10..42]);let root=bytes32(b[42..74])
+    if checkpoint_at(s,top-steps)!=.Some(prior) {return false}
+    let source_cursor:u64=0
+    let sources:Vec<[u8;32]>=[]
+    let counts:[u64;5]=[0u64;5]
+    let pov:u64=0
+    for i in 0..steps {
+        if pos+144>b.len() {return false}
+        let prev=bytes32(b[pos..pos+32])
+        let cp=bytes32(b[pos+32..pos+64])
+        let before=bytes32(b[pos+64..pos+96])
+        let after=bytes32(b[pos+96..pos+128])
+        let next_pov=read(b,pos+128)
+        let n=read(b,pos+136)
+        pos+=144
+        if prev!=prior || before!=root || checkpoint_at(s,top-steps+1+i)!=.Some(cp) ||
+            (i>0 && next_pov<pov) || n==0 || n>roster-source_cursor ||
+            pos+32*n+72>b.len(){return false}
+        for _ in 0..n {
+            let src=bytes32(b[pos..pos+32])
+            let rpos=roster_at+64*source_cursor
+            if bytes32(b[rpos..rpos+32])!=cp || bytes32(b[rpos+32..rpos+64])!=src || !id_valid(src) {return false}
+            for other in sources {if other==src {return false}}
+            sources.push(src);source_cursor+=1;pos+=32
+        }
+        pos+=32 // Driver digest is an opaque exact previously checked value.
+        if read(b,pos)==0 {return false}
+        for c in 0..5 {
+            let .Some(total)=add(counts[c],read(b,pos+8*c)) else {return false}
+            counts[c]=total
+        }
+        pos+=40
+        prior=cp;root=after;pov=next_pov
+    }
+    if source_cursor!=roster || prior!=m.checkpoint || root!=m.root ||
+        pos+40!=b.len() || counts[0]>kaspa.chain_replay.MAX_TOTAL_TX {return false}
+    for i in 0..5 {if read(b,pos+8*i)!=counts[i] {return false}}
+    true
+}
+fn parse_marker(s:kaspa.persist.Snapshot,w:kaspa.journalstate.Witness)->Option<Marker>{
+    let .Some(top)=top_index(s) else {return .None}
+    // Local index list is contiguous with reciprocal mappings, and contains
+    // no arbitrary other metadata rows. Full witness checked separately.
+    if w.metadata.len()!=2*(top+1)+2 {return .None}
+    for i in 0..top+1 {if checkpoint_at(s,i).is_none(){return .None}}
+    let .Some(v)=kaspa.persist.get(s,[28,1]) else {return .None}
+    if v.len()<116 || v[0..12]!=b"BRCPERSIST01" || read(v,76)!=v.len()-116 ||
+        v.len()-116>MAX_MARKER_RECEIPT {return .None}
+    let m=Marker {checkpoint:bytes32(v[12..44]),root:bytes32(v[44..76]),
+        digest:bytes32(v[84..116]),receipt:copy_bytes(v[116..v.len()])}
+    if checkpoint_at(s,top)!=.Some(m.checkpoint) || !valid_receipt(s,top,m) {return .None}
+    .Some(move m)
+}
+// Explicit independently authenticated checkpoint/root expectation required
+// for accepting an old logical witness supplied by the caller. This never
+// interprets the marker/digest alone as proof of source or state authority.
+pub fn verify_witness(s:kaspa.persist.Snapshot,expected_revision:u64,w:kaspa.journalstate.Witness,
+    cp:[u8;32],root:[u8],authenticated:bool)->Result<Marker,Error>{
+    if !authenticated {return .Err(.MissingAuthority)}
+    if !id_valid(cp) {return .Err(.InvalidCheckpoint)}
+    if root.len()!=32 {return .Err(.InvalidRoot)}
+    if kaspa.persist.revision(s)!=expected_revision {return .Err(.Stale)}
+    if !kaspa.journalstate.valid_witness(s,expected_revision,w) {return .Err(.InvalidWitness)}
+    let .Some(m)=parse_marker(s,w) else {return .Err(.InvalidMarker)}
+    if m.checkpoint!=cp {return .Err(.InvalidCheckpoint)}
+    if m.root!=bytes32(root) {return .Err(.BeforeRootMismatch)}
+    let .Ok(c)=kaspa.utxocommitment.from_rows(w.records) else {return .Err(.StateRejected)}
+    let .Some(actual)=kaspa.utxocommitment.root(c) else {return .Err(.StateRejected)}
+    if actual!=root {return .Err(.BeforeRootMismatch)}
+    .Ok(move m)
+}
+pub fn initial_witness(rows:[kaspa.utxostate.Record],cp:[u8;32],root:[u8],
+    authenticated:bool)->Result<kaspa.journalstate.Witness,Error>{
+    if !authenticated {return .Err(.MissingAuthority)}
+    if !id_valid(cp) {return .Err(.InvalidCheckpoint)}
+    if root.len()!=32 {return .Err(.InvalidRoot)}
+    let records:Vec<kaspa.utxostate.Record>=[]
+    for row in rows {records.push(row.clone())}
+    let m=initial_marker(cp,bytes32(root))
+    let w=kaspa.journalstate.Witness {records:move records,
+        metadata:[index_row(0,cp),reverse_row(0,cp),top_row(0),marker_row(m)]}
+    let .Ok(s)=kaspa.replay.open_initial(w.records,w.metadata) else {return .Err(.InvalidWitness)}
+    let checked=verify_witness(s,0,w,cp,root,authenticated)
+    if checked is .Err(e){return .Err(e)}
+    .Ok(move w)
+}
+// Derive all new metadata from the prior exact witness and the actual private
+// chain receipt. No supplied replacement metadata or receipt bytes.
+fn derive_meta(w:kaspa.journalstate.Witness,top:u64,r:kaspa.chain_replay.Receipt,
+    m:Marker)->Option<Vec<kaspa.persist.Row>>{
+    let n=kaspa.chain_replay.checkpoint_count(r)
+    if n==0 || n>MAX_LOCAL_INDEX-top {return .None}
+    let meta:Vec<kaspa.persist.Row>=[]
+    for row in w.metadata {if row.key!=[22] && row.key!=[28,1] {meta.push(row.clone())}}
+    for i in 0..n {
+        let .Some(c)=kaspa.chain_replay.checkpoint(r,i) else {return .None}
+        let idx=top+i+1
+        meta.push(index_row(idx,c.checkpoint));meta.push(reverse_row(idx,c.checkpoint))
+    }
+    meta.push(top_row(top+n));meta.push(marker_row(m))
+    .Some(move meta)
+}
+pub fn prepare(base:kaspa.persist.Snapshot,expected:u64,old:kaspa.journalstate.Witness,
+    cp:[u8;32],root:[u8],steps:[kaspa.chain_replay.Step],sources:[kaspa.chain_replay.SourceLink],
+    authority:kaspa.chain_replay.Authority)->Result<Plan,Error>{
+    if !authority.predecessor_authenticated || !authority.checkpoint_path_authenticated ||
+        !authority.source_order_authenticated {return .Err(.MissingAuthority)}
+    let checked=verify_witness(base,expected,old,cp,root,authority.predecessor_authenticated)
+    if checked is .Err(e){return .Err(e)}
+    let .Ok(before)=checked else {return .Err(.InvalidWitness)}
+    let .Some(top)=top_index(base) else {return .Err(.InvalidMarker)}
+    if expected==std.u64.MAX || steps.len()==0 || steps.len()>MAX_LOCAL_INDEX-top {return .Err(.Bounds)}
+    let result=kaspa.chain_replay.replay(old.records,cp,root,steps,sources,authority)
+    if result is .Err(e){return .Err(.ChainRejected(e))}
+    let .Ok(r)=result else {return .Err(.StateRejected)}
+    let receipt=kaspa.chain_replay.receipt_bytes(r)
+    let d=kaspa.chain_replay.digest(r)
+    if receipt.len()>MAX_MARKER_RECEIPT || d.len()!=32 {return .Err(.ReceiptMismatch)}
+    let after=Marker {checkpoint:kaspa.chain_replay.final_checkpoint(r),root:kaspa.chain_replay.final_root(r),
+        receipt:move receipt,digest:bytes32(d)}
+    let .Some(meta)=derive_meta(old,top,r,after) else {return .Err(.Bounds)}
+    let diff=kaspa.chain_replay.net_diff(r)
+    let .Ok(j)=kaspa.journalstate.plan(base,expected,old,diff,meta,false) else {return .Err(.JournalRejected)}
+    let next=kaspa.journalstate.next_witness(j)
+    let .Ok(state)=kaspa.utxostate.from_rows(next.records) else {return .Err(.StateRejected)}
+    if !kaspa.utxostate.equal(state,kaspa.chain_replay.final_state(r)){return .Err(.StateRejected)}
+    let .Ok(snapshot)=kaspa.persist.decode(kaspa.journalstate.after_image(j)) else {return .Err(.JournalRejected)}
+    let actual=verify_witness(snapshot,expected+1,next,after.checkpoint,after.root,true)
+    let .Ok(mark)=actual else {return .Err(.AfterRootMismatch)}
+    if marker_bytes(mark)!=marker_bytes(after) {return .Err(.ReceiptMismatch)}
+    .Ok(Plan {journal:move j,before:old.clone(),old_marker:move before,new_marker:move after,
+        diff:move diff,revision:expected,inverse:false})
+}
+// Revalidate retained intent (including actual signatures) from the exact
+// former canonical snapshot. A local digest alone cannot restore authority.
+pub fn restore(preimage:[u8],expected:u64,old:kaspa.journalstate.Witness,
+    cp:[u8;32],root:[u8],steps:[kaspa.chain_replay.Step],sources:[kaspa.chain_replay.SourceLink],
+    authority:kaspa.chain_replay.Authority)->Result<Plan,Error>{
+    let .Ok(base)=kaspa.persist.decode(preimage) else {return .Err(.InvalidWitness)}
+    prepare(base,expected,old,cp,root,steps,sources,authority)
+}
+// Invert only an exact verified forward after-image, restoring the previous
+// full metadata and MuHash at a fresh revision. No forward authority gained.
+pub fn prepare_inverse(base:kaspa.persist.Snapshot,forward:Plan)->Result<Plan,Error>{
+    if forward.inverse {return .Err(.StateRejected)}
+    if kaspa.persist.encode(base)!=after_image(forward) {return .Err(.Stale)}
+    let rev=kaspa.persist.revision(base)
+    if rev==std.u64.MAX {return .Err(.Bounds)}
+    let prior=next_witness(forward)
+    let .Ok(before)=verify_witness(base,rev,prior,forward.new_marker.checkpoint,forward.new_marker.root,true)
+        else {return .Err(.InvalidWitness)}
+    let .Ok(j)=kaspa.journalstate.plan(base,rev,prior,forward.diff,forward.before.metadata,true)
+        else {return .Err(.JournalRejected)}
+    let next=kaspa.journalstate.next_witness(j)
+    let .Ok(a)=kaspa.utxostate.from_rows(next.records) else {return .Err(.StateRejected)}
+    let .Ok(b)=kaspa.utxostate.from_rows(forward.before.records) else {return .Err(.StateRejected)}
+    if !kaspa.utxostate.equal(a,b) {return .Err(.StateRejected)}
+    let .Ok(snapshot)=kaspa.persist.decode(kaspa.journalstate.after_image(j)) else {return .Err(.JournalRejected)}
+    let .Ok(after)=verify_witness(snapshot,rev+1,next,forward.old_marker.checkpoint,forward.old_marker.root,true)
+        else {return .Err(.AfterRootMismatch)}
+    if marker_bytes(after)!=marker_bytes(forward.old_marker){return .Err(.ReceiptMismatch)}
+    .Ok(Plan {journal:move j,before:move prior,old_marker:move before,new_marker:move after,
+        diff:forward.diff.clone(),revision:rev,inverse:true})
+}
+fn map_error(e:kaspa.journalstate.Error)->Error{
+    match e{
+        .CommitUnknown=>.CommitUnknown,.NeedsCheckpoint=>.NeedsCheckpoint,
+        .IncompleteTail=>.IncompleteTail,.Diverged=>.Diverged,.Stale=>.Stale,
+        _=>.JournalRejected
+    }
+}
+fn verify(p:Plan,o:kaspa.journalstate.Outcome)->Result<Outcome,Error>{
+    if o.status is .Diverged {return .Err(.Diverged)}
+    let after=o.status is .AfterClean || o.status is .AfterTail
+    let w=if after {next_witness(p)} else {p.before.clone()}
+    let marker=if after {p.new_marker.clone()} else {p.old_marker.clone()}
+    let rev=if after {p.revision+1} else {p.revision}
+    let checked=verify_witness(o.snapshot,rev,w,marker.checkpoint,marker.root,true)
+    let .Ok(m)=checked else {return .Err(.InvalidWitness)}
+    if marker_bytes(m)!=marker_bytes(marker){return .Err(.ReceiptMismatch)}
+    .Ok(Outcome {status:o.status,snapshot:o.snapshot.clone(),marker:move m})
+}
+pub fn classify(p:Plan,cp:kaspa.persist.Snapshot,wal:[u8])->Result<Outcome,Error>{
+    let r=kaspa.journalstate.classify(p.journal,cp,wal)
+    if r is .Err(e){return .Err(map_error(e))}
+    let .Ok(o)=r else {return .Err(.JournalRejected)}
+    verify(p,o)
+}
+pub fn create(cp_path:str,wal_path:str,rows:[kaspa.utxostate.Record],cp:[u8;32],root:[u8],
+    authenticated:bool)->Result<kaspa.persist.Snapshot,Error> needs {std.sys.Fs}{
+    let w=initial_witness(rows,cp,root,authenticated)
+    if w is .Err(e){return .Err(e)}
+    let .Ok(witness)=w else {return .Err(.InvalidWitness)}
+    let actual=kaspa.journalstate.create(cp_path,wal_path,witness)
+    if actual is .Err(e){return .Err(map_error(e))}
+    let .Ok(s)=actual else {return .Err(.JournalRejected)}
+    if !(verify_witness(s,0,witness,cp,root,authenticated) is .Ok){return .Err(.CommitUnknown)}
+    .Ok(move s)
+}
+// Independent clean reopen with caller's complete retained logical witness,
+// expected generation and externally authenticated checkpoint/root.
+pub fn reopen(cp_path:str,wal_path:str,expected:u64,w:kaspa.journalstate.Witness,
+    cp:[u8;32],root:[u8],authenticated:bool)->Result<Outcome,Error> needs {std.sys.Fs}{
+    if !authenticated {return .Err(.MissingAuthority)}
+    let .Ok(r)=kaspa.journal.recover(cp_path,wal_path) else {return .Err(.JournalRejected)}
+    if r.incomplete_tail {return .Err(.IncompleteTail)}
+    let checked=verify_witness(r.snapshot,expected,w,cp,root,authenticated)
+    if checked is .Err(e){return .Err(e)}
+    let .Ok(m)=checked else {return .Err(.InvalidWitness)}
+    // "AfterClean" here names a clean already persisted observation, not
+    // proof a particular prior call succeeded.
+    .Ok(Outcome {status:.AfterClean,snapshot:r.snapshot.clone(),marker:move m})
+}
+pub fn inspect(cp:str,wal:str,p:Plan)->Result<Outcome,Error> needs {std.sys.Fs}{
+    let r=kaspa.journalstate.inspect(cp,wal,p.journal)
+    if r is .Err(e){return .Err(map_error(e))}
+    let .Ok(o)=r else {return .Err(.JournalRejected)}
+    verify(p,o)
+}
+pub fn commit(cp:str,wal:str,p:Plan)->Result<Outcome,Error> needs {std.sys.Fs}{
+    let r=kaspa.journalstate.commit(cp,wal,p.journal)
+    if r is .Err(e){return .Err(map_error(e))}
+    let .Ok(o)=r else {return .Err(.JournalRejected)}
+    let .Ok(checked)=verify(p,o) else {return .Err(.CommitUnknown)}
+    if !(checked.status is .AfterClean){return .Err(.CommitUnknown)}
+    .Ok(move checked)
+}
+pub fn checkpoint(cp:str,wal:str,p:Plan)->Result<Outcome,Error> needs {std.sys.Fs}{
+    let r=kaspa.journalstate.checkpoint(cp,wal,p.journal)
+    if r is .Err(e){return .Err(map_error(e))}
+    let .Ok(o)=r else {return .Err(.JournalRejected)}
+    let .Ok(checked)=verify(p,o) else {return .Err(.CommitUnknown)}
+    .Ok(move checked)
+}
+// Tail discard is intentionally not exposed. Preserve ambiguous state for
+// explicit reconciliation with externally retained exact intent.

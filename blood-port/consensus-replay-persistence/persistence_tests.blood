@@ -1,0 +1,234 @@
+namespace kaspa.replay_persistence
+
+fn driver_authority()->kaspa.replay_driver.Authority {
+    kaspa.replay_driver.Authority {roots_authenticated:true,source_contexts_authenticated:true,
+        accepted_refs_authenticated:true,replay:kaspa.replay_orchestrator.Trust {
+          utxo_view_complete:true,source_order_authenticated:true,
+          remaining_source_rules_complete:true,coinbase_accounting_resolved:true}}
+}
+fn trust()->kaspa.chain_replay.Authority {
+    kaspa.chain_replay.Authority {predecessor_authenticated:true,checkpoint_path_authenticated:true,source_order_authenticated:true}
+}
+fn order_first()->Vec<kaspa.chain_replay.SourceLink> {
+    [kaspa.chain_replay.SourceLink{checkpoint:[2u8;32],source:[9u8;32]}]
+}
+fn order_second()->Vec<kaspa.chain_replay.SourceLink> {
+    [kaspa.chain_replay.SourceLink{checkpoint:[3u8;32],source:[8u8;32]}]
+}
+fn order_both()->Vec<kaspa.chain_replay.SourceLink> {
+    [order_first()[0],order_second()[0]]
+}
+fn old()->Result<kaspa.journalstate.Witness,Error>{initial_witness(rows_0(),[1u8;32],root_0(),true)}
+fn base(w:kaspa.journalstate.Witness)->Result<kaspa.persist.Snapshot,kaspa.replay.Error>{
+    kaspa.replay.open_initial(w.records,w.metadata)
+}
+fn first(s:kaspa.persist.Snapshot,w:kaspa.journalstate.Witness)->Result<Plan,Error>{
+    prepare(s,0,w,[1u8;32],root_0(),[step_0()],order_first(),trust())
+}
+fn both(s:kaspa.persist.Snapshot,w:kaspa.journalstate.Witness)->Result<Plan,Error>{
+    prepare(s,0,w,[1u8;32],root_0(),[step_0(),step_1()],order_both(),trust())
+}
+fn second(s:kaspa.persist.Snapshot,w:kaspa.journalstate.Witness)->Result<Plan,Error>{
+    prepare(s,1,w,[2u8;32],root_1(),[step_1()],order_second(),trust())
+}
+fn correct_records(w:kaspa.journalstate.Witness,rows:[kaspa.utxostate.Record])->bool{
+    let .Ok(a)=kaspa.utxostate.from_rows(w.records) else {return false}
+    let .Ok(b)=kaspa.utxostate.from_rows(rows) else {return false}
+    kaspa.utxostate.equal(a,b)
+}
+fn full_wal(s:kaspa.persist.Snapshot,p:Plan)->Vec<u8>{
+    let out=kaspa.journal.wal_header(s);push(mut out,frame(p));move out
+}
+// Independent fixture metadata including the precomputed marker bytes.
+// No Plan can be constructed from these public test strings.
+fn fixture_meta_one(raw:[u8])->Vec<kaspa.persist.Row>{
+    [index_row(0,[1u8;32]),reverse_row(0,[1u8;32]),index_row(1,[2u8;32]),reverse_row(1,[2u8;32]),
+     top_row(1),kaspa.persist.Row{key:[28,1],value:copy_bytes(raw)}]
+}
+test "vm marker initial authority and root verification reject before writes" {
+    assert initial_witness(rows_0(),[1u8;32],root_0(),false) is .Err(.MissingAuthority)
+    assert initial_witness(rows_0(),[1u8;32],[],true) is .Err(.InvalidRoot)
+    assert initial_witness(rows_0(),[0u8;32],root_0(),true) is .Err(.InvalidCheckpoint)
+    assert initial_witness(rows_0(),[1u8;32],[3u8;32],true) is .Err(.BeforeRootMismatch)
+    let .Ok(w)=old() else {assert false;return}
+    let .Ok(s)=base(w) else {assert false;return}
+    let .Ok(m)=verify_witness(s,0,w,[1u8;32],root_0(),true) else {assert false;return}
+    assert m.receipt.len()==0 && m.digest==[0u8;32] && m.root==bytes32(root_0())
+    assert marker_bytes(m).len()==116
+    assert verify_witness(s,1,w,[1u8;32],root_0(),true) is .Err(.Stale)
+    assert verify_witness(s,0,w,[2u8;32],root_0(),true) is .Err(.InvalidCheckpoint)
+}
+test "native exact first published witness forms private journal plan and actual atomic net" {
+    let .Ok(w)=old() else {assert false;return}
+    let .Ok(s)=base(w) else {assert false;return}
+    let .Ok(p)=first(s,w) else {assert false;return}
+    assert next_marker(p).receipt==first_bytes()
+    assert marker_bytes(next_marker(p))==first_marker_bytes()
+    assert next_marker(p).digest==bytes32(first_digest())
+    assert correct_records(next_witness(p),rows_1())
+    let .Ok(replayed)=kaspa.journal.replay(s,full_wal(s,p)) else {assert false;return}
+    assert !replayed.incomplete_tail && replayed.frames==1
+    assert kaspa.persist.encode(replayed.snapshot)==after_image(p)
+}
+test "native independent linked second signed fixture replays from retained records" {
+    // Same original public second signature; independent first marker and
+    // state at a synthetic initial physical revision (the chain index is 1).
+    let w=kaspa.journalstate.Witness {records:rows_1(),metadata:fixture_meta_one(first_marker_bytes())}
+    let .Ok(s)=base(w) else {assert false;return}
+    let .Ok(p)=prepare(s,0,w,[2u8;32],root_1(),[step_1()],order_second(),trust()) else {assert false;return}
+    assert next_marker(p).receipt==second_bytes() && next_marker(p).digest==bytes32(second_digest())
+    assert marker_bytes(next_marker(p))==second_marker_bytes()
+    assert correct_records(next_witness(p),rows_2())
+}
+test "vm malformed marker or checkpoint roster cannot pass with matching full UTXO root" {
+    let raw=first_marker_bytes()
+    let a=kaspa.journalstate.Witness {records:rows_1(),metadata:fixture_meta_one(raw)}
+    let .Ok(s)=base(a) else {assert false;return}
+    assert verify_witness(s,0,a,[2u8;32],root_1(),true) is .Ok
+    raw[raw.len()-1]=raw[raw.len()-1]^1
+    let b=kaspa.journalstate.Witness {records:rows_1(),metadata:fixture_meta_one(raw)}
+    let .Ok(bad)=base(b) else {assert false;return}
+    assert verify_witness(bad,0,b,[2u8;32],root_1(),true) is .Err(.InvalidMarker)
+    // Recompute digest after modifying totals: format-level checks must still refuse.
+    let .Some(hash)=hash_receipt(raw[116..raw.len()]) else {assert false;return}
+    for i in 0..32 {raw[84+i]=hash[i]}
+    let c=kaspa.journalstate.Witness {records:rows_1(),metadata:fixture_meta_one(raw)}
+    let .Ok(bad2)=base(c) else {assert false;return}
+    assert verify_witness(bad2,0,c,[2u8;32],root_1(),true) is .Err(.InvalidMarker)
+    let other=fixture_meta_one(first_marker_bytes())
+    other[0]=index_row(0,[7u8;32]);other[1]=reverse_row(0,[7u8;32])
+    let d=kaspa.journalstate.Witness {records:rows_1(),metadata:move other}
+    let .Ok(bad3)=base(d) else {assert false;return}
+    assert verify_witness(bad3,0,d,[2u8;32],root_1(),true) is .Err(.InvalidMarker)
+}
+test "vm later missing authority or broken root rejects before persistence" {
+    let .Ok(w)=old() else {assert false;return}
+    let .Ok(s)=base(w) else {assert false;return}
+    let a=trust();a.checkpoint_path_authenticated=false
+    assert prepare(s,0,w,[1u8;32],root_0(),[step_0()],order_first(),a) is .Err(.MissingAuthority)
+    assert prepare(s,0,w,[1u8;32],[7u8;32],[step_0()],order_first(),trust()) is .Err(.BeforeRootMismatch)
+    let b=step_1();b.authority.replay.coinbase_accounting_resolved=false
+    assert prepare(s,0,w,[1u8;32],root_0(),[step_0(),b],order_both(),trust())
+        is .Err(.ChainRejected(.DriverFailure(1,.MissingCoinbaseContext)))
+    assert kaspa.journalstate.valid_witness(s,0,w)
+}
+test "vm later altered committed mass never produces a journal plan" {
+    let .Ok(w)=old() else {assert false;return}
+    let .Ok(s)=base(w) else {assert false;return}
+    let b=step_1();b.items[0].wire=bad_second_wire();b.refs[0].full_hash=bad_second_full()
+    assert prepare(s,0,w,[1u8;32],root_0(),[step_0(),b],order_both(),trust())
+        is .Err(.ChainRejected(.DriverFailure(1,.ContextFailure(0,.ContextFailure(0,.WrongMass(135,136))))))
+    assert kaspa.journalstate.valid_witness(s,0,w)
+}
+test "native entire linked two-signature range is one durable journal generation and invertible" {
+    provide {std.sys.Host} {
+        let dir=std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let cp=dir.join("chain.snap")?;let wal=dir.join("chain.wal")?
+        assert create(cp,wal,rows_0(),[1u8;32],[8u8;32],true) is .Err(.BeforeRootMismatch)
+        assert (try std.sys.Fs.lstat(cp)) is .Err && (try std.sys.Fs.lstat(wal)) is .Err
+        let .Ok(w)=old() else {assert false;return}
+        let .Ok(s)=create(cp,wal,rows_0(),[1u8;32],root_0(),true) else {assert false;return}
+        let before_cp=std.sys.Fs.read(cp)?;let before_wal=std.sys.Fs.read(wal)?
+        let invalid=step_1();invalid.expected_after=[6u8;32]
+        assert prepare(s,0,w,[1u8;32],root_0(),[step_0(),invalid],order_both(),trust())
+            is .Err(.ChainRejected(.DriverFailure(1,.AfterRootMismatch)))
+        assert std.sys.Fs.read(cp)?==before_cp && std.sys.Fs.read(wal)?==before_wal
+        let .Ok(p)=both(s,w) else {assert false;return}
+        assert marker_bytes(next_marker(p))==both_marker_bytes()
+        assert next_marker(p).receipt==both_bytes() && next_marker(p).digest==bytes32(both_digest())
+        assert correct_records(next_witness(p),rows_2())
+        let .Ok(saved)=commit(cp,wal,p) else {assert false;return}
+        assert saved.status is .AfterClean
+        assert kaspa.persist.revision(saved.snapshot)==1 && top_index(saved.snapshot)==.Some(2)
+        assert checkpoint_at(saved.snapshot,1)==.Some([2u8;32])
+        assert marker_bytes(saved.marker)==both_marker_bytes()
+        let .Ok(r)=kaspa.journal.recover(cp,wal) else {assert false;return}
+        assert r.frames==1 && !r.incomplete_tail
+        let .Ok(reopened)=reopen(cp,wal,1,next_witness(p),[3u8;32],root_2(),true) else {assert false;return}
+        assert marker_bytes(reopened.marker)==both_marker_bytes()
+        let .Ok(observed)=inspect(cp,wal,p) else {assert false;return}
+        assert marker_bytes(observed.marker)==both_marker_bytes()
+        let stable=std.sys.Fs.read(wal)?
+        assert commit(cp,wal,p) is .Ok
+        assert std.sys.Fs.read(wal)?==stable
+        let .Ok(rolled)=checkpoint(cp,wal,p) else {assert false;return}
+        assert marker_bytes(rolled.marker)==both_marker_bytes()
+        assert std.sys.Fs.read(wal)?.len()==kaspa.journal.HEADER_BYTES
+        let .Ok(inverse)=prepare_inverse(saved.snapshot,p) else {assert false;return}
+        assert next_marker(inverse).root==bytes32(root_0()) && next_marker(inverse).receipt.len()==0
+        let .Ok(back)=commit(cp,wal,inverse) else {assert false;return}
+        assert kaspa.persist.revision(back.snapshot)==2 && top_index(back.snapshot)==.Some(0)
+        assert kaspa.journalstate.valid_witness(back.snapshot,2,w)
+        assert commit(cp,wal,p) is .Err(.Diverged)
+        assert prepare_inverse(back.snapshot,inverse) is .Err(.StateRejected)
+        assert reopen(cp,wal,2,w,[1u8;32],root_0(),true) is .Ok
+    }
+}
+test "native consecutive durable signed ranges recover exact prior receipt on second inverse" {
+    provide {std.sys.Host} {
+        let dir=std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let cp=dir.join("checkpoint")?;let wal=dir.join("journal")?
+        let .Ok(w)=old() else {assert false;return}
+        let .Ok(s)=create(cp,wal,rows_0(),[1u8;32],root_0(),true) else {assert false;return}
+        let .Ok(a)=first(s,w) else {assert false;return}
+        let .Ok(sa)=commit(cp,wal,a) else {assert false;return}
+        let .Ok(ra)=reopen(cp,wal,1,next_witness(a),[2u8;32],root_1(),true) else {assert false;return}
+        assert marker_bytes(ra.marker)==first_marker_bytes()
+        let .Ok(b)=second(ra.snapshot,next_witness(a)) else {assert false;return}
+        let .Ok(sb)=commit(cp,wal,b) else {assert false;return}
+        assert kaspa.persist.revision(sb.snapshot)==2 && top_index(sb.snapshot)==.Some(2)
+        assert marker_bytes(sb.marker)==second_marker_bytes()
+        let .Ok(rolled)=checkpoint(cp,wal,b) else {assert false;return}
+        assert marker_bytes(rolled.marker)==second_marker_bytes()
+        let .Ok(inv)=prepare_inverse(rolled.snapshot,b) else {assert false;return}
+        let .Ok(restored)=commit(cp,wal,inv) else {assert false;return}
+        assert kaspa.persist.revision(restored.snapshot)==3 && top_index(restored.snapshot)==.Some(1)
+        assert marker_bytes(restored.marker)==first_marker_bytes()
+        assert kaspa.journalstate.valid_witness(restored.snapshot,3,next_witness(a))
+        assert reopen(cp,wal,3,next_witness(a),[2u8;32],root_1(),true) is .Ok
+        assert reopen(cp,wal,3,next_witness(a),[2u8;32],root_1(),false) is .Err(.MissingAuthority)
+        assert commit(cp,wal,b) is .Err(.Diverged)
+        assert marker_bytes(sa.marker)==first_marker_bytes()
+    }
+}
+test "native exact restart plan and partial WAL do not leak intermediate state" {
+    provide {std.sys.Host} {
+        let dir=std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let cp=dir.join("checkpoint")?;let wal=dir.join("journal")?
+        let .Ok(w)=old() else {assert false;return}
+        let .Ok(s)=create(cp,wal,rows_0(),[1u8;32],root_0(),true) else {assert false;return}
+        let .Ok(p)=first(s,w) else {assert false;return}
+        let .Ok(restored)=restore(before_image(p),0,w,[1u8;32],root_0(),[step_0()],order_first(),trust())
+            else {assert false;return}
+        assert after_image(p)==after_image(restored) && frame(p)==frame(restored)
+        let partial=kaspa.journal.wal_header(s);let f=frame(p)
+        push(mut partial,f[0..f.len()-1])
+        std.sys.Fs.write(wal,partial)?
+        let .Ok(obs)=inspect(cp,wal,restored) else {assert false;return}
+        assert obs.status is .BeforeMatchingTail && obs.marker.root==bytes32(root_0())
+        assert commit(cp,wal,restored) is .Err(.IncompleteTail)
+        assert checkpoint(cp,wal,restored) is .Err(.IncompleteTail)
+        assert reopen(cp,wal,0,w,[1u8;32],root_0(),true) is .Err(.IncompleteTail)
+        assert std.sys.Fs.read(wal)?==partial
+        // Pure journal classification also matches exact completed after-image.
+        let .Ok(done)=classify(restored,s,full_wal(s,p)) else {assert false;return}
+        assert done.status is .AfterClean && marker_bytes(done.marker)==first_marker_bytes()
+    }
+}
+
+test "vm complete independently encoded two-checkpoint marker links actual metadata and root" {
+    // Format and state checks only. Actual two-signature replay plus journal
+    // plan creation and physical mutation are covered by the native tests.
+    let meta=fixture_meta_one(first_marker_bytes())
+    meta[4]=top_row(2);meta[5]=kaspa.persist.Row{key:[28,1],value:both_marker_bytes()}
+    meta.push(index_row(2,[3u8;32]));meta.push(reverse_row(2,[3u8;32]))
+    let w=kaspa.journalstate.Witness {records:rows_2(),metadata:move meta}
+    let .Ok(s)=base(w) else {assert false;return}
+    let .Ok(m)=verify_witness(s,0,w,[3u8;32],root_2(),true) else {assert false;return}
+    assert m.receipt==both_bytes() && m.digest==bytes32(both_digest())
+    assert marker_bytes(m)==both_marker_bytes()
+    assert top_index(s)==.Some(2) && checkpoint_at(s,1)==.Some([2u8;32])
+}

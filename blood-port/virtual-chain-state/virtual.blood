@@ -1,0 +1,258 @@
+// Bounded offline selected-chain path / virtual sink search.
+// No UTXO verification, live finality derivation, pruning or parent selection.
+namespace kaspa.virtualchain
+
+pub const STATUS_PENDING: u8 = 0
+pub const STATUS_CERTIFIED: u8 = 1
+pub const STATUS_DISQUALIFIED: u8 = 2
+pub const MAX_VERTICES: u64 = kaspa.dagstate.MAX_VERTICES
+
+pub struct ChainPath {
+    common: u64,
+    removed: Vec<u64>,
+    added: Vec<u64>
+}
+
+pub struct VirtualUpdate {
+    sink: u64,
+    path: ChainPath
+}
+
+pub struct VirtualState {
+    priv sink: u64,
+    priv chain: Vec<u64>,
+    priv identities: Vec<u8>
+}
+
+struct Rank {
+    hash: Vec<u8>,
+    work: Vec<u8>
+}
+struct DagView {
+    ranks: Vec<Rank>,
+    selected: Vec<u64>,
+    offsets: Vec<u64>,
+    parents: Vec<u64>,
+    past: Vec<u8>
+}
+
+fn zeros(n: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..n { out.push(0) }
+    move out
+}
+
+// Immutable view of already checked, append-only DagState; do not
+// make private storage writable. DAG inclusive ancestry is reconstructed.
+fn view(s: kaspa.dagstate.DagState) -> Option<DagView> {
+    let n = kaspa.dagstate.count(s)
+    if n == 0 || n > MAX_VERTICES { return .None }
+    let ranks: Vec<Rank> = []
+    let selected: Vec<u64> = []
+    let offsets: Vec<u64> = [0]
+    let parents: Vec<u64> = []
+    let past = zeros(n*n)
+    for i in 0..n {
+        let hash = kaspa.dagstate.row_hash(s,i)?
+        let ps = kaspa.dagstate.row_parents(s,i)?
+        let c = kaspa.dagstate.result(s,i)?
+        if hash.len()!=32 || c.blue_work_le.len()!=24 { return .None }
+        if i==0 {
+            if c.selected_parent!=kaspa.dagstate.GENESIS_PARENT || ps.len()!=0 { return .None }
+        } else if c.selected_parent>=i || ps.len()==0 { return .None }
+        let selected_seen = i==0
+        past[i*n+i]=1
+        for p in ps {
+            if p>=i { return .None }
+            if p==c.selected_parent { selected_seen=true }
+            for a in 0..i { if past[p*n+a]!=0 { past[i*n+a]=1 } }
+            parents.push(p)
+        }
+        if !selected_seen { return .None }
+        ranks.push(Rank {hash:move hash,work:move c.blue_work_le})
+        selected.push(c.selected_parent)
+        offsets.push(parents.len())
+    }
+    .Some(DagView {ranks:move ranks,selected:move selected,offsets:move offsets,parents:move parents,past:move past})
+}
+
+fn dag_ancestor(v: DagView,a: u64,b: u64) -> bool {
+    v.past[b*v.ranks.len()+a]!=0
+}
+fn chain_ancestor(v: DagView,a: u64,b: u64) -> bool {
+    let cur=b
+    while true {
+        if cur==a { return true }
+        if cur==0 { return false }
+        cur=v.selected[cur]
+    }
+    false
+}
+
+fn rank_higher(v: DagView,a: u64,b: u64) -> bool {
+    for i in 0..24 {
+        let j=23-i
+        if v.ranks[a].work[j] > v.ranks[b].work[j] { return true }
+        if v.ranks[a].work[j] < v.ranks[b].work[j] { return false }
+    }
+    for j in 0..32 {
+        if v.ranks[a].hash[j] > v.ranks[b].hash[j] { return true }
+        if v.ranks[a].hash[j] < v.ranks[b].hash[j] { return false }
+    }
+    false
+}
+
+// Matches traversal_manager::calculate_chain_path: remove old tip backward,
+// exclude common, add toward new tip forward, truncate only added if requested.
+fn view_path(v: DagView,from: u64,to: u64,limit: Option<u64>) -> Option<ChainPath> {
+    let n=v.ranks.len()
+    if from>=n || to>=n { return .None }
+    let removed: Vec<u64> = []
+    let common=from
+    while !chain_ancestor(v,common,to) {
+        if common==0 { return .None }
+        removed.push(common)
+        common=v.selected[common]
+    }
+    let reverse: Vec<u64> = []
+    let cur=to
+    while cur!=common {
+        if cur==0 { return .None }
+        reverse.push(cur)
+        cur=v.selected[cur]
+    }
+    let count=reverse.len()
+    if limit is .Some(max) { if max<count { count=max } }
+    let added: Vec<u64> = []
+    for i in 0..count { added.push(reverse[reverse.len()-1-i]) }
+    .Some(ChainPath {common:common,removed:move removed,added:move added})
+}
+
+pub fn chain_path(s: kaspa.dagstate.DagState,from: u64,to: u64,limit: Option<u64>) -> Option<ChainPath> {
+    let v=view(s)?
+    view_path(v,from,to,limit)
+}
+
+// Structural DAG tips (not upstream body tips); for offline fixtures only.
+pub fn structural_tips(s: kaspa.dagstate.DagState) -> Option<Vec<u64>> {
+    let v=view(s)?
+    let has_child=zeros(v.ranks.len())
+    for p in v.parents { has_child[p]=1 }
+    let out: Vec<u64>=[]
+    for i in 0..v.ranks.len() { if has_child[i]==0 { out.push(i) } }
+    .Some(move out)
+}
+
+fn valid_statuses(v: DagView,statuses: [u8]) -> bool {
+    if statuses.len()!=v.ranks.len() || statuses[0]!=STATUS_CERTIFIED { return false }
+    for i in 0..statuses.len() {
+        if statuses[i]>STATUS_DISQUALIFIED { return false }
+        // A pre-certified block cannot sit above an uncertified selected
+        // ancestor in this complete unpruned model.
+        if i>0 && statuses[i]==STATUS_CERTIFIED && statuses[v.selected[i]]!=STATUS_CERTIFIED { return false }
+    }
+    true
+}
+
+// Candidate frontier follows Rust sink_search_algorithm's max work/hash
+// ordering, inclusive finality DAG filter, chain-finality check and parent
+// fallback. Certification is supplied by the lab caller, NOT computed from
+// UTXOs in this package. Pending and disqualified are ineligible here.
+fn sink(v: DagView,previous: u64,finality: u64,tips: [u64],statuses: [u8]) -> Option<u64> {
+    let n=v.ranks.len()
+    if previous>=n || finality>=n || tips.len()==0 || tips.len()>n || !valid_statuses(v,statuses) { return .None }
+    if statuses[previous]!=STATUS_CERTIFIED || statuses[finality]!=STATUS_CERTIFIED ||
+        !chain_ancestor(v,finality,previous) { return .None }
+    let active=zeros(n)
+    let exhausted=zeros(n)
+    let covered=false
+    for i in 0..tips.len() {
+        let t=tips[i]
+        if t>=n { return .None }
+        for j in 0..i {
+            let u=tips[j]
+            if dag_ancestor(v,t,u)||dag_ancestor(v,u,t) { return .None }
+        }
+        if dag_ancestor(v,previous,t) { covered=true }
+        if dag_ancestor(v,finality,t) { active[t]=1 }
+    }
+    // Offline caller contract: current previous sink must still be covered
+    // by the supplied tip frontier. Avoid accidental downgrade from omitting it.
+    if !covered { return .None }
+    for step in 0..n {
+        let best=n
+        for i in 0..n {
+            if active[i]!=0 {
+                if best==n || rank_higher(v,i,best) { best=i }
+            }
+        }
+        if best==n { return .None }
+        active[best]=0
+        exhausted[best]=1
+        if statuses[best]==STATUS_CERTIFIED && chain_ancestor(v,finality,best) { return .Some(best) }
+        for pos in v.offsets[best]..v.offsets[best+1] {
+            let p=v.parents[pos]
+            if exhausted[p]!=0 || !dag_ancestor(v,finality,p) { continue }
+            let dominated=false
+            for t in 0..n {
+                if active[t]!=0 && dag_ancestor(v,p,t) { dominated=true }
+            }
+            if !dominated { active[p]=1 }
+        }
+    }
+    .None
+}
+
+pub fn resolve(s: kaspa.dagstate.DagState,previous: u64,finality: u64,tips: [u64],statuses: [u8]) -> Option<VirtualUpdate> {
+    let v=view(s)?
+    let target=sink(v,previous,finality,tips,statuses)?
+    let path=view_path(v,previous,target,.None)?
+    .Some(VirtualUpdate {sink:target,path:move path})
+}
+
+fn full_chain(v: DagView,tip: u64) -> Option<Vec<u64>> {
+    let .Some(diff)=view_path(v,0,tip,.None) else { return .None }
+    let chain: Vec<u64>=[0]
+    for row in diff.added { chain.push(row) }
+    .Some(move chain)
+}
+fn identities(v: DagView,chain: [u64]) -> Vec<u8> {
+    let out: Vec<u8>=[]
+    for row in chain { for x in v.ranks[row].hash { out.push(x) } }
+    move out
+}
+
+// Stored local selected-chain projection. Hash copies catch mismatched row
+// identities on accidental reuse against a different DAG snapshot.
+pub fn initialize(s: kaspa.dagstate.DagState,previous: u64) -> Option<VirtualState> {
+    let v=view(s)?
+    let chain=full_chain(v,previous)?
+    let hashes=identities(v,chain)
+    .Some(VirtualState {sink:previous,chain:move chain,identities:move hashes})
+}
+pub fn current_sink(s: VirtualState) -> u64 { s.sink }
+pub fn selected_chain(s: VirtualState) -> Vec<u64> { s.chain.clone() }
+
+// Apply staged remove and add lists; verify against direct full chain before
+// any mutation. A rejected update keeps prior projection intact.
+pub fn advance(mut projection: VirtualState,s: kaspa.dagstate.DagState,finality: u64,tips: [u64],statuses: [u8]) -> Option<VirtualUpdate> {
+    let v=view(s)?
+    let old=full_chain(v,projection.sink)?
+    if old!=projection.chain || identities(v,old)!=projection.identities { return .None }
+    let target=sink(v,projection.sink,finality,tips,statuses)?
+    let path=view_path(v,projection.sink,target,.None)?
+    let staged=projection.chain.clone()
+    for row in path.removed {
+        if staged.len()<=1 || staged[staged.len()-1]!=row { return .None }
+        staged.truncate(staged.len()-1)
+    }
+    if staged[staged.len()-1]!=path.common { return .None }
+    for row in path.added { staged.push(row) }
+    let direct=full_chain(v,target)?
+    if staged!=direct { return .None }
+    let hashes=identities(v,staged)
+    projection.sink=target
+    projection.chain=move staged
+    projection.identities=move hashes
+    .Some(VirtualUpdate {sink:target,path:move path})
+}

@@ -1,0 +1,122 @@
+namespace kaspa.virtualchain
+
+fn fake_hash(i: u64) -> Vec<u8> {
+    let out: Vec<u8>=[]
+    for j in 0..32 { if j<8 { out.push(((i>>(8*j))&255).to_u8()) } else { out.push(0) } }
+    move out
+}
+fn fake_work(i: u64) -> Vec<u8> {
+    let out: Vec<u8>=[]
+    for j in 0..24 { if j<8 { out.push(((i>>(8*j))&255).to_u8()) } else { out.push(0) } }
+    move out
+}
+fn fake_parents(ids: [u64]) -> Vec<u8> {
+    let out: Vec<u8>=[]
+    for id in ids { for b in fake_hash(id) { out.push(b) } }
+    move out
+}
+fn admitted(a: kaspa.dagstate.Admission,i: u64) -> bool {
+    if a is .Accepted(row) { row==i } else {false}
+}
+fn append_block(mut s: kaspa.dagstate.DagState,i: u64,work: u64,parents: [u64]) -> bool {
+    admitted(kaspa.dagstate.admit(mut s,fake_hash(i),fake_work(work),fake_parents(parents)),i)
+}
+
+fn fork_fixture() -> Option<kaspa.dagstate.DagState> {
+    let .Some(s)=kaspa.dagstate.initialize(2,fake_hash(0),fake_work(1)) else {return .None}
+    if !append_block(mut s,1,1,[0]) || !append_block(mut s,2,1,[0]) ||
+        !append_block(mut s,3,1,[1]) || !append_block(mut s,4,1,[2]) ||
+        !append_block(mut s,5,1,[3,4]) {return .None}
+    .Some(move s)
+}
+
+test "split selected chain exact order no-op ancestor direction and added limit" {
+    let .Some(s)=fork_fixture() else {assert false;return}
+    let .Some(p)=chain_path(s,3,4,.None) else {assert false;return}
+    assert p.common==0 && p.removed==[3,1] && p.added==[2,4]
+    let .Some(limited)=chain_path(s,3,4,.Some(1)) else {assert false;return}
+    assert limited.common==0 && limited.removed==[3,1] && limited.added==[2]
+    let .Some(zero)=chain_path(s,3,4,.Some(0)) else {assert false;return}
+    assert zero.removed==[3,1] && zero.added.len()==0
+    let .Some(up)=chain_path(s,2,5,.None) else {assert false;return}
+    assert up.common==2 && up.removed.len()==0 && up.added==[4,5]
+    let .Some(down)=chain_path(s,5,2,.None) else {assert false;return}
+    assert down.common==2 && down.removed==[5,4] && down.added.len()==0
+    let .Some(noop)=chain_path(s,3,3,.None) else {assert false;return}
+    assert noop.common==3 && noop.removed.len()==0 && noop.added.len()==0
+    assert chain_path(s,6,0,.None).is_none()
+}
+
+test "sink fallback on higher disqualified or pending candidate and hash ties" {
+    let .Some(s)=fork_fixture() else {assert false;return}
+    let all: Vec<u8>=[1,1,1,1,1,1]
+    let .Some(a)=resolve(s,3,0,[5],all) else {assert false;return}
+    assert a.sink==5 && a.path.removed==[3,1] && a.path.added==[2,4,5]
+    all[5]=STATUS_DISQUALIFIED
+    let .Some(b)=resolve(s,3,0,[5],all) else {assert false;return}
+    assert b.sink==4 && b.path.removed==[3,1] && b.path.added==[2,4]
+    all[5]=STATUS_PENDING
+    let .Some(c)=resolve(s,3,0,[5],all) else {assert false;return}
+    assert c.sink==4
+}
+
+test "DAG descendant finality may nevertheless violate selected-chain finality" {
+    let .Some(s)=fork_fixture() else {assert false;return}
+    // 5 merges both branches, so finality 1 is in 5 DAG past.
+    // Its selected chain follows 4 -> 2 -> genesis, never row 1.
+    // Correct fallback is certified row 3, not 5.
+    let .Some(a)=resolve(s,3,1,[5],[1,1,1,1,1,1]) else {assert false;return}
+    assert a.sink==3 && a.path.common==3
+    assert a.path.removed.len()==0 && a.path.added.len()==0
+}
+
+test "work not blue score determines certified sink" {
+    let .Some(s)=kaspa.dagstate.initialize(0,fake_hash(0),fake_work(1)) else {assert false;return}
+    assert append_block(mut s,1,1,[0])
+    assert append_block(mut s,2,1,[1])
+    assert append_block(mut s,3,1,[2])
+    assert append_block(mut s,4,200,[0])
+    assert append_block(mut s,5,1,[4])
+    let .Some(a)=resolve(s,3,0,[3,5],[1,1,1,1,1,1]) else {assert false;return}
+    assert a.sink==5 && a.path.removed==[3,2,1] && a.path.added==[4,5]
+    let .Some(b)=resolve(s,3,0,[5,3],[1,1,1,1,1,1]) else {assert false;return}
+    assert b.sink==a.sink
+}
+
+test "invalid status certificate tip frontier prior coverage and finality fail closed" {
+    let .Some(s)=fork_fixture() else {assert false;return}
+    assert resolve(s,3,0,[5],[1,1]).is_none()
+    assert resolve(s,3,0,[5],[0,1,1,1,1,1]).is_none()
+    assert resolve(s,3,0,[5],[1,1,1,1,1,3]).is_none()
+    assert resolve(s,3,0,[5],[1,1,0,1,1,1]).is_none() // certified 4 above pending 2
+    assert resolve(s,3,0,[5],[1,1,1,0,1,1]).is_none() // previous not certified
+    assert resolve(s,3,0,[5,5],[1,1,1,1,1,1]).is_none()
+    assert resolve(s,3,0,[3,5],[1,1,1,1,1,1]).is_none()
+    assert resolve(s,3,0,[4],[1,1,1,1,1,1]).is_none() // prior sink omitted
+    assert resolve(s,3,0,[6],[1,1,1,1,1,1]).is_none()
+    assert resolve(s,3,2,[5],[1,1,1,1,1,1]).is_none() // previous violates supplied finality
+}
+
+test "staged virtual index update, fallback, no mutation on invalid request" {
+    let .Some(s)=fork_fixture() else {assert false;return}
+    let .Some(v)=initialize(s,3) else {assert false;return}
+    assert selected_chain(v)==[0,1,3]
+    let .Some(a)=advance(mut v,s,0,[5],[1,1,1,1,1,2]) else {assert false;return}
+    assert a.sink==4 && current_sink(v)==4 && selected_chain(v)==[0,2,4]
+    assert advance(mut v,s,0,[5],[1,1]).is_none()
+    assert current_sink(v)==4 && selected_chain(v)==[0,2,4]
+    let .Some(b)=advance(mut v,s,0,[5],[1,1,1,1,1,1]) else {assert false;return}
+    assert b.sink==5 && selected_chain(v)==[0,2,4,5]
+}
+
+test "projection rejects accidental cross state row identity substitution" {
+    let .Some(a)=fork_fixture() else {assert false;return}
+    let .Some(v)=initialize(a,3) else {assert false;return}
+    let .Some(b)=kaspa.dagstate.initialize(2,fake_hash(9),fake_work(1)) else {assert false;return}
+    // Different genesis identity, same selected path structure for rows 0,1,3.
+    assert append_block(mut b,1,1,[9])
+    assert append_block(mut b,2,1,[9])
+    assert append_block(mut b,3,1,[1])
+    assert advance(mut v,b,0,[2,3],[1,1,1,1]).is_none()
+    assert current_sink(v)==3 && selected_chain(v)==[0,1,3]
+}

@@ -1,0 +1,117 @@
+// D4 exact bounded single-op context. Sealed original archive source only;
+// current candidate context is unresolved. No generalized VM or admission.
+namespace kaspa.tn10_covenant_context
+@derive(Copy,Eq)
+pub enum Error{Source,Header,Path,Input,Bounds,NoAccessor,Stack,HashLength,BlockPruned,BlockNotSelected,BlockTooDeep,Unavailable,Ops,Budget}
+pub struct HeaderValue{priv id:Vec<u8>,priv blue:u64,priv sequence:Vec<u8>}
+pub struct ArchiveContext{priv pov:Vec<u8>,priv high:u64,priv chain:Vec<HeaderValue>,priv offchain:Vec<HeaderValue>}
+pub struct ResultStep{pub stack:Vec<Vec<u8>>,pub units:u64,pub operations:u64,pub charged:u64,pub signature_ops:u64,pub current_authority:bool}
+pub struct CurrentInput{pub candidate:Vec<u8>,pub transaction:Vec<u8>,pub full_hash:Vec<u8>,pub ordinal:u64,pub input:u64,pub previous:Vec<u8>,pub previous_index:u32,pub selected_parent_hint:Vec<u8>,pub version:u16,pub per_input_units:u64,pub source_body_checked:bool,pub selected_context_authenticated:bool,pub spent_output_authenticated:bool,pub opcode_execution_allowed:bool,pub live_admission:bool}
+fn cp(b:[u8])->Vec<u8>{let a:Vec<u8>=[];a.push_bytes(b);move a}
+fn digest(b:[u8])->Vec<u8>{let v:Vec<u8>=[];for x in std.crypto.sha256(b){v.push(x)};move v}
+fn fixed_pin()->Vec<u8>{[27,118,0,118,62,232,83,179,118,42,212,187,183,235,162,206,84,29,180,19,183,157,174,114,242,202,183,222,135,184,23,23]}
+fn pov_id()->Vec<u8>{[233,142,215,83,235,10,60,80,196,149,177,64,23,137,28,27,220,49,254,138,36,68,37,149,88,20,42,217,240,176,44,152]}
+fn first(h:kaspa.header.Header)->Option<Vec<u8>>{
+ if h.level_counts.len()==0||h.level_counts[0]==0||h.parents.len()<32{return .None};.Some(cp(h.parents[0..32]))
+}
+// Strict comparison is NOT <= and differs from inclusive SMT read bounds.
+pub fn within_threshold(high:u64,low:u64,threshold:u64)->bool{
+ let top=if threshold>std.u64.MAX-low{std.u64.MAX}else{low+threshold};top>high
+}
+pub fn allowed_units(version:u16,sigops:u8,budget:u16)->Option<u64>{
+ if version==0&&budget==0{return .Some(sigops.to_u64()*100000+9999)}
+ if version==1&&sigops==0{return .Some(budget.to_u64()*10000+9999)}
+ .None
+}
+pub fn open_archive(chain:[Vec<u8>],offchain:[Vec<u8>])->Result<ArchiveContext,Error>{
+ if chain.len()!=71||offchain.len()!=4{return .Err(.Source)}
+ let raw=cp(b"KBCOVACC1");raw.push_bytes(pov_id());raw.push_u64_le(200)
+ for rows in [chain,offchain]{
+  raw.push_u64_le(rows.len())
+  for b in rows{if b.len()>262144||raw.len()+b.len()+8>1048576{return .Err(.Bounds)};raw.push_u64_le(b.len());raw.push_bytes(b)}
+ }
+ if digest(raw)!=fixed_pin(){return .Err(.Source)}
+ let c:Vec<HeaderValue>=[];let others:Vec<HeaderValue>=[];let prior:Option<Vec<u8>>=.None
+ for b in chain{
+  let .Some(h)=kaspa.header.parse_preimage(b) else{return .Err(.Header)}
+  let .Some(id)=kaspa.hash.header_hash(h) else{return .Err(.Header)}
+  if c.len()==0{if id!=pov_id()||h.blue_score!=687{return .Err(.Path)}}
+  else if prior!=.Some(id.clone())||h.blue_score>=c[c.len()-1].blue{return .Err(.Path)}
+  prior=first(h);c.push(HeaderValue{id:id.clone(),blue:h.blue_score,sequence:h.accepted_id_merkle_root.clone()})
+ }
+ let high=c[0].blue
+ if within_threshold(high,c[c.len()-1].blue,200)||!within_threshold(high,c[c.len()-2].blue,200){return .Err(.Path)}
+ for b in offchain{
+  let .Some(h)=kaspa.header.parse_preimage(b) else{return .Err(.Header)}
+  let .Some(id)=kaspa.hash.header_hash(h) else{return .Err(.Header)}
+  for x in c{if x.id==id{return .Err(.Path)}}
+  for x in others{if x.id==id{return .Err(.Path)}}
+  others.push(HeaderValue{id:id.clone(),blue:h.blue_score,sequence:h.accepted_id_merkle_root.clone()})
+ }
+ .Ok(ArchiveContext{pov:pov_id(),high:high,chain:move c,offchain:move others})
+}
+pub fn archive_pov(c:ArchiveContext)->Vec<u8>{c.pov.clone()}
+// Model pinned upstream accessor's exact error order, with independently
+// established ancestry/content only. A missing fixture row is not actual
+// pruned network data; query_archive returns Unavailable outside roster.
+fn resolve(ancestor:Option<bool>,h:Option<HeaderValue>,high:u64,threshold:u64)->Result<Vec<u8>,Error>{
+ if ancestor.is_none(){return .Err(.BlockPruned)}
+ if ancestor==.Some(false){return .Err(.BlockNotSelected)}
+ let .Some(v)=h else{return .Err(.BlockTooDeep)}
+ if !within_threshold(high,v.blue,threshold){return .Err(.BlockTooDeep)}
+ .Ok(v.sequence.clone())
+}
+pub fn query_archive(c:ArchiveContext,id:[u8])->Result<Vec<u8>,Error>{
+ if id.len()!=32{return .Err(.HashLength)}
+ for h in c.chain{if h.id==id{return resolve(.Some(true),.Some(h.clone()),c.high,200)}}
+ for h in c.offchain{if h.id==id{return resolve(.Some(false),.Some(h.clone()),c.high,200)}}
+ .Err(.Unavailable)
+}
+// One active opcode consumes one hash and pushes exactly one 32-byte hash;
+// VM outer executor charges newly pushed bytes 1:1, no sigop. No complete
+// script verdict or signed positive transaction. Inactive nonconditional
+// op still consumes one operation; no accessor or stack effects.
+fn before(stack:[Vec<u8>],ops:u64,used:u64,limit:u64)->Result<ResultStep,Error>{
+ if stack.len()>244||used>limit{return .Err(.Bounds)}
+ let total:u64=0;let s:Vec<Vec<u8>>=[]
+ for b in stack{if b.len()>1000000||b.len()>1048576-total{return .Err(.Bounds)};total+=b.len();s.push(b.clone())}
+ if ops>=1000000{return .Err(.Ops)}
+ .Ok(ResultStep{stack:move s,units:used,operations:ops+1,charged:0,signature_ops:0,current_authority:false})
+}
+fn after(r:ResultStep,h:[u8],limit:u64)->Result<ResultStep,Error>{
+ if h.len()!=32{return .Err(.HashLength)}
+ if r.units>limit||32>limit-r.units{return .Err(.Budget)}
+ let x=r.clone();x.stack[x.stack.len()-1]=cp(h);x.units+=32;x.charged=32;.Ok(move x)
+}
+pub fn step_archive(c:Option<ArchiveContext>,stack:[Vec<u8>],executing:bool,ops:u64,used:u64,limit:u64)->Result<ResultStep,Error>{
+ let r=before(stack,ops,used,limit)?
+ if !executing{return .Ok(move r)}
+ // Match actual D4: absence of accessor checked before pop/hash length.
+ let .Some(a)=c else{return .Err(.NoAccessor)}
+ if r.stack.len()==0{return .Err(.Stack)}
+ let h=r.stack[r.stack.len()-1]
+ if h.len()!=32{return .Err(.HashLength)}
+ let out=query_archive(a,h)?
+ after(r,out,limit)
+}
+// Current canonical body and exact ordinal/input binding. Caller cannot
+// select an arbitrary prevout, signature or budget separately. This is
+// deliberately not a successful script execution or accepted-state proof.
+pub fn inspect_current(header:[u8],id:[u8],body:[Vec<u8>],ordinal:u64,input:u64)->Result<CurrentInput,Error>{
+ let .Ok(r)=kaspa.tn10_tx_roster.review(header,id,body) else{return .Err(.Source)}
+ if ordinal==0||ordinal>=body.len(){return .Err(.Input)}
+ let .Some(h)=kaspa.header.parse_preimage(header) else{return .Err(.Header)}
+ if h.version!=2||h.daa_score<88657000{return .Err(.Source)}
+ let .Some(parent)=first(h) else{return .Err(.Path)}
+ let .Some(t)=kaspa.body.parse_full(body[ordinal]) else{return .Err(.Source)}
+ if input>=t.inputs.len(){return .Err(.Input)}
+ let i=t.inputs[input]
+ let .Some(u)=allowed_units(t.version,i.sigops,i.budget) else{return .Err(.Input)}
+ for n in r.needs{
+  if n.ordinal==ordinal&&n.input==input{
+   if n.previous_id!=i.transaction_id||n.previous_index!=i.index{return .Err(.Source)}
+   return .Ok(CurrentInput{candidate:r.block_id.clone(),transaction:n.txid.clone(),full_hash:n.full_hash.clone(),ordinal:ordinal,input:input,previous:n.previous_id.clone(),previous_index:n.previous_index,selected_parent_hint:parent.clone(),version:t.version,per_input_units:u,source_body_checked:true,selected_context_authenticated:false,spent_output_authenticated:false,opcode_execution_allowed:false,live_admission:false})
+  }
+ }
+ .Err(.Input)
+}

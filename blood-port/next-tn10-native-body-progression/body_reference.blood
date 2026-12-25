@@ -1,0 +1,66 @@
+// Actual known-genesis full/split Body diagnostic on the same literal
+// localhost reference stream as the verified ordinary empty header range.
+// No current ordinary body-fetch authority, signatures or accepted state.
+namespace kaspa.reference
+@derive(Copy,Eq)
+pub enum BodyReadError{Config,Handshake,Timeout,Bounds,Transport,Identity,Header,Body(kaspa.bodycapture.Error),Incomplete}
+pub struct GenesisBodyRead{
+ priv headers:GenesisHeaderRead,priv full:kaspa.bodycapture.Observation,priv split:kaspa.bodycapture.Observation
+}
+pub fn genesis_body_headers(r:GenesisBodyRead)->GenesisHeaderRead{r.headers.clone()}
+pub fn genesis_body_full(r:GenesisBodyRead)->kaspa.bodycapture.Observation{r.full.clone()}
+pub fn genesis_body_split(r:GenesisBodyRead)->kaspa.bodycapture.Observation{r.split.clone()}
+priv fn body_status(e:grpc.Status)->BodyReadError{
+ if e.code==.DeadlineExceeded{return .Timeout}
+ if e.code==.ResourceExhausted{return .Bounds}
+ .Transport
+}
+priv fn body_one(mut ch:grpc.Channel,tx:grpc.CallSender,rx:grpc.CallReceiver,g:[u8],header_wire:[u8],mode:kaspa.bodycapture.Mode,route:u32)->Result<kaspa.bodycapture.Observation,BodyReadError> needs{std.sys.Net,std.sys.Poll,std.sys.Clock}{
+ let bytes=if mode==.FullBlockDiagnostic{26u32}else if mode==.OrdinaryBodies{58u32}else{return .Err(.Config)}
+ let .Some(payload)=kaspa.peersync.encode_payload(.RequestRelayBlocks([cp_body(g)])) else{return .Err(.Config)}
+ let .Some(w)=kaspa.peerstream.encode_envelope(kaspa.peerstream.Envelope{payload_field:bytes,request_id:route,response_id:0,payload:move payload},128) else{return .Err(.Config)}
+ let .Ok(c)=kaspa.bodycapture.start(11,mode,[cp_body(header_wire)],w,now()) else{return .Err(.Config)}
+ try{
+  grpc.Channel.send(mut ch,tx,w)?
+  let .Some(raw)=data(mut ch,tx,rx)? else{return .Err(.Incomplete)}
+  let e=kaspa.bodycapture.receive(mut c,raw,now())
+  if e is .Err(r){return .Err(.Body(r))}
+  if !(e is .Ok(.BatchComplete)){return .Err(.Incomplete)}
+  // Neither exact body mode has a separate Done/credit/follow-on.
+  let .Ok(o)=kaspa.bodycapture.finish(mut c,now()) else{return .Err(.Incomplete)}
+  .Ok(move o)
+ }catch{e=>.Err(body_status(e))}
+}
+priv fn cp_body(b:[u8])->Vec<u8>{let x:Vec<u8>=[];x.push_bytes(b);move x}
+priv fn body_genesis_on_call(mut ch:grpc.Channel,tx:grpc.CallSender,rx:grpc.CallReceiver)->Result<GenesisBodyRead,BodyReadError> needs{std.sys.Net,std.sys.Poll,std.sys.Clock}{
+ let .Some(seed)=kaspa.genesis_bootstrap.bootstrap(.Testnet10) else{return .Err(.Config)}
+ let m=kaspa.genesis_bootstrap.metadata(seed);let g=m.genesis_hash
+ // Exact independently generated, configured genesis nested header
+ // protobuf constant, not any captured full/body response packet.
+ let wire=known_genesis_nested_header()
+ let .Some(h)=kaspa.peerheader.decode_header(wire) else{return .Err(.Config)}
+ let .Some(expected)=kaspa.peerblockbody.decode_body(kaspa.genesis_bootstrap.body_fixture(seed)) else{return .Err(.Config)}
+ if g!=genesis_hash()||h.hash!=g||h.canonical!=kaspa.genesis_bootstrap.header_preimage(seed)||
+  h.header.hash_merkle_root!=expected.hash_merkle_root||expected.transactions.len()!=1||
+  expected.transactions[0].id!=m.genesis_tx_id||expected.transactions[0].full_hash!=m.genesis_tx_full_hash{return .Err(.Identity)}
+ let .Ok(headers)=header_on_call(mut ch,tx,rx) else{return .Err(.Header)}
+ let .Ok(full)=body_one(mut ch,tx,rx,g,wire,.FullBlockDiagnostic,23) else{return .Err(.Identity)}
+ let .Ok(split)=body_one(mut ch,tx,rx,g,wire,.OrdinaryBodies,24) else{return .Err(.Identity)}
+ let a=kaspa.bodycapture.observation_links(full);let b=kaspa.bodycapture.observation_links(split)
+ if a.len()!=1||b.len()!=1||a[0].mode!=.FullBlockDiagnostic||a[0].route!=23||b[0].mode!=.OrdinaryBodies||b[0].route!=24||
+   a[0].expected_header.hash!=g||b[0].expected_header.hash!=g||a[0].expected_header.canonical!=h.canonical||b[0].expected_header.canonical!=h.canonical||
+   a[0].body.hash_merkle_root!=expected.hash_merkle_root||b[0].body.hash_merkle_root!=expected.hash_merkle_root||
+   a[0].body.transactions.len()!=1||b[0].body.transactions.len()!=1{return .Err(.Identity)}
+ let e=expected.transactions[0];let at=a[0].body.transactions[0];let bt=b[0].body.transactions[0]
+ if at.canonical!=e.canonical||bt.canonical!=e.canonical||at.id!=e.id||bt.id!=e.id||at.full_hash!=e.full_hash||bt.full_hash!=e.full_hash{return .Err(.Identity)}
+ .Ok(GenesisBodyRead{headers:move headers,full:move full,split:move split})
+}
+pub fn retrieve_genesis_body_diagnostic(port:u16,max_ms:u64)->Result<GenesisBodyRead,BodyReadError> needs{std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Random,http.HostLookup}{
+ let c=trusted_local_channel(port,max_ms)
+ let ch=match c{.Ok(v)=>move v,.Err(_)=>return .Err(.Transport)}
+ let opened=trusted_open(mut ch,max_ms,false)
+ let .Ok(call)=opened else{grpc.Channel.close(move ch);return .Err(.Handshake)}
+ let result=body_genesis_on_call(mut ch,call.0,call.1)
+ grpc.Channel.cancel(mut ch,call.1);grpc.Channel.release(mut ch,call.1)
+ grpc.Channel.close(move ch);move result
+}

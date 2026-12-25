@@ -1,0 +1,114 @@
+// Actual ordered multi-header detach/attach physical-index projection.
+// Uses exact historical source catalogue and existing journal. No UTXO
+// state, consensus admission, live writes or active pointer changes.
+namespace kaspa.tn10_ibd_batch
+pub const MAX_BATCH:u64=32
+pub const MAX_BATCHES:u64=8
+@derive(Copy,Eq)
+pub enum ArchiveError{Scope,Bounds,Identity,Generation,Revision,Path,Corrupt,Incomplete}
+pub struct Scope{pub generation:Vec<u8>,pub catalog:Vec<u8>,pub source:Vec<u8>,pub archive:Vec<u8>,pub archival_only:bool,pub current_admission_allowed:bool}
+pub struct Intent{
+ pub generation:Vec<u8>,pub catalog:Vec<u8>,pub before_revision:u64,pub before_tip:Vec<u8>,pub after_tip:Vec<u8>,pub common:Vec<u8>,
+ pub removed:Vec<Vec<u8>>,pub added:Vec<Vec<u8>>
+}
+pub struct Projection{priv scope:Scope,priv tip:u64,priv state:kaspa.persist.Snapshot}
+pub struct ArchivePlan{priv next:Projection,priv frame:Vec<u8>,priv receipt:Receipt}
+pub struct Receipt{
+ pub scope:Scope,pub before_revision:u64,pub after_revision:u64,pub before_tip:Vec<u8>,pub after_tip:Vec<u8>,pub common:Vec<u8>,pub removed:Vec<Vec<u8>>,pub added:Vec<Vec<u8>>,
+ pub body_digest:Vec<u8>,pub header_digest:Vec<u8>,pub declared_root:Vec<u8>,pub declared_sequence:Vec<u8>,pub after_image_pin:Vec<u8>,pub frame_pin:Vec<u8>,pub path_pin:Vec<u8>,
+ pub state_written:bool,pub current_authority:bool
+}
+pub struct Recovered{priv projection:Projection,priv receipts:Vec<Receipt>,priv wal_pin:Vec<u8>}
+priv fn cp(b:[u8])->Vec<u8>{let o:Vec<u8>=[];o.push_bytes(b);move o}
+priv fn sha(b:[u8])->Vec<u8>{cp(std.crypto.sha256(b))}
+priv fn le(n:u64)->Vec<u8>{let a:Vec<u8>=[];a.push_u64_le(n);move a}
+priv fn key(p:u8,a:[u8])->Vec<u8>{let b:Vec<u8>=[p];b.push_bytes(a);move b}
+pub fn archive_scope(a:kaspa.archiveindex.PinnedBatchArchive)->Scope{
+ Scope{generation:kaspa.archiveindex.batch_generation(a),catalog:kaspa.archiveindex.index_digest(kaspa.archiveindex.batch_index(a)),source:kaspa.archiveindex.batch_source(a),archive:kaspa.archiveindex.batch_archive_sha(a),archival_only:true,current_admission_allowed:false}
+}
+priv fn scope_eq(a:Scope,b:Scope)->bool{a.generation==b.generation&&a.catalog==b.catalog&&a.source==b.source&&a.archive==b.archive&&a.archival_only&&b.archival_only&&!a.current_admission_allowed&&!b.current_admission_allowed}
+priv fn id(a:kaspa.archiveindex.PinnedBatchArchive,row:u64)->Option<Vec<u8>>{
+ if row==0{return .Some(kaspa.archiveindex.batch_genesis(a))};let b=kaspa.archiveindex.block(kaspa.archiveindex.batch_index(a),row)?;.Some(b.id.clone())
+}
+priv fn ids(a:kaspa.archiveindex.PinnedBatchArchive,rows:[u64])->Option<Vec<Vec<u8>>>{let o:Vec<Vec<u8>>=[];for r in rows{o.push(id(a,r)?)};.Some(move o)}
+// Full selected-path indexed projection, no UTXO keys. Marker binds source
+// catalogue, archive generation, tip's actual header/body/root/sequence,
+// original path digest and exact ordered canonical header/body digests.
+priv fn rows(a:kaspa.archiveindex.PinnedBatchArchive,tip:u64)->Option<Vec<kaspa.persist.Row>>{
+ let i=kaspa.archiveindex.batch_index(a);let b=kaspa.archiveindex.block(i,tip)?;let path=kaspa.archiveindex.selected_chain(i,tip)?
+ if path.len()==0||2*path.len()+2>kaspa.persist.MAX_ROWS||path[path.len()-1]!=tip{return .None}
+ let sc=archive_scope(a);let marker=cp(b"KBIBDARC");marker.push(1)
+ for f in [sc.generation,sc.catalog,sc.source,sc.archive]{marker.push_bytes(f)}
+ marker.push_u64_le(tip)
+ for f in [b.id,b.root,b.sequence,b.merkle,b.header_digest,b.body_digest,kaspa.archiveindex.path_digest(i,tip)?]{marker.push_bytes(f)}
+ let roster=cp(b"KBIBDROW");roster.push_u64_le(path.len());let out:Vec<kaspa.persist.Row>=[]
+ for n in 0..path.len(){
+  let r=path[n];let h=id(a,r)?;roster.push_u64_le(r);roster.push_bytes(h)
+  if n>0{let x=kaspa.archiveindex.block(i,r)?;if x.parent!=path[n-1]{return .None};for f in [x.header_digest,x.body_digest,x.root,x.sequence,x.merkle]{roster.push_bytes(f)}}
+  out.push(kaspa.persist.Row{key:key(20,le(n)),value:h.clone()});out.push(kaspa.persist.Row{key:key(21,h),value:le(n)})
+ }
+ marker.push_bytes(sha(roster))
+ out.push(kaspa.persist.Row{key:[22],value:le(path.len()-1)});out.push(kaspa.persist.Row{key:[28,1],value:move marker})
+ .Some(move out)
+}
+priv fn exact(a:kaspa.archiveindex.PinnedBatchArchive,tip:u64,rev:u64)->Option<kaspa.persist.Snapshot>{
+ let .Ok(s)=kaspa.persist.initial(rows(a,tip)?) else{return .None};let b=kaspa.persist.encode(s);let r=le(rev)
+ for i in 0..8{b[9+i]=r[i]};let c=std.hash.crc32(b[0..b.len()-4]).to_u64()
+ for i in 0..4{b[b.len()-4+i]=((c>>(8*i))&255).to_u8()};let .Ok(s2)=kaspa.persist.decode(b) else{return .None};.Some(move s2)
+}
+pub fn initialize(a:kaspa.archiveindex.PinnedBatchArchive,tip:[u8])->Result<Projection,ArchiveError>{
+ let i=kaspa.archiveindex.batch_index(a);let .Some(r)=kaspa.archiveindex.row_for_hash(i,tip) else{return .Err(.Identity)}
+ let .Some(s)=exact(a,r,0) else{return .Err(.Bounds)};.Ok(Projection{scope:archive_scope(a),tip:r,state:move s})
+}
+pub fn image(p:Projection)->Vec<u8>{kaspa.persist.encode(p.state)}
+pub fn header(p:Projection)->Vec<u8>{kaspa.journal.wal_header(p.state)}
+pub fn projection_revision(p:Projection)->u64{kaspa.persist.revision(p.state)}
+pub fn frame(p:ArchivePlan)->Vec<u8>{p.frame.clone()}
+pub fn receipt(p:ArchivePlan)->Receipt{p.receipt.clone()}
+pub fn next(p:ArchivePlan)->Projection{p.next.clone()}
+priv fn diff(a:[kaspa.persist.Row],b:[kaspa.persist.Row])->Vec<kaspa.persist.Row>{
+ let o:Vec<kaspa.persist.Row>=[]
+ for i in a{let same=for j in b{if i.key==j.key&&i.value==j.value{break true}}else{false};if !same{o.push(i.clone())}}
+ move o
+}
+pub fn prepare(a:kaspa.archiveindex.PinnedBatchArchive,p:Projection,w:Intent)->Result<ArchivePlan,ArchiveError>{
+ let s=archive_scope(a);let i=kaspa.archiveindex.batch_index(a)
+ if !scope_eq(s,p.scope)||w.generation!=s.generation||w.catalog!=s.catalog{return .Err(.Generation)}
+ if w.before_revision!=projection_revision(p)||w.before_revision==std.u64.MAX{return .Err(.Revision)}
+ if w.removed.len()+w.added.len()==0||w.removed.len()+w.added.len()>MAX_BATCH{return .Err(.Bounds)}
+ if id(a,p.tip)!=.Some(w.before_tip.clone()){return .Err(.Identity)}
+ let .Some(n)=kaspa.archiveindex.row_for_hash(i,w.after_tip) else{return .Err(.Identity)}
+ if n==p.tip{return .Err(.Path)}
+ let .Some(path)=kaspa.archiveindex.reorg(i,p.tip,n) else{return .Err(.Path)}
+ if id(a,path.common)!=.Some(w.common.clone())||ids(a,path.removed)!=.Some(w.removed.clone())||ids(a,path.added)!=.Some(w.added.clone()){return .Err(.Path)}
+ let .Some(old)=exact(a,p.tip,w.before_revision) else{return .Err(.Bounds)}
+ if kaspa.persist.encode(old)!=image(p){return .Err(.Corrupt)}
+ let .Some(r0)=rows(a,p.tip) else{return .Err(.Bounds)};let .Some(r1)=rows(a,n) else{return .Err(.Bounds)}
+ let batch=kaspa.persist.Batch{remove:diff(r0,r1),add:diff(r1,r0)}
+ if batch.remove.len()>kaspa.persist.MAX_SIDE_ROWS||batch.add.len()>kaspa.persist.MAX_SIDE_ROWS{return .Err(.Bounds)}
+ let .Ok(q)=kaspa.journal.encode_frame(p.state,w.before_revision,batch) else{return .Err(.Corrupt)}
+ let .Some(check)=exact(a,n,w.before_revision+1) else{return .Err(.Bounds)}
+ if kaspa.persist.encode(q.snapshot)!=kaspa.persist.encode(check){return .Err(.Corrupt)}
+ let .Some(b)=kaspa.archiveindex.block(i,n) else{return .Err(.Identity)};let .Some(pin)=kaspa.archiveindex.path_digest(i,n) else{return .Err(.Identity)}
+ let r=Receipt{scope:s.clone(),before_revision:w.before_revision,after_revision:w.before_revision+1,before_tip:w.before_tip.clone(),after_tip:w.after_tip.clone(),common:w.common.clone(),removed:w.removed.clone(),added:w.added.clone(),
+ body_digest:b.body_digest.clone(),header_digest:b.header_digest.clone(),declared_root:b.root.clone(),declared_sequence:b.sequence.clone(),after_image_pin:sha(kaspa.persist.encode(q.snapshot)),frame_pin:sha(q.frame),path_pin:move pin,state_written:false,current_authority:false}
+ .Ok(ArchivePlan{next:Projection{scope:s.clone(),tip:n,state:q.snapshot.clone()},frame:q.frame.clone(),receipt:move r})
+}
+// Expected full manifest of ordered requests is independently replayed.
+// A torn/short (even complete prefix) journal never returns Recovered.
+// No live FS or writer API: the sole output is diagnostic immutable bytes.
+pub fn review_replay(a:kaspa.archiveindex.PinnedBatchArchive,initial_tip:[u8],intents:[Intent],cp:[u8],wal:[u8])->Result<Recovered,ArchiveError>{
+ if intents.len()==0||intents.len()>MAX_BATCHES||cp.len()>65536||wal.len()>2097152{return .Err(.Bounds)}
+ let .Ok(s)=initialize(a,initial_tip) else{return .Err(.Identity)}
+ if image(s)!=cp{return .Err(.Corrupt)}
+ let old=s.state.clone();let expected=header(s);let p=s.clone();let receipts:Vec<Receipt>=[]
+ for w in intents{let t=prepare(a,p,w)?;expected.push_bytes(frame(t));p=next(t);receipts.push(receipt(t))}
+ if expected!=wal{if wal.len()<expected.len()&&expected[0..wal.len()]==wal{return .Err(.Incomplete)};return .Err(.Corrupt)}
+ let .Ok(r)=kaspa.journal.replay(old,wal) else{return .Err(.Corrupt)}
+ if r.incomplete_tail||r.valid_bytes!=wal.len()||r.frames!=intents.len()||kaspa.persist.encode(r.snapshot)!=image(p){return .Err(.Corrupt)}
+ .Ok(Recovered{projection:move p,receipts:move receipts,wal_pin:sha(wal)})
+}
+pub fn recovered_projection(r:Recovered)->Projection{r.projection.clone()}
+pub fn recovered_receipts(r:Recovered)->Vec<Receipt>{r.receipts.clone()}
+pub fn recovered_wal_pin(r:Recovered)->Vec<u8>{r.wal_pin.clone()}
+pub fn current_admission_allowed(_r:Recovered)->bool{false}

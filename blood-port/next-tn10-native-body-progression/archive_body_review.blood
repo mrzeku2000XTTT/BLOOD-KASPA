@@ -1,0 +1,92 @@
+// Read-only reconstructed body wire replay from exact native persisted
+// isolated current candidate body evidence. No body context, signing,
+// acceptance, public network, request issuance or database writes.
+namespace kaspa.tn10_native_acquisition
+struct BodyReplay{headers:Vec<Vec<u8>>,frames:Vec<kaspa.bodycapture.Record>}
+priv fn decode_body_replay(raw:[u8])->Option<BodyReplay>{
+ if raw.len()<22||raw.len()>2097152||raw[0..8]!=b"KBNBOD01"{return .None}
+ let n=get(raw,8,2);if n==0||n>99{return .None}
+ let pos:u64=10;let headers:Vec<Vec<u8>>=[]
+ for _ in 0..n{
+  if raw.len()-pos<4{return .None};let len=get(raw,pos,4);pos+=4
+  if len==0||len>2097152||len>raw.len()-pos{return .None}
+  headers.push(cp(raw[pos..pos+len]));pos+=len
+ }
+ if raw.len()-pos<2{return .None}
+ let count=get(raw,pos,2);pos+=2;if count!=n+1{return .None}
+ let frames:Vec<kaspa.bodycapture.Record>=[]
+ for i in 0..count{
+  if raw.len()-pos<5{return .None}
+  let dr=raw[pos];let len=get(raw,pos+1,4);pos+=5
+  if dr>1||len==0||len>2097152||len>raw.len()-pos||(i==0&&dr!=0)||(i>0&&dr!=1){return .None}
+  frames.push(kaspa.bodycapture.Record{bytes:cp(raw[pos..pos+len]),incoming:dr==1,monotonic_ms:i});pos+=len
+ }
+ if pos!=raw.len(){return .None};.Some(BodyReplay{headers:move headers,frames:move frames})
+}
+priv fn append_replayed_u64(mut w:Vec<u8>,n:u64){for i in 0..8{w.push(((n>>(i*8))&255).to_u8())}}
+priv fn replayed_body_digest(id:[u8],b:kaspa.peerblockbody.BodyWitness)->Vec<u8>{
+ let d=cp(b"BTN10BODY1");d.push_bytes(id);append_replayed_u64(mut d,b.transactions.len())
+ for tx in b.transactions{append_replayed_u64(mut d,tx.canonical.len());d.push_bytes(tx.canonical)}
+ sha(d)
+}
+pub fn offline_body_replay_review_command()->u8 needs{std.sys.Fs,std.sys.Env,std.sys.Stdio}{
+ let args:Vec<str>=[];for i in 0..9{let .Some(a)=std.sys.Env.arg(i) else{break};args.push(a)}
+ if args.len()!=8{return err("Expected offline-body-replay-review LOOKAHEAD_PIN FRAME_BUNDLE SHA")}
+ let .Some(pin)=parse_hex(args[5]) else{return err("Invalid lookahead pin")}
+ let .Some(wp)=parse_hex(args[7]) else{return err("Invalid independent wire fixture pin")}
+ let .Ok(raw)=read_pinned(args[6],2097152,wp) else{return err("Pinned reconstructed body fixture refused")}
+ let .Some(f)=decode_body_replay(raw) else{return err("Malformed reconstructed body bundle")}
+ let .Ok(c)=kaspa.bodycapture.start(11,.OrdinaryBodies,f.headers,f.frames[0].bytes,0) else{return err("Reconstructed ordered body request refused")}
+ for i in 1..f.frames.len(){
+  let q=f.frames[i];let e=kaspa.bodycapture.receive(mut c,q.bytes,q.monotonic_ms)
+  if e is .Err{return err("Reconstructed correlated body response refused")}
+  if i+1<f.frames.len()&&!(e is .Ok(.Body)){return err("Unexpected early batch completion")}
+  if i+1==f.frames.len()&&!(e is .Ok(.BatchComplete)){return err("Incomplete body batch")}
+ }
+ let .Ok(o)=kaspa.bodycapture.finish(mut c,f.frames.len()) else{return err("Incomplete reconstructed body observation")}
+ let links=kaspa.bodycapture.observation_links(o);let batches=kaspa.bodycapture.observation_batches(o)
+ if links.len()!=f.headers.len()||batches.len()!=1||batches[0].mode!=.OrdinaryBodies||batches[0].route==0||batches[0].returned!=links.len()||
+  kaspa.bodycapture.observation_records(o).len()!=f.frames.len(){return err("Exact reconstructed body mode/count refused")}
+ let .Ok(x)=runtime_source(args[1],args[2],args[3]) else{return err("Runtime source refused")}
+ let .Ok(v)=kaspa.tn10_node_startup.read_only(x.p,x.config,x.roster.sources) else{return err("Local authority unavailable")}
+ let .Ok(r)=source_view(x,v) else{return err("Current source binding refused")}
+ let snap=kaspa.tn10_native_node.summary(r.snapshot)
+ let .Ok(t)=terminal_view(x,pin,v,.None) else{return err("Current candidate terminal authority refused")}
+ let .Some(old)=kaspa.tn10_node_startup.query(v) else{return err("No persisted acquisition generation")}
+ let p=kaspa.tn10_sync_progress.progress(old);let rows=kaspa.tn10_sync_progress.current_inputs(p);let b=kaspa.tn10_sync_progress.current_bundle(p);let co=kaspa.tn10_sync_progress.coordinator(p)
+ if !snap.lifecycle.clean_shutdown||snap.lifecycle.local_known_status_rows!=1||snap.lifecycle.synced||
+  t.blocker!=.NeedCompletePeerProof||t.state_import_allowed||t.synced||t.generation!=kaspa.tn10_sync_progress.generation_digest(old)||
+  t.source!=kaspa.tn10_bundle.committed_pin(b){return err("Reconstructed body replay requires same sealed source")}
+ let auth=kaspa.tn10_node_startup.local_authority(v);let ids:Vec<Vec<u8>>=[];let summary="[";let total:u64=0
+ for i in 0..links.len(){
+  let l=links[i];let id=l.expected_header.hash
+  let .Some(row)=kaspa.tn10_node_evidence.row_for_id(co,id) else{return err("Reconstructed body header absent from persisted source")}
+  if row>=rows.len()||rows[row].id!=id||rows[row].preimage!=l.expected_header.canonical||
+   kaspa.tn10_local_authority.local_status(auth,id)!=.MissingAuthenticatedStatus{return err("Exact source header or local-unknown status refused")}
+  let .Ok(ctx)=kaspa.tn10_bundle.context_for(b,rows[row]) else{return err("Reconstructed body header fixed proof refused")}
+  if ctx.proof.hash!=id||!ctx.proof.passed_declared_target{return err("Reconstructed body fixed target proof refused")}
+  let .Some(rr)=kaspa.tn10_node_evidence.report(co,row) else{return err("Reconstructed body header not visible")}
+  let .Some(e)=rr.body else{return err("No durable isolated body for reconstructed source row")}
+  if !(e.outcome is .Accepted(_))||rr.write_allowed||rr.live_admission_allowed||e.block_id!=id||
+   e.root!=l.body.hash_merkle_root||e.transaction_count!=l.body.transactions.len(){return err("Reconstructed body root or isolated status mismatch")}
+  let txids:Vec<Vec<u8>>=[];let full:Vec<Vec<u8>>=[]
+  for tx in l.body.transactions{txids.push(tx.id.clone());full.push(tx.full_hash.clone())}
+  let digest=replayed_body_digest(id,l.body)
+  if txids!=e.tx_ids||full!=e.full_hashes||digest!=e.body_digest{return err("Reconstructed canonical transactions differ from durable isolated body")}
+  let .Ok(gate)=kaspa.tn10_node_evidence.catalog_gate(co,kaspa.tn10_sync_progress.catalog_view(old),row) else{return err("Durable isolated body catalog refused")}
+  if gate.id!=id||gate.row!=row||gate.barriers.contains(.BoundBody)||
+   !gate.barriers.contains(.DurableCurrentTn10Authority)||!gate.barriers.contains(.RootAuthenticatedAcceptedPastUtxos)||
+   !gate.barriers.contains(.ContextualTransactionRules){return err("Body write barriers disagree")}
+  if i>0{summary="${summary},"}
+  summary="${summary}{\"id\":${quote(id)},\"row\":${row},\"bodyMerkleRoot\":${quote(e.root)},\"bodyDigest\":${quote(digest)},\"txIds\":${hashes(txids)},\"fullHashes\":${hashes(full)},\"transactionCount\":${e.transaction_count},\"fixedDeclaredTargetProof\":true,\"durableIsolatedBodyMatched\":true,\"acceptedPastUtxosAuthenticated\":false,\"contextualTransactionRulesAuthenticated\":false,\"durableCurrentAuthority\":false}"
+  ids.push(id.clone());total+=e.transaction_count
+ }
+ summary="${summary}]"
+ let .Ok(xx)=runtime_source(args[1],args[2],args[3]) else{return err("Runtime source changed during replay")}
+ let .Ok(vv)=kaspa.tn10_node_startup.read_only(xx.p,xx.config,xx.roster.sources) else{return err("Local authority changed during replay")}
+ let .Ok(nn)=source_view(xx,vv) else{return err("Current source changed during replay")}
+ let ss=kaspa.tn10_native_node.summary(nn.snapshot);let .Ok(tt)=terminal_view(xx,pin,vv,.None) else{return err("Terminal authority changed during replay")}
+ if snap.lifecycle_digest!=ss.lifecycle_digest||t.source!=tt.source||t.generation!=tt.generation||t.target!=tt.target||t.candidate_pin!=tt.candidate_pin||
+  tt.blocker!=.NeedCompletePeerProof||tt.state_import_allowed||tt.synced{return err("Stale current authority after reconstructed body replay")}
+ emit("{\"event\":\"offline-reconstructed-body-replay-review\",\"network\":\"kaspa-testnet-10\",\"protocol\":11,\"wireBundlePin\":${quote(wp)},\"sourcePin\":${quote(t.source)},\"generation\":${quote(t.generation)},\"candidate\":${quote(t.target)},\"candidateReviewPin\":${quote(t.candidate_pin)},\"lifecycleDigest\":${quote(snap.lifecycle_digest)},\"requestField\":58,\"responseField\":57,\"route\":${batches[0].route},\"headerIds\":${hashes(ids)},\"bodyCount\":${links.len()},\"transactionCount\":${total},\"frameCount\":${f.frames.len()},\"implicitBatchComplete\":true,\"bodies\":${summary},\"actualObservedNetworkTranscript\":false,\"independentHistoricalClockVerified\":false,\"locallyAuthenticatedBodyCount\":0,\"localKnownStatusRows\":1,\"currentBlocker\":\"${blocker_label(tt.blocker)}\",\"currentBodyAccepted\":false,\"ordinaryCurrentBodyFetchAuthorized\":false,\"nextBodyRequestAllowed\":false,\"stateImportAllowed\":false,\"publicNetworkStarted\":false,\"synced\":false}")
+}

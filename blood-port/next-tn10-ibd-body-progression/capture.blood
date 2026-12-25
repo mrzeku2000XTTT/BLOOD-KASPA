@@ -1,0 +1,190 @@
+// Raw request-correlated IBD body transcript only. No network, durable state,
+// signature/script/consensus validation, authorization, or consensus admission.
+namespace kaspa.bodycapture
+pub const MAX_BATCH:u64=99
+pub const MAX_BATCHES:u64=8
+pub const MAX_RECORDS:u64=1024
+pub const MAX_TOTAL:u64=2097152
+pub const MAX_PACKET:u64=2097152
+pub const MAX_CANONICAL:u64=2097152
+pub const MAX_TRANSACTIONS:u64=4096
+pub const READ_MS:u64=120000
+pub const TOTAL_MS:u64=900000
+
+@derive(Copy,Eq)
+pub enum Mode{OrdinaryBodies,TrustedBodies,FullBlockDiagnostic}
+@derive(Copy,Eq)
+pub enum Phase{Bodies,Between,Sealed,Failed}
+@derive(Copy,Eq)
+pub enum Error{Protocol,Route,Request,Duplicate,RootAmbiguous,Clock,Timeout,Bounds,Malformed,Root,Identity,Order,PeerReject,Incomplete,Terminal}
+@derive(Copy,Eq)
+pub enum Event{Body,BatchComplete}
+pub struct Record{pub bytes:Vec<u8>,pub incoming:bool,pub monotonic_ms:u64}
+pub struct Batch{pub mode:Mode,pub route:u32,pub hashes:Vec<Vec<u8>>,pub returned:u64,pub request_index:u64}
+pub struct Link{
+ pub mode:Mode,pub route:u32,pub expected_header:kaspa.peerheader.HeaderWitness,
+ pub expected_header_wire:Vec<u8>,pub body:kaspa.peerblockbody.BodyWitness,pub response_index:u64
+}
+priv struct Bound{wire:Vec<u8>,header:kaspa.peerheader.HeaderWitness}
+priv struct BatchPlan{mode:Mode,route:u32,bound:Vec<Bound>,hashes:Vec<Vec<u8>>,raw_bytes:u64,canonical_bytes:u64}
+pub struct Capture{
+ priv phase:Phase,priv protocol:u32,priv mode:Mode,priv route:u32,
+ priv expected:Vec<Bound>,priv hashes:Vec<Vec<u8>>,priv next:u64,priv request_index:u64,
+ priv batches:Vec<Batch>,priv links:Vec<Link>,priv records:Vec<Record>,
+ priv raw_bytes:u64,priv header_bytes:u64,priv canonical_bytes:u64,priv tx_count:u64,
+ priv start_ms:u64,priv last_ms:u64,priv failure:Option<Error>
+}
+pub struct Observation{
+ priv protocol:u32,priv batches:Vec<Batch>,priv links:Vec<Link>,priv records:Vec<Record>,
+ priv raw_bytes:u64,priv header_bytes:u64,priv canonical_bytes:u64,priv tx_count:u64,
+ priv start_ms:u64,priv end_ms:u64
+}
+pub fn capture_phase(c:Capture)->Phase{c.phase}
+pub fn capture_failure(c:Capture)->Option<Error>{c.failure}
+pub fn observation_protocol(o:Observation)->u32{o.protocol}
+pub fn observation_batches(o:Observation)->Vec<Batch>{o.batches.clone()}
+pub fn observation_links(o:Observation)->Vec<Link>{o.links.clone()}
+pub fn observation_records(o:Observation)->Vec<Record>{o.records.clone()}
+pub fn observation_window(o:Observation)->Vec<u64>{[o.start_ms,o.end_ms]}
+pub fn observation_sizes(o:Observation)->Vec<u64>{[o.raw_bytes,o.header_bytes,o.canonical_bytes,o.tx_count,o.links.len(),o.records.len()]}
+
+priv fn cp(data:[u8])->Vec<u8>{let out:Vec<u8>=[];for b in data{out.push(b)};move out}
+priv fn poison(mut c:Capture,e:Error){
+ c.phase=.Failed;c.failure=.Some(e);c.expected=[];c.hashes=[];c.links=[];c.records=[];c.batches=[]
+ c.raw_bytes=0;c.header_bytes=0;c.canonical_bytes=0;c.tx_count=0;c.next=0
+}
+priv fn timed(c:Capture,now:u64)->Option<Error>{
+ if now<c.last_ms||now>std.u64.MAX-TOTAL_MS{return .Some(.Clock)}
+ if now-c.last_ms>=READ_MS||now-c.start_ms>=TOTAL_MS{return .Some(.Timeout)}
+ .None
+}
+priv fn room(c:Capture,raw:[u8])->bool{
+ raw.len()>0&&raw.len()<=MAX_PACKET&&raw.len()<=MAX_TOTAL-c.raw_bytes-c.header_bytes&&c.records.len()<MAX_RECORDS
+}
+priv fn retain(mut c:Capture,raw:[u8],incoming:bool,now:u64){
+ c.records.push(Record{bytes:cp(raw),incoming:incoming,monotonic_ms:now});c.raw_bytes+=raw.len();c.last_ms=now
+}
+priv fn request_field(mode:Mode)->u32{if mode is .FullBlockDiagnostic{26}else{58}}
+priv fn response_field(mode:Mode)->u32{if mode is .FullBlockDiagnostic{13}else{57}}
+priv fn route_ok(mode:Mode,route:u32)->bool{if mode is .TrustedBodies{route==0}else{route!=0}}
+priv fn plan(mode:Mode,headers:[Vec<u8>],raw:[u8],raw_room:u64,canonical_room:u64,prior:[Link])->Result<BatchPlan,Error>{
+ if headers.len()==0||headers.len()>MAX_BATCH||raw.len()==0||raw.len()>4096||raw.len()>raw_room{return .Err(.Bounds)}
+ let .Some(m)=kaspa.peerstream.decode_envelope(raw,4096) else{return .Err(.Malformed)}
+ if m.payload_field!=request_field(mode)||m.response_id!=0{return .Err(.Protocol)}
+ if !route_ok(mode,m.request_id){return .Err(.Route)}
+ // Fields 58 and 26 have identical repeated Hash field-1 nested wire
+ // shape. Reuse the exact proven strict repeated-hash parser and encoder.
+ let .Some(.RequestRelayBlocks(hashes))=kaspa.peersync.decode_payload(10,m.payload) else{return .Err(.Malformed)}
+ if hashes.len()!=headers.len(){return .Err(.Request)}
+ let .Some(payload)=kaspa.peersync.encode_payload(.RequestRelayBlocks(hashes.clone())) else{return .Err(.Malformed)}
+ let .Some(canonical)=kaspa.peerstream.encode_envelope(kaspa.peerstream.Envelope{
+  payload_field:request_field(mode),request_id:m.request_id,response_id:0,payload:move payload},4096) else{return .Err(.Malformed)}
+ if canonical!=raw{return .Err(.Malformed)}
+ let bound:Vec<Bound>=[]
+ let raw_header_bytes:u64=0;let canonical_header_bytes:u64=0
+ for i in 0..headers.len(){
+  let wire=headers[i]
+  if wire.len()==0||wire.len()>MAX_PACKET||wire.len()>raw_room-raw.len()-raw_header_bytes{return .Err(.Bounds)}
+  let .Some(h)=kaspa.peerheader.decode_header(wire) else{return .Err(.Malformed)}
+  if h.hash!=hashes[i]{return .Err(.Request)}
+  if h.canonical.len()>canonical_room-canonical_header_bytes{return .Err(.Bounds)}
+  for b in bound{
+   if b.header.hash==h.hash{return .Err(.Duplicate)}
+   // Split BlockBody has NO block hash: two equal roots cannot distinguish
+   // an accidental duplicate response from the other requested body.
+   // Refuse that ambiguous capture, not the underlying consensus blocks.
+   if mode!=.FullBlockDiagnostic&&b.header.header.hash_merkle_root==h.header.hash_merkle_root{return .Err(.RootAmbiguous)}
+  }
+  for l in prior{
+   if l.expected_header.hash==h.hash{return .Err(.Duplicate)}
+   if mode!=.FullBlockDiagnostic&&l.mode!=.FullBlockDiagnostic&&l.route==m.request_id&&
+       l.expected_header.header.hash_merkle_root==h.header.hash_merkle_root{return .Err(.RootAmbiguous)}
+  }
+  raw_header_bytes+=wire.len();canonical_header_bytes+=h.canonical.len()
+  bound.push(Bound{wire:wire.clone(),header:move h})
+ }
+ .Ok(BatchPlan{mode:mode,route:m.request_id,bound:move bound,hashes:move hashes,raw_bytes:raw_header_bytes,canonical_bytes:canonical_header_bytes})
+}
+pub fn start(protocol:u32,mode:Mode,headers:[Vec<u8>],request:[u8],now:u64)->Result<Capture,Error>{
+ if protocol!=10&&protocol!=11{return .Err(.Protocol)}
+ if now>std.u64.MAX-TOTAL_MS{return .Err(.Clock)}
+ let p=plan(mode,headers,request,MAX_TOTAL,MAX_CANONICAL,[])
+ if p is .Err(e){return .Err(e)}
+ let .Ok(b)=p else{return .Err(.Malformed)}
+ .Ok(Capture{phase:.Bodies,protocol:protocol,mode:b.mode,route:b.route,expected:move b.bound,hashes:move b.hashes,next:0,request_index:0,
+  batches:[],links:[],records:[Record{bytes:cp(request),incoming:false,monotonic_ms:now}],
+  raw_bytes:request.len(),header_bytes:b.raw_bytes,canonical_bytes:b.canonical_bytes,tx_count:0,start_ms:now,last_ms:now,failure:.None})
+}
+priv fn previous_body(c:Capture,root:[u8])->bool{
+ for l in c.links{if l.mode!=.FullBlockDiagnostic&&l.route==c.route&&l.expected_header.header.hash_merkle_root==root{return true}}
+ false
+}
+pub fn receive(mut c:Capture,raw:[u8],now:u64)->Result<Event,Error>{
+ if c.phase is .Failed||c.phase is .Sealed{return .Err(.Terminal)}
+ if timed(c,now) is .Some(e){poison(mut c,e);return .Err(e)}
+ if !room(c,raw){poison(mut c,.Bounds);return .Err(.Bounds)}
+ let .Some(m)=kaspa.peerstream.decode_envelope(raw,MAX_PACKET) else{poison(mut c,.Malformed);return .Err(.Malformed)}
+ if m.payload_field==22&&m.request_id==0&&m.response_id==0{poison(mut c,.PeerReject);return .Err(.PeerReject)}
+ if c.phase!=.Bodies{poison(mut c,.Order);return .Err(.Order)}
+ if m.request_id!=0||m.response_id!=c.route{poison(mut c,.Route);return .Err(.Route)}
+ if m.payload_field!=response_field(c.mode){poison(mut c,.Protocol);return .Err(.Protocol)}
+ if c.next>=c.expected.len(){poison(mut c,.Order);return .Err(.Order)}
+ let expected=c.expected[c.next].clone()
+ let body:Option<kaspa.peerblockbody.BodyWitness>=.None
+ if c.mode is .FullBlockDiagnostic{
+  let .Some(b)=kaspa.peerblockbody.decode_block(m.payload) else{poison(mut c,.Malformed);return .Err(.Malformed)}
+  if b.header.hash!=expected.header.hash||b.header.canonical!=expected.header.canonical{
+   for l in c.links{if l.expected_header.hash==b.header.hash{poison(mut c,.Duplicate);return .Err(.Duplicate)}}
+   poison(mut c,.Identity);return .Err(.Identity)
+  }
+  body=.Some(move b.body)
+ }else{
+  let .Some(b)=kaspa.peerblockbody.decode_body(m.payload) else{poison(mut c,.Malformed);return .Err(.Malformed)}
+  if b.hash_merkle_root!=expected.header.header.hash_merkle_root{
+   if previous_body(c,b.hash_merkle_root){poison(mut c,.Duplicate);return .Err(.Duplicate)}
+   for i in c.next+1..c.expected.len(){
+    if c.expected[i].header.header.hash_merkle_root==b.hash_merkle_root{poison(mut c,.Order);return .Err(.Order)}
+   }
+   poison(mut c,.Root);return .Err(.Root)
+  }
+  body=.Some(move b)
+ }
+ let .Some(b)=body else{poison(mut c,.Malformed);return .Err(.Malformed)}
+ if b.transactions.len()==0||b.transactions.len()>MAX_TRANSACTIONS-c.tx_count{poison(mut c,.Bounds);return .Err(.Bounds)}
+ for tx in b.transactions{
+  if tx.canonical.len()>MAX_CANONICAL-c.canonical_bytes{poison(mut c,.Bounds);return .Err(.Bounds)}
+  c.canonical_bytes+=tx.canonical.len()
+ }
+ c.tx_count+=b.transactions.len()
+ let idx=c.records.len()
+ c.links.push(Link{mode:c.mode,route:c.route,expected_header:expected.header.clone(),expected_header_wire:expected.wire.clone(),body:move b,response_index:idx})
+ retain(mut c,raw,true,now);c.next+=1
+ // No Done/ack field in this flow: implicit completion at exact list length.
+ if c.next==c.expected.len(){
+  c.batches.push(Batch{mode:c.mode,route:c.route,hashes:c.hashes.clone(),returned:c.next,request_index:c.request_index})
+  c.phase=.Between;c.expected=[];c.hashes=[]
+  return .Ok(.BatchComplete)
+ }
+ .Ok(.Body)
+}
+// A new independently supplied exact request list only after prior implicit
+// batch completion; the prior response count and raw records remain bound.
+pub fn next_batch(mut c:Capture,mode:Mode,headers:[Vec<u8>],request:[u8],now:u64)->Result<(),Error>{
+ if c.phase is .Failed||c.phase is .Sealed{return .Err(.Terminal)}
+ if timed(c,now) is .Some(e){poison(mut c,e);return .Err(e)}
+ if c.phase!=.Between{poison(mut c,.Order);return .Err(.Order)}
+ if c.batches.len()>=MAX_BATCHES||!room(c,request){poison(mut c,.Bounds);return .Err(.Bounds)}
+ let p=plan(mode,headers,request,MAX_TOTAL-c.raw_bytes-c.header_bytes,MAX_CANONICAL-c.canonical_bytes,c.links)
+ if p is .Err(e){poison(mut c,e);return .Err(e)}
+ let .Ok(b)=p else{poison(mut c,.Malformed);return .Err(.Malformed)}
+ c.mode=b.mode;c.route=b.route;c.expected=move b.bound;c.hashes=move b.hashes;c.next=0;c.request_index=c.records.len()
+ c.header_bytes+=b.raw_bytes;c.canonical_bytes+=b.canonical_bytes
+ retain(mut c,request,false,now);c.phase=.Bodies;.Ok(())
+}
+pub fn finish(mut c:Capture,now:u64)->Result<Observation,Error>{
+ if c.phase is .Failed||c.phase is .Sealed{return .Err(.Terminal)}
+ if timed(c,now) is .Some(e){poison(mut c,e);return .Err(e)}
+ if c.phase!=.Between{poison(mut c,.Incomplete);return .Err(.Incomplete)}
+ c.phase=.Sealed
+ .Ok(Observation{protocol:c.protocol,batches:c.batches.clone(),links:c.links.clone(),records:c.records.clone(),raw_bytes:c.raw_bytes,header_bytes:c.header_bytes,canonical_bytes:c.canonical_bytes,tx_count:c.tx_count,start_ms:c.start_ms,end_ms:now})
+}

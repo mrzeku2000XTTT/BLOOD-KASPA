@@ -1,0 +1,42 @@
+// Current request never issues a journal plan. Exact private startup View
+// and existing single-candidate binding/refusal gate are reused for every
+// source-ordered member; no producer/header/body observation grants authority.
+namespace kaspa.tn10_ibd_current_batch
+@derive(Copy,Eq)
+pub enum Error{Bounds,Generation,Order,Binding,Projection,UnexpectedAuthority}
+pub struct Entry{pub ordinal:u64,pub bound:kaspa.tn10_commit_gate.Report,pub blocker:kaspa.tn10_commit_gate.Error,pub local_known:bool}
+pub struct Review{pub generation:Vec<u8>,pub catalog:Vec<u8>,pub lifecycle:Vec<u8>,pub source:Vec<u8>,pub receipt_pin:Vec<u8>,pub entries:Vec<Entry>,pub projection_image_pin:Vec<u8>,pub projection_wal_pin:Vec<u8>,pub plan_issued:bool,pub current_admission_allowed:bool,pub state_written:bool}
+priv fn cp(b:[u8])->Vec<u8>{let v:Vec<u8>=[];v.push_bytes(b);move v}
+priv fn sha(b:[u8])->Vec<u8>{cp(std.crypto.sha256(b))}
+priv fn ordinal(v:kaspa.tn10_node_startup.View,id:[u8])->Option<u64>{
+ let .Ok(q)=kaspa.tn10_node_startup.candidate(v,id) else{return .None}
+ if q.row.id!=id||q.ancestry.id!=id||q.write_blocked.id!=id||q.admitted_current||q.row.write_allowed||q.local_status!=.MissingAuthenticatedStatus{return .None}
+ .Some(q.row.row)
+}
+pub fn review(v:kaspa.tn10_node_startup.View,pins:kaspa.tn10_commit_gate.Pins,ids:[Vec<u8>],checkpoint:[u8],journal:[u8])->Result<Review,Error>{
+ if ids.len()==0||ids.len()>32{return .Err(.Bounds)}
+ let .Some(r)=kaspa.tn10_node_startup.query(v) else{return .Err(.Binding)}
+ let life=kaspa.tn10_node_startup.startup_digest(v);let gen=kaspa.tn10_sync_progress.generation_digest(r);let cat=kaspa.tn10_sync_progress.catalog_digest(r)
+ if life!=pins.lifecycle||gen!=pins.generation||cat!=pins.catalog{return .Err(.Generation)}
+ let .Ok(pair)=kaspa.tn10_commit_gate.genesis_pair(v) else{return .Err(.Projection)}
+ if pair.image!=checkpoint||pair.wal!=journal{return .Err(.Projection)}
+ let p=kaspa.tn10_sync_progress.progress(r);let .Ok(s)=kaspa.tn10_sync_progress.inspect(p) else{return .Err(.Binding)}
+ let out:Vec<Entry>=[];let transcript=cp(b"KBIBDCUR1");for a in [life.clone(),gen.clone(),cat.clone(),s.source_pin.clone(),sha(checkpoint),sha(journal)]{transcript.push_bytes(a)}
+ transcript.push_u64_le(ids.len())
+ let prev:Option<u64>=.None
+ for id in ids{
+  if id.len()!=32{return .Err(.Bounds)};let .Some(n)=ordinal(v,id) else{return .Err(.Binding)}
+  if prev is .Some(x){if x>=n{return .Err(.Order)}};prev=.Some(n)
+  let .Ok(b)=kaspa.tn10_commit_gate.bind(v,id,pins,pair.image,pair.wal) else{return .Err(.Binding)}
+  let q=kaspa.tn10_commit_gate.report(b)
+  if q.id!=id||q.source!=s.source_pin||q.lifecycle!=life||q.generation!=gen||q.catalog!=cat||q.revision!=0||q.image_sha!=sha(checkpoint)||q.wal_sha!=sha(journal)||!q.barriers.contains(.DurableCurrentTn10Authority){return .Err(.Binding)}
+  let .Err(e)=kaspa.tn10_commit_gate.prepare_current(b,.None) else{return .Err(.UnexpectedAuthority)}
+  let block=match e{.MissingBody=>1u8,.MissingSelected=>2u8,.MissingParent=>3u8,.CurrentAuthority=>4u8,_=>return .Err(.Binding)}
+  transcript.push_u64_le(n);for a in [q.id.clone(),q.declared_root.clone(),q.body_root.clone()]{transcript.push_bytes(a)}
+  if q.selected.clone() is .Some(x){transcript.push(1);transcript.push_bytes(x)}else{transcript.push(0)}
+  if q.body_digest.clone() is .Some(x){transcript.push(1);transcript.push_bytes(x)}else{transcript.push(0)}
+  transcript.push(if q.body_isolated{1}else{0});transcript.push(block)
+  out.push(Entry{ordinal:n,bound:q.clone(),blocker:e,local_known:false})
+ }
+ .Ok(Review{generation:gen.clone(),catalog:cat.clone(),lifecycle:life.clone(),source:s.source_pin.clone(),receipt_pin:sha(transcript),entries:move out,projection_image_pin:sha(checkpoint),projection_wal_pin:sha(journal),plan_issued:false,current_admission_allowed:false,state_written:false})
+}

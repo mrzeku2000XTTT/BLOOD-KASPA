@@ -1,0 +1,181 @@
+// Actual prior source body provenance only; no accepted state or live authority.
+namespace kaspa.bodyprovenance
+@derive(Copy,Eq)
+pub enum Error{Scope,Source,Wire,Identity,Body,RootAmbiguous,Order,Binding,CurrentScope}
+pub struct SourceTx{pub canonical:Vec<u8>,pub id:Vec<u8>,pub full:Vec<u8>}
+pub struct SourceBody{pub id:Vec<u8>,pub header:Vec<u8>,pub txs:Vec<SourceTx>}
+pub struct BodySource{priv pin:Vec<u8>,priv rows:Vec<SourceBody>}
+pub struct Frame{pub field:u32,pub incoming:bool,pub time:u64,pub length:u64,pub digest:Vec<u8>}
+pub struct BodyRole{
+ pub id:Vec<u8>,pub header_pin:Vec<u8>,pub header_wire_pin:Vec<u8>,pub root:Vec<u8>,pub mode:kaspa.bodycapture.Mode,pub route:u32,pub response_index:u64,
+ pub pow_le:Vec<u8>,pub level:u8,pub txids:Vec<Vec<u8>>,pub full_hashes:Vec<Vec<u8>>,pub tx_canonical_pins:Vec<Vec<u8>>,
+ pub conditional_selected:Option<Vec<u8>>,pub missing_parent_headers:Vec<Vec<u8>>,pub unresolved_frontier:Vec<Vec<u8>>,
+ pub split_has_no_embedded_id:bool
+}
+pub struct Summary{pub digest:Vec<u8>,pub source_pin:Vec<u8>,pub body_pin:Vec<u8>,pub prior_generation_bound:bool,
+ pub frames:Vec<Frame>,pub roles:Vec<BodyRole>,pub all_original_transactions:u64,pub reconstructed_wire_only:bool,
+ pub current_import_allowed:bool,pub authenticated_parent_status:bool,pub full_consensus_validated:bool}
+pub struct Receipt {priv summary:Summary}
+pub fn summary(r:Receipt)->Summary{r.summary.clone()}
+pub fn current_authority(_r:Receipt)->Result<Vec<u8>,Error>{.Err(.CurrentScope)}
+fn hx(s:[u8])->Vec<u8>{let o:Vec<u8>=[];for j in 0..s.len()/2{let a=s[2*j];let b=s[2*j+1];o.push(((if a<=57{a-48}else{a-87})<<4)|(if b<=57{b-48}else{b-87}))};move o}
+fn sha(v:[u8])->Vec<u8>{let o:Vec<u8>=[];for x in std.crypto.sha256(v){o.push(x)};move o}
+fn n(mut b:Vec<u8>,v:u64){for j in 0..8{b.push(((v>>(8*j))&255).to_u8())}}
+fn blob(mut b:Vec<u8>,v:[u8]){n(mut b,v.len());for x in v{b.push(x)}}
+fn hashes(mut b:Vec<u8>,v:[Vec<u8>]){n(mut b,v.len());for x in v{blob(mut b,x)}}
+fn numbers(mut b:Vec<u8>,v:[u64]){n(mut b,v.len());for x in v{n(mut b,x)}}
+fn code_pin()->Vec<u8>{hx(b"5fa41da9a95f4c9407e7abe0a308820764dfdc97045a25791f9b88371ba9f7f5")}
+fn source_24()->Vec<u8>{hx(b"19c65ac72d3315d322f8900d7b04e527a4eabe5e582981f5b0e73e1c575a37e2")}
+fn source_small()->Vec<u8>{hx(b"2e7bfa4b5392acb8059eb585fb24678f3121f92b82a2cc2193a886a030d4671e")}
+fn body_full()->Vec<u8>{hx(b"7e97d95fd8212e870367826c3b428365a392262f73169b02f0358db8432604fc")}
+fn body_small()->Vec<u8>{hx(b"b6ada7bbd1feea2ee422212e3cf54404db34c843969b341ca49775d171e69959")}
+pub fn source_body_pin(rows:[SourceBody])->Option<Vec<u8>>{
+ if rows.len()==0||rows.len()>4{return .None}
+ let b:Vec<u8>=[75,66,66,68,83,82,67,49] // KBBDSRC1
+ n(mut b,rows.len());let total:u64=0
+ for r in rows{
+  if r.id.len()!=32||r.header.len()>16384||r.txs.len()==0||r.txs.len()>128{return .None}
+  blob(mut b,r.id);blob(mut b,r.header);n(mut b,r.txs.len())
+  for t in r.txs{
+   if t.id.len()!=32||t.full.len()!=32||t.canonical.len()>2097152-total{return .None}
+   total+=t.canonical.len();blob(mut b,t.canonical);blob(mut b,t.id);blob(mut b,t.full)
+  }
+ }
+ .Some(sha(b))
+}
+pub fn open_body_source(rows:Vec<SourceBody>,expected:[u8])->Result<BodySource,Error>{
+ let .Some(pin)=source_body_pin(rows)else{return .Err(.Source)}
+ if pin!=expected||(pin!=body_full()&&pin!=body_small()){return .Err(.Source)}
+ .Ok(BodySource{pin:move pin,rows:rows.clone()})
+}
+fn source_index(s:BodySource,id:[u8])->Option<u64>{for j in 0..s.rows.len(){if s.rows[j].id==id{return .Some(j)}};.None}
+fn mode_id(m:kaspa.bodycapture.Mode)->u64{if m is .OrdinaryBodies{0}else{if m is .TrustedBodies{1}else{2}}}
+fn expected_req(m:kaspa.bodycapture.Mode)->u32{if m is .FullBlockDiagnostic{26}else{58}}
+fn expected_resp(m:kaspa.bodycapture.Mode)->u32{if m is .FullBlockDiagnostic{13}else{57}}
+fn frame_list(o:kaspa.bodycapture.Observation)->Result<Vec<Frame>,Error>{
+ let frames:Vec<Frame>=[];for r in kaspa.bodycapture.observation_records(o){
+  let .Some(e)=kaspa.peerstream.decode_envelope(r.bytes,2097152)else{return .Err(.Wire)}
+  frames.push(Frame{field:e.payload_field,incoming:r.incoming,time:r.monotonic_ms,length:r.bytes.len(),digest:sha(r.bytes)})
+ };.Ok(move frames)
+}
+fn frame_to(mut b:Vec<u8>,o:kaspa.bodycapture.Observation,f:[Frame]){
+ n(mut b,kaspa.bodycapture.observation_protocol(o).to_u64());numbers(mut b,kaspa.bodycapture.observation_window(o));numbers(mut b,kaspa.bodycapture.observation_sizes(o))
+ let batches=kaspa.bodycapture.observation_batches(o);n(mut b,batches.len())
+ for q in batches{n(mut b,mode_id(q.mode));n(mut b,q.route.to_u64());hashes(mut b,q.hashes);n(mut b,q.returned);n(mut b,q.request_index)}
+ n(mut b,f.len());for x in f{n(mut b,x.field.to_u64());b.push(if x.incoming{1u8}else{0u8});n(mut b,x.time);n(mut b,x.length);blob(mut b,x.digest)}
+}
+fn computed_parent(b:kaspa.tn10_bundle.VerifiedBundle,inputs:[kaspa.tn10_bundle.Input],h:kaspa.header.Header)->Result<Option<Vec<u8>>,Error>{
+ if h.level_counts.len()==0||h.level_counts[0]==0{return .Err(.Identity)}
+ let cs:Vec<kaspa.order.Candidate>=[];let missing=false
+ for p in 0..h.level_counts[0]{
+  let id=h.parents[p*32..p*32+32];let found=false
+  for row in inputs{if row.id==id{
+   let .Ok(c)=kaspa.tn10_bundle.context_for(b,row)else{return .Err(.Identity)}
+   if !c.proof.passed_declared_target{return .Err(.Identity)}
+   let .Some(ph)=kaspa.header.parse_preimage(row.preimage)else{return .Err(.Identity)}
+   let work:Vec<u8>=[];for j in 0..24{work.push(ph.blue_work_be[23-j])}
+   cs.push(kaspa.order.Candidate{blue_work_le:move work,hash:row.id.clone()});found=true
+  }}
+  if !found{missing=true}
+ }
+ if missing{return .Ok(.None)}
+ let .Some(i)=kaspa.order.select_parent(cs)else{return .Err(.Identity)}
+ .Ok(.Some(cs[i].hash.clone()))
+}
+fn body_to(mut b:Vec<u8>,r:BodyRole){
+ blob(mut b,r.id);blob(mut b,r.header_pin);blob(mut b,r.header_wire_pin);blob(mut b,r.root);n(mut b,mode_id(r.mode));n(mut b,r.route.to_u64());n(mut b,r.response_index)
+ blob(mut b,r.pow_le);n(mut b,r.level.to_u64());hashes(mut b,r.txids);hashes(mut b,r.full_hashes);hashes(mut b,r.tx_canonical_pins)
+ match r.conditional_selected{.None=>{b.push(0)},.Some(x)=>{b.push(1);blob(mut b,x)}}
+ hashes(mut b,r.missing_parent_headers);hashes(mut b,r.unresolved_frontier);b.push(if r.split_has_no_embedded_id{1u8}else{0u8})
+}
+pub fn review(b:kaspa.tn10_bundle.VerifiedBundle,inputs:[kaspa.tn10_bundle.Input],s:BodySource,o:kaspa.bodycapture.Observation,expected:[u8])->Result<Receipt,Error>{
+ let pin=kaspa.tn10_bundle.committed_pin(b)
+ let .Some(repin)=kaspa.tn10_bundle.bundle_pin(inputs)else{return .Err(.Source)}
+ if pin!=repin||kaspa.bodycapture.observation_protocol(o)!=11{return .Err(.Scope)}
+ let prior=pin==source_24()&&s.pin==body_full()
+ if !prior&&(pin!=source_small()||s.pin!=body_small()){return .Err(.Source)}
+ let links=kaspa.bodycapture.observation_links(o);let bs=kaspa.bodycapture.observation_batches(o);let frames=frame_list(o)?
+ if links.len()==0||links.len()>4||bs.len()==0{return .Err(.Scope)}
+ // Stronger local split-only ambiguity policy across all batches/routes.
+ // A split response inherently lacks embedded hash even when unique here.
+ for i in 0..links.len(){for j in 0..i{
+  if links[i].mode!=.FullBlockDiagnostic&&links[j].mode!=.FullBlockDiagnostic&&links[i].expected_header.hash!=links[j].expected_header.hash&&
+    links[i].body.hash_merkle_root==links[j].body.hash_merkle_root{return .Err(.RootAmbiguous)}
+ }}
+ let roles:Vec<BodyRole>=[];let at:u64=0;let next_record:u64=0;let count:u64=0
+ for q in bs{
+  if q.returned!=q.hashes.len()||q.request_index!=next_record||q.request_index>=frames.len()||frames[q.request_index].field!=expected_req(q.mode)||frames[q.request_index].incoming{return .Err(.Order)}
+  next_record+=1
+  for id in q.hashes{
+   if at>=links.len()||next_record>=frames.len(){return .Err(.Order)}
+   let l=links[at];let w=l.expected_header
+   if w.hash!=id||l.mode!=q.mode||l.route!=q.route||l.response_index!=next_record||frames[next_record].field!=expected_resp(q.mode)||!frames[next_record].incoming{return .Err(.Order)}
+   let .Some(j)=source_index(s,id)else{return .Err(.Source)}
+   let src=s.rows[j]
+   if src.header!=w.canonical||l.body.hash_merkle_root!=w.header.hash_merkle_root{return .Err(.Identity)}
+   let .Ok(c)=kaspa.tn10_bundle.context_for(b,kaspa.tn10_bundle.Input{id:w.hash.clone(),preimage:w.canonical.clone()})else{return .Err(.Identity)}
+   if !c.proof.passed_declared_target||c.predecessor_status_authenticated||c.current_processing_pruning_known||c.live_admission_allowed||!c.history_wait_required{return .Err(.Scope)}
+   if q.mode!=.FullBlockDiagnostic{
+    // Even within verified/captured headers, root is not unique in general.
+    for x in inputs{
+     let .Some(h)=kaspa.header.parse_preimage(x.preimage)else{return .Err(.Identity)}
+     if x.id!=id&&h.hash_merkle_root==l.body.hash_merkle_root{return .Err(.RootAmbiguous)}
+    }
+   }
+   if l.body.transactions.len()!=src.txs.len(){return .Err(.Body)}
+   let ti:Vec<Vec<u8>>=[];let th:Vec<Vec<u8>>=[];let tc:Vec<Vec<u8>>=[]
+   for k in 0..src.txs.len(){
+    let actual=l.body.transactions[k];let exp=src.txs[k]
+    if actual.canonical!=exp.canonical||actual.id!=exp.id||actual.full_hash!=exp.full{return .Err(.Body)}
+    ti.push(actual.id.clone());th.push(actual.full_hash.clone());tc.push(sha(actual.canonical));count+=1
+   }
+   let sp=computed_parent(b,inputs,w.header)?
+   if sp.is_none()&&c.missing_direct.len()==0{return .Err(.Identity)}
+   if c.numbers is .Some(v){if sp!=.Some(v.selected_parent.clone())||v.complete_daa_window_available||v.complete_median_window_available{return .Err(.Identity)}}
+   roles.push(BodyRole{id:id.clone(),header_pin:sha(w.canonical),header_wire_pin:sha(l.expected_header_wire),root:l.body.hash_merkle_root.clone(),
+      mode:q.mode,route:q.route,response_index:l.response_index,pow_le:c.proof.pow_le.clone(),level:c.proof.block_level,txids:move ti,full_hashes:move th,tx_canonical_pins:move tc,
+      conditional_selected:move sp,missing_parent_headers:c.missing_direct.clone(),unresolved_frontier:c.unresolved_frontier.clone(),split_has_no_embedded_id:q.mode!=.FullBlockDiagnostic})
+   at+=1;next_record+=1
+  }
+ }
+ if at!=links.len()||next_record!=frames.len()||kaspa.bodycapture.observation_sizes(o)[3]!=count{return .Err(.Order)}
+ let data:Vec<u8>=[75,66,66,80,82,86,48,49] // KBBPRV01
+ blob(mut data,code_pin());blob(mut data,hx(b"14ee3f2d5d64ebdab0d2a10c1ffc2b38e3eadcb6f1ed9f41e0c1b26e63cf3801"));blob(mut data,hx(b"6b31af1832280d1e4c849e82da480234a4e8ad06e4b4563e7de1e95b3ea598ac"))
+ blob(mut data,pin);blob(mut data,s.pin);data.push(if prior{1u8}else{0u8})
+ if prior{
+  blob(mut data,hx(b"e6844dfda40ff27110565fcba3a71e0574275e93383a20053c71933c7266a7d6"))
+  blob(mut data,hx(b"df5c3b9a607e034b99043092e793b56826d1d3fbacf7a3902f9cbfbabf06f33e"))
+  blob(mut data,hx(b"124ab3892e7152b8487da46ff45248264e6f9f65980ececbf05f5c84c5b9ef47"))
+  blob(mut data,hx(b"561e8136660f6d96f8e834f62962d0c2fc228a9a0e54a73588cae9fda35bb9f8"))
+ }
+ frame_to(mut data,o,frames);n(mut data,roles.len());for r in roles{body_to(mut data,r)}
+ let digest=sha(data)
+ if digest!=expected{return .Err(.Binding)}
+ .Ok(Receipt{summary:Summary{digest:move digest,source_pin:move pin,body_pin:s.pin.clone(),prior_generation_bound:prior,frames:move frames,roles:move roles,all_original_transactions:count,reconstructed_wire_only:true,current_import_allowed:false,authenticated_parent_status:false,full_consensus_validated:false}})
+}
+pub struct GenesisSummary{pub digest:Vec<u8>,pub full_frames:Vec<Frame>,pub split_frames:Vec<Frame>,pub genesis_id:Vec<u8>,pub root:Vec<u8>,pub txid:Vec<u8>,pub full_hash:Vec<u8>,pub canonical_pin:Vec<u8>,pub actual_prior_raw_responses:bool,pub split_no_embedded_id:bool,pub current_import_allowed:bool}
+pub struct GenesisReceipt{priv summary:GenesisSummary}
+pub fn genesis_summary(r:GenesisReceipt)->GenesisSummary{r.summary.clone()}
+pub fn genesis_current_authority(_r:GenesisReceipt)->Result<Vec<u8>,Error>{.Err(.CurrentScope)}
+pub fn review_genesis(full:kaspa.bodycapture.Observation,split:kaspa.bodycapture.Observation,expected:[u8])->Result<GenesisReceipt,Error>{
+ let a=kaspa.bodycapture.observation_links(full);let b=kaspa.bodycapture.observation_links(split)
+ let fa=frame_list(full)?;let fb=frame_list(split)?
+ if kaspa.bodycapture.observation_protocol(full)!=11||kaspa.bodycapture.observation_protocol(split)!=11||a.len()!=1||b.len()!=1||fa.len()!=2||fb.len()!=2||
+  a[0].mode!=.FullBlockDiagnostic||b[0].mode!=.OrdinaryBodies||a[0].route!=23||b[0].route!=24||fa[0].field!=26||fa[1].field!=13||fb[0].field!=58||fb[1].field!=57||
+  fa[0].incoming||fb[0].incoming||!fa[1].incoming||!fb[1].incoming{return .Err(.Scope)}
+ if fa[0].digest!=hx(b"9bc4d8ddec3714a032bbb13902e58b9fa0bc63911e9da26b5de47695a6aae387")||fb[0].digest!=hx(b"135b648f5361af8f3e56807214ce0269099be1362a4e4dee47c73606ba32e3fc")||
+  fa[1].digest!=hx(b"8d19123d08274c3e3d3799bda0e0f39ad42174e2478303c0555b17389ed20d50")||fb[1].digest!=hx(b"6f08d1b608829f4b51d79fd37f5003805fdb0195ae55d795e6a92aa008b4b3df"){return .Err(.Source)}
+ let x=a[0];let y=b[0];let id=hx(b"f896a3034873be1739fc4359236899fd3d65d2bc94f9780df0d0da3eb1cc4370")
+ if x.expected_header.hash!=id||y.expected_header.hash!=id||x.expected_header.canonical!=y.expected_header.canonical||
+  sha(x.expected_header.canonical)!=hx(b"10d25d338b705793d61bc2ac82f9a294debed59ee7d7bc64a19cabd5083d3c0e")||
+  x.body.transactions.len()!=1||y.body.transactions.len()!=1||x.body.hash_merkle_root!=y.body.hash_merkle_root{return .Err(.Identity)}
+ let tx=x.body.transactions[0];let ty=y.body.transactions[0]
+ if tx.canonical!=ty.canonical||tx.id!=ty.id||tx.full_hash!=ty.full_hash||tx.full_hash!=x.body.hash_merkle_root{return .Err(.Body)}
+ let d:Vec<u8>=[75,66,66,80,71,69,48,49]
+ blob(mut d,code_pin());blob(mut d,hx(b"6f2b0efca7c190fec5860f9c0a1512918a657cef51961f0dfcc1d2082e596f70"))
+ blob(mut d,id);blob(mut d,sha(x.expected_header.canonical));blob(mut d,x.body.hash_merkle_root);blob(mut d,tx.id);blob(mut d,tx.full_hash);blob(mut d,sha(tx.canonical))
+ frame_to(mut d,full,fa);frame_to(mut d,split,fb)
+ let digest=sha(d);if digest!=expected{return .Err(.Binding)}
+ .Ok(GenesisReceipt{summary:GenesisSummary{digest:move digest,full_frames:move fa,split_frames:move fb,genesis_id:move id,root:x.body.hash_merkle_root.clone(),txid:tx.id.clone(),full_hash:tx.full_hash.clone(),canonical_pin:sha(tx.canonical),
+   actual_prior_raw_responses:true,split_no_embedded_id:true,current_import_allowed:false}})
+}

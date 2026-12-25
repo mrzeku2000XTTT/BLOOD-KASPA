@@ -1,0 +1,161 @@
+namespace kaspa.blockstate
+
+priv fn id_fixed(v:[u8])->[u8;32] {
+    let out:[u8;32]=[0u8;32]
+    for i in 0..32 {out[i]=v[i]}
+    out
+}
+priv fn work_le(n:u8)->[u8;24] {
+    let a:[u8;24]=[0u8;24]
+    a[0]=n
+    a
+}
+priv fn work_be(n:u8)->[u8;24] {
+    let a:[u8;24]=[0u8;24]
+    a[23]=n
+    a
+}
+priv fn row(id:[u8],work:u8,time:u64)->kaspa.context_header.Row {
+    kaspa.context_header.Row {id:id_fixed(id),status:.UtxoValid,blue_work_le:work_le(work),timestamp_ms:time}
+}
+priv fn ref(a:kaspa.acceptedstate.Accepted,s:u64,o:u64)->AcceptedRef {
+    AcceptedRef {source:s,ordinal:o,id:a.id.clone(),full_hash:a.full_hash.clone()}
+}
+priv fn trusted()->TrustedContext {
+    TrustedContext {complete:true,target_hash:target_id(),predecessor_hash:sp_id(),
+        predecessor_root:prior_root(),seqcommit_root:target_seq(),pruning:anchor_id(),
+        source_hashes:[sp_id(),merge_id()],
+        accepted_refs:[ref(fixture_cb(),0,0),ref(fixture_a(),0,1),ref(fixture_b(),1,1)],
+        rows:[row(anchor_id(),1,99900),row(sp_id(),100,100000),row(merge_id(),90,100100)],
+        offsets:[0,0,1,2],edges:[0,0],
+        expectations:kaspa.context_header.Expectations {daa_score:2000,bits:0x2100ffff,blue_score:52,
+            blue_work_be:work_be(120),mergeset_size:2,mergeset_size_limit:180},
+        samples:[],now_ms:100200,next_marker:[2,5,7]}
+}
+priv fn accepted()->Vec<kaspa.acceptedstate.Accepted> {[fixture_cb(),fixture_a(),fixture_b()]}
+priv fn source_wires()->Vec<Vec<u8>> {[sp_wire(),merge_wire()]}
+priv fn verified()->Result<Review,Error> {review(target_wire(),source_wires(),accepted(),trusted())}
+priv fn ext_key(prefix:u8,v:[u8])->Vec<u8> {
+    let out:Vec<u8>=[prefix]
+    for i in 0..v.len() {out.push(v[i])}
+    move out
+}
+priv fn chain_hash(n:u64,id:[u8])->kaspa.persist.Row {
+    let val:Vec<u8>=[]
+    for i in 0..id.len() {val.push(id[i])}
+    kaspa.persist.Row {key:ext_key(20,index(n)),value:move val}
+}
+priv fn chain_index(n:u64,id:[u8])->kaspa.persist.Row {
+    kaspa.persist.Row {key:ext_key(21,id),value:index(n)}
+}
+priv fn row_top(n:u64)->kaspa.persist.Row {kaspa.persist.Row {key:[22],value:index(n)}}
+priv fn old_meta()->Vec<kaspa.persist.Row> {
+    [chain_hash(255,sp_id()),chain_index(255,sp_id()),row_top(255),kaspa.persist.Row {key:[28,1],value:[1,5,7]}]
+}
+priv fn new_meta(id:[u8])->Vec<kaspa.persist.Row> {
+    [chain_hash(255,sp_id()),chain_index(255,sp_id()),chain_hash(256,id),chain_index(256,id),
+     row_top(256),kaspa.persist.Row {key:[28,1],value:[2,5,7]}]
+}
+priv fn old_witness()->kaspa.journalstate.Witness {
+    kaspa.journalstate.Witness {records:[row_old(),row_other()],metadata:old_meta()}
+}
+priv fn after_witness()->kaspa.journalstate.Witness {
+    kaspa.journalstate.Witness {records:[row_other(),row_last(),row_coinbase()],metadata:new_meta(target_id())}
+}
+priv fn initial()->Result<kaspa.persist.Snapshot,kaspa.replay.Error> {
+    kaspa.replay.open_initial(old_witness().records,old_witness().metadata)
+}
+
+test "pure actual independent fixed header and body proof plus exact accepted-source order" {
+    let .Ok(r)=verified() else {assert false;return}
+    assert target_hash(r)==target_id()
+    assert verified_body_root(r)==target_merkle()
+    assert claimed_root(r)==next_root()
+    assert predecessor_root(r)==prior_root()
+    assert accepted_count(r)==3
+    // Candidate own body has one different coinbase; its hash is checked
+    // independently of the three accepted past-source entries.
+    let .Some(b)=kaspa.peerblockbody.decode_block(target_wire()) else {assert false;return}
+    assert b.body.transactions.len()==1
+    assert b.body.transactions[0].id!=fixture_cb().id
+}
+
+test "pure invalid target header identity and mismatched body hash refuse" {
+    let t=trusted()
+    t.target_hash[0]=t.target_hash[0]^1
+    assert review(target_wire(),source_wires(),accepted(),t) is .Err(.Identity)
+    assert review(bad_body_wire(),source_wires(),accepted(),trusted()) is .Err(.BodyGate)
+}
+
+test "pure valid header and hash but candidate body gate refuses noncoinbase first" {
+    let t=trusted()
+    t.target_hash=body_gate_id()
+    assert review(body_gate_wire(),source_wires(),accepted(),t) is .Err(.BodyGate)
+}
+
+test "pure actual context expectation mismatch refused" {
+    let t=trusted()
+    t.expectations.daa_score=2001
+    assert review(target_wire(),source_wires(),accepted(),t) is .Err(.ContextGate)
+}
+
+test "pure trusted source proof rejects wrong predecessor root" {
+    let t=trusted()
+    t.predecessor_root[0]=t.predecessor_root[0]^1
+    assert review(target_wire(),source_wires(),accepted(),t) is .Err(.Predecessor)
+}
+
+test "pure trust declarations and exact accepted-order references required" {
+    let t=trusted()
+    t.complete=false
+    assert review(target_wire(),source_wires(),accepted(),t) is .Err(.MissingTrustedContext)
+    let order=accepted()
+    order.swap(1,2)
+    assert review(target_wire(),source_wires(),order,trusted()) is .Err(.AcceptedOrder)
+}
+
+test "pure pinned public genesis decoded but ordinary header gate refuses no-parent genesis" {
+    let .Some(g)=kaspa.peerblockbody.decode_block(genesis_wire()) else {assert false;return}
+    assert g.header.hash==genesis_id()
+    assert block_gate(genesis_wire(),genesis_id(),2000000000000) is .Err(.HeaderGate)
+}
+
+test "pure rejects missing reachable mergeset member even if supplied counts agree" {
+    let t=trusted()
+    t.source_hashes=[sp_id()]
+    t.expectations.mergeset_size=1
+    t.accepted_refs=[ref(fixture_cb(),0,0),ref(fixture_a(),0,1)]
+    assert review(target_wire(),[sp_wire()],[fixture_cb(),fixture_a()],t) is .Err(.SourceProof)
+}
+test "native exact header rooted block plan matches independent synthetic state" {
+    let .Ok(r)=verified() else {assert false;return}
+    let .Ok(base)=initial() else {assert false;return}
+    let .Ok(p)=prepare(base,0,old_witness(),new_meta(target_id()),r) else {assert false;return}
+    let .Ok(next)=kaspa.persist.decode(after_image(p)) else {assert false;return}
+    assert kaspa.journalstate.valid_witness(next,1,after_witness())
+    assert fees(p)==200000
+    assert body_root(p)==target_merkle()
+}
+
+test "pure actual different header commitment refuses correct accepted tx replay" {
+    let t=trusted()
+    t.target_hash=wrong_id()
+    let .Ok(r)=review(wrong_wire(),source_wires(),accepted(),t) else {assert false;return}
+    assert claimed_root(r)!=next_root()
+    let .Ok(base)=initial() else {assert false;return}
+    assert prepare(base,0,old_witness(),new_meta(wrong_id()),r) is .Err(.AfterRootMismatch)
+}
+
+test "pure exact claimed sequence commitment and pruning context must match target" {
+    let t=trusted()
+    t.seqcommit_root[0]=t.seqcommit_root[0]^1
+    assert review(target_wire(),source_wires(),accepted(),t) is .Err(.ContextGate)
+    let p=trusted()
+    p.pruning[0]=p.pruning[0]^1
+    assert review(target_wire(),source_wires(),accepted(),p) is .Err(.ContextGate)
+}
+test "pure trusted DAG source metadata is cross checked against actual canonical header" {
+    let t=trusted()
+    t.rows[1].timestamp_ms+=1
+    assert review(target_wire(),source_wires(),accepted(),t) is .Err(.SourceProof)
+}

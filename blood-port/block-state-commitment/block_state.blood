@@ -1,0 +1,343 @@
+// Offline selected-parent-to-candidate state commitment review, NOT full
+// block validation/acceptance. The candidate body's transactions are checked
+// separately; its UTXO root commits accepted transactions from its *past*.
+namespace kaspa.blockstate
+
+pub const MAX_SOURCES:u64=16
+pub const MAX_TOTAL_WIRE:u64=2097152
+
+@derive(Copy)
+pub enum Error {
+    Bound, MissingTrustedContext, Identity, HeaderGate, BodyGate, ContextGate,
+    SourceProof, AcceptedOrder, Predecessor, ChainMetadata, CommitmentRejected,
+    BeforeRootMismatch, AfterRootMismatch, CommitUnknown, Diverged, IncompleteTail,
+    NeedsCheckpoint, JournalRejected
+}
+
+pub struct AcceptedRef {
+    pub source:u64,
+    pub ordinal:u64,
+    pub id:Vec<u8>,
+    pub full_hash:Vec<u8>
+}
+// Exact external trust inputs. The Boolean is a declaration that a trusted
+// caller has supplied complete context, NOT cryptographic authentication.
+pub struct TrustedContext {
+    pub complete:bool,
+    pub target_hash:Vec<u8>,
+    pub predecessor_hash:Vec<u8>,
+    pub predecessor_root:Vec<u8>,
+    pub seqcommit_root:Vec<u8>,
+    pub pruning:Vec<u8>,
+    pub source_hashes:Vec<Vec<u8>>,
+    pub accepted_refs:Vec<AcceptedRef>,
+    pub rows:Vec<kaspa.context_header.Row>,
+    pub offsets:Vec<u64>,
+    pub edges:Vec<u64>,
+    pub expectations:kaspa.context_header.Expectations,
+    pub samples:Vec<[u8;32]>,
+    pub now_ms:u64,
+    pub next_marker:Vec<u8>
+}
+pub struct Review {
+    priv target:Vec<u8>,
+    priv predecessor:Vec<u8>,
+    priv prior_root:Vec<u8>,
+    priv next_root:Vec<u8>,
+    priv body_root:Vec<u8>,
+    priv seqcommit:Vec<u8>,
+    priv accepted:Vec<kaspa.acceptedstate.Accepted>,
+    priv daa:u64,
+    priv next_marker:Vec<u8>
+}
+pub struct Plan {
+    priv committed:kaspa.committedreplay.Plan,
+    priv from_hash:Vec<u8>,
+    priv to_hash:Vec<u8>,
+    priv target_body_root:Vec<u8>,
+    priv inverse:bool
+}
+
+pub fn target_hash(r:Review)->Vec<u8> {r.target.clone()}
+pub fn verified_body_root(r:Review)->Vec<u8> {r.body_root.clone()}
+pub fn claimed_root(r:Review)->Vec<u8> {r.next_root.clone()}
+pub fn predecessor_root(r:Review)->Vec<u8> {r.prior_root.clone()}
+pub fn accepted_count(r:Review)->u64 {r.accepted.len()}
+pub fn before_image(p:Plan)->Vec<u8> {kaspa.committedreplay.before_image(p.committed)}
+pub fn after_image(p:Plan)->Vec<u8> {kaspa.committedreplay.after_image(p.committed)}
+pub fn next_witness(p:Plan)->kaspa.journalstate.Witness {kaspa.committedreplay.next_witness(p.committed)}
+pub fn fees(p:Plan)->u64 {kaspa.committedreplay.fee_total(p.committed)}
+pub fn body_root(p:Plan)->Vec<u8> {p.target_body_root.clone()}
+
+priv fn array32(data:[u8])->Option<[u8;32]> {
+    if data.len()!=32 {return .None}
+    let bytes:[u8;32]=[0u8;32]
+    for i in 0..32 {bytes[i]=data[i]}
+    .Some(bytes)
+}
+priv fn same32(a:[u8;32],b:[u8])->bool {
+    if b.len()!=32 {return false}
+    for i in 0..32 {if a[i]!=b[i] {return false}}
+    true
+}
+priv fn block_gate(raw:[u8],expected:[u8],now:u64)->Result<kaspa.peerblockbody.BlockWitness,Error> {
+    // Actual parser recomputes canonical header hash and every body hash,
+    // rejecting header/body Merkle mismatch before returning any witness.
+    let .Some(b)=kaspa.peerblockbody.decode_block(raw) else {return .Err(.BodyGate)}
+    if b.header.hash!=expected {return .Err(.Identity)}
+    if !(kaspa.block_validation.validate_claimed_header(b.header.header,expected,kaspa.block_validation.tn10_limits(now)) is .Accepted) {
+        return .Err(.HeaderGate)
+    }
+    let preimages:Vec<Vec<u8>>=[]
+    for t in b.body.transactions {preimages.push(t.canonical.clone())}
+    if !(kaspa.block_body_validation.validate_body(preimages,b.header.header.hash_merkle_root,
+        kaspa.block_body_validation.default_limits()) is .Accepted) {return .Err(.BodyGate)}
+    .Ok(move b)
+}
+
+// Bind source rows' identity, timestamp, declared work, and graph edges to
+// actual canonical source headers. Other supplied graph/context rows still
+// require authentication by the consensus caller.
+priv fn source_row(b:kaspa.peerblockbody.BlockWitness,t:TrustedContext)->bool {
+    let h=b.header.header
+    if h.level_counts.len()==0 {return false}
+    for i in 0..t.rows.len() {
+        let r=t.rows[i]
+        if !same32(r.id,b.header.hash) {continue}
+        if !(r.status is .UtxoValid) || r.timestamp_ms!=h.timestamp {return false}
+        for j in 0..24 {if r.blue_work_le[j]!=h.blue_work_be[23-j] {return false}}
+        if t.offsets[i+1]-t.offsets[i]!=h.level_counts[0] {return false}
+        for k in 0..h.level_counts[0] {
+            for j in 0..k {
+                if h.parents[k*32..(k+1)*32]==h.parents[j*32..(j+1)*32] {return false}
+            }
+            let found=for q in t.offsets[i]..t.offsets[i+1] {
+                let row=t.rows[t.edges[q]]
+                if same32(row.id,h.parents[k*32..(k+1)*32]) {break true}
+            } else {false}
+            if !found {return false}
+        }
+        return true
+    }
+    false
+}
+
+priv fn row_index(rows:[kaspa.context_header.Row],id:[u8])->Option<u64> {
+    for i in 0..rows.len() {if same32(rows[i].id,id) {return .Some(i)}}
+    .None
+}
+// Complete membership relative to supplied DAG; external caller still
+// authenticates completeness and the actual consensus *ordering*.
+priv fn mergeset_members(h:kaspa.header.Header,t:TrustedContext)->bool {
+    let .Some(g)=kaspa.reachability.snapshot(t.offsets,t.edges) else {return false}
+    let .Some(pred)=row_index(t.rows,t.predecessor_hash) else {return false}
+    if h.level_counts.len()==0 || h.level_counts[0]==0 {return false}
+    let parents:Vec<u64>=[]
+    for i in 0..h.level_counts[0] {
+        let .Some(p)=row_index(t.rows,h.parents[i*32..(i+1)*32]) else {return false}
+        for old in parents {if old==p {return false}}
+        parents.push(p)
+    }
+    let count:u64=0
+    for i in 0..t.rows.len() {
+        let in_past=false
+        for parent in parents {
+            let .Some(a)=kaspa.reachability.is_dag_ancestor_of(g,i,parent) else {return false}
+            if a {in_past=true}
+        }
+        let .Some(in_selected_past)=kaspa.reachability.is_dag_ancestor_of(g,i,pred) else {return false}
+        let wanted=i==pred || (in_past && !in_selected_past)
+        let listed=for id in t.source_hashes {
+            if same32(t.rows[i].id,id) {break true}
+        } else {false}
+        if wanted!=listed {return false}
+        if wanted {count+=1}
+    }
+    count==t.source_hashes.len()
+}
+
+// All input block bytes are actual encoded blocks; their own bodies are
+// validated with prior independent canonical body validation. Accepted refs
+// are the externally authenticated consensus order of past-source entries;
+// enforce actual canonical source membership/order and no target-body replay.
+pub fn review(target_wire:[u8],sources:[Vec<u8>],accepted:[kaspa.acceptedstate.Accepted],
+    t:TrustedContext)->Result<Review,Error> {
+    if !t.complete {return .Err(.MissingTrustedContext)}
+    if t.target_hash.len()!=32 || t.predecessor_hash.len()!=32 || t.predecessor_root.len()!=32 ||
+       t.seqcommit_root.len()!=32 || t.pruning.len()!=32 || t.next_marker.len()==0 ||
+       t.next_marker.len()>kaspa.persist.MAX_VALUE_BYTES {return .Err(.MissingTrustedContext)}
+    if sources.len()==0 || sources.len()>MAX_SOURCES || sources.len()!=t.source_hashes.len() ||
+       sources.len()!=t.expectations.mergeset_size || accepted.len()==0 ||
+       accepted.len()!=t.accepted_refs.len() || accepted.len()>kaspa.acceptedstate.MAX_ACCEPTED ||
+       target_wire.len()>MAX_TOTAL_WIRE {return .Err(.Bound)}
+    let total=target_wire.len()
+    for s in sources {
+        if s.len()>MAX_TOTAL_WIRE-total {return .Err(.Bound)}
+        total+=s.len()
+    }
+    for a in accepted {
+        if a.wire.len()>MAX_TOTAL_WIRE-total {return .Err(.Bound)}
+        total+=a.wire.len()
+    }
+    let gate=block_gate(target_wire,t.target_hash,t.now_ms)
+    if gate is .Err(e) {return .Err(e)}
+    let .Ok(target)=gate else {return .Err(.BodyGate)}
+    let head=target.header.header
+    if head.accepted_id_merkle_root!=t.seqcommit_root || head.pruning_point!=t.pruning {return .Err(.ContextGate)}
+    let .Some(prune)=array32(t.pruning) else {return .Err(.MissingTrustedContext)}
+    let .Some(graph)=kaspa.context_header.snapshot(t.rows,t.offsets,t.edges) else {return .Err(.ContextGate)}
+    let .PartialPass(selected,_) = kaspa.context_header.check_header_subset(head,graph,prune,t.expectations,t.samples) else {
+        return .Err(.ContextGate)
+    }
+    if !same32(selected,t.predecessor_hash) ||
+       !(kaspa.context_header.selected_parent_order(head,graph,.ToccataChainQualification) is .Matched) {
+        return .Err(.Predecessor)
+    }
+    if !mergeset_members(head,t) {return .Err(.SourceProof)}
+    let blocks:Vec<kaspa.peerblockbody.BlockWitness>=[]
+    for i in 0..sources.len() {
+        let id=t.source_hashes[i]
+        if id.len()!=32 || id==target.header.hash {return .Err(.SourceProof)}
+        for q in 0..i {if t.source_hashes[q]==id {return .Err(.SourceProof)}}
+        let result=block_gate(sources[i],id,t.now_ms)
+        if result is .Err(e) {return .Err(e)}
+        let .Ok(b)=result else {return .Err(.SourceProof)}
+        if !source_row(b,t) {return .Err(.SourceProof)}
+        blocks.push(move b)
+    }
+    let pred=blocks[0]
+    if pred.header.hash!=t.predecessor_hash || pred.header.header.utxo_commitment!=t.predecessor_root {
+        return .Err(.Predecessor)
+    }
+    let prior_source:u64=0
+    let prior_ordinal:u64=0
+    let ordered:Vec<kaspa.acceptedstate.Accepted>=[]
+    for i in 0..accepted.len() {
+        let a=accepted[i]
+        let r=t.accepted_refs[i]
+        if r.source>=blocks.len() || r.ordinal>=blocks[r.source].body.transactions.len() {return .Err(.AcceptedOrder)}
+        if i==0 {
+            if r.source!=0 || r.ordinal!=0 {return .Err(.AcceptedOrder)}
+        } else if r.ordinal==0 || r.source<prior_source || (r.source==prior_source && r.ordinal<=prior_ordinal) {
+            return .Err(.AcceptedOrder)
+        }
+        let expected=blocks[r.source].body.transactions[r.ordinal]
+        if r.id!=expected.id || r.full_hash!=expected.full_hash || a.id!=r.id || a.full_hash!=r.full_hash {return .Err(.AcceptedOrder)}
+        let .Some(w)=kaspa.peerblockbody.decode_transaction(a.wire) else {return .Err(.AcceptedOrder)}
+        if w.id!=expected.id || w.full_hash!=expected.full_hash || w.canonical!=expected.canonical {return .Err(.AcceptedOrder)}
+        ordered.push(a.clone())
+        prior_source=r.source;prior_ordinal=r.ordinal
+    }
+    .Ok(Review {target:target.header.hash.clone(),predecessor:pred.header.hash.clone(),
+        prior_root:pred.header.header.utxo_commitment.clone(),next_root:head.utxo_commitment.clone(),
+        body_root:head.hash_merkle_root.clone(),seqcommit:head.accepted_id_merkle_root.clone(),
+        accepted:move ordered,daa:head.daa_score,next_marker:t.next_marker.clone()})
+}
+
+priv fn find(rows:[kaspa.persist.Row],key:[u8])->Option<Vec<u8>> {
+    for row in rows {if row.key==key {return .Some(row.value.clone())}}
+    .None
+}
+priv fn pref(n:u8,content:[u8])->Vec<u8> {
+    let key:Vec<u8>=[n]
+    for i in 0..content.len() {key.push(content[i])}
+    move key
+}
+priv fn highest(meta:[kaspa.persist.Row])->Option<u64> {
+    let .Some(bytes)=find(meta,[22]) else {return .None}
+    if bytes.len()!=8 {return .None}
+    let n:u64=0
+    for i in 0..8 {n=n|(bytes[i].to_u64()<<(8*i))}
+    .Some(n)
+}
+priv fn index(n:u64)->Vec<u8> {
+    let bytes:Vec<u8>=[]
+    for i in 0..8 {bytes.push(((n>>(8*i))&255).to_u8())}
+    move bytes
+}
+priv fn top_matches(meta:[kaspa.persist.Row],hash:[u8])->bool {
+    let .Some(top)=highest(meta) else {return false}
+    let .Some(id)=find(meta,pref(20,index(top))) else {return false}
+    if id!=hash {return false}
+    let .Some(rev)=find(meta,pref(21,hash)) else {return false}
+    rev==index(top)
+}
+priv fn chain_extension(old:[kaspa.persist.Row],next:[kaspa.persist.Row],r:Review)->bool {
+    if !top_matches(old,r.predecessor) || !top_matches(next,r.target) || next.len()!=old.len()+2 {return false}
+    let .Some(a)=highest(old) else {return false}
+    let .Some(b)=highest(next) else {return false}
+    if a==std.u64.MAX || b!=a+1 {return false}
+    for row in old {
+        if row.key.len()==0 {return false}
+        if row.key[0]==20 || row.key[0]==21 {
+            let .Some(v)=find(next,row.key) else {return false}
+            if v!=row.value {return false}
+        }
+    }
+    let .Some(marker)=find(next,[28,1]) else {return false}
+    marker==r.next_marker
+}
+
+priv fn map(e:kaspa.committedreplay.Error)->Error {
+    match e {
+        .BeforeRootMismatch=>.BeforeRootMismatch,.AfterRootMismatch=>.AfterRootMismatch,
+        .CommitUnknown=>.CommitUnknown,.Diverged=>.Diverged,.IncompleteTail=>.IncompleteTail,
+        .NeedsCheckpoint=>.NeedsCheckpoint,.JournalRejected=>.JournalRejected,
+        _=>.CommitmentRejected
+    }
+}
+
+pub fn prepare(base:kaspa.persist.Snapshot,expected:u64,old:kaspa.journalstate.Witness,
+    next_meta:[kaspa.persist.Row],r:Review)->Result<Plan,Error> {
+    if !chain_extension(old.metadata,next_meta,r) {return .Err(.ChainMetadata)}
+    let result=kaspa.committedreplay.prepare(base,expected,old,r.accepted,
+        kaspa.acceptedstate.ten_bps_context(r.daa),next_meta,r.prior_root,r.next_root)
+    if result is .Err(e) {return .Err(map(e))}
+    let .Ok(p)=result else {return .Err(.CommitmentRejected)}
+    .Ok(Plan {committed:move p,from_hash:r.predecessor.clone(),to_hash:r.target.clone(),
+        target_body_root:r.body_root.clone(),inverse:false})
+}
+pub fn restore(preimage:[u8],expected:u64,old:kaspa.journalstate.Witness,
+    next_meta:[kaspa.persist.Row],r:Review)->Result<Plan,Error> {
+    let .Ok(base)=kaspa.persist.decode(preimage) else {return .Err(.CommitmentRejected)}
+    prepare(base,expected,old,next_meta,r)
+}
+pub fn prepare_inverse(base:kaspa.persist.Snapshot,p:Plan)->Result<Plan,Error> {
+    if p.inverse {return .Err(.CommitmentRejected)}
+    let result=kaspa.committedreplay.prepare_inverse(base,p.committed)
+    if result is .Err(e) {return .Err(map(e))}
+    let .Ok(back)=result else {return .Err(.CommitmentRejected)}
+    .Ok(Plan {committed:move back,from_hash:p.to_hash.clone(),to_hash:p.from_hash.clone(),
+        target_body_root:p.target_body_root.clone(),inverse:true})
+}
+pub fn create(cp:str,wal:str,old:kaspa.journalstate.Witness,r:Review)->Result<kaspa.persist.Snapshot,Error> needs {std.sys.Fs} {
+    if !top_matches(old.metadata,r.predecessor) {return .Err(.ChainMetadata)}
+    let result=kaspa.committedreplay.create(cp,wal,old,r.prior_root)
+    if result is .Err(e) {return .Err(map(e))}
+    let .Ok(s)=result else {return .Err(.JournalRejected)}
+    .Ok(move s)
+}
+pub fn classify(p:Plan,checkpoint:kaspa.persist.Snapshot,wal:[u8])->Result<kaspa.committedreplay.Outcome,Error> {
+    let result=kaspa.committedreplay.classify(p.committed,checkpoint,wal)
+    if result is .Err(e) {return .Err(map(e))}
+    let .Ok(o)=result else {return .Err(.JournalRejected)}
+    .Ok(move o)
+}
+pub fn commit(cp:str,wal:str,p:Plan)->Result<kaspa.committedreplay.Outcome,Error> needs {std.sys.Fs} {
+    let result=kaspa.committedreplay.commit(cp,wal,p.committed)
+    if result is .Err(e) {return .Err(map(e))}
+    let .Ok(o)=result else {return .Err(.JournalRejected)}
+    .Ok(move o)
+}
+pub fn inspect(cp:str,wal:str,p:Plan)->Result<kaspa.committedreplay.Outcome,Error> needs {std.sys.Fs} {
+    let result=kaspa.committedreplay.inspect(cp,wal,p.committed)
+    if result is .Err(e) {return .Err(map(e))}
+    let .Ok(o)=result else {return .Err(.JournalRejected)}
+    .Ok(move o)
+}
+pub fn checkpoint(cp:str,wal:str,p:Plan)->Result<kaspa.committedreplay.Outcome,Error> needs {std.sys.Fs} {
+    let result=kaspa.committedreplay.checkpoint(cp,wal,p.committed)
+    if result is .Err(e) {return .Err(map(e))}
+    let .Ok(o)=result else {return .Err(.JournalRejected)}
+    .Ok(move o)
+}

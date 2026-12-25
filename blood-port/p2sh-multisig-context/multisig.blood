@@ -1,0 +1,228 @@
+// Pinned Rusty Kaspa 2.3.0, bounded native v0 single-input P2SH m-of-n.
+// Only existing public signatures; verification and caller-provided UTXO view.
+namespace kaspa.p2sh
+
+@derive(Copy,Eq)
+pub enum Rule {
+    Isolation(kaspa.validation.Rule),UnsupportedVersion,UnsupportedCount,UnsupportedSubnet,
+    UnsupportedPayload,UnsupportedGas,UnsupportedCommit,UnsupportedOutputVersion,ViewLimit,
+    MissingOutpoint,AmbiguousOutpoint,UnsupportedSpk,UnsupportedSpkVersion,UnsupportedCovenant,
+    NotFinalized,ContextRange,ImmatureCoinbase,InputAmountInvalid,SpendTooHigh(u64,u64),
+    MassIncomputable,WrongMass(u64,u64),SequenceLock,LabLimit,MalformedScript,
+    NotPushOnly,ReservedPush,EmptyStack,StackLimit,RedeemHashMismatch,UnsupportedRedeem,
+    SignatureCount(u64,u64),CleanStack(u64),InvalidHashType(u8),DigestFailure,
+    InvalidKey(u64),InvalidSigEncoding(u64),ArithmeticFailure,EvalFalse,NullFail,
+    ExceededScriptUnits(u64,u64),InvalidPairIndex
+}
+pub struct Prepared {
+    dtx:kaspa.script_crypto.DigestTx,
+    required:u64,keys:Vec<Vec<u8>>,signatures:Vec<Vec<u8>>,
+    algorithm:kaspa.script_signature_context.Algorithm,
+    base_units:u64,allowed_units:u64,redeem_ops:u64,
+    fee:u64,storage_mass:u64
+}
+pub struct ResultProof {
+    required:u64,nkeys:u64,matched_key_indices:Vec<u64>,attempts:u64,
+    used_script_units:u64,allowed_script_units:u64,redeem_ops:u64,fee:u64,storage_mass:u64,
+    algorithm:kaspa.script_signature_context.Algorithm
+}
+fn same(a:[u8],b:[u8])->bool{
+    if a.len()!=b.len(){return false}
+    for i in 0..a.len(){if a[i]!=b[i]{return false}}
+    true
+}
+fn locate(tx:kaspa.validation.Tx,view:[kaspa.context_validation.UtxoEntry])->Result<u64,Rule>{
+    if view.len()>4096{return .Err(.ViewLimit)}
+    let input=tx.inputs[0]
+    let found:Option<u64>=.None
+    for i in 0..view.len(){
+        if view[i].index==input.index&&same(view[i].transaction_id,input.transaction_id){
+            if found is .Some(_){return .Err(.AmbiguousOutpoint)}
+            found=.Some(i)
+        }
+    }
+    let .Some(i)=found else{return .Err(.MissingOutpoint)}
+    if !view[i].unspent{return .Err(.MissingOutpoint)}
+    .Ok(i)
+}
+fn literal(op:kaspa.script.Opcode)->Result<Vec<u8>,Rule>{
+    if op.code<=0x4e{return .Ok(op.data.clone())}
+    if op.code==0x4f{return .Ok([0x81])}
+    if op.code==0x50{return .Err(.ReservedPush)}
+    if op.code<=0x60{return .Ok([op.code-0x50])}
+    .Err(.NotPushOnly)
+}
+fn count(op:kaspa.script.Opcode)->Result<u64,Rule>{
+    // Canonical small integers 1..16 or exact direct numeric 17..20.
+    if op.code>=0x51&&op.code<=0x60{return .Ok((op.code-0x50).to_u64())}
+    if op.code==1&&op.data.len()==1&&op.data[0]>=17&&op.data[0]<=20{return .Ok(op.data[0].to_u64())}
+    .Err(.UnsupportedRedeem)
+}
+fn redeem_shape(raw:[u8])->Result<(u64,Vec<Vec<u8>>,kaspa.script_signature_context.Algorithm),Rule>{
+    if raw.len()>700{return .Err(.LabLimit)}
+    let .Ok(ops)=kaspa.script.parse(raw) else{return .Err(.MalformedScript)}
+    if ops.len()<4{return .Err(.UnsupportedRedeem)}
+    let n=count(ops[ops.len()-2])?
+    let m=count(ops[0])?
+    if n>20||m>n||ops.len()!=n+3{return .Err(.UnsupportedRedeem)}
+    let algorithm:kaspa.script_signature_context.Algorithm=if ops[ops.len()-1].code==0xae{.Schnorr}
+      else if ops[ops.len()-1].code==0xa9{.Ecdsa}else{return .Err(.UnsupportedRedeem)}
+    let size:u8=if algorithm==kaspa.script_signature_context.Algorithm.Schnorr{32}else{33}
+    let keys:Vec<Vec<u8>>=[]
+    for i in 1..n+1{
+        if ops[i].code!=size||ops[i].data.len()!=size.to_u64(){return .Err(.UnsupportedRedeem)}
+        keys.push(ops[i].data.clone())
+    }
+    .Ok((m,move keys,algorithm))
+}
+fn charge(used:u64,add:u64,limit:u64)->Result<u64,Rule>{
+    if add>limit-used{return .Err(.ExceededScriptUnits(used+add,limit))}
+    .Ok(used+add)
+}
+fn make_digest_tx(tx:kaspa.validation.Tx,e:kaspa.context_validation.UtxoEntry,k:u8)->kaspa.script_crypto.DigestTx{
+    let input=tx.inputs[0]
+    let outputs:Vec<kaspa.script_crypto.Output>=[]
+    for o in tx.outputs{outputs.push(kaspa.script_crypto.Output{value:o.value,script_version:o.script_version,script:o.script.clone(),covenant:.None})}
+    kaspa.script_crypto.DigestTx{version:0,inputs:[kaspa.script_crypto.PopulatedInput{
+       txid:input.transaction_id,index:input.index,sequence:input.sequence,commit:.Sigops(k),utxo_value:e.amount,
+       utxo_script_version:e.script_version,utxo_script:e.script.clone()}],
+       outputs:move outputs,lock_time:tx.lock_time,subnet:tx.subnet,gas:tx.gas,payload:tx.payload.clone()}
+}
+// Validate context, execute P2SH locking hash/equality, parse the exact supported
+// redeem template and restore its pushed signature stack. NOT proof of multisig.
+pub fn prepare(tx:kaspa.validation.Tx,view:[kaspa.context_validation.UtxoEntry],header:kaspa.context_validation.HeaderContext)->Result<Prepared,Rule>{
+    let iso=kaspa.validation.validate(tx,kaspa.validation.default_limits())
+    if iso is .Err(e){return .Err(.Isolation(e))}
+    if tx.version!=0{return .Err(.UnsupportedVersion)}
+    if tx.inputs.len()!=1||tx.outputs.len()==0||tx.outputs.len()>128{return .Err(.UnsupportedCount)}
+    for b in tx.subnet{if b!=0{return .Err(.UnsupportedSubnet)}}
+    if tx.gas!=0{return .Err(.UnsupportedGas)}
+    if tx.payload.len()!=0{return .Err(.UnsupportedPayload)}
+    for o in tx.outputs{if o.script_version!=0{return .Err(.UnsupportedOutputVersion)}}
+    let input=tx.inputs[0]
+    let .Sigops(k)=input.commit else{return .Err(.UnsupportedCommit)}
+    if !kaspa.context_validation.absolute_finalized(tx.lock_time,input.sequence,header.header_daa_score,header.past_median_time_ms){return .Err(.NotFinalized)}
+    let i=locate(tx,view)?
+    let e=view[i]
+    if e.script_version!=0{return .Err(.UnsupportedSpkVersion)}
+    if e.covenant_id is .Some(_){return .Err(.UnsupportedCovenant)}
+    if e.script.len()!=35{return .Err(.UnsupportedSpk)}
+    if e.script[0]!=0xaa||e.script[1]!=32||e.script[34]!=0x87{return .Err(.UnsupportedSpk)}
+    let .Ok(mature)=kaspa.context_validation.coinbase_mature(e.is_coinbase,e.block_daa_score,header.pov_daa_score) else{return .Err(.ContextRange)}
+    if !mature{return .Err(.ImmatureCoinbase)}
+    if e.amount==0||e.amount>kaspa.mass.max_sompi(){return .Err(.InputAmountInvalid)}
+    let total:u64=0
+    let ocells:Vec<kaspa.mass.Cell>=[]
+    for o in tx.outputs{
+        total+=o.value
+        let .Some(p)=kaspa.mass.plurality(o.script.len(),false) else{return .Err(.MassIncomputable)}
+        ocells.push(kaspa.mass.Cell{amount:o.value,plurality:p})
+    }
+    if total>e.amount{return .Err(.SpendTooHigh(total,e.amount))}
+    let .Some(p)=kaspa.mass.plurality(e.script.len(),false) else{return .Err(.MassIncomputable)}
+    let .Some(mass)=kaspa.mass.calculate(false,[kaspa.mass.Cell{amount:e.amount,plurality:p}],ocells,kaspa.mass.storage_param()) else{return .Err(.MassIncomputable)}
+    if mass!=tx.storage_mass{return .Err(.WrongMass(mass,tx.storage_mass))}
+    let .Ok(seq)=kaspa.context_validation.relative_finalized(input.sequence,e.block_daa_score,header.pov_daa_score) else{return .Err(.ContextRange)}
+    if !seq{return .Err(.SequenceLock)}
+    if input.signature_script.len()>4096{return .Err(.LabLimit)}
+    let .Ok(ops)=kaspa.script.parse(input.signature_script) else{return .Err(.MalformedScript)}
+    if ops.len()==0{return .Err(.EmptyStack)}
+    if ops.len()>244{return .Err(.StackLimit)}
+    let pushed:Vec<Vec<u8>>=[]
+    for op in ops{pushed.push(literal(op)?)}
+    let redeem=pushed[pushed.len()-1]
+    if redeem.len()>700{return .Err(.LabLimit)}
+    let allowance=k.to_u64()*100000+9999
+    // Actual OpBlake2b charges 2*bytes and its 32 pushed output bytes.
+    let h=kaspa.script_crypto.hash_step(0xaa,[redeem.clone()],allowance)
+    if h is .Err(err){
+        if err is .ExceededCommittedScriptUnits(used,limit){return .Err(.ExceededScriptUnits(used,limit))}
+        return .Err(.DigestFailure)
+    }
+    let .Ok(hash)=h else{return .Err(.DigestFailure)}
+    if !same(hash.stack[0],e.script[2..34]){return .Err(.RedeemHashMismatch)}
+    // OP_EQUAL true pushes one byte, locking script truth is consumed.
+    let base=charge(hash.used_script_units,1,allowance)?
+    let (required,keys,algorithm)=redeem_shape(redeem)?
+    let sig_count=pushed.len()-1
+    if sig_count<required{return .Err(.SignatureCount(required,sig_count))}
+    if sig_count>required{return .Err(.CleanStack(sig_count-required))}
+    // Data+alt stack cap 244; m/n literals and keys are direct unmetered pushes.
+    if sig_count+keys.len()+2>244{return .Err(.StackLimit)}
+    let signatures:Vec<Vec<u8>>=[]
+    let redeem_ops=keys.len()+1
+    for j in 0..sig_count{signatures.push(pushed[j].clone())}
+    .Ok(Prepared{dtx:make_digest_tx(tx,e,k),required:required,keys:move keys,signatures:move signatures,
+      algorithm:algorithm,base_units:base,allowed_units:allowance,redeem_ops:redeem_ops,
+      fee:e.amount-total,storage_mass:mass})
+}
+fn digest_for(p:Prepared,mode:u8)->Result<Vec<u8>,Rule>{
+    if !kaspa.script_crypto.valid_type(mode){return .Err(.InvalidHashType(mode))}
+    let d=if p.algorithm==kaspa.script_signature_context.Algorithm.Schnorr{kaspa.script_crypto.schnorr_digest(p.dtx,0,mode)}
+      else{kaspa.script_crypto.ecdsa_digest(p.dtx,0,mode)}
+    let .Ok(digest)=d else{return .Err(.DigestFailure)}
+    .Ok(move digest)
+}
+fn pair(p:Prepared,sig_idx:u64,key_idx:u64,digest:[u8])->Result<bool,Rule>{
+    let sig=p.signatures[sig_idx]
+    let raw=sig[0..sig.len()-1]
+    let result=try{
+        if p.algorithm==kaspa.script_signature_context.Algorithm.Schnorr{
+            kaspa.sigverify.verify_schnorr(p.keys[key_idx],digest,raw)?
+        }else{kaspa.sigverify.verify_ecdsa(p.keys[key_idx],digest,raw)?}
+    }catch{std.DivByZero {..}=>return .Err(.ArithmeticFailure)}
+    match result{
+        .Valid=>.Ok(true),
+        .Invalid=>.Ok(false),
+        .InvalidPublicKey|.InvalidPublicKeyLength=>.Err(.InvalidKey(key_idx)),
+        .InvalidSignatureLength|.InvalidSignatureEncoding=>.Err(.InvalidSigEncoding(sig_idx)),
+        .InvalidDigestLength=>.Err(.DigestFailure)
+    }
+}
+// One exact public pair verification, useful for bounded VM diagnostics.
+// Does NOT approve ordered multisig or whole transaction.
+pub fn verify_pair(tx:kaspa.validation.Tx,view:[kaspa.context_validation.UtxoEntry],header:kaspa.context_validation.HeaderContext,sig_idx:u64,key_idx:u64)->Result<bool,Rule>{
+    let p=prepare(tx,view,header)?
+    if sig_idx>=p.required||key_idx>=p.keys.len(){return .Err(.InvalidPairIndex)}
+    let sig=p.signatures[sig_idx]
+    if sig.len()==0{return .Ok(false)}
+    let d=digest_for(p,sig[sig.len()-1])?
+    let _charged=charge(p.base_units,100000,p.allowed_units)?
+    pair(p,sig_idx,key_idx,d)
+}
+// Correct input-order signature and pubkey progression. No caller-supplied
+// pair results, hashes, or prepared acceptance decisions.
+pub fn validate_standard(tx:kaspa.validation.Tx,view:[kaspa.context_validation.UtxoEntry],header:kaspa.context_validation.HeaderContext)->Result<ResultProof,Rule>{
+    let p=prepare(tx,view,header)?
+    let key_idx:u64=0
+    let attempts:u64=0
+    let used=p.base_units
+    let matched:Vec<u64>=[]
+    let failed=false
+    for i in 0..p.required{
+        let sig=p.signatures[i]
+        if sig.len()==0{failed=true;break}
+        let digest=digest_for(p,sig[sig.len()-1])?
+        let found=false
+        while !found{
+            if p.keys.len()-key_idx<p.required-i{failed=true;break}
+            used=charge(used,100000,p.allowed_units)?
+            attempts+=1
+            let valid=pair(p,i,key_idx,digest)?
+            if valid{matched.push(key_idx);found=true}
+            key_idx+=1
+        }
+        if failed{break}
+    }
+    if failed{
+        // Reference NULLFAIL checks every original signature stack value.
+        for s in p.signatures{if s.len()!=0{return .Err(.NullFail)}}
+        return .Err(.EvalFalse)
+    }
+    // Final CHECKMULTISIG true result pushes one metered byte; exact original
+    // signature count guarantees clean stack after the redeem execution.
+    used=charge(used,1,p.allowed_units)?
+    .Ok(ResultProof{required:p.required,nkeys:p.keys.len(),matched_key_indices:move matched,attempts:attempts,
+       used_script_units:used,allowed_script_units:p.allowed_units,redeem_ops:p.redeem_ops,fee:p.fee,
+       storage_mass:p.storage_mass,algorithm:p.algorithm})
+}

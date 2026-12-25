@@ -1,0 +1,76 @@
+// Actual bounded digest execution of experimental TN14 OpMerkleFold.
+// Reuses the previously verified prefix and budget gate unchanged.
+namespace kaspa.tn14_fold
+
+@derive(Copy,Eq)
+pub enum Error {
+    Preflight(kaspa.tn14_pq.Reason),
+    LabLimit,
+    HashFailure
+}
+pub struct Fold { digest:Vec<u8>, opcode_units:u64 }
+
+fn bytes(raw:[u8])->Vec<u8> {
+    let v:Vec<u8>=[]
+    for b in raw {v.push(b)}
+    move v
+}
+fn hash(tag:u64,raw:[u8])->Result<Vec<u8>,Error>{
+    match tag {
+        0=>.Ok(try {std.crypto.blake2b(raw,32)?} catch {std.crypto.Blake2bError.InvalidOutputLength=>return .Err(.HashFailure),std.crypto.Blake2bError.InvalidKeyLength=>return .Err(.HashFailure)}),
+        1=>.Ok(try {std.crypto.blake2s(raw,32)?} catch {std.crypto.Blake2sError.InvalidOutputLength=>return .Err(.HashFailure),std.crypto.Blake2sError.InvalidKeyLength=>return .Err(.HashFailure)}),
+        2=>.Ok(bytes(std.hash.blake3(raw))),
+        3=>.Ok(bytes(std.crypto.sha256(raw))),
+        _=>.Err(.HashFailure)
+    }
+}
+fn overwrite_be32(mut raw:Vec<u8>,offset:u64,v:u64) {
+    for i in 0..4 { raw[offset+i]=((v>>(8*(3-i)))&255).to_u8() }
+}
+fn concat(mut a:Vec<u8>,b:[u8]) {for v in b {a.push(v)}}
+
+// This operates on already-decoded operands only, with no exposure to
+// private keys. Input order mirrors the upstream OpMerkleFold layout.
+// This result is not a script acceptance verdict. The outer VM still
+// owes its own stack/push-byte charge and policy/consensus checks.
+pub fn execute(enabled:bool,index:i64,steps:i64,tag:i64,
+               prefix:[u8],value:[u8],siblings:[u8],budget:u64)->Result<Fold,Error>{
+    let plan=kaspa.tn14_pq.merkle(enabled,index,steps,tag,prefix.len(),value.len(),siblings.len(),budget)
+    if plan.reason != .NeedsExecution {return .Err(.Preflight(plan.reason))}
+    // Additional implementation capacity bound; fail closed, never truncate.
+    if steps>128 || prefix.len()>4096 || siblings.len()>4096 {return .Err(.LabLimit)}
+    let count=steps.to_u64()
+    let idx=index.to_u64()
+    let n=value.len()
+    let p=bytes(prefix)
+    let x=bytes(value)
+    let tree=siblings.len()!=0
+    for k in 0..count {
+        if p.len()!=0 {
+            if tree {
+                overwrite_be32(mut p,p.len()-8,k+1)
+                let parent:u64=if k>=63{0}else{idx>>(k+1)}
+                overwrite_be32(mut p,p.len()-4,parent)
+            }else{
+                overwrite_be32(mut p,p.len()-4,idx+k)
+            }
+        }
+        let input=bytes(p)
+        if tree {
+            let sib=siblings[k*n..(k+1)*n]
+            if k<64 && ((idx>>k)&1)==1 {
+                concat(mut input,sib)
+                concat(mut input,x)
+            }else{
+                concat(mut input,x)
+                concat(mut input,sib)
+            }
+        }else{
+            concat(mut input,x)
+        }
+        let digest=hash(tag.to_u64(),input)?
+        if digest.len()!=32{return .Err(.HashFailure)}
+        x=bytes(digest[0..n])
+    }
+    .Ok(Fold {digest:move x,opcode_units:plan.units})
+}

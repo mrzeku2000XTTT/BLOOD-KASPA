@@ -1,0 +1,67 @@
+// TN14/v12 only. Read-only evidence; no state import or node readiness.
+namespace kaspa.tn14_ibd_range
+pub const MAX_CHUNK:u64=1000
+pub const WINDOW:u64=99
+@derive(Copy,Eq)
+pub enum Error{Network,Version,Wire,Point,Range,Phase,AfterEmpty,ChunkLimit,KeyShape,Order,Outside}
+@derive(Copy,Eq)
+pub enum Event{Accepted,CreditDue}
+@derive(Copy,Eq)
+pub enum Phase{Receiving,FinishedEvidence,Failed}
+pub struct Cursor{priv point:Vec<u8>,priv lo:Vec<u8>,priv hi:Vec<u8>,priv prev:Vec<u8>,priv in_window:u64,priv empty:bool,priv stage:Phase}
+priv fn copy_bytes(x:[u8])->Vec<u8>{let v:Vec<u8>=[];v.push_bytes(x);move v}
+priv fn cmp(a:[u8],b:[u8])->i32{
+ for i in 0..a.len(){if a[i]<b[i]{return -1};if a[i]>b[i]{return 1}};0
+}
+// Canonical request as emitted by official v12 make_message: field 74
+// with no explicit route ids, up to three nested fixed-size hashes.
+pub fn open(network:str,protocol:u32,expected_point:[u8],wire:[u8])->Result<Cursor,Error>{
+ if network!="kaspa-testnet-14"{return .Err(.Network)}
+ if protocol!=12{return .Err(.Version)}
+ if expected_point.len()!=32{return .Err(.Point)}
+ if (wire.len()!=75&&wire.len()!=111)||wire[0]!=210||wire[1]!=4||wire[2].to_u64()!=wire.len()-3{return .Err(.Wire)}
+ let n=(wire.len()-3)/36
+ for i in 0..n{
+  let p=3+i*36
+  if wire[p].to_u64()!=10+8*i||wire[p+1]!=34||wire[p+2]!=10||wire[p+3]!=32{return .Err(.Wire)}
+ }
+ let point=copy_bytes(wire[7..39]);if point!=expected_point{return .Err(.Point)}
+ let lo=copy_bytes(wire[43..75]);let hi:Vec<u8>=if n==3{copy_bytes(wire[79..111])}else{[]}
+ if hi.len()==32&&cmp(lo,hi)>=0{return .Err(.Range)}
+ .Ok(Cursor{point:move point,lo:move lo,hi:move hi,prev:[],in_window:0,empty:false,stage:.Receiving})
+}
+pub fn phase(c:Cursor)->Phase{c.stage}
+pub fn start_prefix(c:Cursor)->Vec<u8>{c.lo.clone()}
+pub fn end_prefix(c:Cursor)->Vec<u8>{c.hi.clone()}
+pub fn root_import_allowed(c:Cursor)->bool{false}
+pub fn outpoint_key(txid:[u8],index:u32)->Option<Vec<u8>>{
+ if txid.len()!=32{return .None}
+ let key=copy_bytes(txid)
+ for j in 0..4{key.push(((index.to_u64()>>(j*8))&255).to_u8())};.Some(move key)
+}
+priv fn reject_step(mut c:Cursor,e:Error)->Result<Event,Error>{c.stage=.Failed;.Err(e)}
+// Input keys are typed projections, not authenticated records or roots.
+// Compare prefix vs inclusive/exclusive bounds, full 36 bytes vs last key.
+pub fn accept_keys(mut c:Cursor,expected_point:[u8],keys:[Vec<u8>])->Result<Event,Error>{
+ if c.stage!=.Receiving{return .Err(.Phase)}
+ if c.point!=expected_point{return reject_step(mut c,.Point)}
+ if c.empty{return reject_step(mut c,.AfterEmpty)}
+ if keys.len()>MAX_CHUNK{return reject_step(mut c,.ChunkLimit)}
+ let prev=c.prev.clone()
+ for k in keys{
+  if k.len()!=36{return reject_step(mut c,.KeyShape)}
+  if cmp(k[0..32],c.lo)<0||(c.hi.len()==32&&cmp(k[0..32],c.hi)>=0){return reject_step(mut c,.Outside)}
+  if prev.len()==36&&cmp(k,prev)<=0{return reject_step(mut c,.Order)}
+  prev=k.clone()
+ }
+ c.prev=move prev;c.empty=keys.is_empty();c.in_window+=1
+ if c.in_window==WINDOW{c.in_window=0;return .Ok(.CreditDue)}
+ .Ok(.Accepted)
+}
+// Canonical un-routed field 34; caller still lacks authenticated range state.
+pub fn end(mut c:Cursor,expected_point:[u8],wire:[u8])->Result<(),Error>{
+ if c.stage!=.Receiving{return .Err(.Phase)}
+ if c.point!=expected_point{c.stage=.Failed;return .Err(.Point)}
+ if wire!=[146u8,2,0]{c.stage=.Failed;return .Err(.Wire)}
+ c.stage=.FinishedEvidence;.Ok(())
+}

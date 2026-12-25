@@ -1,0 +1,109 @@
+// Read-only prefix gate for TN14 experimental PQ scripts. No verifier or signer.
+namespace kaspa.tn14_pq
+
+@derive(Copy, Eq)
+pub enum Reason {
+    OutsideScope,
+    InvalidOpcode,
+    Tag,
+    NotInput,
+    FlagLength,
+    FlagValue,
+    MessageLength,
+    PublicKeyLength,
+    SignatureLength,
+    Resource,
+    NeedsExecution,
+    Shape
+}
+
+@derive(Copy)
+pub struct Gate {
+    reason: Reason,
+    units: u64
+}
+
+fn deny(r: Reason) -> Gate { Gate {reason:r, units:0} }
+fn charged(u: u64, budget: u64) -> Gate {
+    if u > budget { return deny(.Resource) }
+    Gate {reason:.NeedsExecution, units:u}
+}
+
+// The caller must already know the active network profile and must NOT execute
+// a PQ opcode on the basis of this gate. Even NeedsExecution blocks admission.
+// Unknown/reserved 0xde/0xdf in the extension range are never accepted.
+pub fn activation(op: u8, enabled: bool) -> Reason {
+    if op == 222 || op == 223 { return .InvalidOpcode }
+    if (op >= 219 && op <= 221) || (op >= 224 && op <= 229) {
+        if enabled { return .NeedsExecution }
+        return .InvalidOpcode
+    }
+    .OutsideScope
+}
+
+// Preflight on present, already decoded operands only. No stack-number,
+// underflow, script control-flow, outer size/cost or transaction-sighash claim.
+@derive(Copy, Eq)
+pub enum SighashContext { TransactionInput, NoTransactionInput }
+pub fn sighash(enabled: bool, input_context: SighashContext, flag_len: u64, byte: u8) -> Gate {
+    if !enabled { return deny(.InvalidOpcode) }
+    if input_context != .TransactionInput { return deny(.NotInput) }
+    if flag_len != 1 { return deny(.FlagLength) }
+    if byte != 1 && byte != 2 && byte != 4 && byte != 129 && byte != 130 && byte != 132 { return deny(.FlagValue) }
+    // Actual transaction digest is still required.
+    charged(0,0)
+}
+
+pub fn sphincs(enabled: bool, tag: i64, msg_len: u64, budget: u64) -> Gate {
+    if !enabled { return deny(.InvalidOpcode) }
+    if tag < 0 || tag > 11 { return deny(.Tag) }
+    if msg_len != 32 { return deny(.MessageLength) }
+    let price: Vec<u64> = [661000,2602000,1694000,7559000,1049000,3620000,2603000,8723000,1508000,5050000,2820000,8910000]
+    // Public-key/signature deserialization and verification are unimplemented.
+    charged(price[tag.to_u64()],budget)
+}
+
+pub fn wots(enabled: bool, tag: i64, msg_len: u64, pk_len: u64, sig_len: u64, budget: u64) -> Gate {
+    if !enabled { return deny(.InvalidOpcode) }
+    if tag != 0 { return deny(.Tag) }
+    if msg_len != 32 { return deny(.MessageLength) }
+    if pk_len != 32 { return deny(.PublicKeyLength) }
+    if sig_len != 1728 { return deny(.SignatureLength) } // 32 + ceil(256/5)*32 + 32
+    charged(139000,budget)
+}
+
+fn sat_mul(a:u64,b:u64) -> u64 {
+    if a == 0 || b == 0 { return 0 }
+    if a > 18446744073709551615 / b { return 18446744073709551615 }
+    a*b
+}
+fn sat_add(a:u64,b:u64) -> u64 {
+    if a > 18446744073709551615 - b { return 18446744073709551615 }
+    a+b
+}
+
+// This gate runs without allocating operands or looping over steps. Only plans
+// the MerkleFold check and charge; never computes/returns a digest.
+// Outer script-element cap is 1,000,000 bytes in this prerelease.
+pub fn merkle(enabled: bool, index:i64, steps:i64, tag:i64, prefix:u64, n:u64, data:u64, budget:u64) -> Gate {
+    if !enabled { return deny(.InvalidOpcode) }
+    if prefix > 1000000 || data > 1000000 { return deny(.Shape) }
+    if tag < 0 || tag > 3 || n < 1 || n > 32 || index < 0 || steps < 0 {return deny(.Shape)}
+    let idx = index.to_u64()
+    let count = steps.to_u64()
+    let tree = data != 0
+    if tree && data != sat_mul(count,n) {return deny(.Shape)}
+    if prefix != 0 {
+        if tree {
+            if prefix < 8 || idx > 4294967295 || count > 4294967295 {return deny(.Shape)}
+        } else {
+            if prefix < 4 || sat_add(idx,count) > 4294967296 {return deny(.Shape)}
+        }
+    }
+    let block:u64 = if tag == 0 {128} else {64}
+    let padding:u64 = if tag == 3 {9} else {0}
+    let prices:Vec<u64> = [1200,900,800,1100]
+    let input = prefix + (if tree {2*n} else {n})
+    let blocks = (input+padding+block-1)/block
+    charged(sat_mul(sat_mul(blocks,prices[tag.to_u64()]),count),budget)
+}

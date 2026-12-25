@@ -1,0 +1,102 @@
+// Positive known configured-genesis state only. Use existing physical codec
+// and WAL transition implementation; no new journal, state-adoption marker
+// or current consensus authority. These separate private lab files do not
+// change the native node lifecycle or active state.
+namespace kaspa.tn10_gated_genesis_journal
+@derive(Copy,Eq)
+pub enum Error{Path,Authority,Root,Image,Existing,Missing,Partial,Journal,Binding,CommitUnknown}
+pub struct Paths{priv checkpoint:str,priv wal:str}
+pub struct Plan{priv local:kaspa.tn10_current_import.LocalGenesis,priv image:Vec<u8>,priv wal:Vec<u8>,priv receipt:Vec<u8>}
+pub struct View{priv report:Report}
+pub struct Report{
+ pub local_review:Vec<u8>,pub genesis_id:Vec<u8>,pub root:Vec<u8>,pub artifact_pin:Vec<u8>,pub checkpoint_pin:Vec<u8>,pub wal_pin:Vec<u8>,pub receipt_pin:Vec<u8>,
+ pub revision:u64,pub rows:u64,pub committed_frames:u64,pub exact_local_genesis_lab_state:bool,pub current_state_import_allowed:bool,pub active_consensus_write_allowed:bool
+}
+priv fn cp(b:[u8])->Vec<u8>{let o:Vec<u8>=[];o.push_bytes(b);move o}
+priv fn sha(b:[u8])->Vec<u8>{cp(std.crypto.sha256(b))}
+priv fn put(mut b:Vec<u8>,v:[u8]){b.push_bytes(v)}
+// Separate suffixes cannot be a startup lifecycle or sync/catalog path.
+// Trusted private-directory and serialized single-writer filesystem contract
+// inherited from actual journal. Never point this at a production directory.
+pub fn paths(prefix:str)->Option<Paths>{
+ if prefix.len()==0||prefix.len()>1800||prefix.byte(prefix.len()-1)==47{return .None}
+ for i in 0..prefix.len(){if prefix.byte(i)==0{return .None}}
+ .Some(Paths{checkpoint:"${prefix}-genesis-lab-state",wal:"${prefix}-genesis-lab-wal"})
+}
+priv fn empty_root()->Option<Vec<u8>>{
+ let .Ok(c)=kaspa.utxocommitment.from_rows([]) else{return .None}
+ if kaspa.utxostate.count(kaspa.utxocommitment.current(c))!=0{return .None}
+ kaspa.utxocommitment.root(c)
+}
+priv fn receipt(g:kaspa.tn10_current_import.LocalGenesis,im:[u8],wal:[u8])->Vec<u8>{
+ let r=kaspa.tn10_current_import.local_report(g);let b=cp(b"KBGLW001")
+ for v in [r.review_pin,r.genesis_id,r.root,r.artifact_pin,sha(im),sha(wal)]{put(mut b,v)}
+ // Immutable scope: known genesis local lab, no current import/adoption.
+ put(mut b,[1u8,0,0]);sha(b)
+}
+// This API requires the actual opaque sealed LocalGenesis, not an arbitrary
+// claimed root or public LocalReport. Optional current evidence can never
+// mint this known-genesis-only write plan. Recompute root and canonical
+// existing physical bytes instead of trusting a caller's snapshot.
+pub fn prepare(g:kaspa.tn10_current_import.LocalGenesis,expected_local_review:[u8])->Result<Plan,Error>{
+ let r=kaspa.tn10_current_import.local_report(g)
+ if r.review_pin!=expected_local_review||r.genesis_id.len()!=32||r.root.len()!=32||r.artifact_pin.len()!=32||!r.configured_local_genesis_verified||
+    !r.existing_state_already_known||!r.review_only||r.current_import_allowed||r.write_allowed||r.row_count!=0{return .Err(.Authority)}
+ if empty_root()!=.Some(r.root.clone()){return .Err(.Root)}
+ if sha(kaspa.tn10_current_import.local_review_artifact(g))!=r.artifact_pin{return .Err(.Binding)}
+ let image=kaspa.tn10_current_import.local_physical_image(g)
+ let .Ok(s)=kaspa.persist.decode(image) else{return .Err(.Image)}
+ let .Ok(base)=kaspa.persist.initial([]) else{return .Err(.Image)}
+ if r.physical_image_pin!=sha(image)||kaspa.persist.count(s)!=0||kaspa.persist.revision(s)!=0||kaspa.persist.encode(base)!=image||kaspa.persist.encode(s)!=image{return .Err(.Image)}
+ let w=kaspa.journal.wal_header(base);let .Ok(verified)=kaspa.journal.replay(base,w) else{return .Err(.Journal)}
+ if verified.incomplete_tail||verified.frames!=0||verified.valid_bytes!=w.len()||kaspa.persist.encode(verified.snapshot)!=image{return .Err(.Journal)}
+ let p=receipt(g,image,w)
+ .Ok(Plan{local:g.clone(),image:move image,wal:move w,receipt:move p})
+}
+pub fn plan_receipt(p:Plan)->Vec<u8>{p.receipt.clone()}
+pub fn checkpoint_bytes(p:Plan)->Vec<u8>{p.image.clone()}
+pub fn wal_bytes(p:Plan)->Vec<u8>{p.wal.clone()}
+pub fn report(v:View)->Report{v.report.clone()}
+priv fn read_exact(path:str,b:[u8])->bool needs {std.sys.Fs}{
+ let .Ok(a)=try std.sys.Fs.read_regular_bounded_nofollow(path,b.len()) else{return false}
+ a.view_of()==b
+}
+priv fn exists(path:str)->Result<bool,Error> needs {std.sys.Fs}{
+ let s=try std.sys.Fs.lstat(path)
+ if s is .Ok{return .Ok(true)}
+ if s is .Err(e){if e.kind is .NotFound{return .Ok(false)}}
+ .Err(.Path)
+}
+// Logical publication = both files exist, exact underlying native replay and
+// exact independent genesis plan. No second pointer or journal. Partial
+// creation or an appended/rotated/forged WAL can never produce this View.
+pub fn reopen(p:Paths,q:Plan)->Result<View,Error> needs {std.sys.Fs}{
+ let c=exists(p.checkpoint)?;let w=exists(p.wal)?
+ if !c&&!w{return .Err(.Missing)};if c!=w{return .Err(.Partial)}
+ if !read_exact(p.checkpoint,q.image)||!read_exact(p.wal,q.wal){return .Err(.Image)}
+ let .Ok(s)=kaspa.journal.recover(p.checkpoint,p.wal) else{return .Err(.Journal)}
+ if s.incomplete_tail||s.frames!=0||s.valid_bytes!=q.wal.len()||kaspa.persist.encode(s.snapshot)!=q.image||
+   kaspa.persist.count(s.snapshot)!=0||kaspa.persist.revision(s.snapshot)!=0{return .Err(.Journal)}
+ let g=kaspa.tn10_current_import.local_report(q.local)
+ if empty_root()!=.Some(g.root.clone())||receipt(q.local,q.image,q.wal)!=q.receipt{return .Err(.Binding)}
+ .Ok(View{report:Report{local_review:g.review_pin.clone(),genesis_id:g.genesis_id.clone(),root:g.root.clone(),artifact_pin:g.artifact_pin.clone(),
+   checkpoint_pin:sha(q.image),wal_pin:sha(q.wal),receipt_pin:q.receipt.clone(),revision:0,rows:0,committed_frames:0,exact_local_genesis_lab_state:true,
+   current_state_import_allowed:false,active_consensus_write_allowed:false}})
+}
+// Only positive writer: initialize the reviewed *empty local genesis* in a
+// NEW private lab pair. Existing pair is read-only idempotent reconciliation;
+// unknown partial creation is never repaired/overwritten or promoted.
+pub fn initialize(p:Paths,q:Plan)->Result<View,Error> needs {std.sys.Fs}{
+ let c=exists(p.checkpoint)?;let w=exists(p.wal)?
+ if c!=w{return .Err(.Partial)}
+ if c&&w{return reopen(p,q)}
+ // Do not invent selected-chain/virtual metadata to satisfy the
+ // higher transaction-state adapter; the canonical genesis artifact
+ // is the existing empty physical UTXO image. Reuse the actual WAL
+ // pair primitive directly.
+ let r=kaspa.journal.create_pair(p.checkpoint,p.wal,[])
+ if r is .Err(e){if e is .CommitUnknown{return .Err(.CommitUnknown)};return .Err(.Journal)}
+ let .Ok(s)=r else{return .Err(.Journal)}
+ if kaspa.persist.encode(s)!=q.image{return .Err(.CommitUnknown)}
+ reopen(p,q)
+}

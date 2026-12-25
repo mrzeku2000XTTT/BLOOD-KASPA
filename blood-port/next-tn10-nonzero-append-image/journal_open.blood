@@ -1,0 +1,172 @@
+// Open a KBBREDO1 object far enough to see its WAL frame.
+// Revision 0 has a header and no frame. A changed shard has one frame.
+// This does not apply the batch and it does not publish a store.
+namespace kaspa.nonzero_append_image
+
+pub struct OpenedJournal {
+    pub base_revision: u64,
+    pub frames: u64,
+    pub next_revision: u64,
+    pub removes: u64,
+    pub adds: u64,
+    pub after: Vec<u8>,
+}
+
+priv fn unphysical(bytes: [u8]) -> Option<Vec<u8>> {
+    if bytes.len() % 2 != 0 { return .None }
+    let out: Vec<u8> = []
+    for i in 0..bytes.len() / 2 {
+        let hi = bytes[2 * i].to_u64()
+        let lo = bytes[2 * i + 1].to_u64()
+        if hi < 160 || hi > 175 || lo < 160 || lo > 175 { return .None }
+        out.push((((hi - 160) << 4) | (lo - 160)).to_u8())
+    }
+    .Some(move out)
+}
+
+priv fn image_revision(image: [u8]) -> Option<u64> {
+    if image.len() < 21 { return .None }
+    if !(image[0..8] == b"KBP10DB!") || image[8] != 1 { return .None }
+    if le_at(image, image.len() - 4, 4) != body_crc(image) { return .None }
+    .Some(le_at(image, 9, 8))
+}
+
+priv fn skip_rows(body: [u8], start: u64, count: u64, end: u64) -> Option<u64> {
+    let pos = start
+    for _ in 0..count {
+        if end < pos + 6 { return .None }
+        let k = le_at(body, pos, 2)
+        let v = le_at(body, pos + 2, 4)
+        if k == 0 || k > 37 { return .None }
+        if k > end - pos - 6 { return .None }
+        if v > end - pos - 6 - k { return .None }
+        pos = pos + 6 + k + v
+    }
+    .Some(pos)
+}
+
+pub fn open_journal(object: [u8]) -> Option<OpenedJournal> {
+    if object.len() < 24 || !(object[0..8] == b"KBBREDO1") { return .None }
+    let before_len = le_at(object, 8, 4)
+    let log_len = le_at(object, 12, 4)
+    if before_len < 21 || log_len < 24 { return .None }
+    if object.len() != 16 + before_len + log_len { return .None }
+    let before = object[16..16 + before_len]
+    let log = object[16 + before_len..object.len()]
+    let .Some(base) = image_revision(before) else { return .None }
+    if !(log[0..8] == b"KBPWAL01") { return .None }
+    if le_at(log, 20, 4) != std.hash.crc32(log[0..20]).to_u64() { return .None }
+    if le_at(log, 8, 8) != base { return .None }
+    if le_at(log, 16, 4) != body_crc(before) { return .None }
+    if log.len() == 24 {
+        if base != 0 { return .None }
+        let after = copy_bytes(before)
+        return .Some(OpenedJournal {
+            base_revision: base,
+            frames: 0,
+            next_revision: base,
+            removes: 0,
+            adds: 0,
+            after: move after,
+        })
+    }
+    let .Some(raw) = unphysical(log[24..log.len()]) else { return .None }
+    if raw.len() < 16 || !(raw[0..4] == b"FRM1") { return .None }
+    let body_len = le_at(raw, 4, 4)
+    if le_at(raw, 8, 4) != std.hash.crc32(raw[0..8]).to_u64() { return .None }
+    if raw.len() != 12 + body_len + 4 { return .None }
+    let footer = 12 + body_len
+    if le_at(raw, footer, 4) != std.hash.crc32(raw[0..footer]).to_u64() { return .None }
+    let body = raw[12..footer]
+    if body.len() < 32 { return .None }
+    let from = le_at(body, 0, 8)
+    let to = le_at(body, 8, 8)
+    if from != base || to != from + 1 { return .None }
+    if le_at(body, 16, 4) != body_crc(before) { return .None }
+    let removes = le_at(body, 24, 2)
+    let adds = le_at(body, 26, 2)
+    let image_len = le_at(body, 28, 4)
+    if image_len < 21 || image_len > body.len() - 32 { return .None }
+    let end = body.len() - image_len
+    let .Some(removed_end) = skip_rows(body, 32, removes, end) else { return .None }
+    let .Some(added_end) = skip_rows(body, removed_end, adds, end) else { return .None }
+    if added_end != end { return .None }
+    let after = copy_bytes(body[end..body.len()])
+    if le_at(body, 20, 4) != body_crc(after) { return .None }
+    let .Some(rev) = image_revision(after) else { return .None }
+    if rev != to { return .None }
+    .Some(OpenedJournal {
+        base_revision: base,
+        frames: 1,
+        next_revision: to,
+        removes: removes,
+        adds: adds,
+        after: move after,
+    })
+}
+
+test "revision 0 shard journal has no frame" {
+    let obj = shard_0_object()
+    let .Some(open) = open_journal(obj) else { assert false; return }
+    assert open.frames == 0
+    assert open.base_revision == 0
+    assert open.next_revision == 0
+    assert open.removes == 0
+    assert open.adds == 0
+    assert open.after[0..8] == b"KBP10DB!"
+    assert le_at(open.after, 9, 8) == 0
+    let bad = shard_0_object()
+    bad[bad.len() - 1] = bad[bad.len() - 1] ^ 1
+    assert open_journal(bad) is .None
+}
+
+test "seven changed shards open one revision frame" {
+    let objects: Vec<Vec<u8>> = [
+        shard_19_object(),
+        shard_22_object(),
+        shard_26_object(),
+        shard_28_object(),
+        shard_30_object(),
+        shard_42_object(),
+        shard_44_object(),
+    ]
+    let images: Vec<Vec<u8>> = [
+        hx(b"4a5bc3b2c8604fc6389276bd46479f7972dee6027f7553e48502c85bb69bc706"),
+        hx(b"42a71954592431eee1aa75120fccd5d6c0cb9f6ce1cc2f35a5287240900f4d78"),
+        hx(b"8188a70262e1999a07900e0d6e0b182f01a1c8619676df15ada30e5503ce5ba2"),
+        hx(b"d71d0fddd9805a39490ebe151bb846b457c9a6310df317b49efeb6a6e342acae"),
+        hx(b"855f2597024126aa297013c58e360a426b5ea8b704e5773f98a647013d8c55a4"),
+        hx(b"fd487854673f60b8a4b5ca22a8233b70e49f0da36675359d2e13e04307fee976"),
+        hx(b"4e9c7800aa90712062c0774015f8d918ea3d1e58bb0fcd66ca7d2c01ba53f3fe"),
+    ]
+    let lengths: Vec<u64> = [2371, 2677, 2269, 1351, 2575, 1963, 1249]
+    let removes: Vec<u64> = [0, 0, 0, 1, 2, 1, 0]
+    let adds: Vec<u64> = [2, 4, 4, 0, 0, 0, 2]
+    for i in 0..7 {
+        let .Some(open) = open_journal(objects[i]) else { assert false; return }
+        assert open.frames == 1
+        assert open.base_revision == 0
+        assert open.next_revision == 1
+        assert open.removes == removes[i]
+        assert open.adds == adds[i]
+        assert open.after.len() == lengths[i]
+        assert std.crypto.sha256(open.after).eq(images[i])
+    }
+}
+
+test "row 695 map journals open one frame from revision 1" {
+    let .Some(forward) = open_journal(forward_object()) else { assert false; return }
+    assert forward.frames == 1
+    assert forward.base_revision == 1
+    assert forward.next_revision == 2
+    assert forward.removes == 1
+    assert forward.adds == 2
+    assert std.crypto.sha256(forward.after).eq(hx(b"0121b7533b4378621d0f6115fbbfb3100b4da5b3bd5c4cbadd5315292ecfb4b8"))
+    let .Some(reverse) = open_journal(reverse_object()) else { assert false; return }
+    assert reverse.frames == 1
+    assert reverse.base_revision == 1
+    assert reverse.next_revision == 2
+    assert reverse.removes == 0
+    assert reverse.adds == 1
+    assert std.crypto.sha256(reverse.after).eq(hx(b"526ef25bbeed267cc15912c5f7b03e945be01104bf61418679e1aa8ad9cc48aa"))
+}

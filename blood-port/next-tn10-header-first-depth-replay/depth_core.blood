@@ -1,0 +1,70 @@
+// Exact pinned bounded merge-depth/finality rules. Scope: complete local
+// graph diagnostics and original pre-pruning Custom450 archive only.
+// No imported processing state, current status, virtual or ledger authority.
+namespace kaspa.header_first_depth
+@derive(Copy,Eq)
+pub enum Error{Bounds,Graph,MissingHistory,WrongProfile,SourcePin,Identity,Coloring,Pruning(u64),DepthContext(u64),DepthRejected(u64),Header,Body,Proof,Prefix}
+pub struct Frame{row:u64,selected:u64,score:u64,processing_point:u64,merge_root:u64,finality_point:u64,red_count:u64,red_direct:u64,red_kosher:u64,kosherizing_blues:Vec<u64>}
+pub struct DepthReview{priv frames:Vec<Frame>,priv colors:Vec<kaspa.fullarchive_ghostdag.Coloring>}
+priv fn vec(a:[u8])->Vec<u8>{let b:Vec<u8>=[];b.push_bytes(a);move b}
+pub fn frames(d:DepthReview)->Vec<Frame>{d.frames.clone()}
+priv fn chain(g:kaspa.reachability.Graph,selected:[u64],a:u64,b:u64)->Result<bool,Error>{
+ let n=kaspa.reachability.row_count(g);if a==n{return .Ok(true)};if b==n{return .Ok(false)}
+ let .Some(v)=kaspa.reachability.is_chain_ancestor_of(g,selected,a,b) else{return .Err(.Graph)};.Ok(v)
+}
+priv fn dag(g:kaspa.reachability.Graph,a:u64,b:u64)->Result<bool,Error>{
+ let n=kaspa.reachability.row_count(g);if a==n{return .Ok(true)};if b==n{return .Ok(false)}
+ let .Some(v)=kaspa.reachability.is_dag_ancestor_of(g,a,b) else{return .Err(.Graph)};.Ok(v)
+}
+// Source calculate_block_at_depth: strict inequalities, inherited depth
+// marker of the selected parent, ORIGIN fallback after point movement and
+// inclusive forward walk stopping at first score >= required score.
+priv fn locate(g:kaspa.reachability.Graph,selected:[u64],scores:[u64],history:[Frame],row:u64,point:u64,depth:u64,finality:bool)->Result<u64,Error>{
+ let n=kaspa.reachability.row_count(g);let sp=selected[row];let bs=scores[row]
+ if sp==n{return .Ok(n)}
+ if bs<depth{return .Ok(0)}
+ let pbs=scores[point];if depth>std.u64.MAX-pbs{return .Err(.DepthContext(row))}
+ if bs<pbs+depth{return .Ok(n)}
+ if !chain(g,selected,point,sp)?{return .Ok(n)}
+ if sp>=history.len(){return .Err(.DepthContext(row))}
+ let previous=history[sp];let current=if finality{previous.finality_point}else{previous.merge_root}
+ if current==n{current=point}
+ if current>=n||!chain(g,selected,current,sp)?{return .Err(.DepthContext(row))}
+ // We have the complete chain, not an unchecked pruned iterator. Preserve
+ // source inclusive beginning; refusing missing path is stricter than panic.
+ let rev:Vec<u64>=[];let x=sp
+ while x!=current{if x>=n||rev.len()>=n{return .Err(.DepthContext(row))};rev.push(x);x=selected[x]}
+ rev.push(current)
+ let required=bs-depth
+ for j in 0..rev.len(){let r=rev[rev.len()-1-j];if scores[r]>=required{break};current=r}
+ .Ok(current)
+}
+// Entire complete graph, real recomputed GHOSTDAG. Processing pointers are
+// caller-supplied hypothetical context unless the exact archive wrapper
+// establishes genesis-before-pruning; no generic result is authority.
+pub fn evaluate(keys:[kaspa.fullarchive_ghostdag.BlockKey],offsets:[u64],edges:[u64],k:u64,merge_depth:u64,finality_depth:u64,processing:[u64])->Result<DepthReview,Error>{
+ let n=keys.len();if n==0||n>693||processing.len()!=n||merge_depth==0||finality_depth<merge_depth||processing[0]!=0{return .Err(.Bounds)}
+ let .Some(graph)=kaspa.reachability.snapshot(offsets,edges) else{return .Err(.Graph)}
+ if kaspa.reachability.row_count(graph)!=n{return .Err(.Graph)}
+ let .Some(c)=kaspa.fullarchive_ghostdag.color_dag(keys,offsets,edges,k) else{return .Err(.Coloring)}
+ let s:Vec<u64>=[];let scores:Vec<u64>=[];for x in c{s.push(x.selected_parent);scores.push(x.blue_score)}
+ let out:Vec<Frame>=[Frame{row:0,selected:n,score:0,processing_point:0,merge_root:n,finality_point:n,red_count:0,red_direct:0,red_kosher:0,kosherizing_blues:[]}]
+ for row in 1..n{
+  let point=processing[row];if point>=row{return .Err(.MissingHistory)}
+  // Actual upstream pre-PoW pruning ancestry: at least one direct parent
+  // must be in the processing point's inclusive DAG future.
+  let future=for j in offsets[row]..offsets[row+1]{if dag(graph,point,edges[j])?{break true}}else{false}
+  if !future{return .Err(.Pruning(row))}
+  let m=locate(graph,s,scores,out,row,point,merge_depth,false)?
+  let f=locate(graph,s,scores,out,row,point,finality_depth,true)?
+  let gd=c[row];let kosher:Vec<u64>=[];let loaded=false;let direct:u64=0;let rescued:u64=0
+  for r in gd.reds{
+   if dag(graph,m,r)?{direct+=1;continue}
+   if !loaded{for b in gd.blues{if chain(graph,s,m,b)?{kosher.push(b)}};loaded=true}
+   let ok=for b in kosher{if dag(graph,r,b)?{break true}}else{false}
+   if !ok{return .Err(.DepthRejected(row))};rescued+=1
+  }
+  out.push(Frame{row:row,selected:s[row],score:scores[row],processing_point:point,merge_root:m,finality_point:f,red_count:gd.reds.len(),red_direct:direct,red_kosher:rescued,kosherizing_blues:move kosher})
+ }
+ .Ok(DepthReview{frames:move out,colors:move c})
+}

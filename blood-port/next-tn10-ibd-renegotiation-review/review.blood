@@ -1,0 +1,297 @@
+// Diagnostic known-chain IBD selection and terminal snapshot interruption.
+// All local stability/status/history facts are explicitly reported against
+// immutable historical archive content, not current consensus authority.
+namespace kaspa.ibdrenegotiation
+pub const MAX_BYTES:u64=2097152
+pub const MAX_RECORDS:u64=256
+@derive(Copy,Eq)
+pub enum Error{Source,Scope,Report,Bounds,Clock,Wire,Incomplete,Terminal,Prerequisite,Stale}
+@derive(Copy,Eq)
+pub enum Relation{Ancestor,NotAncestor,Unknown}
+@derive(Copy,Eq)
+pub enum Kind{Ordinary,PruningCatchup,FinalityConflict,UnknownPeerPoint,LaggingTransitional,IncompleteRelation,NoSharedProofGateRequired}
+@derive(Copy,Eq)
+pub enum Skew{Aligned,Lagging,Leading,Unknown}
+@derive(Copy,Eq)
+pub enum SnapshotKind{Smt,Utxo}
+@derive(Copy)
+pub struct Flags{pub anticone:bool,pub smt:bool,pub utxo:bool}
+pub struct Scope{pub peer:u64,pub protocol:u32,pub route:u32,pub generation:Vec<u8>,pub source:Vec<u8>,pub lifecycle:Vec<u8>}
+pub struct Report{
+ pub point:Vec<u8>,pub recent:Vec<Vec<u8>>,pub known_headers:Vec<Vec<u8>>,pub known_bodies:Vec<Vec<u8>>,
+ pub invalid_headers:Vec<Vec<u8>>,pub stable:Flags
+}
+pub struct ArchiveContext{priv pin:Vec<u8>,priv rows:Vec<kaspa.blockserving.CompactRow>}
+pub struct Record{pub incoming:bool,pub raw:Vec<u8>,pub now:u64}
+pub struct Negotiation{
+ priv scope:Scope,priv local:Report,priv s:kaspa.ibd.Session,priv records:Vec<Record>,
+ priv bytes:u64,priv started:u64,priv last:u64,priv failed:bool
+}
+pub struct Started{pub capture:Negotiation,pub request:Vec<u8>}
+pub struct Decision{
+ priv scope:Scope,priv local:Report,priv kind:Kind,priv skew:Skew,priv known:Vec<u8>,priv sink:Vec<u8>,priv peer_point:Vec<u8>,
+ priv restarts:u64,priv plan:Option<kaspa.postbody.Plan>,priv records:Vec<Record>,priv end_ms:u64
+}
+@derive(Copy)
+pub struct Summary{
+ pub kind:Kind,pub skew:Skew,pub restarts:u64,pub need_trusted:bool,pub need_smt:bool,pub need_utxo:bool,
+ pub reported_only:bool,pub independently_adopted_pruning:bool,pub actual_local_state_authenticated:bool,
+ pub actual_peer_identity_authenticated:bool,pub requests_allowed:bool,pub state_import_allowed:bool,pub admission_allowed:bool,pub synced:bool
+}
+pub struct Snapshot{
+ priv decision:Decision,priv stage:SnapshotKind,priv smt:Option<kaspa.pruningwire.SmtSession>,priv utxo:Option<kaspa.pruningwire.UtxoSession>,
+ priv records:Vec<Record>,priv bytes:u64,priv last:u64,priv closed:bool
+}
+pub struct SnapshotStarted{pub capture:Snapshot,pub request:Vec<u8>}
+pub struct AbortReceipt{priv decision:Decision,priv stage:SnapshotKind,priv records:Vec<Record>,priv end_ms:u64}
+pub enum SnapshotEvent{Progress(Option<Vec<u8>>),SmtStructural(kaspa.pruningwire.SmtReview),UtxoStructural(kaspa.pruningwire.UtxoReview),Aborted(AbortReceipt)}
+@derive(Copy)
+pub struct AbortSummary{
+ pub stage:SnapshotKind,pub records:u64,pub unexpected_point:bool,pub would_end_peer_flow:bool,pub same_flow_retry_allowed:bool,
+ pub needs_new_negotiation:bool,pub actual_peer_point_authenticated:bool,pub stable_state_promoted:bool,pub import_allowed:bool,pub synced:bool
+}
+priv fn cp(x:[u8])->Vec<u8>{let a:Vec<u8>=[];for b in x{a.push(b)};move a}
+priv fn contains(xs:[Vec<u8>],id:[u8])->bool{for x in xs{if x==id{return true}};false}
+priv fn unique(xs:[Vec<u8>])->bool{
+ if xs.len()>128{return false};let seen:Vec<Vec<u8>>=[]
+ for x in xs{if x.len()!=32||contains(seen,x){return false};seen.push(x.clone())};true
+}
+priv fn index(a:ArchiveContext,id:[u8])->Option<u64>{
+ for i in 0..a.rows.len(){if a.rows[i].id==id{return .Some(i)}};.None
+}
+pub fn open_archive(inputs:[kaspa.blockserving.Input],header_source:[u8],body_source:[u8])->Result<ArchiveContext,Error>{
+ let .Ok(sealed)=kaspa.blockserving.open(inputs,header_source,body_source)else{return .Err(.Source)}
+ let rows=kaspa.blockserving.compact_rows(sealed)
+ .Ok(ArchiveContext{pin:kaspa.blockserving.archive_pin(),rows:move rows})
+}
+// Conditional direct-parent path, never actual selected-chain authority.
+// Failure to find an unseen ancestor is Unknown, not proof of conflict.
+pub fn relation(a:ArchiveContext,low:[u8],high:[u8])->Relation{
+ let .Some(l)=index(a,low)else{return .Unknown};let .Some(h)=index(a,high)else{return .Unknown}
+ let cur=h;let score=a.rows[l].score
+ for i in 0..a.rows.len(){
+  let r=a.rows[cur]
+  if r.id==low{return .Ancestor}
+  if r.score<=score{return .NotAncestor}
+  let .Some(parent)=r.parent else{return .Unknown}
+  let .Some(p)=index(a,parent)else{return .Unknown}
+  if a.rows[p].score>=r.score{return .Unknown}
+  cur=p
+ }
+ .Unknown
+}
+priv fn scope_ok(s:Scope)->bool{s.peer!=0&&s.route!=0&&(s.protocol==10||s.protocol==11)&&
+ s.generation.len()==32&&s.source==kaspa.blockserving.archive_pin()&&s.lifecycle.len()==32}
+priv fn same(a:Scope,b:Scope)->bool{
+ a.peer==b.peer&&a.protocol==b.protocol&&a.route==b.route&&a.generation==b.generation&&a.source==b.source&&a.lifecycle==b.lifecycle
+}
+priv fn valid(a:ArchiveContext,r:Report)->bool{
+ if r.stable.utxo&&!r.stable.smt{return false}
+ if !unique(r.known_headers)||!unique(r.known_bodies)||!unique(r.invalid_headers)||!unique(r.recent)||
+    r.recent.len()==0||r.recent.len()>4||r.recent[0]!=r.point||!contains(r.known_headers,r.point){return false}
+ for h in r.known_headers{if index(a,h).is_none()||contains(r.invalid_headers,h){return false}}
+ for h in r.invalid_headers{if index(a,h).is_none(){return false}}
+ for h in r.known_bodies{
+  let .Some(i)=index(a,h)else{return false}
+  if !contains(r.known_headers,h)||!a.rows[i].body{return false}
+ }
+ for i in 0..r.recent.len(){
+  if !contains(r.known_headers,r.recent[i]){return false}
+  if i>0&&relation(a,r.recent[i],r.recent[i-1])!=.Ancestor{return false}
+ }
+ true
+}
+priv fn envelope(m:kaspa.ibd.Message)->Option<Vec<u8>>{
+ kaspa.peerstream.encode_envelope(kaspa.peerstream.Envelope{payload_field:m.field,request_id:m.request_id,response_id:m.response_id,payload:m.payload.clone()},8192)
+}
+pub fn begin(a:ArchiveContext,s:Scope,r:Report,now:u64)->Result<Started,Error>{
+ if !scope_ok(s)||s.source!=a.pin{return .Err(.Scope)}
+ if !valid(a,r){return .Err(.Report)}
+ let .Some(x)=kaspa.ibd.start(s.protocol,s.route,now)else{return .Err(.Clock)}
+ let .Some(w)=envelope(x.request)else{return .Err(.Wire)}
+ .Ok(Started{capture:Negotiation{scope:s.clone(),local:r.clone(),s:x.session.clone(),records:[Record{incoming:false,raw:w.clone(),now:now}],
+ bytes:w.len(),started:now,last:now,failed:false},request:move w})
+}
+priv fn status(r:Report,h:[u8])->u8{
+ if contains(r.invalid_headers,h){2}else if contains(r.known_headers,h){1}else{0}
+}
+priv fn poison(mut n:Negotiation){n.failed=true;n.records=[]}
+pub fn receive_locator(mut n:Negotiation,s:Scope,raw:[u8],now:u64)->Result<Option<Vec<u8>>,Error>{
+ if n.failed{return .Err(.Terminal)}
+ if !same(s,n.scope){poison(mut n);return .Err(.Scope)}
+ if now<n.last{poison(mut n);return .Err(.Clock)}
+ if n.records.len()>=MAX_RECORDS||raw.len()>MAX_BYTES-n.bytes{poison(mut n);return .Err(.Bounds)}
+ let .Some(m)=kaspa.peerstream.decode_envelope(raw,8192)else{poison(mut n);return .Err(.Wire)}
+ let .Some(w)=kaspa.peerstream.encode_envelope(m,8192)else{poison(mut n);return .Err(.Wire)}
+ if raw!=w||m.payload_field!=54||m.request_id!=0||m.response_id!=0{poison(mut n);return .Err(.Wire)}
+ let .Some(ids)=kaspa.ibd.decode_locator(m.payload)else{poison(mut n);return .Err(.Wire)}
+ let statuses:Vec<u8>=[];for h in ids{statuses.push(status(n.local,h))}
+ let .Some(r)=kaspa.ibd.receive_locator(mut n.s,kaspa.ibd.Message{field:54,request_id:0,response_id:0,payload:m.payload.clone()},statuses,now)else{poison(mut n);return .Err(.Wire)}
+ n.records.push(Record{incoming:true,raw:cp(raw),now:now});n.bytes+=raw.len();n.last=now
+ if r.next is .Some(q){
+  let .Some(out)=envelope(q)else{poison(mut n);return .Err(.Wire)}
+  if n.records.len()>=MAX_RECORDS||out.len()>MAX_BYTES-n.bytes{poison(mut n);return .Err(.Bounds)}
+  n.records.push(Record{incoming:false,raw:out.clone(),now:now});n.bytes+=out.len()
+  return .Ok(.Some(move out))
+ }
+ .Ok(.None)
+}
+priv fn flags(f:Flags)->kaspa.postbody.ReportedFlags{
+ kaspa.postbody.ReportedFlags{anticone_stable:f.anticone,smt_stable:f.smt,utxo_stable:f.utxo}
+}
+pub fn finish(a:ArchiveContext,n:Negotiation,s:Scope,now:u64)->Result<Decision,Error>{
+ if n.failed{return .Err(.Terminal)}
+ if !same(s,n.scope)||!valid(a,n.local){return .Err(.Scope)}
+ if now<n.last{return .Err(.Clock)}
+ if n.s.phase!=.Negotiated&&n.s.phase!=.NoShared{return .Err(.Incomplete)}
+ let k=Kind.NoSharedProofGateRequired;let skew=Skew.Unknown
+ let f=n.local.stable;let stable=f.anticone&&f.smt&&f.utxo
+ if n.s.phase==.Negotiated{
+  let r=relation(a,n.local.point,n.s.known)
+  if r==.NotAncestor{k=.FinalityConflict}else if r==.Unknown{k=.IncompleteRelation}else{
+   if n.s.prune==n.local.point{skew=.Aligned}
+   else if contains(n.local.known_headers,n.s.prune)&&relation(a,n.local.point,n.s.prune)==.Ancestor{skew=.Leading}
+   else if contains(n.local.recent,n.s.prune){skew=.Lagging}
+   if skew==.Aligned{k=.Ordinary}
+   else if skew==.Lagging{k=if stable{.Ordinary}else{.LaggingTransitional}}
+   else if skew==.Leading{k=if stable&&contains(n.local.known_bodies,n.s.prune){.Ordinary}else{.PruningCatchup}}
+   else{k=.UnknownPeerPoint}
+  }
+ }
+ let p:Option<kaspa.postbody.Plan>=.None
+ if k==.Ordinary{
+  let .Ok(q)=kaspa.postbody.make_plan(.Ordinary,flags(f))else{return .Err(.Report)}
+  p=.Some(move q)
+ }else if k==.PruningCatchup{
+  let .Ok(q)=kaspa.postbody.make_plan(.PruningCatchup,flags(Flags{anticone:false,smt:false,utxo:false}))else{return .Err(.Report)}
+  p=.Some(move q)
+ }
+ .Ok(Decision{scope:s.clone(),local:n.local.clone(),kind:k,skew:skew,known:n.s.known.clone(),sink:n.s.sink.clone(),peer_point:n.s.prune.clone(),restarts:n.s.restarts,plan:move p,records:n.records.clone(),end_ms:now})
+}
+pub fn decision_scope(d:Decision)->Scope{d.scope.clone()}
+pub fn decision_local_point(d:Decision)->Vec<u8>{d.local.point.clone()}
+pub fn decision_peer_point(d:Decision)->Vec<u8>{d.peer_point.clone()}
+pub fn decision_sink(d:Decision)->Vec<u8>{d.sink.clone()}
+pub fn decision_known(d:Decision)->Vec<u8>{d.known.clone()}
+pub fn decision_records(d:Decision)->Vec<Record>{d.records.clone()}
+pub fn decision_steps(d:Decision)->Vec<kaspa.postbody.Step>{
+ if d.plan is .Some(p){return kaspa.postbody.plan_steps(p)};[]
+}
+pub fn summary(d:Decision)->Summary{
+ let need_trusted=false;let need_smt=false;let need_utxo=false
+ for s in decision_steps(d){
+  if s==.TrustedMissingBodies{need_trusted=true}
+  if s==.SmtState{need_smt=true}
+  if s==.UtxoSet{need_utxo=true}
+ }
+ Summary{kind:d.kind,skew:d.skew,restarts:d.restarts,need_trusted:need_trusted,need_smt:need_smt,need_utxo:need_utxo,reported_only:true,
+ independently_adopted_pruning:false,actual_local_state_authenticated:false,actual_peer_identity_authenticated:false,
+ requests_allowed:false,state_import_allowed:false,admission_allowed:false,synced:false}
+}
+priv fn encode(m:kaspa.peerstream.Envelope)->Option<Vec<u8>>{kaspa.peerstream.encode_envelope(m,MAX_BYTES)}
+// Existing ordinary branch resumes incomplete phases only on the local
+// point, and only after *reported* complete anticone. Catchup must
+// independently finalize its new pruning point: we refuse that gate.
+pub fn begin_snapshot(a:ArchiveContext,s:Scope,d:Decision,now:u64)->Result<SnapshotStarted,Error>{
+ if !same(s,d.scope){return .Err(.Scope)}
+ if now<d.end_ms{return .Err(.Clock)}
+ if d.kind!=.Ordinary||!d.local.stable.anticone||d.local.stable.utxo{return .Err(.Prerequisite)}
+ let .Some(i)=index(a,d.local.point)else{return .Err(.Source)}
+ let smt:Option<kaspa.pruningwire.SmtSession>=.None;let utxo:Option<kaspa.pruningwire.UtxoSession>=.None
+ let stage:SnapshotKind=if !d.local.stable.smt{SnapshotKind.Smt}else{.Utxo}
+ let wire:kaspa.peerstream.Envelope=if stage==.Smt{
+  let .Ok(x)=kaspa.pruningwire.start_smt(d.local.point,now)else{return .Err(.Wire)}
+  smt=.Some(x.state.clone());x.request.clone()
+ }else{
+  let .Ok(x)=kaspa.pruningwire.start_utxo(d.local.point,a.rows[i].root,now)else{return .Err(.Wire)}
+  utxo=.Some(x.state.clone());x.request.clone()
+ }
+ let .Some(raw)=encode(wire)else{return .Err(.Wire)}
+ .Ok(SnapshotStarted{capture:Snapshot{decision:d.clone(),stage:stage,smt:move smt,utxo:move utxo,
+ records:[Record{incoming:false,raw:raw.clone(),now:now}],bytes:raw.len(),last:now,closed:false},request:move raw})
+}
+priv fn abort_receipt(s:Snapshot,now:u64)->AbortReceipt{
+ AbortReceipt{decision:s.decision.clone(),stage:s.stage,records:s.records.clone(),end_ms:now}
+}
+priv fn add_frame(mut s:Snapshot,raw:[u8],incoming:bool,now:u64)->bool{
+ if s.records.len()>=MAX_RECORDS||raw.len()>MAX_BYTES-s.bytes{return false}
+ s.records.push(Record{incoming:incoming,raw:cp(raw),now:now});s.bytes+=raw.len();s.last=now;true
+}
+pub fn receive_snapshot(mut s:Snapshot,scope:Scope,raw:[u8],now:u64)->Result<SnapshotEvent,Error>{
+ if s.closed{return .Err(.Terminal)}
+ if !same(scope,s.decision.scope){s.closed=true;return .Err(.Scope)}
+ if now<s.last{s.closed=true;return .Err(.Clock)}
+ if !add_frame(mut s,raw,true,now){s.closed=true;return .Err(.Bounds)}
+ let .Some(m)=kaspa.peerstream.decode_envelope(raw,MAX_BYTES)else{s.closed=true;return .Err(.Wire)}
+ let .Some(canon)=encode(m)else{s.closed=true;return .Err(.Wire)}
+ if canon!=raw{s.closed=true;return .Err(.Wire)}
+ if s.stage==.Smt{
+  let .Some(st)=s.smt.clone()else{s.closed=true;return .Err(.Incomplete)}
+  let r=kaspa.pruningwire.receive_smt(mut st,m,now)
+  s.smt=.Some(st.clone())
+  match r{
+   .Err(e)=>{
+    s.closed=true
+    if e==.UnexpectedPoint&&kaspa.pruningwire.smt_review(st).is_none(){return .Ok(.Aborted(abort_receipt(s,now)))}
+    return .Err(.Wire)
+   },
+   .Ok(x)=>{
+    if x.event==.Done{
+     s.closed=true;let .Some(rv)=kaspa.pruningwire.smt_review(st)else{return .Err(.Incomplete)}
+     return .Ok(.SmtStructural(move rv))
+    }
+    if x.event==.NeedNext{
+     let .Ok(ack)=kaspa.pruningwire.next_smt(mut st,now)else{s.closed=true;return .Err(.Wire)}
+     s.smt=.Some(st.clone());let .Some(w)=encode(ack)else{s.closed=true;return .Err(.Wire)}
+     if !add_frame(mut s,w,false,now){s.closed=true;return .Err(.Bounds)}
+     return .Ok(.Progress(.Some(move w)))
+    }
+    return .Ok(.Progress(.None))
+   }
+  }
+ }
+ let .Some(st)=s.utxo.clone()else{s.closed=true;return .Err(.Incomplete)}
+ let r=kaspa.pruningwire.receive_utxo(mut st,m,now);s.utxo=.Some(st.clone())
+ match r{
+  .Err(e)=>{
+   s.closed=true
+   if e==.UnexpectedPoint&&kaspa.pruningwire.utxo_review(st).is_none(){return .Ok(.Aborted(abort_receipt(s,now)))}
+   .Err(.Wire)
+  },
+  .Ok(x)=>{
+   if x==.Done{
+    s.closed=true;let .Some(rv)=kaspa.pruningwire.utxo_review(st)else{return .Err(.Incomplete)}
+    return .Ok(.UtxoStructural(move rv))
+   }
+   if x==.NeedNext{
+    let .Ok(ack)=kaspa.pruningwire.next_utxo(mut st,now)else{s.closed=true;return .Err(.Wire)}
+    s.utxo=.Some(st.clone());let .Some(w)=encode(ack)else{s.closed=true;return .Err(.Wire)}
+    if !add_frame(mut s,w,false,now){s.closed=true;return .Err(.Bounds)}
+    return .Ok(.Progress(.Some(move w)))
+   }
+   .Ok(.Progress(.None))
+  }
+ }
+}
+pub fn abort_summary(r:AbortReceipt)->AbortSummary{
+ AbortSummary{stage:r.stage,records:r.records.len(),unexpected_point:true,would_end_peer_flow:true,same_flow_retry_allowed:false,
+ needs_new_negotiation:true,actual_peer_point_authenticated:false,stable_state_promoted:false,import_allowed:false,synced:false}
+}
+pub fn abort_records(r:AbortReceipt)->Vec<Record>{r.records.clone()}
+pub fn abort_scope(r:AbortReceipt)->Scope{r.decision.scope.clone()}
+pub fn abort_point(r:AbortReceipt)->Vec<u8>{r.decision.local.point.clone()}
+// Rust IbdFlow.start_impl returns Err on snapshot point change; it is not
+// the bounded locator zoom-restart case. Require fresh reported peer
+// lifecycle and new full locator. Cannot promote interrupted snapshot
+// flags from same generation/point by recycling old receipt.
+pub fn restart(a:ArchiveContext,r:AbortReceipt,next:Scope,local:Report,now:u64)->Result<Started,Error>{
+ let old=r.decision.scope
+ if now<=r.end_ms{return .Err(.Clock)}
+ if next.peer==old.peer||next.lifecycle==old.lifecycle||next.source!=old.source{return .Err(.Stale)}
+ if next.generation==old.generation{
+  if local.point!=r.decision.local.point{return .Err(.Stale)}
+  if r.stage==.Smt&&local.stable.smt{return .Err(.Stale)}
+  if r.stage==.Utxo&&local.stable.utxo{return .Err(.Stale)}
+ }
+ begin(a,next,local,now)
+}

@@ -1,0 +1,90 @@
+namespace kaspa.discovery_session
+
+// Harness for a single peer connection. owner is a nonzero local transport-handle
+// supplied by the host; it is never taken from the wire nor a peer credential.
+pub struct Receiver {
+    owner: u64
+    requested: bool
+    closed: bool
+    decoder: kaspa.peerstream.Decoder
+}
+
+pub enum AddressStep {
+    ForeignPeer
+    NotRequested
+    Closed
+    NeedMore(u64,u64)
+    Other(u64,kaspa.peerstream.SessionEvent)
+    Accepted(u64,Vec<kaspa.address_wire.AdvertisedAddress>)
+    InvalidAddresses(u64)
+    StreamFault(u64)
+    PeerRejected(u64)
+}
+
+// Max typed list payload + room for the canonical protobuf envelope.
+pub const DISCOVERY_FRAME_LIMIT: u64 = 87532
+
+// Admission is additionally restricted to the host-configured fixture endpoint and
+// expected Version ID. The ID is self-declared on the wire, not authentication.
+pub struct ExpectedPeer { id: Vec<u8>, transport_ip: Vec<u8> }
+
+pub fn open(owner:u64, expected:ExpectedPeer, transcript:Vec<kaspa.peerhandshake.TranscriptEvent>, local_id:[u8], transport_ip:[u8], roster:Vec<kaspa.peerhandshake.PeerKey>) -> Option<Receiver> {
+    if owner==0 || expected.id.len()!=16 || expected.transport_ip.len()!=transport_ip.len() {return .None}
+    if transport_ip.len()!=4 && transport_ip.len()!=16 {return .None}
+    for i in 0..transport_ip.len() {if expected.transport_ip[i]!=transport_ip[i] {return .None}}
+    if transcript.len()!=6 {return .None}
+    let found=false
+    for i in 0..transcript.len() {
+        if transcript[i] is .PeerVersion(v) {if v.peer_id!=expected.id {return .None}; found=true}
+    }
+    if !found {return .None}
+    let .Complete(_) = kaspa.peerhandshake.evaluate_transcript(transcript,local_id,transport_ip,roster) else { return .None }
+    let .Some(d) = kaspa.peerstream.new_decoder(DISCOVERY_FRAME_LIMIT) else { return .None }
+    .Some(Receiver {owner:owner,requested:false,closed:false,decoder:move d})
+}
+
+// Pinned ReceiveAddressesFlow uses make_message!: both route IDs are zero.
+// Empty RequestAddresses means false include_all_subnetworks and absent subnetwork.
+pub fn request(mut s:Receiver, owner:u64) -> Option<Vec<u8>> {
+    if owner!=s.owner || s.requested || s.closed { return .None }
+    let m=kaspa.peerstream.Envelope {payload_field:6,request_id:0,response_id:0,payload:[]}
+    let .Some(raw)=kaspa.peerstream.encode_envelope(m,DISCOVERY_FRAME_LIMIT) else {return .None}
+    let .Some(out)=kaspa.grpc_record.frame_message(raw,DISCOVERY_FRAME_LIMIT) else {return .None}
+    s.requested=true
+    .Some(move out)
+}
+
+// No addresses are committed piecemeal; return a complete typed batch once.
+// Other is handed back to the caller, not swallowed. On success this *flow*
+// finishes; it does not request that the host terminate its peer connection.
+pub fn receive(mut s:Receiver, owner:u64, buf:[u8]) -> AddressStep {
+    if owner!=s.owner {return .ForeignPeer}
+    if s.closed {return .Closed}
+    if !s.requested {return .NotRequested}
+    let step=kaspa.peerstream.feed(mut s.decoder,buf)
+    match step {
+        .NeedMore(n,target) => .NeedMore(n,target),
+        .Fault(n,_) => {s.closed=true; .StreamFault(n)},
+        .Closed => {s.closed=true; .Closed},
+        .Event(n,event) => {
+            if event is .RejectNotice(_) {s.closed=true; return .PeerRejected(n)}
+            if event is .Routed {route:r,envelope:e} {
+                if r is .PayloadField(1) && e.payload_field==1 {
+                    if e.request_id!=0 || e.response_id!=0 {s.closed=true; return .InvalidAddresses(n)}
+                    let .Some(batch)=kaspa.address_wire.decode_addresses(e.payload) else {s.closed=true; return .InvalidAddresses(n)}
+                    s.closed=true
+                    return .Accepted(n,move batch)
+                }
+            }
+            .Other(n,move event)
+        }
+    }
+}
+
+// On disconnect, invalidate this session even when the frame boundary is clean.
+// A reconnect must receive a different host handle and complete a new handshake.
+pub fn disconnect(mut s:Receiver,owner:u64) -> Option<kaspa.peerstream.EndEvent> {
+    if owner!=s.owner || s.closed {return .None}
+    s.closed=true
+    .Some(kaspa.peerstream.finish(mut s.decoder))
+}

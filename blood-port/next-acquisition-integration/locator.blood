@@ -1,0 +1,41 @@
+// Offline ordinary IBD negotiation against a sealed local startup view.
+// A peer supplies only wire bytes, never local block statuses.
+namespace kaspa.tn10_native_acquisition
+priv fn step_local_locator(a:kaspa.tn10_local_authority.LocalAuthority,mut s:kaspa.ibd.Session,wire:[u8],now:u64)->bool{
+ let .Some(m)=kaspa.peerstream.decode_envelope(wire,2352) else{return false}
+ if m.payload_field!=54||m.request_id!=0||m.response_id!=0{return false}
+ let .Some(ids)=kaspa.ibd.decode_locator(m.payload) else{return false}
+ let statuses:Vec<u8>=[]
+ for id in ids{
+  statuses.push(match kaspa.tn10_local_authority.local_status(a,id){
+   .AuthenticatedLocalGenesisBody=>1u8,.MissingAuthenticatedStatus=>0u8
+  })
+ }
+ kaspa.ibd.receive_locator(mut s,kaspa.ibd.Message{field:m.payload_field,request_id:m.request_id,response_id:m.response_id,payload:m.payload.clone()},statuses,now).is_some()
+}
+priv fn locator_file(path:str,h:str)->Result<Vec<u8>,Error> needs {std.sys.Fs}{
+ let .Some(pin)=parse_hex(h) else{return .Err(.Pin)};read_pinned(path,2352,pin)
+}
+pub fn local_locator_command()->u8 needs {std.sys.Fs,std.sys.Env,std.sys.Stdio}{
+ let args:Vec<str>=[];for i in 0..10{let .Some(v)=std.sys.Env.arg(i) else{break};args.push(v)}
+ if args.len()!=7&&args.len()!=9{return err("Expected locator-review FRAME SHA [ZOOM_FRAME SHA]")}
+ let .Ok(x)=runtime_source(args[1],args[2],args[3]) else{return err("Runtime source refused")}
+ let .Ok(v)=kaspa.tn10_node_startup.read_only(x.p,x.config,x.roster.sources) else{return err("Local authority unavailable")}
+ let .Ok(receipt)=source_view(x,v) else{return err("Roster and persisted view binding refused")}
+ let auth=kaspa.tn10_node_startup.local_authority(v)
+ let snap=kaspa.tn10_native_node.summary(receipt.snapshot)
+ if !snap.lifecycle.clean_shutdown||!snap.lifecycle.genesis_checkpoint_verified||snap.lifecycle.local_known_status_rows!=1{return err("Unsupported local authority state")}
+ let .Some(begin)=kaspa.ibd.start(11,1,0) else{return err("Session unavailable")}
+ let s=begin.session
+ let .Ok(f)=locator_file(args[5],args[6]) else{return err("Expected pinned bounded locator envelope")}
+ if !step_local_locator(auth,mut s,f,1){return err("Initial locator refused")}
+ if args.len()==9{
+  if s.phase!=.LocatorZoom{return err("Unexpected second locator")}
+  let .Ok(z)=locator_file(args[7],args[8]) else{return err("Expected pinned bounded zoom envelope")}
+  if !step_local_locator(auth,mut s,z,2){return err("Zoom locator refused")}
+ }
+ let phase=match s.phase{.Negotiated=>"negotiated",.NoShared=>"no-shared",.LocatorZoom=>"needs-zoom",.LocatorFull=>"needs-full-restart",_=>return err("Unexpected phase")}
+ let k=if s.known.len()==32{quote(s.known)}else{"null"}
+ let low=if s.phase==.LocatorZoom{quote(s.low_bound)}else{"null"};let high=if s.phase==.LocatorZoom{quote(s.high_bound)}else{"null"}
+ emit("{\"event\":\"offline-locator-review\",\"phase\":\"${phase}\",\"highestKnown\":${k},\"zoomLow\":${low},\"zoomHigh\":${high},\"lifecycleDigest\":${quote(snap.lifecycle_digest)},\"localKnownStatusRows\":${snap.lifecycle.local_known_status_rows},\"admissionAllowed\":false,\"networkStarted\":false,\"synced\":false}")
+}

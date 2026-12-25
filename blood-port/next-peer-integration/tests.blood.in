@@ -1,0 +1,131 @@
+namespace kaspa.discovery_session
+
+fn local_id() -> Vec<u8> { [1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0] }
+fn remote_id() -> Vec<u8> { [2,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0] }
+fn exchange(network:Vec<u8>) -> Vec<kaspa.peerhandshake.TranscriptEvent> {
+    let v=kaspa.peerhandshake.VersionInfo {protocol_version:10,services:0,timestamp_bits:0,address:.None,peer_id:remote_id(),user_agent:[],disable_relay_tx:false,subnetwork_id:.None,network:network.clone()}
+    [.LocalVersion,.PeerVersion(move v),.LocalVerack,.PeerVerack,.LocalReady,.PeerReady]
+}
+fn expected() -> ExpectedPeer { ExpectedPeer {id:remote_id(),transport_ip:[192,0,2,8]} }
+fn session() -> Option<Receiver> {
+    open(77,expected(),exchange(kaspa.peerhandshake.tn10_name()),local_id(),[192,0,2,8],[])
+}
+fn expected_pair() -> Vec<u8> { @PAIR@ }
+
+test "genuine completed TN10 handshake is required; neither identity nor IP is inferred from advertisement" {
+    assert open(77,expected(),[.LocalVersion],local_id(),[192,0,2,8],[]).is_none()
+    assert open(77,expected(),exchange([1]),local_id(),[192,0,2,8],[]).is_none()
+    assert open(77,expected(),exchange(kaspa.peerhandshake.tn10_name()),remote_id(),[192,0,2,8],[]).is_none()
+    let known=kaspa.peerhandshake.PeerKey {identity:remote_id(),connection_ip:[192,0,2,8]}
+    assert open(77,expected(),exchange(kaspa.peerhandshake.tn10_name()),local_id(),[192,0,2,8],[move known]).is_none()
+    assert open(0,expected(),exchange(kaspa.peerhandshake.tn10_name()),local_id(),[192,0,2,8],[]).is_none()
+}
+
+test "completed TN10 handshake alone does not grant a discovery session" {
+    let unexpected=ExpectedPeer {id:local_id(),transport_ip:[192,0,2,8]}
+    assert open(77,unexpected,exchange(kaspa.peerhandshake.tn10_name()),local_id(),[192,0,2,8],[]).is_none()
+    assert open(77,expected(),exchange(kaspa.peerhandshake.tn10_name()),local_id(),[192,0,2,9],[]).is_none()
+}
+
+test "generated request equals upstream protoc; only one pending request" {
+    let .Some(s)=session() else {assert false; return}
+    assert receive(mut s,77,expected_pair()) is .NotRequested
+    assert request(mut s,81).is_none()
+    let .Some(r)=request(mut s,77) else {assert false; return}
+    let expect:Vec<u8>=@REQUEST@
+    assert r==expect
+    assert request(mut s,77).is_none()
+}
+
+test "all byte split points yield the same ordered IPv4 and IPv6 typed pair" {
+    let frame=expected_pair()
+    for k in 0..frame.len() {
+        let .Some(s)=session() else {assert false;return}
+        assert request(mut s,77).is_some()
+        let .NeedMore(n,_) = receive(mut s,77,frame[0..k]) else {assert false;return}
+        assert n==k
+        let .Accepted(consumed,peers)=receive(mut s,77,frame[k..frame.len()]) else {assert false;return}
+        assert consumed==frame.len()-k && peers.len()==2
+        let a:Vec<u8>=[192,0,2,19]
+        let b:Vec<u8>=[32,1,13,184,0,0,0,0,0,0,0,0,0,0,0,2]
+        assert peers[0].ip==a && peers[0].port==16211 && peers[1].ip==b && peers[1].port==1
+        assert receive(mut s,77,frame) is .Closed
+        assert request(mut s,77).is_none()
+    }
+}
+
+test "two peers cannot splice fragments and other routes are not consumed by discovery" {
+    let .Some(s)=session() else {assert false;return}
+    assert request(mut s,77).is_some()
+    let r:Vec<u8>=@OTHER@
+    let .Other(count,.Routed {route:.ResponseId(42),envelope:_})=receive(mut s,77,r) else {assert false;return}
+    assert count==r.len()
+    let frame=expected_pair()
+    assert receive(mut s,77,frame[0..4]) is .NeedMore(4,5)
+    assert receive(mut s,100,frame[4..frame.len()]) is .ForeignPeer
+    assert disconnect(mut s,100).is_none()
+    assert receive(mut s,77,frame[4..frame.len()]) is .Accepted(_, _)
+}
+
+test "two concatenated records preserve precise consumption for an unrelated keepalive and the final batch" {
+    let .Some(s)=session() else {assert false;return}
+    assert request(mut s,77).is_some()
+    let pair=expected_pair()
+    let both:Vec<u8>=@PING@
+    let first=both.len()
+    for b in pair {both.push(b)}
+    let .Other(n,.Keepalive(_))=receive(mut s,77,both) else {assert false;return}
+    assert n==first
+    let .Accepted(m,batch)=receive(mut s,77,both[n..both.len()]) else {assert false;return}
+    assert m+n==both.len() && batch.len()==2
+}
+
+test "in-domain empty address list is a successful one-shot result" {
+    let .Some(s)=session() else {assert false;return}
+    assert request(mut s,77).is_some()
+    let frame:Vec<u8>=@EMPTY@
+    let .Accepted(n,batch)=receive(mut s,77,frame) else {assert false;return}
+    assert n==frame.len() && batch.len()==0
+}
+
+test "valid first address and malformed second yield no partial batch" {
+    let .Some(s)=session() else {assert false;return}
+    assert request(mut s,77).is_some()
+    let bad:Vec<u8>=@BADIP@
+    let .InvalidAddresses(n)=receive(mut s,77,bad) else {assert false;return}
+    assert n==bad.len() && receive(mut s,77,expected_pair()) is .Closed
+}
+
+test "request identifier on default Addresses route violates strict profile" {
+    let .Some(s)=session() else {assert false;return}
+    assert request(mut s,77).is_some()
+    let frame:Vec<u8>=@BADID@
+    assert receive(mut s,77,frame) is .InvalidAddresses(_)
+    assert receive(mut s,77,[]) is .Closed
+}
+
+test "length-bound violation fails closed without waiting for body" {
+    let .Some(s)=session() else {assert false;return}
+    assert request(mut s,77).is_some()
+    assert receive(mut s,77,[0,0,2,0,0]) is .StreamFault(5)
+    assert receive(mut s,77,expected_pair()) is .Closed
+}
+
+test "disconnect on partial record does not leak bytes to the next handshake" {
+    let .Some(s)=session() else {assert false;return}
+    assert request(mut s,77).is_some()
+    assert receive(mut s,77,[0,0,0]) is .NeedMore(3,5)
+    assert disconnect(mut s,77) is .Some(.Truncated(3))
+    assert receive(mut s,77,expected_pair()) is .Closed
+    let .Some(fresh)=open(78,expected(),exchange(kaspa.peerhandshake.tn10_name()),local_id(),[192,0,2,8],[]) else {assert false;return}
+    assert receive(mut fresh,77,expected_pair()) is .ForeignPeer
+    assert receive(mut fresh,78,expected_pair()) is .NotRequested
+}
+
+test "peer Reject terminates outstanding request" {
+    let .Some(s)=session() else {assert false;return}
+    assert request(mut s,77).is_some()
+    let frame:Vec<u8>=@REJECT@
+    assert receive(mut s,77,frame) is .PeerRejected(_)
+    assert receive(mut s,77,expected_pair()) is .Closed
+}

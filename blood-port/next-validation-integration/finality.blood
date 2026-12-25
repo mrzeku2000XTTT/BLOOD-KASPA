@@ -1,0 +1,65 @@
+// Absolute finality of one *ordered, Merkle-bound body*. Never a UTXO verdict.
+namespace kaspa.body_clock
+
+@derive(Copy,Eq)
+pub enum Timing {
+    Checked(u64),             // Number of transactions (coinbase included).
+    NeedDaa(u64), NeedMedian(u64), // First transaction needing a missing clock.
+    NotFinalized(u64,u64),    // Transaction ordinal and first non-final input.
+    Unreadable(u64)
+}
+pub enum Review {
+    BadIdentity(kaspa.block_admission.IdentityError),
+    BadBody(kaspa.block_body_validation.Outcome),
+    HeaderFailure,
+    WaitingForHistory(kaspa.header_pipeline.MissingContext,Timing),
+    AnchoredSubsetOnly(Timing)
+}
+// Both quantities can be available only from the same candidate's actual
+// header pipeline. Private: no public interface accepts raw scalar clocks.
+priv fn ordinary_clock(lock:u64,seqs:[u64],ordinal:u64,clocks:Option<[u64;2]>)->Timing {
+    if lock==0 {return .Checked(1)}
+    if clocks is .None {
+        if lock<500000000000 {return .NeedDaa(ordinal)}
+        return .NeedMedian(ordinal)
+    }
+    let .Some(c)=clocks else {return .Unreadable(ordinal)}
+    // The Rust body processor obtains its clock *before* it asks whether all
+    // input sequences are maxed. Do not skip a missing PMT on a time lock.
+    for i in 0..seqs.len() {
+        if !kaspa.context_validation.absolute_finalized(lock,seqs[i],c[0],c[1]) {
+            return .NotFinalized(ordinal,i)
+        }
+    }
+    .Checked(1)
+}
+priv fn ordered(pre:[Vec<u8>],clocks:Option<[u64;2]>)->Timing {
+    for i in 0..pre.len() {
+        let .Some(tx)=kaspa.body.parse_full(pre[i]) else {return .Unreadable(i)}
+        let seqs:Vec<u64>=[]
+        for v in tx.inputs {seqs.push(v.sequence)}
+        let t=ordinary_clock(tx.lock_time,seqs,i,clocks)
+        if !(t is .Checked(_)) {return t}
+    }
+    .Checked(pre.len())
+}
+// Uses the existing product admission path. Does not accept supplied reports,
+// unhashed body records, claimed transaction clocks, or state-mutation handles.
+pub fn review_tn10(pre:[u8],claim:[u8],txs:[Vec<u8>],now:u64,a:kaspa.header_pipeline.Anchor,
+                   previous:[kaspa.header.Header],pruning:[u8;32])->Review {
+    let base=kaspa.block_admission.review_preimage_tn10(pre,claim,txs,now,a,previous,pruning)
+    match base {
+        .IdentityFailure(e)=>.BadIdentity(e),
+        .Incomplete(r)=>{
+            if !(r.body is .Accepted(_)) {return .BadBody(r.body)}
+            if r.header is .ContextFailure(.Unavailable(reason)) {
+                return .WaitingForHistory(reason,ordered(txs,.None))
+            }
+            .HeaderFailure
+        },
+        .PartialPass(r)=>{
+            let .PartialPass(_,h)=r.header else {return .HeaderFailure}
+            .AnchoredSubsetOnly(ordered(txs,.Some([h.daa_score,h.median_time])))
+        }
+    }
+}

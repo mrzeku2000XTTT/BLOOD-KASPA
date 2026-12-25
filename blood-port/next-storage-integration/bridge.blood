@@ -1,0 +1,67 @@
+// Read-only normal SMT LeafUpdate evidence on a recovered lab snapshot.
+namespace kaspa.score_evidence
+
+@derive(Copy)
+pub enum Error { Bounds, Image, Journal, Incomplete, Generation, Chain, Header, Transition, Row, Scope }
+pub struct View { priv snapshot:kaspa.persist.Snapshot, priv tip_index:u64 }
+pub struct Review { priv key:Vec<u8>, priv score:u64, priv cutoff:u64, priv eligible:bool, priv lanes:u64 }
+priv fn bytes(a:[u8])->Vec<u8> { let v:Vec<u8>=[]; for b in a {v.push(b)}; move v }
+priv fn le(n:u64)->Vec<u8> {
+    let v:Vec<u8>=[]; for i in 0..8 {v.push(((n>>(i*8))&255).to_u8())}; move v
+}
+priv fn u64le(v:[u8])->u64 {
+    let n:u64=0; for i in 0..8 {n=n|(v[i].to_u64()<<(i*8))}; n
+}
+priv fn pref(n:u8,key:[u8])->Vec<u8>{
+    let v:Vec<u8>=[n];for b in key {v.push(b)};move v
+}
+priv fn id_at(s:kaspa.persist.Snapshot,i:u64)->Option<Vec<u8>> {
+    let ix=le(i)
+    let h=kaspa.persist.get(s,pref(20,ix))?
+    let back=kaspa.persist.get(s,pref(21,h))?
+    if h.len()!=32||back!=ix{return .None};.Some(move h)
+}
+
+// pin is the independently expected SHA-256 of the canonical *recovered*
+// snapshot, not the raw checkpoint, frame checksum, or caller-given revision.
+pub fn open(checkpoint:[u8],wal:[u8],revision:u64,pin:[u8])->Result<View,Error>{
+    if pin.len()!=32||checkpoint.len()>65536||wal.len()>131072{return .Err(.Bounds)}
+    let .Ok(cp)=kaspa.persist.decode(checkpoint) else{return .Err(.Image)}
+    let .Ok(r)=kaspa.journal.replay(cp,wal) else{return .Err(.Journal)}
+    if r.incomplete_tail||r.valid_bytes!=wal.len(){return .Err(.Incomplete)}
+    if kaspa.persist.revision(r.snapshot)!=revision ||
+        bytes(std.crypto.sha256(kaspa.persist.encode(r.snapshot)))!=pin{return .Err(.Generation)}
+    let .Some(tip)=kaspa.persist.get(r.snapshot,[22]) else{return .Err(.Chain)}
+    if tip.len()!=8{return .Err(.Chain)}
+    let index=u64le(tip)
+    if id_at(r.snapshot,index).is_none(){return .Err(.Chain)}
+    .Ok(View{snapshot:r.snapshot.clone(),tip_index:index})
+}
+
+// A single normal leaf-update key, never a structural or IBD row. Refuses
+// expiration and no-update transitions rather than inferring incomplete data.
+pub fn review(v:View,i:u64,t:kaspa.active_sequence.Transition,header:[u8],key:[u8],cutoff:u64)->Result<Review,Error>{
+    if i==0||i>v.tip_index||header.len()>65536||key.len()>46{return .Err(.Bounds)}
+    let .Some(id)=id_at(v.snapshot,i) else{return .Err(.Chain)}
+    let .Some(parent)=id_at(v.snapshot,i-1) else{return .Err(.Chain)}
+    let r=kaspa.active_sequence.receipt(t)
+    if r.block.id!=id||r.block.selected!=parent{return .Err(.Chain)}
+    let .Some(h)=kaspa.header.parse_preimage(header) else{return .Err(.Header)}
+    if kaspa.hash.block_hash(header)!=.Some(id.clone()) || h.blue_score!=r.block.blue ||
+        h.timestamp!=r.block.timestamp||h.daa_score!=r.block.daa{return .Err(.Header)}
+    if h.level_counts.len()==0{return .Err(.Header)}
+    let direct=for j in 0..h.level_counts[0] {if h.parents[32*j..32*j+32]==parent{break true}} else {false}
+    if !direct{return .Err(.Chain)}
+    if kaspa.active_sequence.require_commit(t,h.accepted_id_merkle_root) is .Err(_){return .Err(.Transition)}
+    if r.expired_count!=0||r.updates.len()==0{return .Err(.Scope)}
+    let .Some(row)=kaspa.storage.decode_key(key) else{return .Err(.Row)}
+    if row.kind!=0||row.batch.is_some(){return .Err(.Scope)}
+    if row.block_hash!=id||row.blue_score!=h.blue_score{return .Err(.Row)}
+    let .Some(d)=kaspa.storage.would_prune(key,cutoff) else{return .Err(.Row)}
+    .Ok(Review{key:bytes(key),score:h.blue_score,cutoff:cutoff,eligible:d,lanes:r.updates.len()})
+}
+pub fn physical_key(x:Review)->Vec<u8>{x.key.clone()}
+pub fn blue_score(x:Review)->u64{x.score}
+pub fn updates(x:Review)->u64{x.lanes}
+pub fn included(x:Review)->bool{x.eligible}
+pub fn range(x:Review)->kaspa.storage.KeyRange{kaspa.storage.prune_range(x.cutoff)}

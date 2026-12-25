@@ -1,0 +1,240 @@
+// Bounded pure KIP-21 active-lane state across immutable selected-parent
+// branches. Actual accepted source ordering is a caller responsibility;
+// this module computes commitments, not transaction or block admission.
+namespace kaspa.active_sequence
+
+pub const MAX_LANES:u64=64
+pub const MAX_SOURCES:u64=256
+pub const MAX_ACTIVITY:u64=2048
+pub const MAX_CHAIN:u64=1024
+pub struct Entry {key:Vec<u8>,leaf:Vec<u8>}
+pub struct Lane {id:Vec<u8>,key:Vec<u8>,tip:Vec<u8>,last_blue:u64}
+pub struct Marker {id:Vec<u8>,blue:u64,sequence:Vec<u8>}
+pub struct Engine {priv finality:u64,priv empty_hashes:Vec<Vec<u8>>}
+pub struct Branch {
+    priv rules_finality:u64,priv timestamp:u64,priv markers:Vec<Marker>,
+    priv lanes:Vec<Lane>,priv lanes_root:Vec<u8>
+}
+pub struct Accepted {ordinal:u64,id:Vec<u8>,version:u16,lane_id:Vec<u8>}
+pub struct Source {id:Vec<u8>,blue_work_be:Vec<u8>,miner_payload:Vec<u8>,accepted:Vec<Accepted>}
+pub struct Block {id:Vec<u8>,selected:Vec<u8>,timestamp:u64,daa:u64,blue:u64}
+pub struct LaneUpdate {
+    lane_id:Vec<u8>,key:Vec<u8>,prior_ref:Vec<u8>,new_tip:Vec<u8>,
+    activity_digest:Vec<u8>,accepted_count:u64,reactivated:bool
+}
+pub struct Receipt {
+    block:Block,shortcut:Marker,parent_sequence:Vec<u8>,context:Vec<u8>,
+    active_before:u64,expired_count:u64,activated_count:u64,active_after:u64,
+    updates:Vec<LaneUpdate>,payloads:Vec<Vec<u8>>,payload_root:Vec<u8>,
+    lanes_root:Vec<u8>,activity_root:Vec<u8>,payload_context:Vec<u8>,
+    state_root:Vec<u8>,sequence:Vec<u8>,accepted_count:u64
+}
+pub struct Transition {priv next:Branch,priv receipt:Receipt}
+@derive(Copy)
+pub enum Error { Bounds,Malformed,Duplicate,Order,WrongParent,WrongRules,WrongCommit,Arithmetic }
+fn vec(a:[u8])->Vec<u8>{let v:Vec<u8>=[];for b in a{v.push(b)};move v}
+fn push(mut v:Vec<u8>,a:[u8]){for b in a{v.push(b)}}
+fn le(mut v:Vec<u8>,n:u64){for i in 0..8{v.push(((n>>(8*i))&255).to_u8())}}
+fn zero()->Vec<u8>{Vec.filled(32,0u8)}
+fn b3(tag:[u8],a:[u8])->Option<Vec<u8>>{
+    if tag.len()>32{return .None}
+    let k:[u8;32]=[0u8;32]
+    for i in 0..tag.len(){k[i]=tag[i]}
+    .Some(vec(std.hash.blake3_keyed(k,a)))
+}
+fn pair(tag:[u8],a:[u8],b:[u8])->Option<Vec<u8>>{
+    if a.len()!=32||b.len()!=32{return .None}
+    let v=vec(a);push(mut v,b);b3(tag,v)
+}
+fn node(a:[u8],b:[u8])->Option<Vec<u8>>{pair(b"SeqCommitActiveNode",a,b)}
+fn collapsed(a:[u8],b:[u8])->Option<Vec<u8>>{pair(b"SeqCommitActiveCollapsedNode",a,b)}
+fn bit(a:[u8],d:u64)->bool{(a[d/8]&(128u8>>(d%8).to_u8()))!=0}
+pub fn engine(finality:u64)->Option<Engine>{
+    if finality==0||finality>1000000{return .None}
+    let e:Vec<Vec<u8>>=[zero()]
+    for i in 1..257 {let t=node(e[i-1],e[i-1])?;e.push(t)}
+    .Some(Engine{finality:finality,empty_hashes:move e})
+}
+pub fn finality(e:Engine)->u64{e.finality}
+pub fn empty_root(e:Engine)->Vec<u8>{e.empty_hashes[256].clone()}
+fn cmp(a:Entry,b:Entry)->std.Ordering{
+    for i in 0..32{if a.key[i]<b.key[i]{return .Less};if a.key[i]>b.key[i]{return .Greater}}
+    .Equal
+}
+// Sorted nonzero entries, recursive only at actual forks (at most N-1),
+// not 256 calls for a shared prefix. The shared prefix ascent uses exact
+// depth-specific empty hashes; one-leaf subtrees collapse at any depth.
+fn subtree(e:Engine,v:[Entry],lo:u64,hi:u64,depth:u64)->Option<Vec<u8>>{
+    if depth>256||hi<lo||hi>v.len(){return .None}
+    if hi==lo{return .Some(e.empty_hashes[256-depth].clone())}
+    if hi==lo+1{return collapsed(v[lo].key,v[lo].leaf)}
+    let d=depth
+    while d<256&&bit(v[lo].key,d)==bit(v[hi-1].key,d){d+=1}
+    if d>=256{return .None}
+    let split=lo
+    while split<hi&&!bit(v[split].key,d){split+=1}
+    if split==lo||split==hi{return .None}
+    let left=subtree(e,v,lo,split,d+1)?
+    let right=subtree(e,v,split,hi,d+1)?
+    let r=node(left,right)?
+    let j=d
+    while j>depth{
+        j-=1
+        let sibling=e.empty_hashes[255-j]
+        r=if bit(v[lo].key,j){node(sibling,r)?}else{node(r,sibling)?}
+    }
+    .Some(move r)
+}
+pub fn smt_root(e:Engine,entries:[Entry])->Option<Vec<u8>>{
+    if entries.len()>MAX_LANES{return .None}
+    let sorted:Vec<Entry>=[]
+    for item in entries{
+        if item.key.len()!=32||item.leaf.len()!=32||item.leaf==zero(){return .None}
+        sorted.push(item.clone())
+    }
+    sorted.sort_by(cmp)
+    for i in 1..sorted.len(){if sorted[i-1].key==sorted[i].key{return .None}}
+    subtree(e,sorted,0,sorted.len(),0)
+}
+fn leaf(l:Lane)->Option<Vec<u8>>{
+    if l.tip.len()!=32||l.id.len()!=20||l.key!=kaspa.seqcommit.lane_key(l.id)?{return .None}
+    let t=l.tip.clone();le(mut t,l.last_blue)
+    b3(b"SeqCommitActiveLeaf",t)
+}
+pub fn lane_root(e:Engine,lanes:[Lane])->Option<Vec<u8>>{
+    if lanes.len()>MAX_LANES{return .None}
+    let items:Vec<Entry>=[]
+    for l in lanes{items.push(Entry{key:l.key.clone(),leaf:leaf(l)?})}
+    smt_root(e,items)
+}
+pub fn miner_payload_leaf(s:Source)->Option<Vec<u8>>{
+    if s.id.len()!=32||s.blue_work_be.len()>24||s.miner_payload.len()>65536{return .None}
+    let p=b3(b"PayloadDigest",s.miner_payload)?
+    let b=s.id.clone()
+    let start:u64=0
+    while start<s.blue_work_be.len()&&s.blue_work_be[start]==0{start+=1}
+    le(mut b,s.blue_work_be.len()-start);push(mut b,s.blue_work_be[start..s.blue_work_be.len()]);push(mut b,p)
+    b3(b"SeqCommitMinerPayloadLeaf",b)
+}
+// Explicit caller-asserted unpruned chain origin; no claim that arbitrary
+// supplied genesis id/seq belongs to a network. Archive adapter binds the
+// original verified genesis. Initial header state (not virtual post-genesis)
+// starts with an empty lane tree.
+pub fn chain_origin(e:Engine,genesis_id:[u8],timestamp:u64,genesis_sequence:[u8])->Option<Branch>{
+    if genesis_id.len()!=32||genesis_id==zero()||genesis_sequence.len()!=32{return .None}
+    .Some(Branch{rules_finality:e.finality,timestamp:timestamp,
+        markers:[Marker{id:vec(genesis_id),blue:0,sequence:vec(genesis_sequence)}],
+        lanes:[],lanes_root:empty_root(e)})
+}
+pub fn tip(s:Branch)->Marker{s.markers[s.markers.len()-1].clone()}
+pub fn history(s:Branch)->Vec<Marker>{s.markers.clone()}
+pub fn lanes(s:Branch)->Vec<Lane>{s.lanes.clone()}
+pub fn root(s:Branch)->Vec<u8>{s.lanes_root.clone()}
+pub fn branch(t:Transition)->Branch{t.next.clone()}
+pub fn receipt(t:Transition)->Receipt{t.receipt.clone()}
+fn cutoff(parent:Branch,blue:u64,f:u64)->Marker{
+    if blue<=f{return parent.markers[0].clone()}
+    let target=blue-f-1;let i=parent.markers.len()
+    while i>0{i-=1;if parent.markers[i].blue<=target{return parent.markers[i].clone()}}
+    parent.markers[0].clone()
+}
+fn index(lanes:[Lane],k:[u8])->Option<u64>{
+    for i in 0..lanes.len(){if lanes[i].key==k{return .Some(i)}}
+    .None
+}
+struct Group {id:Vec<u8>,key:Vec<u8>,flat:Vec<u8>}
+fn grouping(sources:[Source])->Result<(Vec<Group>,Vec<Vec<u8>>,u64),Error>{
+    if sources.len()==0||sources.len()>MAX_SOURCES{return .Err(.Bounds)}
+    let seen_sources:Vec<Vec<u8>>=[];let seen_tx:Vec<Vec<u8>>=[]
+    let groups:Vec<Group>=[];let payloads:Vec<Vec<u8>>=[]
+    let global:u64=0
+    let cb=Vec.filled(20,0u8);cb[0]=1
+    for i in 0..sources.len(){
+        let s=sources[i]
+        if s.id.len()!=32||s.id==zero()||seen_sources.contains(s.id){return .Err(.Duplicate)}
+        seen_sources.push(s.id.clone())
+        let .Some(p)=miner_payload_leaf(s) else{return .Err(.Malformed)}
+        payloads.push(p)
+        let last:u64=0;let count:u64=0
+        if i==0 && s.accepted.len()==0{return .Err(.Order)}
+        for a in s.accepted{
+            if a.id.len()!=32||a.lane_id.len()!=20||seen_tx.contains(a.id){return .Err(.Duplicate)}
+            if global>=MAX_ACTIVITY||a.ordinal>4294967295u64{return .Err(.Bounds)}
+            if count==0&&i==0{
+                if a.ordinal!=0||a.lane_id!=cb{return .Err(.Order)}
+            }else if a.ordinal==0||a.lane_id==cb||(count!=0&&a.ordinal<=last){return .Err(.Order)}
+            last=a.ordinal;count+=1
+            seen_tx.push(a.id.clone())
+            let .Some(k)=kaspa.seqcommit.lane_key(a.lane_id) else{return .Err(.Malformed)}
+            let .Some(l)=kaspa.seqcommit.activity_leaf(a.id,a.version,global.to_u32()) else{return .Err(.Arithmetic)}
+            let hit:u64=groups.len()
+            for j in 0..groups.len(){if groups[j].key==k{hit=j}}
+            if hit<groups.len(){
+                if groups[hit].id!=a.lane_id{return .Err(.Duplicate)}
+                let g=groups[hit].clone();push(mut g.flat,l);groups[hit]=move g
+            }else{
+                if groups.len()>=MAX_LANES{return .Err(.Bounds)}
+                groups.push(Group{id:a.lane_id.clone(),key:move k,flat:move l})
+            }
+            global+=1
+        }
+    }
+    .Ok((move groups,move payloads,global))
+}
+// Copy-on-advance: branch snapshots remain immutable. A caller may advance
+// any earlier verified selected-parent snapshot to produce an independent
+// fork; all retained/expired lane choices and shortcut come from that branch.
+pub fn advance(e:Engine,parent:Branch,b:Block,sources:[Source])->Result<Transition,Error>{
+    if parent.rules_finality!=e.finality{return .Err(.WrongRules)}
+    if parent.markers.len()==0||parent.markers.len()>=MAX_CHAIN{return .Err(.Bounds)}
+    let pm=tip(parent)
+    if b.id.len()!=32||b.id==zero()||b.selected!=pm.id||b.blue<=pm.blue||
+        sources.len()==0||sources[0].id!=pm.id{return .Err(.WrongParent)}
+    for m in parent.markers{if m.id==b.id{return .Err(.Duplicate)}}
+    let g=grouping(sources)
+    if g is .Err(err){return .Err(err)}
+    let .Ok((groups,payloads,n))=g else{return .Err(.Malformed)}
+    let .Some(ctx)=kaspa.seqcommit.mergeset_context_hash(parent.timestamp,b.daa,b.blue) else{return .Err(.Arithmetic)}
+    let sc=cutoff(parent,b.blue,e.finality)
+    let active:Vec<Lane>=[];let expired:u64=0
+    for l in parent.lanes{
+        if l.last_blue>pm.blue{return .Err(.Malformed)}
+        if b.blue-l.last_blue>e.finality{expired+=1}else{active.push(l.clone())}
+    }
+    let updates:Vec<LaneUpdate>=[];let added:u64=0
+    for group in groups{
+        let .Some(ad)=kaspa.seqcommit.activity_digest_lane(group.flat) else{return .Err(.Arithmetic)}
+        let old=index(active,group.key)
+        let prior=pm.sequence.clone();let new=true
+        if old is .Some(i){prior=active[i].tip.clone();new=false}
+        let .Some(t)=kaspa.seqcommit.lane_tip_next(prior,group.key,ad,ctx) else{return .Err(.Arithmetic)}
+        let next=Lane{id:group.id.clone(),key:group.key.clone(),tip:t.clone(),last_blue:b.blue}
+        if old is .Some(i){active[i]=next}else{
+            if active.len()>=MAX_LANES{return .Err(.Bounds)}
+            active.push(next);added+=1
+        }
+        updates.push(LaneUpdate{lane_id:group.id.clone(),key:group.key.clone(),prior_ref:move prior,
+            new_tip:move t,activity_digest:move ad,accepted_count:group.flat.len()/32,reactivated:new})
+    }
+    if active.len()+expired!=parent.lanes.len()+added{return .Err(.Arithmetic)}
+    let .Some(lr)=lane_root(e,active) else{return .Err(.Arithmetic)}
+    let flat:Vec<u8>=[];for p in payloads{push(mut flat,p)}
+    let .Some(pr)=kaspa.seqcommit.activity_digest_lane(flat) else{return .Err(.Arithmetic)}
+    let .Some(ar)=kaspa.seqcommit.activity_root_hash(sc.sequence,lr) else{return .Err(.Arithmetic)}
+    let .Some(pd)=kaspa.seqcommit.payload_and_context_digest(ctx,pr) else{return .Err(.Arithmetic)}
+    let .Some(sr)=kaspa.seqcommit.seq_state_root(ar,pd) else{return .Err(.Arithmetic)}
+    let .Some(commit)=kaspa.seqcommit.seq_commit(pm.sequence,sr) else{return .Err(.Arithmetic)}
+    let markers=parent.markers.clone()
+    markers.push(Marker{id:b.id.clone(),blue:b.blue,sequence:commit.clone()})
+    let r=Receipt{block:b.clone(),shortcut:move sc,parent_sequence:pm.sequence.clone(),context:move ctx,
+        active_before:parent.lanes.len(),expired_count:expired,activated_count:added,active_after:active.len(),
+        updates:move updates,payloads:move payloads,payload_root:move pr,lanes_root:lr.clone(),
+        activity_root:move ar,payload_context:move pd,state_root:move sr,sequence:move commit,accepted_count:n}
+    .Ok(Transition{next:Branch{rules_finality:e.finality,timestamp:b.timestamp,markers:move markers,lanes:move active,lanes_root:move lr},receipt:move r})
+}
+// Comparison helps consumers fail closed; this is not validation of the
+// source-transaction authorization or header itself.
+pub fn require_commit(t:Transition,declared:[u8])->Result<Branch,Error>{
+    if declared.len()!=32||t.receipt.sequence!=declared{return .Err(.WrongCommit)}
+    .Ok(t.next.clone())
+}

@@ -1,0 +1,206 @@
+// Offline sampled DAA/PMT cache derivation. Generic bounded parameter
+// arithmetic, complete topological graph; source metadata/graph identity
+// must be authenticated by caller. Native archive wrapper does this.
+namespace kaspa.continuous_windows
+
+pub struct Rules {
+    pub difficulty_capacity:u64,pub difficulty_min:u64,pub difficulty_interval:u64,
+    pub pmt_capacity:u64,pub pmt_interval:u64,pub target_time_ms:u64,
+    pub max_target_be:Vec<u8>,pub k:u64
+}
+pub fn custom_1bps()->Rules {
+    let max=Vec.filled(32,255u8);max[0]=127
+    Rules{difficulty_capacity:32,difficulty_min:16,difficulty_interval:2,pmt_capacity:27,
+        pmt_interval:10,target_time_ms:1000,max_target_be:move max,k:20}
+}
+pub struct Meta {
+    pub id:Vec<u8>,pub bits:u32,pub timestamp:u64,pub blue_score:u64,
+    pub blue_work_be:Vec<u8>,pub daa_score:u64
+}
+pub struct TargetStep {
+    pub bits:u32,pub fallback:bool,pub removed:u64,pub measured_ms:u64,pub expected_ms:u64,
+    pub average_be:Vec<u8>,pub target_be:Vec<u8>
+}
+pub struct WindowFrame {
+    pub row:u64,pub selected:u64,pub blues:Vec<u64>,pub reds:Vec<u64>,pub lowest_daa_score:u64,
+    pub ordered_mergeset:Vec<u64>,pub non_daa:Vec<u64>,pub eligible:Vec<u64>,
+    pub daa_score:u64,pub pmt:u64,pub difficulty_samples:Vec<u64>,pub pmt_samples:Vec<u64>,
+    pub difficulty_evicted:u64,pub pmt_evicted:u64,pub target:TargetStep
+}
+pub struct WindowState {priv rules:Rules,priv frames:Vec<WindowFrame>}
+pub fn frames(w:WindowState)->Vec<WindowFrame> {w.frames.clone()}
+pub fn rules(w:WindowState)->Rules {w.rules.clone()}
+pub fn at(w:WindowState,row:u64)->Option<WindowFrame> {
+    if row>=w.frames.len() {return .None};.Some(w.frames[row].clone())
+}
+fn compare(m:[Meta],a:u64,b:u64)->std.Ordering {
+    for i in 0..24 {
+        if m[a].blue_work_be[i]<m[b].blue_work_be[i] {return .Less}
+        if m[a].blue_work_be[i]>m[b].blue_work_be[i] {return .Greater}
+    }
+    for i in 0..32 {
+        if m[a].id[i]<m[b].id[i] {return .Less}
+        if m[a].id[i]>m[b].id[i] {return .Greater}
+    }
+    .Equal
+}
+fn big_be(bytes:[u8])->std.bigint.BigInt {
+    let v=std.bigint.BigInt.zero()
+    for b in bytes {v=std.bigint.BigInt.add(v.shl(8),std.bigint.BigInt.from_u64(b.to_u64()))}
+    v
+}
+fn bytes_be(v:std.bigint.BigInt)->Vec<u8> {
+    let out:Vec<u8>=[]
+    for i in 0..32 {out.push((v.shr(8*(31-i)).to_u64_wrapping()&255).to_u8())}
+    out
+}
+fn valid(r:Rules)->bool {
+    if r.difficulty_capacity<2 || r.difficulty_capacity>1024 || r.difficulty_min<2 ||
+       r.difficulty_min>r.difficulty_capacity || r.difficulty_interval==0 || r.difficulty_interval>1000000 ||
+       r.pmt_capacity==0 || r.pmt_capacity>1024 || r.pmt_interval==0 || r.pmt_interval>1000000 ||
+       r.target_time_ms==0 || r.target_time_ms>1000000 || r.k>1024 || r.max_target_be.len()!=32 {return false}
+    let bound=big_be(r.max_target_be)
+    !bound.is_zero() && bound<std.bigint.BigInt.one().shl(256)
+}
+fn valid_meta(m:Meta)->bool {m.id.len()==32 && m.blue_work_be.len()==24}
+fn well_formed_samples(m:[Meta],s:[u64],cap:u64)->bool {
+    if s.len()>cap {return false}
+    for j in 0..s.len() {
+        if s[j]>=m.len() || !valid_meta(m[s[j]]) {return false}
+        if j>0 && !(compare(m,s[j-1],s[j]) is .Less) {return false}
+    }
+    true
+}
+fn fallback(bits:u32)->TargetStep {
+    TargetStep{bits:bits,fallback:true,removed:65535,measured_ms:0,expected_ms:0,average_be:[],target_be:[]}
+}
+// Exact reusable sampled-window arithmetic. Caller derives membership,
+// ordering and selected parent. Reconstruct below derives from full graph.
+pub fn sampled_target(r:Rules,m:[Meta],samples:[u64],sp:u64)->Option<TargetStep> {
+    if !valid(r) || sp>=m.len() || !valid_meta(m[sp]) || !well_formed_samples(m,samples,r.difficulty_capacity) {return .None}
+    let bound=big_be(r.max_target_be)
+    if samples.len()<r.difficulty_min {
+        for i in samples {
+            let .Some(raw)=kaspa.difficulty.decode_compact_be(m[i].bits) else {return .None}
+            let t=big_be(raw)
+            if t.is_zero() || t>bound {return .None}
+        }
+        let .Some(v)=kaspa.difficulty.decode_compact_be(m[sp].bits) else {return .None}
+        let x=big_be(v)
+        if x.is_zero() || x>bound {return .None}
+        return .Some(fallback(m[sp].bits))
+    }
+    let sum=std.bigint.BigInt.zero();let min_row=samples[0];let max_ts:u64=0
+    for i in samples {
+        let h=m[i]
+        let .Some(t)=kaspa.difficulty.decode_compact_be(h.bits) else {return .None}
+        let v=big_be(t)
+        if v.is_zero() || v>bound {return .None}
+        sum=std.bigint.BigInt.add(sum,v)
+        if h.timestamp<m[min_row].timestamp || (h.timestamp==m[min_row].timestamp && compare(m,i,min_row) is .Less) {min_row=i}
+        if h.timestamp>max_ts {max_ts=h.timestamp}
+    }
+    let .Some(t)=kaspa.difficulty.decode_compact_be(m[min_row].bits) else {return .None}
+    let count=samples.len()-1
+    let avg=try {std.bigint.BigInt.div(std.bigint.BigInt.sub(sum,big_be(t)),std.bigint.BigInt.from_u64(count))?} catch {std.DivByZero {}=>std.bigint.BigInt.zero()}
+    let delta=max_ts-m[min_row].timestamp;let measured=if delta==0 {1} else {delta}
+    // Validated rules bound the duration product to 1023*10^12.
+    let expected=count*r.difficulty_interval*r.target_time_ms
+    let weighted=try {std.bigint.BigInt.div(std.bigint.BigInt.mul(avg,std.bigint.BigInt.from_u64(measured)),std.bigint.BigInt.from_u64(expected))?} catch {std.DivByZero {}=>std.bigint.BigInt.zero()}
+    if weighted>bound {weighted=bound}
+    let be=bytes_be(weighted)
+    let .Some(bits)=kaspa.difficulty.encode_compact_be(be) else {return .None}
+    .Some(TargetStep{bits:bits,fallback:false,removed:min_row,measured_ms:measured,expected_ms:expected,average_be:bytes_be(avg),target_be:move be})
+}
+pub fn sampled_pmt(r:Rules,m:[Meta],samples:[u64],sp:u64)->Option<u64> {
+    if !valid(r) || sp>=m.len() || !valid_meta(m[sp]) || !well_formed_samples(m,samples,r.pmt_capacity) {return .None}
+    if samples.len()==0 {return .Some(m[sp].timestamp)}
+    let ts:Vec<u64>=[]
+    for i in samples {ts.push(m[i].timestamp)}
+    ts.sort()
+    let count=if ts.len()<11 {ts.len()} else {11}
+    let end=(ts.len()+count+1)/2
+    let sum:u64=0
+    for i in end-count..end {
+        if ts[i]>18446744073709551615u64-sum {return .None}
+        sum+=ts[i]
+    }
+    if sum>18446744073709551615u64-count/2 {return .None}
+    .Some((sum+count/2)/count)
+}
+fn keep_top(m:[Meta],samples:Vec<u64>,cap:u64)->Option<Vec<u64>> {
+    let s=samples.clone();s.sort_by {a,b=>compare(m,a,b)}
+    for j in 1..s.len() {if s[j]==s[j-1] {return .None}}
+    let out:Vec<u64>=[]
+    let start=if s.len()>cap {s.len()-cap} else {0}
+    for j in start..s.len() {out.push(s[j])}
+    .Some(move out)
+}
+fn reverse24(v:[u8])->Vec<u8> {
+    let out:Vec<u8>=[]
+    for i in 0..24 {out.push(v[23-i])}
+    out
+}
+// Derive every sampled state from complete root and CSR topology; supplied
+// metadata identity authenticates only if checked by caller. GHOSTDAG
+// recomputed here from each compact bits' actual work.
+pub fn reconstruct(r:Rules,m:[Meta],offsets:[u64],edges:[u64])->Option<WindowState> {
+    if !valid(r) || m.len()==0 || m.len()>603 || m[0].blue_score!=0 || m[0].daa_score!=0 ||
+       m[0].blue_work_be!=Vec.filled(24,0u8) {return .None}
+    let keys:Vec<kaspa.continuous_ghostdag.BlockKey>=[]
+    let bound=big_be(r.max_target_be)
+    for h in m {
+        if !valid_meta(h) {return .None}
+        let .Some(bytes)=kaspa.difficulty.decode_compact_be(h.bits) else {return .None}
+        let t=big_be(bytes)
+        if t.is_zero() || t>bound {return .None}
+        let .Some(w)=kaspa.blockwork.calc_work_be(h.bits) else {return .None}
+        keys.push(kaspa.continuous_ghostdag.BlockKey{hash:h.id.clone(),own_work_le:reverse24(w)})
+    }
+    let .Some(colors)=kaspa.continuous_ghostdag.color_dag(keys,offsets,edges,r.k) else {return .None}
+    let frames:Vec<WindowFrame>=[WindowFrame{row:0,selected:m.len(),blues:[],reds:[],lowest_daa_score:0,ordered_mergeset:[],non_daa:[],eligible:[],
+        daa_score:0,pmt:m[0].timestamp,difficulty_samples:[],pmt_samples:[],difficulty_evicted:0,pmt_evicted:0,target:fallback(m[0].bits)}]
+    let full=r.difficulty_capacity*r.difficulty_interval
+    for row in 1..m.len() {
+        let c=colors[row];let h=m[row];let sp=c.selected_parent
+        if h.blue_score!=c.blue_score || h.blue_work_be!=reverse24(c.blue_work_le) {return .None}
+        let floor=if h.blue_score>full {h.blue_score-full} else {0}
+        let rest:Vec<u64>=[]
+        for j in 1..c.blues.len() {rest.push(c.blues[j])}
+        for j in c.reds {rest.push(j)}
+        rest.sort_by {a,b=>compare(m,a,b)}
+        let order:Vec<u64>=[sp]
+        for j in rest {order.push(j)}
+        let eligible:Vec<u64>=[];let non:Vec<u64>=[]
+        for j in order {
+            if j==0 || m[j].blue_score<floor {non.push(j)}
+            else {eligible.push(j)}
+        }
+        if sp==0 && order!=[0u64] {return .None}
+        if eligible.len()>18446744073709551615u64-m[sp].daa_score {return .None}
+        let daa=m[sp].daa_score+eligible.len()
+        if h.daa_score!=daa {return .None}
+        let dw=frames[sp].difficulty_samples.clone();let pw=frames[sp].pmt_samples.clone()
+        // Selected parent first, remaining candidates descending work/hash;
+        // filter non-DAA before incrementing the DAA index.
+        let desc:Vec<u64>=[sp]
+        for j in 0..rest.len() {desc.push(rest[rest.len()-1-j])}
+        let index:u64=0
+        for j in desc {
+            if !eligible.contains(j) {continue}
+            index+=1
+            let point=m[sp].daa_score+index
+            if point%r.difficulty_interval==0 {dw.push(j)}
+            if point%r.pmt_interval==0 {pw.push(j)}
+        }
+        let .Some(d)=keep_top(m,dw,r.difficulty_capacity) else {return .None}
+        let .Some(p)=keep_top(m,pw,r.pmt_capacity) else {return .None}
+        let .Some(t)=sampled_target(r,m,d,sp) else {return .None}
+        let .Some(pmt)=sampled_pmt(r,m,p,sp) else {return .None}
+        if h.bits!=t.bits || h.timestamp<=pmt {return .None}
+        frames.push(WindowFrame{row:row,selected:sp,blues:c.blues.clone(),reds:c.reds.clone(),lowest_daa_score:floor,
+            ordered_mergeset:move order,non_daa:move non,eligible:move eligible,daa_score:daa,pmt:pmt,
+            difficulty_evicted:dw.len()-d.len(),pmt_evicted:pw.len()-p.len(),difficulty_samples:move d,pmt_samples:move p,target:move t})
+    }
+    .Some(WindowState{rules:r.clone(),frames:move frames})
+}

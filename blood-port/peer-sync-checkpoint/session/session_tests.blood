@@ -1,0 +1,137 @@
+namespace kaspa.checkpoint
+test "pure actual genesis bootstrap replay and empty authenticated commitment" {
+    let .Some(s)=bootstrap(actual_capture()) else {assert false;return}
+    let info=summary(s)
+    assert info.trusted_genesis==genesis_hash()
+    assert info.evidence_head==genesis_hash() && info.received_pairs==0 && info.generation==0 && info.pending.is_none()
+    let .Some(raw)=image(s) else {assert false;return}
+    let .Some(replayed)=from_image(raw) else {assert false;return}
+    assert image(replayed)==.Some(raw)
+}
+test "pure bootstrap rejects tampered actual locator and mismatched captured body" {
+    let a=actual_capture()
+    a.locator[12]=a.locator[12]^1
+    assert bootstrap(a).is_none()
+    let b=actual_capture()
+    b.body[b.body.len()-1]=b.body[b.body.len()-1]^1
+    assert bootstrap(b).is_none()
+    let c=actual_capture()
+    c.block=c.body.clone()
+    assert bootstrap(c).is_none()
+}
+test "pure synthetic header evidence pending route and matching body checkpoint" {
+    let .Some(s)=bootstrap(actual_capture()) else {assert false;return}
+    let .Some(req)=stage_header(mut s,header_1(),hash_1()) else {assert false;return}
+    assert req==request_1()
+    let info=summary(s)
+    assert info.generation==1 && info.evidence_head==genesis_hash() && info.pending==.Some(hash_1())
+    let .Some(raw)=image(s) else {assert false;return}
+    let .Some(r)=from_image(raw) else {assert false;return}
+    assert pending_request(r)==.Some(req)
+    assert complete_body(mut r,body_1())
+    let accepted=summary(r)
+    assert accepted.generation==2 && accepted.received_pairs==1 && accepted.evidence_head==hash_1()
+    assert accepted.trusted_genesis==genesis_hash() && accepted.pending.is_none()
+    let .Some(req2)=stage_header(mut r,header_2(),hash_2()) else {assert false;return}
+    assert req2==request_2()
+    assert complete_body(mut r,body_2())
+    assert summary(r).generation==4 && summary(r).evidence_head==hash_2()
+    assert summary(r).trusted_genesis==genesis_hash()
+}
+test "pure claimed identity, parent-gap, duplicate, wrong route and wrong Merkle fail closed" {
+    let .Some(s)=bootstrap(actual_capture()) else {assert false;return}
+    let initial=image(s)
+    assert stage_header(mut s,header_1(),hash_2()).is_none()
+    assert stage_header(mut s,header_2(),hash_2()).is_none()
+    assert stage_header(mut s,header_multi(),hash_1()).is_none()
+    assert !complete_body(mut s,body_1())
+    assert image(s)==initial
+    assert stage_header(mut s,header_1(),hash_1()).is_some()
+    let pending=image(s)
+    assert stage_header(mut s,header_1(),hash_1()).is_none()
+    assert !complete_body(mut s,wrong_route_body())
+    assert !complete_body(mut s,wrong_merkle_body())
+    assert image(s)==pending
+    assert complete_body(mut s,body_1())
+    assert stage_header(mut s,header_1(),hash_1()).is_none()
+}
+test "pure bounded four sequential evidence pairs cannot stage fifth" {
+    let .Some(s)=bootstrap(actual_capture()) else {assert false;return}
+    let headers:Vec<Vec<u8>>=[header_1(),header_2(),header_3(),header_4()]
+    let hashes:Vec<Vec<u8>>=[hash_1(),hash_2(),hash_3(),hash_4()]
+    let bodies:Vec<Vec<u8>>=[body_1(),body_2(),body_3(),body_4()]
+    for i in 0..4 {
+        assert stage_header(mut s,headers[i],hashes[i]).is_some()
+        assert complete_body(mut s,bodies[i])
+    }
+    assert summary(s).received_pairs==4 && summary(s).generation==8
+    assert stage_header(mut s,header_5(),hash_5()).is_none()
+    let .Some(raw)=image(s) else {assert false;return}
+    let .Some(r)=from_image(raw) else {assert false;return}
+    assert summary(r).evidence_head==hash_4() && summary(r).trusted_genesis==genesis_hash()
+}
+test "pure corrupt snapshot and recomputed checksum on wrong claim still refused" {
+    let c=actual_capture()
+    let .Some(s)=bootstrap(c) else {assert false;return}
+    assert stage_header(mut s,header_1(),hash_1()).is_some()
+    assert complete_body(mut s,body_1())
+    let .Some(raw)=image(s) else {assert false;return}
+    let corrupted=raw.clone()
+    corrupted[10]=corrupted[10]^1
+    assert from_image(corrupted).is_none()
+    assert from_image(raw[0..raw.len()-1]).is_none()
+    // Alter the retained claimed header hash but recompute checksum. Replay
+    // must reject the mismatching header independently of the image checksum.
+    let changed=cp(raw[0..raw.len()-32])
+    let offset=8+16+c.locator.len()+c.done.len()+c.block.len()+c.body.len()+1+4+header_1().len()
+    changed[offset]=changed[offset]^1
+    let digest=std.hash.blake3(changed)
+    for b in digest {changed.push(b)}
+    assert from_image(changed).is_none()
+}
+test "native stable persistent evidence checkpoint reopens pending and completed, rejects stale/corrupt" {
+    provide {std.sys.Host} {
+        let dir=std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path=dir.join("reference-sync.checkpoint")?
+        let .Ok(base)=create(path,actual_capture()) else {assert false;return}
+        assert create(path,actual_capture()) is .Err(.AlreadyExists)
+        let .Ok(read0)=reopen(path) else {assert false;return}
+        assert image(base)==image(read0)
+        assert store_header(path,9,header_1(),hash_1()) is .Err(.Stale)
+        let .Ok(pending)=store_header(path,0,header_1(),hash_1()) else {assert false;return}
+        let .Ok(read1)=reopen(path) else {assert false;return}
+        assert image(pending)==image(read1)
+        assert summary(read1).pending==.Some(hash_1())
+        assert store_body(path,0,body_1()) is .Err(.Stale)
+        let before=std.sys.Fs.read(path)?
+        assert store_body(path,1,wrong_merkle_body()) is .Err(.Invalid)
+        assert std.sys.Fs.read(path)?==before
+        let .Ok(done)=store_body(path,1,body_1()) else {assert false;return}
+        let .Ok(read2)=reopen(path) else {assert false;return}
+        assert image(done)==image(read2)
+        assert summary(read2).evidence_head==hash_1() && summary(read2).trusted_genesis==genesis_hash()
+        assert store_body(path,1,body_1()) is .Err(.Stale)
+        let raw=std.sys.Fs.read(path)?
+        raw[15]=raw[15]^1
+        std.sys.Fs.write(path,raw)?
+        assert reopen(path) is .Err(.Invalid)
+        assert store_header(path,2,header_2(),hash_2()) is .Err(.Invalid)
+        assert std.sys.Fs.read(path)?==raw
+    }
+}
+test "native persistent checkpoint final symlink refusal" {
+    provide {std.sys.Host} {
+        let dir=std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path=dir.join("actual.snap")?
+        let alias=dir.join("alias.snap")?
+        let .Ok(base)=create(path,actual_capture()) else {assert false;return}
+        std.sys.Fs.symlink(path,alias)?
+        assert reopen(alias) is .Err(.ReadFailed)
+        assert create(alias,actual_capture()) is .Err(.AlreadyExists)
+        assert store_header(alias,0,header_1(),hash_1()) is .Err(.ReadFailed)
+        let .Ok(restored)=reopen(path) else {assert false;return}
+        assert image(restored)==image(base)
+    }
+}

@@ -1,0 +1,223 @@
+// A durable evidence-session anchored in the exact configured public TN10
+// genesis from actual reference response bytes. Later data is transport/header-
+// link/Merkle evidence only: NEVER consensus admission or trusted virtual state.
+namespace kaspa.checkpoint
+
+const MAX_FRAME:u64=2048
+const MAX_RECORDS:u64=4
+const MAX_IMAGE:u64=32768
+pub struct Capture {
+    locator:Vec<u8>,done:Vec<u8>,block:Vec<u8>,body:Vec<u8>
+}
+struct Record {header:Vec<u8>,hash:Vec<u8>,body:Vec<u8>}
+struct Pending {header:Vec<u8>,hash:Vec<u8>,root:Vec<u8>}
+pub struct Session {
+    priv capture:Capture,
+    priv trusted:kaspa.genesis_bootstrap.Bootstrap,
+    priv rows:Vec<Record>,
+    priv pending:Option<Pending>
+}
+pub struct Summary {
+    trusted_genesis:Vec<u8>,
+    evidence_head:Vec<u8>,
+    received_pairs:u64,
+    generation:u64,
+    pending:Option<Vec<u8>>
+}
+priv fn cp(data:[u8])->Vec<u8> {
+    let out:Vec<u8>=[]
+    for b in data {out.push(b)}
+    move out
+}
+priv fn read_envelope(data:[u8],field:u32,route:u32)->Option<kaspa.peerstream.Envelope> {
+    let .Some(w)=kaspa.peerstream.decode_envelope(data,MAX_FRAME) else {return .None}
+    if w.payload_field!=field || w.request_id!=0 || w.response_id!=route {return .None}
+    .Some(move w)
+}
+priv fn message(w:kaspa.peerstream.Envelope)->kaspa.ibd.Message {
+    kaspa.ibd.Message {field:w.payload_field,request_id:w.request_id,response_id:w.response_id,payload:cp(w.payload)}
+}
+// Exact captured BlockMessage has canonical field 1 first. Extract raw header
+// ONLY after prior native decode has checked the entire block and root binding.
+priv fn raw_genesis_header(data:[u8])->Option<Vec<u8>> {
+    if data.len()<2 || data[0]!=10 {return .None}
+    let n:u64=0
+    let at:u64=1
+    for i in 0..3 {
+        if at>=data.len(){return .None}
+        let b=data[at].to_u64();at+=1
+        n=n|((b&127)<<(7*i))
+        if b<128 {
+            if i!=0 && b==0{return .None}
+            if n>MAX_FRAME || n>data.len()-at{return .None}
+            return .Some(cp(data[at..at+n]))
+        }
+    }
+    .None
+}
+pub fn bootstrap(c:Capture)->Option<Session> {
+    let .Some(locator)=read_envelope(c.locator,54,0) else {return .None}
+    let .Some(done)=read_envelope(c.done,43,0) else {return .None}
+    let .Some(full)=read_envelope(c.block,13,23) else {return .None}
+    let .Some(body)=read_envelope(c.body,57,24) else {return .None}
+    if done.payload.len()!=0 {return .None}
+    let .Some(block)=kaspa.peerblockbody.decode_block(full.payload) else {return .None}
+    let .Some(seed)=kaspa.genesis_bootstrap.verify_fixture(.Testnet10,block.header.canonical,body.payload) else {return .None}
+    let m=kaspa.genesis_bootstrap.metadata(seed)
+    if !(m.trust is .VerifiedEmptyGenesis) || !m.header_matches_local_empty || m.local_utxo_count!=0 {return .None}
+    let .Some(committed)=kaspa.genesis_bootstrap.verified_initial_utxo(seed) else {return .None}
+    let .Some(root)=kaspa.utxocommitment.root(committed) else {return .None}
+    if root!=m.header_utxo_commitment || kaspa.utxostate.count(kaspa.utxocommitment.current(committed))!=0 {return .None}
+    let .Some(parsed_body)=kaspa.peerblockbody.decode_body(body.payload) else {return .None}
+    if block.header.hash!=m.genesis_hash || block.body.transactions.len()!=1 || parsed_body.transactions.len()!=1 {return .None}
+    if block.body.hash_merkle_root!=m.genesis_tx_full_hash || block.body.transactions[0].canonical!=parsed_body.transactions[0].canonical ||
+        block.body.transactions[0].id!=m.genesis_tx_id {return .None}
+    // Keep raw reference-header bytes, not a reconstructed header message.
+    let .Some(raw)=raw_genesis_header(full.payload) else {return .None}
+    let .Some(reparsed)=kaspa.peerheader.decode_header(raw) else {return .None}
+    if reparsed.hash!=m.genesis_hash || reparsed.canonical!=block.header.canonical {return .None}
+    // Replay the exact reference genesis-only exchange through the prior native
+    // IBD state machine. All local gates here have a sealed known-genesis
+    // witness and no unvalidated descendant; no external consensus assertion.
+    let .Some(start)=kaspa.ibd.start(11,24,0) else {return .None}
+    let ibd=move start.session
+    let .Some(known)=kaspa.ibd.decode_locator(locator.payload) else {return .None}
+    if known.len()!=1 || known[0]!=m.genesis_hash {return .None}
+    if kaspa.ibd.receive_locator(mut ibd,message(locator),[1],1).is_none() {return .None}
+    if kaspa.ibd.begin_headers(mut ibd,true,m.genesis_hash,2).is_none() {return .None}
+    if kaspa.ibd.receive_headers(mut ibd,message(done),3).is_none() {return .None}
+    if kaspa.ibd.after_headers(mut ibd,kaspa.ibd.HeaderGate {validated:true,relay_known:true},4).is_none() {return .None}
+    if !kaspa.ibd.allow_body_fetch(mut ibd,true) {return .None}
+    let .Some(req)=kaspa.ibd.begin_body_batch(mut ibd,[raw],5) else {return .None}
+    if req.field!=58 || req.request_id!=24 || req.response_id!=0 {return .None}
+    let .Some(result)=kaspa.ibd.receive_body(mut ibd,message(body),6) else {return .None}
+    if result.matched_block_hash!=m.genesis_hash {return .None}
+    if !kaspa.ibd.complete_batch(mut ibd,true) || !kaspa.ibd.finish(mut ibd,true) {return .None}
+    if ibd.phase!=.CompleteEvidence {return .None}
+    .Some(Session {capture:c.clone(),trusted:move seed,rows:[],pending:.None})
+}
+pub fn summary(s:Session)->Summary {
+    let m=kaspa.genesis_bootstrap.metadata(s.trusted)
+    let head=if s.rows.len()==0 {cp(m.genesis_hash)} else {cp(s.rows[s.rows.len()-1].hash)}
+    let pending:Option<Vec<u8>>=if s.pending is .Some(p) {.Some(cp(p.hash))} else {.None}
+    Summary {trusted_genesis:cp(m.genesis_hash),evidence_head:move head,received_pairs:s.rows.len(),
+        generation:s.rows.len()*2+(if pending.is_some(){1}else{0}),pending:move pending}
+}
+priv fn pending_route(s:Session)->u32 { (200+s.rows.len()).to_u32() }
+priv fn request_for(hash:[u8],route:u32)->Option<Vec<u8>> {
+    let payload:Vec<u8>=[10,34,10,32]
+    for b in hash {payload.push(b)}
+    kaspa.peerstream.encode_envelope(kaspa.peerstream.Envelope {payload_field:58,request_id:route,response_id:0,payload:move payload},MAX_FRAME)
+}
+// Lab progression intentionally supports one-header chunks with a single
+// level-zero parent that is this session's preceding observed head.
+// It does NOT evaluate full Kaspa DAG/PoW/DAA/contextual header validity.
+pub fn stage_header(mut s:Session,wire:[u8],claimed:[u8])->Option<Vec<u8>> {
+    if s.pending.is_some() || s.rows.len()>=MAX_RECORDS || claimed.len()!=32 {return .None}
+    let .Some(w)=read_envelope(wire,41,0) else {return .None}
+    let .Some(hs)=kaspa.peerheader.decode_headers_chunk(w.payload) else {return .None}
+    if hs.len()!=1 {return .None}
+    let h=hs[0]
+    if h.hash!=cp(claimed) || h.header.level_counts!=[1u64] || h.header.parents.len()!=32 {return .None}
+    let now=summary(s)
+    if h.header.parents!=now.evidence_head || h.hash==now.trusted_genesis {return .None}
+    for row in s.rows {if row.hash==h.hash {return .None}}
+    let .Some(req)=request_for(h.hash,pending_route(s)) else {return .None}
+    s.pending=.Some(Pending {header:cp(wire),hash:cp(claimed),root:cp(h.header.hash_merkle_root)})
+    .Some(move req)
+}
+pub fn pending_request(s:Session)->Option<Vec<u8>> {
+    let .Some(p)=s.pending else {return .None}
+    request_for(p.hash,pending_route(s))
+}
+// Evidence-only body linkage. No UTXO/script/PoW/DAA admission here.
+pub fn complete_body(mut s:Session,wire:[u8])->bool {
+    let .Some(p)=s.pending else {return false}
+    let .Some(body)=read_envelope(wire,57,pending_route(s)) else {return false}
+    let .Some(actual)=kaspa.peerblockbody.decode_body(body.payload) else {return false}
+    if actual.hash_merkle_root!=p.root {return false}
+    let row=Record {header:cp(p.header),hash:cp(p.hash),body:cp(wire)}
+    s.rows.push(move row)
+    s.pending=.None
+    true
+}
+priv fn append(mut out:Vec<u8>,data:[u8]) {for b in data {out.push(b)}}
+priv fn blob(mut out:Vec<u8>,data:[u8]) {
+    let n=data.len()
+    for i in 0..4 {out.push(((n>>(8*i))&255).to_u8())}
+    append(mut out,data)
+}
+pub fn image(s:Session)->Option<Vec<u8>> {
+    // Versioned checksum-protected exact transcript image. Checksum detects
+    // accidental corruption, not malicious/authenticated state modification.
+    let out:Vec<u8>=[75,66,83,89,78,67,48,49] // KBSYNC01
+    blob(mut out,s.capture.locator)
+    blob(mut out,s.capture.done)
+    blob(mut out,s.capture.block)
+    blob(mut out,s.capture.body)
+    out.push(s.rows.len().to_u8())
+    for row in s.rows {
+        blob(mut out,row.header)
+        append(mut out,row.hash)
+        blob(mut out,row.body)
+    }
+    if s.pending is .Some(p) {
+        out.push(1)
+        blob(mut out,p.header)
+        append(mut out,p.hash)
+    } else {out.push(0)}
+    if out.len()>MAX_IMAGE-32{return .None}
+    let digest=std.hash.blake3(out)
+    for b in digest {out.push(b)}
+    .Some(move out)
+}
+priv fn take_blob(data:[u8],mut pos:u64)->Option<Vec<u8>> {
+    if pos>data.len() || data.len()-pos<4{return .None}
+    let n:u64=0
+    for i in 0..4 {n=n|(data[pos+i].to_u64()<<(8*i))}
+    pos+=4
+    if n>MAX_FRAME || n>data.len()-pos{return .None}
+    let out=cp(data[pos..pos+n])
+    pos+=n
+    .Some(move out)
+}
+priv fn take_hash(data:[u8],mut pos:u64)->Option<Vec<u8>> {
+    if pos>data.len() || data.len()-pos<32{return .None}
+    let hash=cp(data[pos..pos+32])
+    pos+=32
+    .Some(move hash)
+}
+pub fn from_image(raw:[u8])->Option<Session> {
+    if raw.len()<40 || raw.len()>MAX_IMAGE{return .None}
+    let end=raw.len()-32
+    let data=raw[0..end]
+    if cp(data[0..8])!=[75,66,83,89,78,67,48,49]{return .None}
+    let hash=std.hash.blake3(data)
+    if cp(hash)!=cp(raw[end..raw.len()]){return .None}
+    let pos:u64=8
+    let .Some(l)=take_blob(data,mut pos) else {return .None}
+    let .Some(d)=take_blob(data,mut pos) else {return .None}
+    let .Some(b)=take_blob(data,mut pos) else {return .None}
+    let .Some(y)=take_blob(data,mut pos) else {return .None}
+    let .Some(s)=bootstrap(Capture {locator:move l,done:move d,block:move b,body:move y}) else {return .None}
+    if pos>=data.len(){return .None}
+    let count=data[pos].to_u64();pos+=1
+    if count>MAX_RECORDS{return .None}
+    for i in 0..count {
+        let .Some(header)=take_blob(data,mut pos) else {return .None}
+        let .Some(claimed)=take_hash(data,mut pos) else {return .None}
+        let .Some(body)=take_blob(data,mut pos) else {return .None}
+        if stage_header(mut s,header,claimed).is_none() || !complete_body(mut s,body){return .None}
+    }
+    if pos>=data.len(){return .None}
+    let flag=data[pos];pos+=1
+    if flag==1 {
+        let .Some(header)=take_blob(data,mut pos) else {return .None}
+        let .Some(claimed)=take_hash(data,mut pos) else {return .None}
+        if stage_header(mut s,header,claimed).is_none(){return .None}
+    } else if flag!=0{return .None}
+    if pos!=data.len(){return .None}
+    let .Some(canonical)=image(s) else {return .None}
+    if canonical!=cp(raw){return .None}
+    .Some(move s)
+}

@@ -1,0 +1,95 @@
+// Actual native read-only wallet CLI. No key generation, signing, node
+// startup writes, network transport, transaction submission or custody.
+namespace kaspa.wallet_cli
+
+@derive(Copy,Eq)
+pub enum Error{Usage,Config,UnavailableNode,Binding,UnsupportedNetwork,InvalidAddress,UnavailableArchive,WrongArchiveRow,Watch}
+pub struct Current{
+    priv node:kaspa.tn10_native_node.Snapshot
+}
+pub struct Archive{
+    priv state:kaspa.wallet_readonly.Snapshot,priv block_id:[u8;32],
+    priv active_digest:Vec<u8>,priv sequence:Vec<u8>,priv revision:u64,
+    priv complete_rows:u64
+}
+priv fn hex(a:[u8])->str{
+    let out=std.bytes.Bytes.new();let d=b"0123456789abcdef"
+    for b in a{out.push_byte(d[(b>>4).to_u64()]);out.push_byte(d[(b&15).to_u64()])}
+    try{out.to_str()?}catch{std.Malformed{..}=>"invalid-hex"}
+}
+priv fn jhex(a:[u8])->str{"\"${hex(a)}\""}
+priv fn jb(b:bool)->str{if b{"true"}else{"false"}}
+priv fn network_name(n:kaspa.wallet_readonly.Network)->str{
+    match n{.Mainnet=>"mainnet",.Testnet10=>"testnet-10",.Testnet12=>"testnet-12",.Simnet=>"simnet",.Devnet=>"devnet"}
+}
+pub fn parse_network(n:str)->Option<kaspa.wallet_readonly.Network>{
+    match n{
+        "mainnet"=>.Some(.Mainnet),"testnet-10"=>.Some(.Testnet10),"testnet-12"=>.Some(.Testnet12),
+        "simnet"=>.Some(.Simnet),"devnet"=>.Some(.Devnet),_=>.None
+    }
+}
+pub fn address_json(network:kaspa.wallet_readonly.Network,address:str)->Result<str,Error>{
+    let .Ok(w)=kaspa.wallet_readonly.script_for_address(network,address) else{return .Err(.InvalidAddress)}
+    let .Ok(canonical)=kaspa.wallet_readonly.address_for_script(network,w.version,w.script) else{return .Err(.InvalidAddress)}
+    if canonical!=address{return .Err(.InvalidAddress)}
+    // Only validated canonical ASCII address and script hex are interpolated.
+    .Ok("{\"network\":\"${network_name(network)}\",\"address\":\"${canonical}\",\"scriptVersion\":${w.version},\"script\":${jhex(w.script)},\"watchOnly\":true,\"ownershipVerified\":false,\"liveBalanceAvailable\":false}")
+}
+pub fn bind_current(v:kaspa.tn10_node_startup.View)->Result<Current,Error>{
+    let .Ok(n)=kaspa.tn10_native_node.bind(v) else{return .Err(.Binding)}
+    let s=kaspa.tn10_native_node.summary(n)
+    if s.lifecycle.synced||s.lifecycle.current_active_utxo||s.lifecycle.current_admission_allowed||
+       s.lifecycle.public_network_started||s.lifecycle.genesis.current_history_authenticated||
+       !s.lifecycle.genesis_checkpoint_verified||!s.genesis.local_empty_verified||s.genesis.local_utxo_count!=0{return .Err(.Binding)}
+    .Ok(Current{node:move n})
+}
+priv fn phase(p:kaspa.tn10_node_startup.Ready)->str{
+    match p{.GenesisOnly=>"GenesisOnly",.PartialWaitingRoutes=>"PartialWaitingRoutes",.PartialStagedReplies=>"PartialStagedReplies"}
+}
+pub fn current_status_json(c:Current)->str{
+    let s=kaspa.tn10_native_node.summary(c.node);let l=s.lifecycle
+    let generation=if l.progress_generation is .Some(x){jhex(x)}else{"null"}
+    let progress=if l.progress is .Some(p){"{\"sourcePin\":${jhex(p.source_pin)},\"checkpointPin\":${jhex(p.checkpoint_pin)},\"target\":${jhex(p.target)},\"generationDigest\":${generation},\"routeHighWater\":${p.high_water},\"outstandingRoutes\":${p.routes.len()},\"candidateEvidenceCount\":${p.evidence_count}}"}else{"null"}
+    "{\"mode\":\"watch-only-local-node\",\"network\":\"testnet-10\",\"lifecycleEpoch\":${l.epoch},\"cleanShutdown\":${jb(l.clean_shutdown)},\"phase\":\"${phase(l.phase)}\",\"lifecycleDigest\":${jhex(s.lifecycle_digest)},\"genesisId\":${jhex(s.genesis.id)},\"genesisUtxoRoot\":${jhex(s.genesis.utxo_commitment)},\"localGenesisUtxoCount\":${s.genesis.local_utxo_count},\"genesisCheckpointVerified\":true,\"progress\":${progress},\"synced\":false,\"currentActiveUtxo\":false,\"currentHistoryAuthenticated\":false,\"currentAdmissionAllowed\":false,\"liveBalanceAvailable\":false,\"balance\":null,\"availability\":\"UnavailableUnsynced\"}"
+}
+pub fn current_balance_json(c:Current,address:str)->Result<str,Error>{
+    let .Ok(w)=kaspa.wallet_readonly.script_for_address(.Testnet10,address) else{return .Err(.InvalidAddress)}
+    let .Ok(canonical)=kaspa.wallet_readonly.address_for_script(.Testnet10,w.version,w.script) else{return .Err(.InvalidAddress)}
+    if canonical!=address{return .Err(.InvalidAddress)}
+    let s=kaspa.tn10_native_node.summary(c.node)
+    // Never interpret verified empty *genesis* as a current address zero.
+    .Ok("{\"mode\":\"watch-only-local-node\",\"network\":\"testnet-10\",\"address\":\"${canonical}\",\"script\":${jhex(w.script)},\"lifecycleDigest\":${jhex(s.lifecycle_digest)},\"phase\":\"${phase(s.lifecycle.phase)}\",\"synced\":false,\"currentActiveUtxo\":false,\"liveBalanceAvailable\":false,\"balance\":null,\"availability\":\"UnavailableUnsynced\"}")
+}
+// Bind the genuine active disk state back to the original pinned archive
+// block, exact original complete UTXO root, and existing watch-only SDK.
+pub fn bind_archive(b:kaspa.historical_indexed.Bound,block:kaspa.historical_indexed.ArchiveBlock,
+    active:kaspa.archive_indexed_disk.Active,addresses:[str])->Result<Archive,Error>{
+    let m=kaspa.archive_indexed_disk.marker(active)
+    let row=kaspa.historical_indexed.at(b)
+    if row!=4996&&row!=5000{return .Err(.WrongArchiveRow)}
+    if block.row!=row||m.row!=row||m.count!=kaspa.historical_indexed.count(b)||
+       m.root!=kaspa.historical_indexed.root(b)||m.id!=kaspa.historical_indexed.block_id(b){return .Err(.Binding)}
+    let .Ok(index)=kaspa.archive_indexed_disk.restore_index(active) else{return .Err(.UnavailableArchive)}
+    let .Ok(verified)=kaspa.historical_indexed.bind_source(.Custom450,block,kaspa.historical_indexed.index_rows(index)) else{return .Err(.Binding)}
+    if kaspa.historical_indexed.block_id(verified)!=kaspa.historical_indexed.block_id(b)||
+       kaspa.historical_indexed.root(verified)!=m.root||kaspa.historical_indexed.count(verified)!=m.count{return .Err(.Binding)}
+    let .Ok(s)=kaspa.utxo_availability.from_archive(verified) else{return .Err(.Binding)}
+    let .Ok(v)=kaspa.wallet_readonly.archive_snapshot(verified,s,addresses,.Devnet,kaspa.wallet_readonly.parameters(.Devnet)) else{return .Err(.Watch)}
+    if kaspa.wallet_readonly.live_balance_allowed(v){return .Err(.Binding)}
+    .Ok(Archive{state:move v,block_id:kaspa.historical_indexed.block_id(verified),
+       active_digest:kaspa.archive_indexed_disk.active_digest(active),sequence:m.sequence.clone(),revision:m.revision,complete_rows:m.count})
+}
+priv fn balance_json(b:kaspa.wallet_readonly.Balance)->str{
+    // u64 amounts are decimal strings for exact JSON consumers; counts are
+    // bounded integers. UTXO amounts are never converted through f64.
+    let .Some(display)=kaspa.wallet_readonly.format_balance(.Devnet,.Some(b)) else{return "null"}
+    "{\"matureSompi\":\"${b.mature}\",\"pendingSompi\":\"${b.pending}\",\"outgoingSompi\":\"${b.outgoing}\",\"stasisSompiDiagnostic\":\"${b.stasis_amount_diagnostic}\",\"matureUtxoCount\":${b.mature_utxo_count},\"pendingUtxoCount\":${b.pending_utxo_count},\"stasisUtxoCount\":${b.stasis_utxo_count},\"display\":\"${display}\"}"
+}
+pub fn archive_json(a:Archive)->str{
+    let s=a.state;let watch=kaspa.wallet_readonly.per_address(s)
+    let list="[";for j in 0..watch.len(){
+        if j!=0{list="${list},"}
+        list="${list}{\"address\":\"${watch[j].address}\",\"balance\":${balance_json(watch[j].balance)}}"
+    };list="${list}]"
+    "{\"mode\":\"public-archive-watch-only\",\"network\":\"devnet-reference\",\"scope\":\"AuthenticatedHistoricalFixture\",\"row\":${kaspa.wallet_readonly.snapshot_row(s)},\"daa\":${kaspa.wallet_readonly.snapshot_daa(s)},\"blockId\":${jhex(a.block_id)},\"utxoRoot\":${jhex(kaspa.wallet_readonly.snapshot_root(s))},\"sequenceRoot\":${jhex(a.sequence)},\"activeGenerationDigest\":${jhex(a.active_digest)},\"revision\":${a.revision},\"completeRootedUtxoRows\":${a.complete_rows},\"liveBalanceAvailable\":false,\"ownershipVerified\":false,\"balance\":${balance_json(kaspa.wallet_readonly.balance_total(s))},\"watch\":${list}}"
+}

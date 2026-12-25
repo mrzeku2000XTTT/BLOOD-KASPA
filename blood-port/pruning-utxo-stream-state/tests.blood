@@ -1,0 +1,275 @@
+namespace kaspa.pruningstream
+
+priv fn copy(input:[u8])->Vec<u8> {
+    let out:Vec<u8>=[]
+    for i in 0..input.len() {out.push(input[i])}
+    move out
+}
+priv fn pin(auth:bool)->kaspa.pruningimport.Pin {
+    kaspa.pruningimport.Pin {header_wire:fixture_header_wire(),expected_hash:fixture_header_id(),expected_commitment:fixture_expected_root(),externally_authenticated:auth}
+}
+priv fn bad_pin()->kaspa.pruningimport.Pin {
+    kaspa.pruningimport.Pin {header_wire:fixture_bad_header_wire(),expected_hash:fixture_bad_header_id(),expected_commitment:fixture_bad_root(),externally_authenticated:true}
+}
+priv fn window_pin(n:u64)->kaspa.pruningimport.Pin {
+    if n==98 {
+        kaspa.pruningimport.Pin {header_wire:fixture_window_header_98(),expected_hash:fixture_window_hash_98(),expected_commitment:fixture_window_root_98(),externally_authenticated:true}
+    } else {
+        kaspa.pruningimport.Pin {header_wire:fixture_window_header_100(),expected_hash:fixture_window_hash_100(),expected_commitment:fixture_window_root_100(),externally_authenticated:true}
+    }
+}
+priv fn ready(p:kaspa.pruningimport.Pin)->Ready {
+    Ready {proof_validated:true,trusted_blocks_ready:true,smt_ready:true,local_pruning_point:p.expected_hash.clone()}
+}
+priv fn locator_payload(hash:[u8])->Vec<u8> {
+    let v:Vec<u8>=[10,34,10,32]
+    for _ in 0..32 {v.push(111)}
+    v.push(10);v.push(34);v.push(10);v.push(32)
+    for i in 0..32 {v.push(hash[i])}
+    move v
+}
+// Actual old ordinary IBD state machine reaches NoShared via valid locator
+// and explicit local unknown statuses; no fabricated Session construction.
+priv fn negotiated(protocol:u32,hash:[u8],statuses:[u8])->Option<kaspa.ibd.Session> {
+    let .Some(start)=kaspa.ibd.start(protocol,42,0) else {return .None}
+    let ibd=start.session.clone()
+    let msg=kaspa.ibd.Message {field:54,request_id:0,response_id:0,payload:locator_payload(hash)}
+    if kaspa.ibd.receive_locator(mut ibd,msg,statuses,1).is_none() {return .None}
+    .Some(move ibd)
+}
+priv fn start(p:kaspa.pruningimport.Pin,protocol:u32)->Result<Start,Error> {
+    let .Some(ibd)=negotiated(protocol,p.expected_hash,[0,0]) else {return .Err(.Prerequisites)}
+    start_from_ibd(ibd,p,ready(p),2)
+}
+priv fn simple_finish(p:kaspa.pruningimport.Pin)->Result<Session,Error> {
+    let .Ok(b)=start(p,10) else {return .Err(.Prerequisites)}
+    let s=b.session.clone()
+    let h=p.expected_hash
+    let a=receive_wire(mut s,fixture_chunk_a_outer(),h,3)
+    if a is .Err(e) {return .Err(e)}
+    let b=receive_wire(mut s,fixture_chunk_bc_outer(),h,4)
+    if b is .Err(e) {return .Err(e)}
+    let d=receive_wire(mut s,fixture_done_wire(),h,5)
+    if d is .Err(e) {return .Err(e)}
+    .Ok(move s)
+}
+
+test "pure actual old IBD NoShared bridge and exact blank route protoc envelopes" {
+    let .Ok(started)=start(pin(true),10) else {assert false;return}
+    assert phase(started.session)==.Receiving
+    let .Some(w)=kaspa.peerstream.encode_envelope(started.request,ENVELOPE_LIMIT) else {assert false;return}
+    assert w==fixture_request_wire()
+    assert decode_request(started.request.payload)==.Some(fixture_header_id())
+    let .Ok(v11)=start(pin(true),11) else {assert false;return}
+    assert kaspa.peerstream.encode_envelope(v11.request,ENVELOPE_LIMIT)==.Some(fixture_request_wire())
+    let .Ok(finished)=simple_finish(pin(true)) else {assert false;return}
+    assert phase(finished)==.CompleteEvidence
+    assert verified_root(finished)==.Some(fixture_expected_root())
+    assert verified_artifact(finished)==.Some(fixture_artifact_fixture())
+    assert records(finished)==3 && chunks(finished)==2
+}
+
+test "pure untrusted proof and IBD wrong phase point or SMT gate all refuse" {
+    let p=pin(true)
+    let .Some(no_shared)=negotiated(10,p.expected_hash,[0,0]) else {assert false;return}
+    assert start_from_ibd(no_shared,pin(false),ready(p),2) is .Err(.Unauthenticated)
+    let prerequisite=ready(p)
+    prerequisite.smt_ready=false
+    assert start_from_ibd(no_shared,p,prerequisite,2) is .Err(.Prerequisites)
+    let bad=ready(p)
+    bad.local_pruning_point[0]=bad.local_pruning_point[0]^1
+    assert start_from_ibd(no_shared,p,bad,2) is .Err(.WrongPoint)
+    let .Some(shared)=negotiated(10,p.expected_hash,[1,1]) else {assert false;return}
+    assert start_from_ibd(shared,p,ready(p),2) is .Err(.Prerequisites)
+    assert start_from_ibd(no_shared,p,ready(p),0) is .Err(.Clock)
+}
+
+test "pure real fragmented gRPC decoder routed envelope then Done" {
+    let .Ok(b)=start(pin(true),10) else {assert false;return}
+    let s=b.session.clone()
+    let .Some(d)=kaspa.peerstream.new_decoder(ENVELOPE_LIMIT) else {assert false;return}
+    let .Some(msg)=kaspa.peerstream.decode_envelope(fixture_chunk_a_outer(),ENVELOPE_LIMIT) else {assert false;return}
+    let .Some(frame)=kaspa.peerstream.frame_envelope(msg,ENVELOPE_LIMIT) else {assert false;return}
+    assert kaspa.peerstream.feed(mut d,frame[0..3]) is .NeedMore(3,5)
+    let .Event(consumed,event)=kaspa.peerstream.feed(mut d,frame[3..frame.len()]) else {assert false;return}
+    assert consumed==frame.len()-3
+    assert receive_event(mut s,event,fixture_header_id(),3) is .Ok(.ChunkAccepted)
+    assert receive_wire(mut s,fixture_chunk_bc_outer(),fixture_header_id(),4) is .Ok(.ChunkAccepted)
+    assert kaspa.peerstream.finish(mut d) is .Clean
+    // Lower record stream being clean is NOT a Done response.
+    assert phase(s)==.Receiving && verified_root(s).is_none()
+    assert receive_wire(mut s,fixture_done_wire(),fixture_header_id(),5) is .Ok(.DoneEvidence)
+    assert verified_root(s)==.Some(fixture_expected_root())
+    assert peer_closed(mut s)
+}
+
+test "pure interruption and exact deadlines poison staged state and never expose evidence" {
+    let .Ok(b)=start(pin(true),10) else {assert false;return}
+    let s=b.session.clone()
+    assert receive_wire(mut s,fixture_chunk_a_outer(),fixture_header_id(),3) is .Ok
+    assert !timeout(mut s,120002)
+    assert timeout(mut s,120003)
+    assert failed_reason(s) is .Some(.Timeout)
+    assert verified_artifact(s).is_none()
+    assert receive_wire(mut s,fixture_done_wire(),fixture_header_id(),120004) is .Err(.Terminal)
+    let .Ok(c)=start(pin(true),10) else {assert false;return}
+    let interrupted=c.session.clone()
+    assert receive_wire(mut interrupted,fixture_chunk_a_outer(),fixture_header_id(),3) is .Ok
+    assert !peer_closed(mut interrupted)
+    assert phase(interrupted)==.Failed && verified_root(interrupted).is_none()
+    let .Ok(revoked)=simple_finish(pin(true)) else {assert false;return}
+    invalidate(mut revoked)
+    assert verified_artifact(revoked).is_none()
+}
+
+test "pure unknown point, malformed route, unexpected pruning point and direction fail closed" {
+    let .Ok(a)=start(pin(true),10) else {assert false;return}
+    let s=a.session.clone()
+    assert receive_wire(mut s,fixture_chunk_a_outer(),fixture_bad_header_id(),3) is .Err(.WrongPoint)
+    let .Ok(b)=start(pin(true),10) else {assert false;return}
+    let route=b.session.clone()
+    let .Some(msg)=kaspa.peerstream.decode_envelope(fixture_chunk_a_outer(),ENVELOPE_LIMIT) else {assert false;return}
+    msg.response_id=42
+    assert receive(mut route,msg,fixture_header_id(),3) is .Err(.WrongRoute)
+    let .Ok(c)=start(pin(true),10) else {assert false;return}
+    let unexpected=c.session.clone()
+    assert receive_wire(mut unexpected,fixture_unexpected_wire(),fixture_header_id(),3) is .Err(.UnexpectedPruningPoint)
+    assert phase(unexpected)==.Failed && verified_artifact(unexpected).is_none()
+    let .Ok(d)=start(pin(true),10) else {assert false;return}
+    let direction=d.session.clone()
+    assert receive_wire(mut direction,fixture_next_wire(),fixture_header_id(),3) is .Err(.UnexpectedMessage)
+}
+
+test "pure duplicate and missing chunks fail; exact header commitment mismatch refuses Done" {
+    let .Ok(b)=start(pin(true),10) else {assert false;return}
+    let s=b.session.clone()
+    assert receive_wire(mut s,fixture_chunk_a_outer(),fixture_header_id(),3) is .Ok
+    assert receive_wire(mut s,fixture_chunk_a_outer(),fixture_header_id(),4) is .Err(.DuplicateOrInvalidUtxo)
+    assert phase(s)==.Failed
+    let .Ok(c)=start(pin(true),10) else {assert false;return}
+    let partial=c.session.clone()
+    assert receive_wire(mut partial,fixture_chunk_a_outer(),fixture_header_id(),3) is .Ok
+    assert receive_wire(mut partial,fixture_done_wire(),fixture_header_id(),4) is .Err(.Import(.RootMismatch))
+    assert verified_root(partial).is_none()
+    let .Ok(e)=start(bad_pin(),10) else {assert false;return}
+    let wrong=e.session.clone()
+    assert receive_wire(mut wrong,fixture_chunk_a_outer(),fixture_bad_header_id(),3) is .Ok
+    assert receive_wire(mut wrong,fixture_chunk_bc_outer(),fixture_bad_header_id(),4) is .Ok
+    assert receive_wire(mut wrong,fixture_done_wire(),fixture_bad_header_id(),5) is .Err(.Import(.RootMismatch))
+}
+
+test "pure nonempty Done, unknown envelope, zero chunk Done and early request refused" {
+    let .Ok(b)=start(pin(true),10) else {assert false;return}
+    let s=b.session.clone()
+    assert receive(mut s,envelope(34,[8,0]),fixture_header_id(),3) is .Err(.MalformedControl)
+    let .Ok(c)=start(pin(true),10) else {assert false;return}
+    let empty=c.session.clone()
+    assert receive_wire(mut empty,fixture_done_wire(),fixture_header_id(),3) is .Err(.UnexpectedMessage)
+    let .Ok(d)=start(pin(true),10) else {assert false;return}
+    let malformed=d.session.clone()
+    assert receive_wire(mut malformed,[255],fixture_header_id(),3) is .Err(.MalformedEnvelope)
+    let .Ok(e)=start(pin(true),10) else {assert false;return}
+    let early=e.session.clone()
+    assert request_next(mut early,fixture_header_id(),3) is .Err(.WrongPhase)
+}
+
+priv fn at_window(p:kaspa.pruningimport.Pin,nonempty:u64)->Result<Session,Error> {
+    let .Ok(b)=start(p,10) else {return .Err(.Prerequisites)}
+    let s=b.session.clone()
+    for i in 0..BATCH {
+        let payload=if i<nonempty {window_chunk(i)} else {[]}
+        let event=receive(mut s,envelope(25,payload),p.expected_hash,3+i)
+        if event is .Err(e) {return .Err(e)}
+        let .Ok(ev)=event else {return .Err(.Prerequisites)}
+        if i+1==BATCH {
+            if !(ev is .RequestNextWindow) {return .Err(.WrongPhase)}
+        } else if !(ev is .ChunkAccepted) {return .Err(.WrongPhase)}
+    }
+    .Ok(move s)
+}
+
+test "native exact 99th chunk backpressure and 100th accepted only after request" {
+    let p=window_pin(100)
+    let .Ok(s)=at_window(p,100) else {assert false;return}
+    assert chunks(s)==99 && records(s)==99
+    assert phase(s)==.WindowPaused
+    assert requested_windows(s)==0 && local_stage_chunks(s)==24
+    let .Ok(req)=request_next(mut s,p.expected_hash,102) else {assert false;return}
+    assert kaspa.peerstream.encode_envelope(req,ENVELOPE_LIMIT)==.Some(fixture_next_wire())
+    assert phase(s)==.Receiving && requested_windows(s)==1
+    assert receive(mut s,envelope(25,window_chunk(99)),p.expected_hash,103) is .Ok(.ChunkAccepted)
+    assert records(s)==100 && local_stage_chunks(s)==25
+    assert receive_wire(mut s,fixture_done_wire(),p.expected_hash,104) is .Ok(.DoneEvidence)
+    assert verified_root(s)==.Some(fixture_window_root_100())
+}
+
+test "native empty 99th final chunk still requires continuation before Done" {
+    let p=window_pin(98)
+    let .Ok(s)=at_window(p,98) else {assert false;return}
+    assert phase(s)==.WindowPaused && records(s)==98 && chunks(s)==99
+    let .Ok(req)=request_next(mut s,p.expected_hash,102) else {assert false;return}
+    assert kaspa.peerstream.encode_envelope(req,ENVELOPE_LIMIT)==.Some(fixture_next_wire())
+    assert receive_wire(mut s,fixture_done_wire(),p.expected_hash,103) is .Ok(.DoneEvidence)
+    assert verified_root(s)==.Some(fixture_window_root_98())
+}
+test "native window-paused Done without continuation poisons import" {
+    let p=window_pin(98)
+    let .Ok(s)=at_window(p,98) else {assert false;return}
+    assert receive_wire(mut s,fixture_done_wire(),p.expected_hash,102) is .Err(.WrongPhase)
+    assert phase(s)==.Failed && verified_artifact(s).is_none()
+}
+test "native window timeout exact equality prevents acknowledgement" {
+    let p=window_pin(100)
+    let .Ok(s)=at_window(p,100) else {assert false;return}
+    assert request_next(mut s,p.expected_hash,120101) is .Err(.Timeout)
+    assert verified_root(s).is_none()
+}
+test "pure pinned public genesis without independently authenticated proof cannot begin" {
+    let .Some(h)=kaspa.peerheader.decode_header(fixture_genesis_wire()) else {assert false;return}
+    assert h.hash==fixture_genesis_hash()
+    let p=kaspa.pruningimport.Pin {header_wire:fixture_genesis_wire(),expected_hash:fixture_genesis_hash(),
+        expected_commitment:h.header.utxo_commitment.clone(),externally_authenticated:false}
+    assert start(p,10) is .Err(.Unauthenticated)
+}
+
+test "pure production continuation counter exactly every positive 99" {
+    assert !continuation_due(0)
+    assert !continuation_due(98)
+    assert continuation_due(99)
+    assert !continuation_due(100)
+    assert !continuation_due(197)
+    assert continuation_due(198)
+    assert !continuation_due(199)
+    assert !continuation_due(MAX_WIRE_CHUNKS)
+}
+test "pure coalesced final empty chunk and invalid extra wire response" {
+    let .Ok(b)=start(pin(true),10) else {assert false;return}
+    let s=b.session.clone()
+    assert receive_wire(mut s,fixture_chunk_a_outer(),fixture_header_id(),3) is .Ok(.ChunkAccepted)
+    assert receive_wire(mut s,fixture_chunk_bc_outer(),fixture_header_id(),4) is .Ok(.ChunkAccepted)
+    assert receive_wire(mut s,fixture_empty_chunk_wire(),fixture_header_id(),5) is .Ok(.ChunkAccepted)
+    assert chunks(s)==3 && records(s)==3 && local_stage_chunks(s)==0
+    assert receive_wire(mut s,fixture_done_wire(),fixture_header_id(),6) is .Ok(.DoneEvidence)
+    assert verified_artifact(s)==.Some(fixture_artifact_fixture())
+    assert receive_wire(mut s,fixture_done_wire(),fixture_header_id(),7) is .Err(.WrongPhase)
+    assert verified_artifact(s).is_none()
+}
+
+test "pure duplicate crossing completed local group rejects before more commitment work" {
+    let p=window_pin(100)
+    let .Ok(b)=start(p,10) else {assert false;return}
+    let s=b.session.clone()
+    for i in 0..4 {
+        assert receive(mut s,envelope(25,window_chunk(i)),p.expected_hash,3+i) is .Ok(.ChunkAccepted)
+    }
+    assert local_stage_chunks(s)==1 && records(s)==4
+    assert receive(mut s,envelope(25,window_chunk(0)),p.expected_hash,7) is .Err(.DuplicateOrInvalidUtxo)
+    assert phase(s)==.Failed && verified_root(s).is_none()
+}
+test "pure successful timeout poll does not permit clock rollback" {
+    let .Ok(b)=start(pin(true),10) else {assert false;return}
+    let s=b.session.clone()
+    assert !timeout(mut s,100)
+    assert receive_wire(mut s,fixture_chunk_a_outer(),fixture_header_id(),99) is .Err(.Clock)
+    assert phase(s)==.Failed
+}

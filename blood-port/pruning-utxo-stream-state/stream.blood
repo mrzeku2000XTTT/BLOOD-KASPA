@@ -1,0 +1,282 @@
+// Offline deterministic pruning UTXO receive choreography. No sockets,
+// live peer, consensus synchronization or proof authentication.
+namespace kaspa.pruningstream
+
+pub const BATCH:u64=99
+pub const DEFAULT_MS:u64=120000
+pub const MAX_WIRE_CHUNKS:u64=256
+pub const GROUP:u64=4
+pub const MAX_WIRE_TOTAL:u64=4194304
+pub const ENVELOPE_LIMIT:u64=2097184
+
+@derive(Copy,Eq)
+pub enum Phase { Receiving,WindowPaused,CompleteEvidence,Failed }
+@derive(Copy,Eq)
+pub enum Event { ChunkAccepted,RequestNextWindow,DoneEvidence }
+@derive(Copy)
+pub enum Error {
+    Unauthenticated,Prerequisites,WrongPoint,WrongRoute,WrongPhase,Clock,Timeout,
+    UnexpectedMessage,UnexpectedPruningPoint,MalformedEnvelope,MalformedControl,
+    MalformedChunk,Bound,DuplicateOrInvalidUtxo,Import(kaspa.pruningimport.Error),
+    Interrupted,Rejected,Terminal,NotComplete
+}
+pub struct Ready {
+    // External attestations independently checked by caller, not implied
+    // by a locator or by a matching header hash.
+    pub proof_validated:bool,
+    pub trusted_blocks_ready:bool,
+    pub smt_ready:bool,
+    pub local_pruning_point:Vec<u8>
+}
+pub struct Session {
+    priv phase:Phase,
+    priv pin:kaspa.pruningimport.Pin,
+    priv last_ms:u64,
+    priv deadline:u64,
+    priv wire_chunks:u64,
+    priv wire_bytes:u64,
+    priv rows:u64,
+    priv windows:u64,
+    priv group_count:u64,
+    priv saw_empty:bool,
+    priv stage:Option<kaspa.pruningimport.Stage>,
+    priv state:Option<kaspa.utxostate.State>,
+    priv pending:Vec<kaspa.utxostate.Record>,
+    priv complete:Option<kaspa.pruningimport.Verified>,
+    priv failure:Option<Error>
+}
+pub struct Start {
+    pub session:Session,
+    pub request:kaspa.peerstream.Envelope
+}
+pub fn phase(s:Session)->Phase {s.phase}
+pub fn chunks(s:Session)->u64 {s.wire_chunks}
+pub fn records(s:Session)->u64 {s.rows}
+pub fn requested_windows(s:Session)->u64 {s.windows}
+pub fn continuation_due(received:u64)->bool {received>0 && received%BATCH==0}
+pub fn failed_reason(s:Session)->Option<Error> {s.failure}
+pub fn local_stage_chunks(s:Session)->u64 {
+    if s.stage is .Some(v) {kaspa.pruningimport.chunk_count(v)}
+    else {0}
+}
+priv fn completed(s:Session)->Option<kaspa.pruningimport.Verified> {
+    if !(s.phase is .CompleteEvidence) {return .None}
+    s.complete.clone()
+}
+
+pub fn verified_root(s:Session)->Option<Vec<u8>> {
+    let .Some(v)=completed(s) else {return .None}
+    .Some(kaspa.pruningimport.root(v))
+}
+pub fn verified_artifact(s:Session)->Option<Vec<u8>> {
+    let .Some(v)=completed(s) else {return .None}
+    .Some(kaspa.pruningimport.artifact(v))
+}
+
+// Pinned request protobuf: RequestPruningPointUTXOSetMessage field 1
+// nested Hash (field 1, 32 bytes). Outer messages.proto field 44.
+pub fn request_payload(hash:[u8])->Option<Vec<u8>> {
+    if hash.len()!=32 {return .None}
+    let out:Vec<u8>=[10,34,10,32]
+    for i in 0..32 {out.push(hash[i])}
+    .Some(move out)
+}
+pub fn decode_request(data:[u8])->Option<Vec<u8>> {
+    if data.len()!=36 || data[0]!=10 || data[1]!=34 || data[2]!=10 || data[3]!=32 {return .None}
+    let hash:Vec<u8>=[]
+    for i in 4..36 {hash.push(data[i])}
+    .Some(move hash)
+}
+priv fn envelope(field:u32,body:Vec<u8>)->kaspa.peerstream.Envelope {
+    // Upstream make_message! for both request and continuation uses BLANK
+    // route IDs, unlike the make_request ordinary body-batch path.
+    kaspa.peerstream.Envelope {payload_field:field,request_id:0,response_id:0,payload:body.clone()}
+}
+
+// Actual prior ordinary IBD locator session yields NoShared, not proof
+// validation. This narrow bridge requires the same advertised pruning
+// point after independent proof/trusted-block/SMT staging; if it changed,
+// stop and re-negotiate. No fake ordinary IBD completion or catch-up.
+pub fn start_from_ibd(ibd:kaspa.ibd.Session,pin:kaspa.pruningimport.Pin,
+    ready:Ready,now:u64)->Result<Start,Error> {
+    if !pin.externally_authenticated || !ready.proof_validated {return .Err(.Unauthenticated)}
+    if !(ibd.phase is .NoShared) || ibd.route==0 || (ibd.protocol!=10 && ibd.protocol!=11) ||
+       !ready.trusted_blocks_ready || !ready.smt_ready {return .Err(.Prerequisites)}
+    if ibd.prune!=pin.expected_hash || ready.local_pruning_point!=pin.expected_hash {return .Err(.WrongPoint)}
+    if now<ibd.last_ms || now>std.u64.MAX-DEFAULT_MS {return .Err(.Clock)}
+    let pending=kaspa.pruningimport.begin(pin)
+    if pending is .Err(e) {return .Err(.Import(e))}
+    let .Ok(stage)=pending else {return .Err(.Prerequisites)}
+    let .Ok(state)=kaspa.utxostate.from_rows([]) else {return .Err(.Prerequisites)}
+    let .Some(body)=request_payload(pin.expected_hash) else {return .Err(.WrongPoint)}
+    let s=Session {phase:.Receiving,pin:pin.clone(),last_ms:now,deadline:now+DEFAULT_MS,
+        wire_chunks:0,wire_bytes:0,rows:0,windows:0,group_count:0,saw_empty:false,
+        stage:.Some(move stage),state:.Some(move state),pending:[],complete:.None,failure:.None}
+    .Ok(Start {session:move s,request:envelope(44,body)})
+}
+priv fn poison(mut s:Session,why:Error) {
+    s.phase=.Failed
+    s.stage=.None
+    s.state=.None
+    s.pending=[]
+    s.complete=.None
+    s.failure=.Some(why)
+}
+priv fn checked_time(s:Session,now:u64)->Option<Error> {
+    if now<s.last_ms || now>std.u64.MAX-DEFAULT_MS {return .Some(.Clock)}
+    if now>=s.deadline {return .Some(.Timeout)}
+    .None
+}
+priv fn rearm(mut s:Session,now:u64) {
+    s.last_ms=now
+    s.deadline=now+DEFAULT_MS
+}
+
+// Coalesce up to 4 independently decoded wire chunks into one local
+// importer chunk. Prior importer cap is 64 local chunks; with 256-row lab
+// cap this exercises the exact upstream 99-message continuation boundary
+// on smaller artificial partitions without changing the prior importer.
+// State validation occurs at EVERY wire chunk, not only at group flush.
+priv fn flush(mut s:Session)->Option<Error> {
+    if s.group_count==0 {return .None}
+    let .Some(stage)=s.stage else {return .Some(.Prerequisites)}
+    let .Some(bytes)=kaspa.pruningimport.encode_chunk(s.pending) else {return .Some(.Bound)}
+    let r=kaspa.pruningimport.append(stage,s.pin.expected_hash,kaspa.pruningimport.chunk_count(stage),bytes)
+    if r is .Err(e) {return .Some(.Import(e))}
+    let .Ok(next)=r else {return .Some(.Prerequisites)}
+    if kaspa.pruningimport.count(next)!=s.rows {return .Some(.DuplicateOrInvalidUtxo)}
+    s.stage=.Some(move next)
+    s.pending=[]
+    s.group_count=0
+    .None
+}
+priv fn chunk(mut s:Session,data:[u8],now:u64)->Result<Event,Error> {
+    if s.saw_empty {poison(mut s,.UnexpectedMessage);return .Err(.UnexpectedMessage)}
+    if s.wire_chunks>=MAX_WIRE_CHUNKS || data.len()>MAX_WIRE_TOTAL-s.wire_bytes ||
+       data.len()>kaspa.pruningimport.MAX_CHUNK_WIRE {
+        poison(mut s,.Bound);return .Err(.Bound)
+    }
+    let .Some(rows)=kaspa.pruningimport.decode_chunk(data) else {poison(mut s,.MalformedChunk);return .Err(.MalformedChunk)}
+    if rows.len()>kaspa.persist.MAX_ROWS-s.rows {poison(mut s,.Bound);return .Err(.Bound)}
+    let .Some(state)=s.state else {poison(mut s,.Prerequisites);return .Err(.Prerequisites)}
+    let .Ok(next)=kaspa.utxostate.apply(state,kaspa.utxostate.Diff {remove:[],add:rows.clone()}) else {
+        poison(mut s,.DuplicateOrInvalidUtxo);return .Err(.DuplicateOrInvalidUtxo)
+    }
+    s.state=.Some(move next)
+    for r in rows {s.pending.push(r.clone())}
+    s.wire_chunks+=1;s.wire_bytes+=data.len();s.rows+=rows.len();s.group_count+=1
+    s.saw_empty=rows.len()==0
+    rearm(mut s,now)
+    if s.group_count==GROUP {
+        if flush(mut s) is .Some(e) {poison(mut s,e);return .Err(e)}
+    }
+    if continuation_due(s.wire_chunks) {
+        s.phase=.WindowPaused
+        return .Ok(.RequestNextWindow)
+    }
+    .Ok(.ChunkAccepted)
+}
+priv fn done(mut s:Session,data:[u8])->Result<Event,Error> {
+    if data.len()!=0 {poison(mut s,.MalformedControl);return .Err(.MalformedControl)}
+    if s.wire_chunks==0 {poison(mut s,.UnexpectedMessage);return .Err(.UnexpectedMessage)}
+    if flush(mut s) is .Some(e) {poison(mut s,e);return .Err(e)}
+    let .Some(st)=s.stage else {poison(mut s,.Prerequisites);return .Err(.Prerequisites)}
+    let result=kaspa.pruningimport.finish(st,s.pin.expected_hash,kaspa.pruningimport.chunk_count(st),[])
+    if result is .Err(e) {poison(mut s,.Import(e));return .Err(.Import(e))}
+    let .Ok(v)=result else {poison(mut s,.Prerequisites);return .Err(.Prerequisites)}
+    let .Ok(rebuilt)=kaspa.utxostate.from_rows(kaspa.pruningimport.rows(v)) else {
+        poison(mut s,.DuplicateOrInvalidUtxo);return .Err(.DuplicateOrInvalidUtxo)
+    }
+    let .Some(state)=s.state else {poison(mut s,.Prerequisites);return .Err(.Prerequisites)}
+    if !kaspa.utxostate.equal(rebuilt,state) || kaspa.pruningimport.verified_count(v)!=s.rows ||
+       kaspa.pruningimport.pinned_hash(v)!=s.pin.expected_hash || !kaspa.pruningimport.externally_authenticated(v) {
+        poison(mut s,.DuplicateOrInvalidUtxo);return .Err(.DuplicateOrInvalidUtxo)
+    }
+    s.complete=.Some(move v)
+    s.stage=.None;s.state=.None;s.pending=[]
+    s.phase=.CompleteEvidence
+    .Ok(.DoneEvidence)
+}
+
+// Caller supplies the CURRENT independently tracked local pruning point on
+// every message; the nested wire chunk itself has no hash or ordinal.
+pub fn receive(mut s:Session,msg:kaspa.peerstream.Envelope,current_point:[u8],now:u64)->Result<Event,Error> {
+    if s.phase is .Failed {return .Err(.Terminal)}
+    if !(s.phase is .Receiving) {poison(mut s,.WrongPhase);return .Err(.WrongPhase)}
+    if current_point!=s.pin.expected_hash {poison(mut s,.WrongPoint);return .Err(.WrongPoint)}
+    if checked_time(s,now) is .Some(e) {poison(mut s,e);return .Err(e)}
+    if msg.request_id!=0 || msg.response_id!=0 {poison(mut s,.WrongRoute);return .Err(.WrongRoute)}
+    if msg.payload_field==25 {return chunk(mut s,msg.payload,now)}
+    if msg.payload_field==34 {return done(mut s,msg.payload)}
+    if msg.payload_field==27 {
+        if msg.payload.len()!=0 {poison(mut s,.MalformedControl);return .Err(.MalformedControl)}
+        poison(mut s,.UnexpectedPruningPoint);return .Err(.UnexpectedPruningPoint)
+    }
+    if msg.payload_field==22 {poison(mut s,.Rejected);return .Err(.Rejected)}
+    poison(mut s,.UnexpectedMessage)
+    .Err(.UnexpectedMessage)
+}
+
+pub fn receive_wire(mut s:Session,bytes:[u8],current_point:[u8],now:u64)->Result<Event,Error> {
+    if s.phase is .Failed {return .Err(.Terminal)}
+    let .Some(msg)=kaspa.peerstream.decode_envelope(bytes,ENVELOPE_LIMIT) else {
+        poison(mut s,.MalformedEnvelope);return .Err(.MalformedEnvelope)
+    }
+    receive(mut s,msg,current_point,now)
+}
+// Glue to actual previous incremental gRPC record decoder's routed event.
+// Peer-level keepalive/handshake handling stays outside this flow.
+pub fn receive_event(mut s:Session,event:kaspa.peerstream.SessionEvent,current_point:[u8],now:u64)->Result<Event,Error> {
+    if s.phase is .Failed {return .Err(.Terminal)}
+    match event {
+        .Routed{route,envelope} => {
+            if route is .PayloadField(field) {
+                if field==envelope.payload_field {return receive(mut s,envelope,current_point,now)}
+            }
+            poison(mut s,.WrongRoute);return .Err(.WrongRoute)
+        },
+        .RejectNotice(_) => {poison(mut s,.Rejected);return .Err(.Rejected)},
+        _ => {poison(mut s,.UnexpectedMessage);return .Err(.UnexpectedMessage)}
+    }
+}
+
+// At every 99th response, even empty/final, the sender waits for exactly
+// one blank-route RequestNext... (field 33, empty payload). Until issued,
+// a further chunk OR Done is invalid. Explicit request re-arms deadline.
+pub fn request_next(mut s:Session,current_point:[u8],now:u64)->Result<kaspa.peerstream.Envelope,Error> {
+    if s.phase is .Failed {return .Err(.Terminal)}
+    if !(s.phase is .WindowPaused) {poison(mut s,.WrongPhase);return .Err(.WrongPhase)}
+    if current_point!=s.pin.expected_hash {poison(mut s,.WrongPoint);return .Err(.WrongPoint)}
+    if checked_time(s,now) is .Some(e) {poison(mut s,e);return .Err(e)}
+    s.windows+=1
+    s.phase=.Receiving
+    rearm(mut s,now)
+    .Ok(envelope(33,[]))
+}
+pub fn timeout(mut s:Session,now:u64)->bool {
+    if s.phase is .Receiving || s.phase is .WindowPaused {
+        if checked_time(s,now) is .Some(e) {poison(mut s,e);return true}
+        s.last_ms=now
+    }
+    false
+}
+// EOF before Done is never successful, even if the lower byte stream
+// is clean at a record boundary. An explicit external invalidation also
+// clears already-produced evidence if the proof/pin is later revoked.
+pub fn peer_closed(mut s:Session)->bool {
+    if s.phase is .CompleteEvidence {return true}
+    if !(s.phase is .Failed) {poison(mut s,.Interrupted)}
+    false
+}
+pub fn invalidate(mut s:Session) {
+    poison(mut s,.Interrupted)
+}
+
+pub fn publish(path:str,s:Session,current_point:[u8])->Result<kaspa.pruningimport.Verified,Error> needs {std.sys.Fs} {
+    if current_point!=s.pin.expected_hash {return .Err(.WrongPoint)}
+    let .Some(v)=completed(s) else {return .Err(.NotComplete)}
+    let result=kaspa.pruningimport.publish(path,v)
+    if result is .Err(e) {return .Err(.Import(e))}
+    let .Ok(actual)=result else {return .Err(.NotComplete)}
+    .Ok(move actual)
+}

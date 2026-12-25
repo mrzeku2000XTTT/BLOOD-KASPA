@@ -1,0 +1,104 @@
+namespace kaspa.tx_acceptance
+test "absent authenticated roots refuse before state staging" {
+    let authority=Authority{roots_authenticated:false,source_order_authenticated:true,source_context_authenticated:true,activation_and_parameters_authenticated:true,complete_prestate:true,coinbase_accounting_resolved:true}
+    let a=Anchors{prior:.None,expected:.None,pov_daa:1000,authority:authority}
+    assert apply_order([],[],[],[],a) is .Err(.MissingRoots)
+}
+fn hex_bytes(s:str)->Vec<u8>{
+    let b:Vec<u8>=[]
+    for i in 0..s.len()/2{
+        let a=s.byte(i*2);let c=s.byte(i*2+1)
+        b.push((if a>=97{a-87}else{a-48})*16+(if c>=97{c-87}else{c-48}))
+    }
+    move b
+}
+fn sources(pov:u64)->Vec<Source>{
+    [Source{hash:[9u8;32],header_daa:pov,median_ms:500000000001},Source{hash:[10u8;32],header_daa:pov,median_ms:500000000001}]
+}
+fn anchors(before:[u8;32],after:[u8;32],pov:u64)->Anchors{
+    Anchors{prior:.Some(before),expected:.Some(after),pov_daa:pov,authority:Authority{roots_authenticated:true,source_order_authenticated:true,
+        source_context_authenticated:true,activation_and_parameters_authenticated:true,complete_prestate:true,coinbase_accounting_resolved:true}}
+}
+fn chain_anchors()->Anchors {anchors(chain_before_root(),chain_after_root(),5000)}
+test "independently authenticated source and activation authority must exist" {
+    let a=chain_anchors();a.authority.source_order_authenticated=false
+    assert apply_order(chain_base(),sources(5000),chain_refs(),chain_txs(),a) is .Err(.MissingOrderAuthority)
+    a=chain_anchors();a.authority.source_context_authenticated=false
+    assert apply_order(chain_base(),sources(5000),chain_refs(),chain_txs(),a) is .Err(.MissingSourceAuthority)
+    a=chain_anchors();a.authority.activation_and_parameters_authenticated=false
+    assert apply_order(chain_base(),sources(5000),chain_refs(),chain_txs(),a) is .Err(.MissingActivationAuthority)
+    a=chain_anchors();a.authority.complete_prestate=false
+    assert apply_order(chain_base(),sources(5000),chain_refs(),chain_txs(),a) is .Err(.MissingPrestateAuthority)
+    a=chain_anchors();a.authority.coinbase_accounting_resolved=false
+    assert apply_order(chain_base(),sources(5000),chain_refs(),chain_txs(),a) is .Err(.MissingCoinbaseContext)
+    a=chain_anchors();a.expected=.None
+    assert apply_order(chain_base(),sources(5000),chain_refs(),chain_txs(),a) is .Err(.MissingRoots)
+}
+test "predecessor mismatch blocks actual state before scripts" {
+    let a=chain_anchors();a.prior=.Some([0u8;32])
+    assert apply_order(chain_base(),sources(5000),chain_refs(),chain_txs(),a) is .Err(.BeforeRootMismatch)
+}
+test "successor mismatch never returns the staged state" {
+    let a=chain_anchors();a.expected=.Some([0u8;32])
+    assert apply_order(chain_base(),sources(5000),chain_refs(),chain_txs(),a) is .Err(.AfterRootMismatch)
+}
+test "same-source dependent chain is forbidden by body isolation" {
+    let refs=chain_refs();refs[1].source=0
+    assert apply_order(chain_base(),sources(5000),refs,chain_txs(),chain_anchors()) is .Err(.SameSourceChain(1,0))
+}
+test "malformed roster ordinal and duplicate source refuse" {
+    let refs=chain_refs();refs[0].ordinal=0
+    assert apply_order(chain_base(),sources(5000),refs,chain_txs(),chain_anchors()) is .Err(.InvalidOrder(0))
+    let s=sources(5000);s[1].hash=s[0].hash
+    assert apply_order(chain_base(),s,chain_refs(),chain_txs(),chain_anchors()) is .Err(.InvalidSource(1))
+}
+test "full hash reference catches changed witness despite unchanged ID" {
+    assert apply_order(chain_base(),sources(5000),chain_refs(),wrong_witness_txs(),chain_anchors()) is .Err(.IdentityMismatch(0))
+}
+test "reference updated to mutated witness cannot bypass actual P2SH script" {
+    assert apply_order(chain_base(),sources(5000),wrong_witness_refs(),wrong_witness_txs(),chain_anchors()) is .Err(.Script(0,.EvalFalse))
+}
+test "authenticated wrong prior script on second input fails atomically" {
+    let a=anchors(wrong_script_root(),chain_after_root(),5000)
+    assert apply_order(wrong_script_base(),sources(5000),chain_refs(),chain_txs(),a) is .Err(.Script(0,.EvalFalse))
+}
+test "second input dirty stack fails even though first passes" {
+    let a=anchors(dirty_script_root(),chain_after_root(),5000)
+    assert apply_order(dirty_script_base(),sources(5000),chain_refs(),chain_txs(),a) is .Err(.Script(0,.CleanStack(1)))
+}
+test "changed storage mass commitment cannot pass with changed reference" {
+    let r=apply_order(chain_base(),sources(5000),wrong_mass_refs(),wrong_mass_txs(),chain_anchors())
+    assert r is .Err(.Script(0,.Covenant(.WrongMass(_,_))))
+}
+test "changed covenant output binding fails actual derived genesis ID" {
+    let r=apply_order(chain_base(),sources(5000),wrong_covenant_refs(),wrong_covenant_txs(),chain_anchors())
+    assert r is .Err(.Script(0,.Covenant(.WrongGenesisCovenantId(_,_,_))))
+}
+test "ordered later transaction cannot reuse an already consumed input" {
+    assert apply_order(chain_base(),sources(5000),double_spend_refs(),double_spend_txs(),chain_anchors()) is .Err(.MissingInput(1,0))
+}
+test "duplicate real identity cannot be replayed at distinct source" {
+    let t=chain_txs();t[1]=t[0].clone()
+    let refs=chain_refs()
+    refs[1].id=refs[0].id;refs[1].full_hash=refs[0].full_hash
+    assert apply_order(chain_base(),sources(5000),refs,t,chain_anchors()) is .Err(.DuplicateTx(1))
+}
+test "changed current UTXO root with wrong original public signed key fails signature" {
+    let a=anchors(wrong_key_root(),signed_after_root(),32023768)
+    assert apply_order(wrong_key_base(),sources(32023768),signed_refs(),signed_txs(),a) is .Err(.Script(0,.EvalFalse))
+}
+test "independent incremental commitment and exact reverse net on verified chain" {
+    let .Ok(p)=apply_order(chain_base(),sources(5000),chain_refs(),chain_txs(),chain_anchors()) else{assert false;return}
+    assert verify_incremental(p)
+}
+test "coinbase and non-native lane refuse distinctly" {
+    let t=chain_txs();t[0].subnet[0]=1
+    assert apply_order(chain_base(),sources(5000),chain_refs(),t,chain_anchors()) is .Err(.UnsupportedCoinbase(0))
+    t[0].subnet[0]=0;t[0].subnet[3]=7
+    assert apply_order(chain_base(),sources(5000),chain_refs(),t,chain_anchors()) is .Err(.UnsupportedSubnet(0))
+}
+test "noncanonical typed commit never yields transaction identity" {
+    let t=chain_txs();t[0].inputs[0].commit=.Sigops(0)
+    assert identity(t[0]).is_none()
+    assert apply_order(chain_base(),sources(5000),chain_refs(),t,chain_anchors()) is .Err(.Encoding(0))
+}

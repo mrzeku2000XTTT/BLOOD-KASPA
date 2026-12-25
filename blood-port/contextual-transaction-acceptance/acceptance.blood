@@ -1,0 +1,322 @@
+// Bounded offline, root-anchored accepted-past non-coinbase transaction subrange.
+// Actual scripts are executed before the atomic new state is returned.
+// Source/activation/root authority is still an explicit external trust boundary.
+namespace kaspa.tx_acceptance
+
+pub const MAX_TX:u64=32
+pub const MAX_SOURCES:u64=16
+pub const MAX_ROWS:u64=256
+pub const MAX_CANONICAL_BYTES:u64=1048576
+pub const MAX_ROW_BYTES:u64=1048576
+pub const MAX_DAA:u64=9223372036854775807
+
+@derive(Copy)
+pub struct Authority {
+    roots_authenticated:bool, source_order_authenticated:bool, source_context_authenticated:bool,
+    activation_and_parameters_authenticated:bool, complete_prestate:bool, coinbase_accounting_resolved:bool
+}
+@derive(Copy)
+pub struct Anchors {
+    prior:Option<[u8;32]>, expected:Option<[u8;32]>, pov_daa:u64, authority:Authority
+}
+@derive(Copy)
+pub struct Source {hash:[u8;32],header_daa:u64,median_ms:u64}
+@derive(Copy)
+pub struct AcceptedRef {source:u64,ordinal:u64,id:[u8;32],full_hash:[u8;32]}
+pub struct Identity {id:[u8;32],full_hash:[u8;32],canonical_bytes:u64}
+@derive(Copy)
+pub enum Error {
+    MissingRoots,MissingOrderAuthority,MissingSourceAuthority,MissingActivationAuthority,
+    MissingPrestateAuthority,MissingCoinbaseContext,Bounds,InvalidSource(u64),InvalidOrder(u64),
+    Encoding(u64),IdentityMismatch(u64),DuplicateTx(u64),SameSourceChain(u64,u64),
+    UnsupportedCoinbase(u64),UnsupportedSubnet(u64),BeforeState,BeforeRootMismatch,AfterState,AfterRootMismatch,
+    MissingInput(u64,u64),FutureInput(u64,u64),OutputCollision(u64,u64),Amount(u64),
+    Script(u64,kaspa.general_script.Error),Mass(u64,kaspa.validation.Rule),
+    FeeOrMassMismatch(u64),StateMismatch,Overflow
+}
+pub struct TxReceipt {
+    source:u64,ordinal:u64,id:[u8;32],full_hash:[u8;32],
+    fee:u64,storage:u64,compute:u64,transient:u64,inputs:Vec<kaspa.general_script.Execution>,
+    diff:kaspa.utxostate.Diff
+}
+pub struct Proof {
+    priv before:[u8;32],priv after:[u8;32],priv initial_rows:Vec<kaspa.utxostate.Record>,
+    priv final_rows:Vec<kaspa.utxostate.Record>,priv state:kaspa.utxostate.State,
+    priv net:kaspa.utxostate.Diff,priv receipts:Vec<TxReceipt>,
+    priv fees:u64,priv storage:u64,priv compute:u64,priv transient:u64
+}
+pub fn prior_root(p:Proof)->[u8;32]{p.before}
+pub fn successor_root(p:Proof)->[u8;32]{p.after}
+pub fn final_state(p:Proof)->kaspa.utxostate.State{p.state.clone()}
+pub fn final_rows(p:Proof)->Vec<kaspa.utxostate.Record>{p.final_rows.clone()}
+pub fn net_diff(p:Proof)->kaspa.utxostate.Diff{p.net.clone()}
+pub fn receipt_count(p:Proof)->u64{p.receipts.len()}
+pub fn receipt(p:Proof,i:u64)->Option<TxReceipt>{
+    if i>=p.receipts.len(){return .None};.Some(p.receipts[i].clone())
+}
+pub fn fee_total(p:Proof)->u64{p.fees}
+pub fn mass_totals(p:Proof)->[u64;3]{[p.storage,p.compute,p.transient]}
+
+priv fn vbytes(a:[u8])->Vec<u8>{let out:Vec<u8>=[];out.push_bytes(a);move out}
+priv fn a32(a:[u8])->Option<[u8;32]>{
+    if a.len()!=32{return .None}
+    let out:[u8;32]=[0u8;32]
+    for i in 0..32{out[i]=a[i]}
+    .Some(out)
+}
+priv fn hash32(domain:[u8],a:[u8])->Option<[u8;32]>{
+    let out:[u8;32]=[0u8;32]
+    let r=try std.crypto.blake2b_keyed_into(domain,a,mut out)
+    if r is .Err{return .None};.Some(out)
+}
+priv fn var_bytes(mut out:Vec<u8>,a:[u8]){
+    out.push_u64_le(a.len());out.push_bytes(a)
+}
+// Exact canonical hash encoding, extended over typed covenant bindings. This
+// is not protobuf or wallet wire encoding. Reject ambiguous version/tag
+// combinations rather than silently hash default commit values.
+pub fn canonical_preimage(tx:kaspa.validation.Tx,full:bool)->Option<Vec<u8>>{
+    if tx.version>1||tx.inputs.len()>128||tx.outputs.len()>128||tx.payload.len()>65536{return .None}
+    let out:Vec<u8>=[]
+    out.push_u16_le(tx.version);out.push_u64_le(tx.inputs.len())
+    for i in tx.inputs{
+        if i.signature_script.len()>8192{return .None}
+        out.push_bytes(i.transaction_id);out.push_u32_le(i.index)
+        if full{var_bytes(mut out,i.signature_script)}else{out.push_u64_le(0)}
+        if tx.version==0{
+            let .Sigops(k)=i.commit else{return .None}
+            if full{out.push(k)}
+            out.push_u64_le(i.sequence)
+        }else{
+            let .Budget(k)=i.commit else{return .None}
+            out.push_u64_le(i.sequence)
+            if full{out.push_u16_le(k)}
+        }
+        if out.len()>MAX_CANONICAL_BYTES{return .None}
+    }
+    out.push_u64_le(tx.outputs.len())
+    for o in tx.outputs{
+        if o.script.len()>8192{return .None}
+        out.push_u64_le(o.value);out.push_u16_le(o.script_version);var_bytes(mut out,o.script)
+        if tx.version==1{
+            if o.covenant is .Some(c){out.push(1);out.push_u16_le(c.authorizing_input);out.push_bytes(c.id)}
+            else{out.push(0)}
+        }else if o.covenant is .Some(_){return .None}
+        if out.len()>MAX_CANONICAL_BYTES{return .None}
+    }
+    out.push_u64_le(tx.lock_time);out.push_bytes(tx.subnet);out.push_u64_le(tx.gas)
+    if !full&&tx.version==1{out.push_u64_le(0)}else{var_bytes(mut out,tx.payload)}
+    if full&&(tx.version==1||tx.storage_mass!=0){out.push_u64_le(tx.storage_mass)}
+    if out.len()>MAX_CANONICAL_BYTES{return .None}
+    .Some(move out)
+}
+pub fn identity(tx:kaspa.validation.Tx)->Option<Identity>{
+    let .Some(full)=canonical_preimage(tx,true) else{return .None}
+    let .Some(rest)=canonical_preimage(tx,false) else{return .None}
+    let .Some(fh)=hash32(b"TransactionHash",full) else{return .None}
+    let id:[u8;32]=[0u8;32]
+    if tx.version==0{
+        let .Some(h)=hash32(b"TransactionID",rest) else{return .None}
+        id=h
+    }else{
+        let .Some(p)=kaspa.txhash3.payload_digest(tx.payload) else{return .None}
+        let .Some(r)=kaspa.txhash3.rest_digest(rest) else{return .None}
+        let .Some(h)=kaspa.txhash3.v1_id_digests(p,r) else{return .None}
+        let .Some(a)=a32(h) else{return .None}
+        id=a
+    }
+    .Some(Identity{id:id,full_hash:fh,canonical_bytes:full.len()})
+}
+priv fn gate(a:Anchors)->Result<(),Error>{
+    if !a.authority.roots_authenticated||a.prior.is_none()||a.expected.is_none(){return .Err(.MissingRoots)}
+    if !a.authority.source_order_authenticated{return .Err(.MissingOrderAuthority)}
+    if !a.authority.source_context_authenticated{return .Err(.MissingSourceAuthority)}
+    if !a.authority.activation_and_parameters_authenticated{return .Err(.MissingActivationAuthority)}
+    if !a.authority.complete_prestate{return .Err(.MissingPrestateAuthority)}
+    if !a.authority.coinbase_accounting_resolved{return .Err(.MissingCoinbaseContext)}
+    if a.pov_daa>MAX_DAA{return .Err(.Bounds)}
+    .Ok(())
+}
+priv fn key(a:kaspa.utxostate.Record,b:kaspa.utxostate.Record)->bool{a.tx_id==b.tx_id&&a.index==b.index}
+priv fn same(a:kaspa.utxostate.Record,b:kaspa.utxostate.Record)->bool{
+    key(a,b)&&a.amount==b.amount&&a.script_version==b.script_version&&a.script==b.script&&
+    a.daa_score==b.daa_score&&a.coinbase==b.coinbase&&a.covenant_id==b.covenant_id
+}
+priv fn find(rows:[kaspa.utxostate.Record],r:kaspa.utxostate.Record)->Option<u64>{
+    for i in 0..rows.len(){if key(rows[i],r){return .Some(i)}};.None
+}
+priv fn bounded(rows:[kaspa.utxostate.Record])->bool{
+    if rows.len()>MAX_ROWS{return false}
+    let size:u64=0
+    for r in rows{
+        if r.amount==0||r.amount>kaspa.mass.max_sompi()||r.daa_score>MAX_DAA{return false}
+        let .Some(b)=kaspa.utxocommitment.utxo_bytes(r) else{return false}
+        if b.len()>MAX_ROW_BYTES-size{return false}
+        size+=b.len()
+    }
+    true
+}
+priv fn update_rows(rows:[kaspa.utxostate.Record],d:kaspa.utxostate.Diff)->Option<Vec<kaspa.utxostate.Record>>{
+    for r in d.remove{let .Some(i)=find(rows,r) else{return .None};if !same(rows[i],r){return .None}}
+    let out:Vec<kaspa.utxostate.Record>=[]
+    for r in rows{if find(d.remove,r).is_none(){out.push(r.clone())}}
+    for r in d.add{if find(out,r).is_some(){return .None};out.push(r.clone())}
+    if !bounded(out){return .None};.Some(move out)
+}
+priv fn net(before:[kaspa.utxostate.Record],after:[kaspa.utxostate.Record])->kaspa.utxostate.Diff{
+    let remove:Vec<kaspa.utxostate.Record>=[];let add:Vec<kaspa.utxostate.Record>=[]
+    for r in before{if find(after,r) is .Some(i){if same(after[i],r){continue}};remove.push(r.clone())}
+    for r in after{if find(before,r) is .Some(i){if same(before[i],r){continue}};add.push(r.clone())}
+    kaspa.utxostate.Diff{remove:move remove,add:move add}
+}
+priv fn plus(a:u64,b:u64)->Result<u64,Error>{
+    if b>std.u64.MAX-a{return .Err(.Overflow)};.Ok(a+b)
+}
+priv fn root_of(rows:[kaspa.utxostate.Record])->Option<[u8;32]>{
+    let .Ok(c)=kaspa.utxocommitment.from_rows(rows) else{return .None}
+    let .Some(b)=kaspa.utxocommitment.root(c) else{return .None};a32(b)
+}
+// Check complete ordered identity set before script execution. Same-source
+// chaining is forbidden even if the referenced creator appears later; cross-
+// source dependencies must be already available in the actual ordered view.
+priv fn check_order(txs:[kaspa.validation.Tx],sources:[Source],refs:[AcceptedRef])->Result<(),Error>{
+    if txs.len()==0||txs.len()>MAX_TX||refs.len()!=txs.len()||sources.len()==0||sources.len()>MAX_SOURCES{return .Err(.Bounds)}
+    for i in 0..sources.len(){
+        let s=sources[i]
+        if s.hash==[0u8;32]||s.hash==[254u8;32]||s.header_daa>MAX_DAA{return .Err(.InvalidSource(i))}
+        for j in 0..i{if sources[j].hash==s.hash{return .Err(.InvalidSource(i))}}
+    }
+    let size:u64=0
+    for i in 0..txs.len(){
+        let r=refs[i];let t=txs[i]
+        if r.source>=sources.len()||r.ordinal==0||r.ordinal>=128{return .Err(.InvalidOrder(i))}
+        if i>0{
+            let previous=refs[i-1]
+            if r.source<previous.source||(r.source==previous.source&&r.ordinal<=previous.ordinal){return .Err(.InvalidOrder(i))}
+        }
+        let native=t.subnet==[0u8;20]
+        if !native{
+            let cb:[u8;20]=[0u8;20];cb[0]=1
+            if t.subnet==cb{return .Err(.UnsupportedCoinbase(i))}
+            return .Err(.UnsupportedSubnet(i))
+        }
+        let .Some(h)=identity(t) else{return .Err(.Encoding(i))}
+        if r.id!=h.id||r.full_hash!=h.full_hash{return .Err(.IdentityMismatch(i))}
+        if h.canonical_bytes>MAX_CANONICAL_BYTES-size{return .Err(.Bounds)}
+        size+=h.canonical_bytes
+        for j in 0..i{if refs[j].id==r.id{return .Err(.DuplicateTx(i))}}
+    }
+    for i in 0..txs.len(){
+        for j in 0..txs.len(){
+            if refs[i].source!=refs[j].source{continue}
+            for op in txs[i].inputs{
+                if op.transaction_id==refs[j].id&&op.index.to_u64()<txs[j].outputs.len(){return .Err(.SameSourceChain(i,j))}
+            }
+        }
+    }
+    .Ok(())
+}
+priv fn to_entry(r:kaspa.utxostate.Record)->Option<kaspa.context_validation.UtxoEntry>{
+    let .Some(id)=a32(r.tx_id) else{return .None}
+    let cov:Option<[u8;32]>=.None
+    if r.covenant_id is .Some(b){let .Some(c)=a32(b) else{return .None};cov=.Some(c)}
+    .Some(kaspa.context_validation.UtxoEntry{transaction_id:id,index:r.index,
+        unspent:true,amount:r.amount,script_version:r.script_version,script:r.script.clone(),
+        block_daa_score:r.daa_score,is_coinbase:r.coinbase,covenant_id:cov})
+}
+priv fn process(state:kaspa.utxostate.State,t:kaspa.validation.Tx,source:Source,r:AcceptedRef,a:Anchors,at:u64)->Result<TxReceipt,Error>{
+    // Actual prestate lookup and exact witness; no external populated inputs
+    // or script verdicts are accepted.
+    let remove:Vec<kaspa.utxostate.Record>=[];let view:Vec<kaspa.context_validation.UtxoEntry>=[]
+    let icells:Vec<kaspa.mass.Cell>=[];let ocells:Vec<kaspa.mass.Cell>=[]
+    let tin:u64=0;let tout:u64=0
+    for i in 0..t.inputs.len(){
+        let input=t.inputs[i]
+        let .Some(old)=kaspa.utxostate.get(state,input.transaction_id,input.index) else{return .Err(.MissingInput(at,i))}
+        if old.daa_score>a.pov_daa{return .Err(.FutureInput(at,i))}
+        let .Some(entry)=to_entry(old) else{return .Err(.BeforeState)}
+        tin=plus(tin,old.amount)?
+        let .Some(p)=kaspa.mass.plurality(old.script.len(),old.covenant_id.is_some()) else{return .Err(.FeeOrMassMismatch(at))}
+        icells.push(kaspa.mass.Cell{amount:old.amount,plurality:p})
+        remove.push(old.clone());view.push(move entry)
+    }
+    let add:Vec<kaspa.utxostate.Record>=[]
+    for i in 0..t.outputs.len(){
+        let o=t.outputs[i]
+        if kaspa.utxostate.get(state,r.id,i.to_u32()).is_some(){return .Err(.OutputCollision(at,i))}
+        tout=plus(tout,o.value)?
+        let .Some(p)=kaspa.mass.plurality(o.script.len(),o.covenant.is_some()) else{return .Err(.FeeOrMassMismatch(at))}
+        ocells.push(kaspa.mass.Cell{amount:o.value,plurality:p})
+        let cov:Option<Vec<u8>>=if o.covenant is .Some(c){.Some(vbytes(c.id))}else{.None}
+        add.push(kaspa.utxostate.Record{tx_id:vbytes(r.id),index:i.to_u32(),amount:o.value,
+            script_version:o.script_version,script:o.script.clone(),daa_score:a.pov_daa,coinbase:false,covenant_id:cov})
+    }
+    // Exact native 10BPS parameter subset. All current scripts, including
+    // actual covenant-derived IDs, are validated before any new state.
+    let ctx=kaspa.v1_context.V1Context{post_toccata:true,header:kaspa.context_validation.HeaderContext{
+        header_daa_score:source.header_daa,past_median_time_ms:source.median_ms,pov_daa_score:a.pov_daa}}
+    let all=kaspa.general_script.validate_programs(t,view,ctx)
+    if all is .Err(e){return .Err(.Script(at,e))}
+    let .Ok(checked)=all else{return .Err(.StateMismatch)}
+    if checked.inputs.len()!=t.inputs.len(){return .Err(.StateMismatch)}
+    if tout>tin{return .Err(.Amount(at))}
+    let fee=tin-tout
+    let .Some(m)=kaspa.mass.calculate(false,icells,ocells,kaspa.mass.storage_param()) else{return .Err(.FeeOrMassMismatch(at))}
+    if m!=t.storage_mass||m!=checked.storage_mass||fee!=checked.fee{return .Err(.FeeOrMassMismatch(at))}
+    let nc=kaspa.validation.noncontextual_masses(t,kaspa.validation.default_limits(),1,10)
+    if nc is .Err(e){return .Err(.Mass(at,e))}
+    let .Ok(mass)=nc else{return .Err(.StateMismatch)}
+    .Ok(TxReceipt{source:r.source,ordinal:r.ordinal,id:r.id,full_hash:r.full_hash,fee:fee,storage:m,
+        compute:mass.compute_mass,transient:mass.transient_mass,inputs:checked.inputs.clone(),
+        diff:kaspa.utxostate.Diff{remove:move remove,add:move add}})
+}
+
+// Atomic candidate state proof for independently authenticated accepted order.
+// No visible partial state is returned on any error. No persistence or network.
+pub fn apply_order(base:[kaspa.utxostate.Record],sources:[Source],refs:[AcceptedRef],txs:[kaspa.validation.Tx],a:Anchors)->Result<Proof,Error>{
+    gate(a)?;check_order(txs,sources,refs)?
+    let .Some(prior)=a.prior else{return .Err(.MissingRoots)}
+    let .Some(expected)=a.expected else{return .Err(.MissingRoots)}
+    if !bounded(base){return .Err(.Bounds)}
+    let .Ok(initial)=kaspa.utxostate.from_rows(base) else{return .Err(.BeforeState)}
+    let .Some(actual)=root_of(base) else{return .Err(.BeforeState)}
+    if actual!=prior{return .Err(.BeforeRootMismatch)}
+    let state=initial.clone()
+    let rows:Vec<kaspa.utxostate.Record>=[]
+    for r in base{rows.push(r.clone())}
+    let originals=rows.clone()
+    let receipts:Vec<TxReceipt>=[]
+    let fees:u64=0;let storage:u64=0;let compute:u64=0;let transient:u64=0
+    for i in 0..txs.len(){
+        let r=refs[i]
+        let one=process(state,txs[i],sources[r.source],r,a,i)?
+        let .Ok(next)=kaspa.utxostate.apply(state,one.diff) else{return .Err(.StateMismatch)}
+        let .Some(witness)=update_rows(rows,one.diff) else{return .Err(.StateMismatch)}
+        state=move next;rows=move witness
+        fees=plus(fees,one.fee)?;storage=plus(storage,one.storage)?;compute=plus(compute,one.compute)?;transient=plus(transient,one.transient)?
+        receipts.push(move one)
+    }
+    let .Ok(rebuilt)=kaspa.utxostate.from_rows(rows) else{return .Err(.AfterState)}
+    if !kaspa.utxostate.equal(state,rebuilt){return .Err(.StateMismatch)}
+    let d=net(originals,rows)
+    let .Ok(applied)=kaspa.utxostate.apply(initial,d) else{return .Err(.StateMismatch)}
+    if !kaspa.utxostate.equal(applied,state){return .Err(.StateMismatch)}
+    let .Some(after)=root_of(rows) else{return .Err(.AfterState)}
+    if expected!=after{return .Err(.AfterRootMismatch)}
+    .Ok(Proof{before:prior,after:after,initial_rows:move originals,final_rows:move rows,state:move state,
+        net:move d,receipts:move receipts,fees:fees,storage:storage,compute:compute,transient:transient})
+}
+
+// Independent rolling commitment check, as a separate operation to avoid
+// combining multiple costly public EC checks and MuHash inverse in one VM
+// bounded invocation. Also checks reversible immutable state.
+pub fn verify_incremental(p:Proof)->bool{
+    let .Ok(start)=kaspa.utxocommitment.from_rows(p.initial_rows) else{return false}
+    let .Some(before)=kaspa.utxocommitment.root(start) else{return false}
+    if before!=p.before{return false}
+    let .Ok(next)=kaspa.utxocommitment.apply(start,p.net) else{return false}
+    let .Some(after)=kaspa.utxocommitment.root(next) else{return false}
+    if after!=p.after||!kaspa.utxostate.equal(kaspa.utxocommitment.current(next),p.state){return false}
+    let .Ok(back)=kaspa.utxostate.revert(p.state,p.net) else{return false}
+    kaspa.utxostate.equal(back,kaspa.utxocommitment.current(start))
+}

@@ -1,0 +1,75 @@
+// One native offline node lifecycle and query integration. Every snapshot
+// bound to the actual persistent configured genesis + opaque recovered
+// progress. No socket server/peer dispatch or current admission writer.
+namespace kaspa.tn10_native_node
+@derive(Copy,Eq)
+pub enum Error{Config,Binding,Startup(kaspa.tn10_node_startup.Error),Query(kaspa.tn10_node_query.Error),Progress(kaspa.tn10_sync_progress.Error),NotClean,NotUnclean,NotFresh,UnknownRow,NoProgress,State}
+pub struct Snapshot {
+ priv v:kaspa.tn10_node_startup.View,priv readiness:kaspa.tn10_node_startup.Readiness,
+ priv genesis:kaspa.tn10_node_query.Genesis,priv query:Option<kaspa.tn10_node_query.RecoveryQuery>
+}
+pub struct Summary{
+ pub lifecycle:kaspa.tn10_node_startup.Readiness,pub lifecycle_digest:Vec<u8>,pub genesis:kaspa.tn10_node_query.Genesis,
+ pub recovered:Option<kaspa.tn10_node_query.RecoveryQuery>
+}
+pub struct Candidate{
+ pub startup:kaspa.tn10_node_startup.CandidateQuery,pub query:kaspa.tn10_node_query.Row
+}
+priv fn same_routes(a:[kaspa.tn10_relay_intake.Outstanding],b:[kaspa.tn10_relay_intake.Outstanding])->bool{
+ if a.len()!=b.len(){return false}
+ for i in 0..a.len(){if a[i].id!=b[i].id||a[i].request_id!=b[i].request_id||a[i].state!=b[i].state{return false}};true
+}
+pub fn bind(v:kaspa.tn10_node_startup.View)->Result<Snapshot,Error>{
+ let .Ok(s)=kaspa.tn10_node_startup.readiness(v) else{return .Err(.Binding)}
+ let .Ok(g)=kaspa.tn10_node_query.genuine_genesis() else{return .Err(.Binding)}
+ let l=s.genesis
+ if s.local_known_status_rows!=1||!s.genesis_checkpoint_verified||!l.local_genesis_body_known||
+    !l.genesis_pruning_comparison_verified||l.proof_adoption_allowed||l.current_history_authenticated||
+    l.genesis_id!=g.id||l.empty_utxo_root!=g.utxo_commitment||l.local_pruning_point!=g.local_pruning_point||
+    !g.current_genesis_verified||!g.local_empty_verified||g.local_utxo_count!=0||!g.local_p2p_genesis_reply_checked||
+    g.current_predecessor_history_authenticated||s.synced||s.current_admission_allowed||s.current_active_utxo||
+    s.public_network_started||!s.historical_routes_replay_only{return .Err(.Binding)}
+ let q:Option<kaspa.tn10_node_query.RecoveryQuery>=.None
+ if kaspa.tn10_node_startup.query(v) is .Some(r){
+  let .Ok(a)=kaspa.tn10_node_query.bind_recovered(r) else{return .Err(.Binding)}
+  let .Some(p)=s.progress.clone() else{return .Err(.Binding)}
+  if s.progress_generation!=.Some(a.generation_digest.clone())||s.catalogue!=.Some(a.catalog_digest.clone())||
+   a.progress.target!=p.target||a.progress.source_pin!=p.source_pin||a.progress.checkpoint_pin!=p.checkpoint_pin||
+   a.progress.high_water!=p.high_water||!same_routes(a.progress.routes,p.routes)||a.progress.phase!=p.phase||
+   !a.progress.historical_routes_replay_only||a.progress.current_admission_allowed{return .Err(.Binding)}
+  let qstate=kaspa.tn10_node_query.status(a.checkpoint)
+  if qstate.genesis.id!=g.id||qstate.genesis.utxo_commitment!=g.utxo_commitment||
+     qstate.candidate.pipeline.bundle_pin!=p.source_pin||qstate.synced||qstate.current_admitted_blocks!=0||
+     qstate.current_active_utxo||qstate.network_started{return .Err(.Binding)}
+  let .Ok(x)=kaspa.tn10_node_startup.candidate(v,p.target) else{return .Err(.Binding)}
+  let .Ok(t)=kaspa.tn10_node_query.row(a.checkpoint,p.partial.source_row) else{return .Err(.Binding)}
+  if x.row.id!=t.evidence.id||x.row.id!=p.target||x.admitted_current||x.local_status!=.MissingAuthenticatedStatus||
+     x.write_blocked.barriers!=t.write_blocked.barriers||!t.write_blocked.barriers.contains(.DurableCurrentTn10Authority){return .Err(.Binding)}
+  q=.Some(a.clone())
+ }else if s.progress.is_some()||s.progress_generation.is_some()||s.catalogue.is_some()||s.phase!=.GenesisOnly{return .Err(.Binding)}
+ .Ok(Snapshot{v:v.clone(),readiness:move s,genesis:move g,query:move q})
+}
+pub fn summary(n:Snapshot)->Summary{
+ Summary{lifecycle:n.readiness.clone(),lifecycle_digest:kaspa.tn10_node_startup.startup_digest(n.v),genesis:n.genesis.clone(),recovered:n.query.clone()}
+}
+pub fn row(n:Snapshot,r:u64)->Result<Candidate,Error>{
+ let .Some(q)=n.query.clone() else{return .Err(.NoProgress)}
+ let .Ok(a)=kaspa.tn10_node_query.row(q.checkpoint,r) else{return .Err(.UnknownRow)}
+ let .Ok(b)=kaspa.tn10_node_startup.candidate(n.v,a.evidence.id) else{return .Err(.UnknownRow)}
+ if a.evidence.id!=b.row.id||a.evidence.row!=b.row.row||b.admitted_current||
+    b.local_status!=.MissingAuthenticatedStatus||a.evidence.write_allowed||b.write_blocked.barriers!=a.write_blocked.barriers{return .Err(.Binding)}
+ .Ok(Candidate{startup:move b,query:move a})
+}
+pub fn parents(n:Snapshot,offset:u64,limit:u64)->Result<Vec<kaspa.tn10_node_query.ParentReference>,Error>{
+ let .Some(q)=n.query.clone() else{return .Err(.NoProgress)}
+ let .Ok(r)=kaspa.tn10_node_query.parents(q.checkpoint,offset,limit) else{return .Err(.UnknownRow)};.Ok(move r)
+}
+pub fn routes(n:Snapshot)->Vec<kaspa.tn10_relay_intake.Outstanding>{
+ if n.query is .Some(q){return kaspa.tn10_node_query.routes(q.checkpoint)};[]
+}
+// The persisted small source does not have the original251 transaction
+// diagnostics. Refuse instead of displaying zero missing inputs.
+pub fn missing_inputs(n:Snapshot,offset:u64,limit:u64)->Result<Vec<kaspa.tn10_tx_evidence.MissingRequirement>,Error>{
+ let .Some(q)=n.query.clone() else{return .Err(.NoProgress)}
+ let .Ok(r)=kaspa.tn10_node_query.missing_inputs(q.checkpoint,offset,limit) else{return .Err(.State)};.Ok(move r)
+}

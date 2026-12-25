@@ -8,6 +8,7 @@ An experimental independent implementation of the Kaspa protocol in Blood, track
 
 The Blood-native node now has durable startup and restart recovery, an offline read-only evidence query, and a bounded mempool policy/state implementation. The existing reference-peer handshake works in both directions on isolated loopback. No public synchronization, non-genesis current consensus admission or production wallet operation is enabled.
 
+- [Native Blood node lifecycle CLI](blood-port/tn10-native-node/README.md): one executable initializes, reopens, queries, and advances recorded evidence; 25 independent process checks include real process termination and explicit restart recovery. This is offline-only, with no public synchronization or current UTXO admission.
 - [Combined P2P and RPC service](blood-port/node-genesis-dual-service/README.md): one native process runs both listeners, serves 13 exact RPC replies and observes real matching keepalive with official Rust v10/v11 requesters; five separate-process local cases passed. It still reports unsynced genesis-only state.
 - [Nonlinear header authority](blood-port/tn10-nonlinear-header-authority/README.md): exact verified historical context for 321 headers, 291 multi-parent rows and independent window commitments; genuine current examples with missing ancestors remain blocked.
 - [RPC transaction intake](blood-port/rpc-transaction-admission/README.md): bounded protobuf decoding, unsigned draft and deterministic historical dependency/queue evaluation; no current acceptance or signing.

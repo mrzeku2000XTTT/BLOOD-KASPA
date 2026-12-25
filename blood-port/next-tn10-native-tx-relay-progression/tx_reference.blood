@@ -1,0 +1,51 @@
+// Explicit literal-localhost transaction lookup diagnostic only. Never
+// announce inventory, send a Transaction or query a current mempool.
+namespace kaspa.reference
+@derive(Copy,Eq)
+pub enum TxReadError{Config,Handshake,Transport,Relay,Identity,Incomplete}
+pub struct GenesisTxRead{priv relay:GenesisRelayRead,priv completed:kaspa.txrequestlife.Completed,priv id:Vec<u8>}
+pub fn genesis_tx_relay(r:GenesisTxRead)->GenesisRelayRead{r.relay.clone()}
+pub fn genesis_tx_completed(r:GenesisTxRead)->kaspa.txrequestlife.Completed{r.completed.clone()}
+pub fn genesis_tx_diagnostic_id(r:GenesisTxRead)->Vec<u8>{r.id.clone()}
+priv fn genesis_tx_on_call(mut ch:grpc.Channel,tx:grpc.CallSender,rx:grpc.CallReceiver,a:kaspa.tn10_local_authority.LocalAuthority,s:kaspa.txrelaycapture.Scope)->Result<GenesisTxRead,TxReadError> needs{std.sys.Net,std.sys.Poll,std.sys.Clock}{
+ if s.owner!=1||s.protocol!=11{return .Err(.Config)}
+ let .Some(seed)=kaspa.genesis_bootstrap.bootstrap(.Testnet10) else{return .Err(.Config)}
+ let m=kaspa.genesis_bootstrap.metadata(seed);let id=m.genesis_tx_id
+ if id.len()!=32{return .Err(.Identity)}
+ let .Ok(relay)=known_genesis_relay_on_call(mut ch,tx,rx,a) else{return .Err(.Relay)}
+ let p:Vec<u8>=[10,34,10,32];p.push_bytes(id)
+ // Unsent local diagnostic inventory solely to exercise exact lifecycle
+ // parser. The actual reference is not assumed to have advertised an ID.
+ let .Some(inv)=kaspa.peerstream.encode_envelope(kaspa.peerstream.Envelope{payload_field:15,request_id:0,response_id:0,payload:p.clone()},128) else{return .Err(.Config)}
+ let .Some(req)=kaspa.peerstream.encode_envelope(kaspa.peerstream.Envelope{payload_field:12,request_id:0,response_id:0,payload:p.clone()},128) else{return .Err(.Config)}
+ let begin=now()
+ let policy=kaspa.txrelaycapture.Policy{reported_nearly_synced:true,reported_throttle:false,reported_tps:0}
+ let filters=kaspa.txrelaycapture.Filters{ready:[],orphan:[],accepted:[],in_flight:[]}
+ let .Ok(registry)=kaspa.txrequestlife.open(a,s,begin) else{return .Err(.Config)}
+ let .Ok(j)=kaspa.txrequestlife.claim(mut registry,a,s,inv,policy,filters,req,begin,now(),now()) else{return .Err(.Config)}
+ if kaspa.txrequestlife.job_ids(j)!=[id.clone()]{return .Err(.Identity)}
+ try{
+  grpc.Channel.send(mut ch,tx,req)?
+  let .Some(raw)=data(mut ch,tx,rx)? else{return .Err(.Incomplete)}
+  let .Some(e)=kaspa.peerstream.decode_envelope(raw,128) else{return .Err(.Identity)}
+  if e.payload_field!=21||e.request_id!=0||e.response_id!=0||e.payload!=p{return .Err(.Identity)}
+  if !(kaspa.txrequestlife.receive(mut registry,mut j,a,s,raw,now()) is .Ok){return .Err(.Identity)}
+  let .Ok(done)=kaspa.txrequestlife.finish(mut registry,mut j,a,s,now()) else{return .Err(.Incomplete)}
+  let r=kaspa.txrequestlife.completed_review(done);let x=kaspa.txrequestlife.completed_summary(done)
+  let replies=kaspa.txrelaycapture.reviewed_responses(r);let sm=kaspa.txrelaycapture.summary(r)
+  if replies.len()!=1||replies[0].id!=id||replies[0].kind!=.NotFound||replies[0].transaction.is_some()||
+   x.active_ids!=0||x.active_jobs!=0||x.token!=1||x.phase!=.Finished||x.released!=1||x.notfound_releases!=1||x.transaction_releases!=0||
+   sm.returned_transactions!=0||sm.not_found!=1||sm.requests_allowed||sm.local_tx_status_authenticated||sm.mempool_admission_allowed||
+   sm.broadcast_allowed||sm.synced{return .Err(.Identity)}
+  .Ok(GenesisTxRead{relay:move relay,completed:move done,id:id.clone()})
+ }catch{_=>.Err(.Transport)}
+}
+pub fn retrieve_genesis_tx_notfound_diagnostic(port:u16,max_ms:u64,a:kaspa.tn10_local_authority.LocalAuthority,s:kaspa.txrelaycapture.Scope)->Result<GenesisTxRead,TxReadError> needs{std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Random,http.HostLookup}{
+ let c=trusted_local_channel(port,max_ms)
+ let ch=match c{.Ok(v)=>move v,.Err(_)=>return .Err(.Transport)}
+ let opened=trusted_open(mut ch,max_ms,false)
+ let .Ok(call)=opened else{grpc.Channel.close(move ch);return .Err(.Handshake)}
+ let result=genesis_tx_on_call(mut ch,call.0,call.1,a,s)
+ grpc.Channel.cancel(mut ch,call.1);grpc.Channel.release(mut ch,call.1)
+ grpc.Channel.close(move ch);move result
+}

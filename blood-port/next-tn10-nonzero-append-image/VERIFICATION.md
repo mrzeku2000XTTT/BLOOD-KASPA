@@ -6,10 +6,10 @@ Environment: `BLOOD_OFFLINE=1`, `BLOOD_TOOLCHAIN_AUTO=0`, `BLOOD_NO_VERDICT_CACH
 
 ```
 blood test --engine vm
-listed=0 picked=80 executed=77 passed=77 failed=0 skipped=0 refused=3
+listed=0 picked=81 executed=77 passed=77 failed=0 skipped=0 refused=4
 ```
 
-Exit code 2. The two cold temp-dir tests and the store-name stage are refused: host effects require native execution. The other seventy-seven tests passed, including the manifest binding check, the journal open, and the shard batch replay.
+Exit code 2. The two cold temp-dir tests and the store-name stage are refused because host effects require native execution. The map batch replay is refused because the VM byte cap is spent. The other seventy-seven tests passed, including the manifest binding check, the journal open, and the shard batch replay.
 
 ```
 blood check
@@ -25,7 +25,7 @@ Native engine, with `vcvars64.bat` and `BLOOD_CC=C:\Program Files\LLVM\bin\clang
 
 ```
 blood test --engine native
-ok listed=0 picked=80 executed=80 passed=80 failed=0 skipped=0 refused=0
+ok listed=0 picked=81 executed=81 passed=81 failed=0 skipped=0 refused=0
 ```
 
-Native pass count: 80 passed, 0 failed. One test writes the two map objects and seven changed shard objects into a temp directory and reads them back. Another writes all 64 shard objects into one temp directory, reads each file back, and checks SHA-256 and length against the `child_shards()` entries. The store-name stage writes both map objects, all 64 shard objects, the row 691 manifest `2ebb13b4…`, and the row 695 manifest `fa3581e4…` into that same directory, reads them with the nofollow reader, and refuses `reorg-active.marker`. The journal tests open a revision-0 shard with no frame and the seven changed shards with one frame from revision 0 to revision 1. Replaying those batches reproduces the revision-1 images. Lint findings: none.
+Native pass count: 81 passed, 0 failed. One test writes the two map objects and seven changed shard objects into a temp directory and reads them back. Another writes all 64 shard objects into one temp directory, reads each file back, and checks SHA-256 and length against the `child_shards()` entries. The store-name stage writes both map objects, all 64 shard objects, the row 691 manifest `2ebb13b4…`, and the row 695 manifest `fa3581e4…` into that same directory, reads them with the nofollow reader, and refuses `reorg-active.marker`. The journal tests open a revision-0 shard with no frame and the seven changed shards with one frame from revision 0 to revision 1. Replaying those batches reproduces the revision-1 images. Replaying the map batches reproduces the revision-2 images. Lint findings: none.

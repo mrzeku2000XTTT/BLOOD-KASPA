@@ -1,0 +1,164 @@
+// Scoped native archive-only selected-header index built from the actual
+// combined durable recovery. No current chain, active UTXOs, or admission.
+namespace kaspa.tn10_archive_index
+@derive(Copy,Eq)
+pub enum Error{Scope,Bounds,Identity,Binding,Unavailable,Reversed,Corrupt,Existing,Read,CommitUnknown}
+pub struct Raw{pub id:Vec<u8>,pub canonical:Vec<u8>}
+pub struct Record{
+ pub index:u64,pub id:Vec<u8>,pub canonical:Vec<u8>,pub root:Vec<u8>,pub sequence:Vec<u8>,pub body_root:Vec<u8>,
+ pub score:u64,pub daa:u64,pub selected_parent:Option<Vec<u8>>,pub archival_only:bool
+}
+pub struct Plan{priv digest:Vec<u8>,priv rows:Vec<kaspa.persist.Row>,priv snapshot:kaspa.persist.Snapshot}
+pub struct View{priv digest:Vec<u8>,priv pair:kaspa.tn10_atomic_pruning.Report,priv entries:Vec<Record>,priv snapshot:kaspa.persist.Snapshot}
+pub struct Paths{priv checkpoint:str,priv wal:str}
+pub struct Report{
+ pub index_pin:Vec<u8>,pub paired_generation:Vec<u8>,pub pair_pin:Vec<u8>,pub historical_checkpoint_pin:Vec<u8>,pub selected_pin:Vec<u8>,
+ pub source:Vec<u8>,pub point:Vec<u8>,pub header_count:u64,pub root:Vec<u8>,pub sequence:Vec<u8>,
+ pub archival_only:bool,pub current_chain_authenticated:bool,pub current_sync_allowed:bool
+}
+priv fn cp(a:[u8])->Vec<u8>{let v:Vec<u8>=[];v.push_bytes(a);move v}
+priv fn sha(a:[u8])->Vec<u8>{cp(std.crypto.sha256(a))}
+priv fn put(mut v:Vec<u8>,b:[u8]){v.push_bytes(b)}
+priv fn le(mut v:Vec<u8>,n:u64){v.push_u64_le(n)}
+priv fn get(a:[u8],off:u64)->u64{let n:u64=0;for i in 0..8{n|=a[off+i].to_u64()<<(8*i)};n}
+priv fn idx(n:u64)->Vec<u8>{let b:Vec<u8>=[];le(mut b,n);move b}
+priv fn fkey(n:u64)->Vec<u8>{let b:Vec<u8>=[20];le(mut b,n);move b}
+priv fn rkey(id:[u8])->Vec<u8>{let b:Vec<u8>=[21];put(mut b,id);move b}
+priv fn pair(q:kaspa.tn10_atomic_recovery.Recovered)->Result<kaspa.tn10_atomic_pruning.Report,Error>{
+ let d=kaspa.tn10_atomic_recovery.report(q)
+ if !d.diagnostic_only||d.current_adoption_allowed||d.pair.current_adoption_allowed||kaspa.tn10_atomic_recovery.adoption_allowed(q)||
+  d.pair.rows!=198{return .Err(.Scope)}
+ .Ok(d.pair.clone())
+}
+priv fn anchor(r:kaspa.tn10_atomic_pruning.Report)->Vec<u8>{
+ let b=cp(b"KBAXIDX1")
+ for x in [r.generation.clone(),r.pair_pin.clone(),r.archive.clone(),r.source.clone(),r.historical_checkpoint_pin.clone(),
+  r.selected_pin.clone(),r.point.clone(),r.root.clone(),r.sequence.clone()]{put(mut b,x)}
+ move b
+}
+priv fn verify_records(r:kaspa.tn10_atomic_pruning.Report,raw:[Raw])->Result<Vec<Record>,Error>{
+ if raw.len()!=68{return .Err(.Bounds)}
+ let entries:Vec<Record>=[];let order=cp(b"KBAPSEL1");le(mut order,raw.len())
+ for i in 0..raw.len(){put(mut order,raw[raw.len()-1-i].id)}
+ if sha(order)!=r.selected_pin||raw[67].id!=r.point{return .Err(.Binding)}
+ let seen:Vec<Vec<u8>>=[]
+ for i in 0..raw.len(){
+  let x=raw[i]
+  if x.id.len()!=32||x.canonical.len()==0||x.canonical.len()>16384||seen.contains(x.id)||
+   !kaspa.header.matches_preimage_hash(x.canonical,x.id){return .Err(.Identity)}
+  let .Some(h)=kaspa.header.parse_preimage(x.canonical) else{return .Err(.Identity)}
+  let selected:Option<Vec<u8>>=.None
+  if i==0{
+    if h.level_counts.len()!=0{return .Err(.Identity)}
+  }else{
+    if h.level_counts.len()==0||h.level_counts[0]==0||h.parents.len()<32||h.parents[0..32]!=raw[i-1].id{return .Err(.Identity)}
+    selected=.Some(raw[i-1].id.clone())
+  }
+  if i==67&&(h.utxo_commitment!=r.root||h.accepted_id_merkle_root!=r.sequence){return .Err(.Binding)}
+  entries.push(Record{index:i,id:x.id.clone(),canonical:x.canonical.clone(),root:h.utxo_commitment.clone(),
+  sequence:h.accepted_id_merkle_root.clone(),body_root:h.hash_merkle_root.clone(),score:h.blue_score,daa:h.daa_score,
+  selected_parent:move selected,archival_only:true});seen.push(x.id.clone())
+ }
+ .Ok(move entries)
+}
+priv fn marker(r:kaspa.tn10_atomic_pruning.Report,raw:[Raw])->Option<Vec<u8>>{
+ let b=anchor(r);le(mut b,raw.len())
+ for x in raw{
+   if x.id.len()!=32||b.len()>60000-72||x.canonical.len()>60000-b.len()-72{return .None}
+   put(mut b,x.id);le(mut b,x.canonical.len());put(mut b,x.canonical)
+ }
+ let pin=sha(b);put(mut b,pin);.Some(move b)
+}
+priv fn exact_rows(entries:[Record],m:[u8])->Vec<kaspa.persist.Row>{
+ let rows:Vec<kaspa.persist.Row>=[]
+ for e in entries{
+    rows.push(kaspa.persist.Row{key:fkey(e.index),value:e.id.clone()})
+    rows.push(kaspa.persist.Row{key:rkey(e.id),value:idx(e.index)})
+ }
+ rows.push(kaspa.persist.Row{key:[22],value:idx(67)});rows.push(kaspa.persist.Row{key:[28,1],value:cp(m)});move rows
+}
+pub fn prepare(q:kaspa.tn10_atomic_recovery.Recovered,raw:[Raw],expected:[u8])->Result<Plan,Error>{
+ let r=pair(q)?;let es=verify_records(r,raw)?
+ let .Some(m)=marker(r,raw) else{return .Err(.Bounds)}
+ let d=sha(m);if d!=expected{return .Err(.Binding)}
+ let rows=exact_rows(es,m)
+ let .Ok(s)=kaspa.persist.initial(rows) else{return .Err(.Corrupt)}
+ .Ok(Plan{digest:move d,rows:move rows,snapshot:move s})
+}
+pub fn image(p:Plan)->Vec<u8>{kaspa.persist.encode(p.snapshot)}
+pub fn index_pin(p:Plan)->Vec<u8>{p.digest.clone()}
+priv fn decode_view(q:kaspa.tn10_atomic_recovery.Recovered,expected:[u8],s:kaspa.persist.Snapshot)->Result<View,Error>{
+ let r=pair(q)?
+ if kaspa.persist.revision(s)!=0||kaspa.persist.count(s)!=138||kaspa.persist.get(s,[22])!=.Some(idx(67)){return .Err(.Corrupt)}
+ let .Some(m)=kaspa.persist.get(s,[28,1]) else{return .Err(.Corrupt)}
+ let a=anchor(r)
+ if m.len()<a.len()+8+32||m.len()>60000||m[0..a.len()]!=a||sha(m)!=expected||
+  sha(m[0..m.len()-32])!=m[m.len()-32..m.len()]||get(m,a.len())!=68{return .Err(.Binding)}
+ let off=a.len()+8;let end=m.len()-32;let raw:Vec<Raw>=[]
+ for i in 0..68{
+  if off>end||end-off<40{return .Err(.Corrupt)}
+  let id=cp(m[off..off+32]);let n=get(m,off+32);off+=40
+  if n==0||n>16384||n>end-off{return .Err(.Corrupt)}
+  let canonical=cp(m[off..off+n]);off+=n
+  if kaspa.persist.get(s,fkey(i))!=.Some(id.clone())||kaspa.persist.get(s,rkey(id))!=.Some(idx(i)){return .Err(.Corrupt)}
+  raw.push(Raw{id:move id,canonical:move canonical})
+ }
+ if off!=end{return .Err(.Corrupt)}
+ let es=verify_records(r,raw)?
+ let .Some(m2)=marker(r,raw) else{return .Err(.Corrupt)}
+ let .Ok(rebuilt)=kaspa.persist.initial(exact_rows(es,m2)) else{return .Err(.Corrupt)}
+ if m2!=m||kaspa.persist.encode(rebuilt)!=kaspa.persist.encode(s){return .Err(.Corrupt)}
+ .Ok(View{digest:cp(expected),pair:move r,entries:move es,snapshot:s.clone()})
+}
+pub fn inspect(v:View)->Report{
+ Report{index_pin:v.digest.clone(),paired_generation:v.pair.generation.clone(),pair_pin:v.pair.pair_pin.clone(),
+ historical_checkpoint_pin:v.pair.historical_checkpoint_pin.clone(),selected_pin:v.pair.selected_pin.clone(),source:v.pair.source.clone(),
+ point:v.pair.point.clone(),header_count:v.entries.len(),root:v.pair.root.clone(),sequence:v.pair.sequence.clone(),
+ archival_only:true,current_chain_authenticated:false,current_sync_allowed:false}
+}
+pub fn at(v:View,i:u64)->Option<Record>{
+ if i>=v.entries.len(){return .None};let r=v.entries[i]
+ if kaspa.persist.get(v.snapshot,fkey(i))!=.Some(r.id.clone())||kaspa.persist.get(v.snapshot,rkey(r.id))!=.Some(idx(i)){return .None}
+ .Some(r.clone())
+}
+pub fn by_hash(v:View,id:[u8])->Option<Record>{
+ if id.len()!=32{return .None}
+ let k=kaspa.persist.get(v.snapshot,rkey(id))?;if k.len()!=8{return .None}
+ let r=at(v,get(k,0))?;if r.id!=id{return .None};.Some(move r)
+}
+// Port of pinned sync_manager's logarithmic known-endpoint locator loop.
+// Unlike upstream's early equal-unknown singleton case, local archive
+// query insists both endpoints exist, even if equal. Explicit low/high
+// are archive-relative; never substitute a current pruning point.
+pub fn locator(v:View,low:[u8],high:[u8])->Result<Vec<Vec<u8>>,Error>{
+ let .Some(l)=by_hash(v,low) else{return .Err(.Unavailable)}
+ let .Some(h)=by_hash(v,high) else{return .Err(.Unavailable)}
+ if l.index>h.index{return .Err(.Reversed)}
+ let out:Vec<Vec<u8>>=[];let step:u64=1;let cur=h.index
+ while cur>l.index{
+   let .Some(r)=at(v,cur) else{return .Err(.Corrupt)}
+   out.push(r.id.clone());if cur<step{break};cur-=step;step*=2
+ }
+ out.push(l.id.clone());.Ok(move out)
+}
+pub fn paths(root:str)->Option<Paths>{
+ let _=kaspa.tn10_atomic_recovery.paths(root)?
+ .Some(Paths{checkpoint:"${root}/archive-chain-index.snap",wal:"${root}/archive-chain-index.wal"})
+}
+priv fn missing(path:str)->bool needs {std.sys.Fs}{
+ let p=try std.sys.Fs.lstat(path);if p is .Err(x){return x.kind is .NotFound};false
+}
+pub fn reopen(p:Paths,q:kaspa.tn10_atomic_recovery.Recovered,expected:[u8])->Result<View,Error> needs {std.sys.Fs}{
+ let .Ok(r)=kaspa.journal.recover(p.checkpoint,p.wal) else{return .Err(.Read)}
+ if r.incomplete_tail||r.frames!=0||r.valid_bytes!=kaspa.journal.HEADER_BYTES{return .Err(.Corrupt)}
+ decode_view(q,expected,r.snapshot)
+}
+pub fn initialize(p:Paths,q:kaspa.tn10_atomic_recovery.Recovered,plan:Plan)->Result<View,Error> needs {std.sys.Fs}{
+ // Rebind to CURRENT supplied durable archived view before create:
+ // a stale or other archived generation cannot reuse a detached index.
+ let _=decode_view(q,plan.digest,plan.snapshot)?
+ if !missing(p.checkpoint)||!missing(p.wal){return .Err(.Existing)}
+ let .Ok(s)=kaspa.journal.create_pair(p.checkpoint,p.wal,plan.rows) else{return .Err(.CommitUnknown)}
+ if kaspa.persist.encode(s)!=kaspa.persist.encode(plan.snapshot){return .Err(.CommitUnknown)}
+ reopen(p,q,plan.digest)
+}

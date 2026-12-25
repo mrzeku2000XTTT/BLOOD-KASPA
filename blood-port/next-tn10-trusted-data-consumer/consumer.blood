@@ -1,0 +1,171 @@
+// Immutable archived consumer review; never issues live proof authority.
+namespace kaspa.archive_authority
+
+@derive(Copy,Eq)
+pub enum ConsumerError {WrongArchive,Bounds,MetadataDecode,BodyDecode,MetadataRoster,HeaderIdentity,ScoreWork,SelectedParent,MergeRoles,AnticoneSizes,BodyRoster,TailRoster,ChainContext,Projection,CurrentScope}
+pub struct ConsumerSummary {
+    archive_pin:Vec<u8>,point:Vec<u8>,metadata_rows:Vec<u64>,full_body_rows:Vec<u64>,
+    header_tail_rows:Vec<u64>,sorted_retained_rows:Vec<u64>,chain_rows:Vec<u64>,
+    chain_parents:Vec<u64>,raw_antichain_sizes:u64,pruned_refs:u64,parent_fallbacks:u64,
+    archive_only:bool,current_import_allowed:bool
+}
+pub struct ArchiveConsumerReview {priv summary:ConsumerSummary}
+pub fn consumer_summary(r:ArchiveConsumerReview)->ConsumerSummary{r.summary.clone()}
+pub fn current_consumer_authority(_r:ArchiveConsumerReview)->Result<Vec<u8>,ConsumerError>{.Err(.CurrentScope)}
+
+fn consumer_origin()->Vec<u8>{Vec.filled(32,254u8)}
+fn consumer_header(a:VerifiedArchive,row:u64,h:kaspa.trustedwire.HeaderValue)->bool{
+    row<a.input.len() && h.witness.hash==a.input[row].id && h.witness.canonical==a.input[row].preimage
+}
+fn consumer_ids(a:VerifiedArchive,rows:[u64])->Vec<Vec<u8>>{
+    let out:Vec<Vec<u8>>=[]
+    for row in rows{out.push(a.input[row].id.clone())}
+    move out
+}
+fn consumer_incomparable(a:VerifiedArchive,x:u64,y:u64)->bool{
+    !ancestor(a.past,a.words,x,y)&&!ancestor(a.past,a.words,y,x)
+}
+// GHOSTDAG stores only sizes changed by this block, plus the selected
+// parent and each newly colored blue. Derive these from complete local
+// archived ancestry, not from the received metadata's claimed references.
+fn consumer_sizes(a:VerifiedArchive,row:u64)->Vec<kaspa.trustedwire.Anticone>{
+    let n=a.contexts.len()
+    if row==0{return []}
+    let all:Vec<u64>=[]
+    let cur=row
+    while cur<n{
+        for b in a.contexts[cur].blues{if !all.contains(b){all.push(b)}}
+        cur=a.contexts[cur].selected_parent
+    }
+    let changed=a.contexts[row].blues.clone()
+    for blue in a.contexts[row].blues[1..a.contexts[row].blues.len()]{
+        for peer in all{
+            if consumer_incomparable(a,blue,peer)&&!changed.contains(peer){changed.push(peer)}
+        }
+    }
+    let out:Vec<kaspa.trustedwire.Anticone>=[]
+    for key in changed{
+        let count:u16=0
+        for peer in all{if consumer_incomparable(a,key,peer){count+=1}}
+        out.push(kaspa.trustedwire.Anticone{hash:a.input[key].id.clone(),size:count})
+    }
+    move out
+}
+fn consumer_same_sizes(actual:[kaspa.trustedwire.Anticone],expected:[kaspa.trustedwire.Anticone])->bool{
+    if actual.len()!=expected.len(){return false}
+    for x in expected{
+        let seen:u64=0
+        for y in actual{if x.hash==y.hash&&x.size==y.size{seen+=1}}
+        if seen!=1{return false}
+    }
+    true
+}
+fn consumer_check_metadata(a:VerifiedArchive,row:u64,g:kaspa.trustedwire.Ghostdag)->Result<u64,ConsumerError>{
+    let c=a.contexts[row]
+    if g.score!=c.record.blue_score||g.work!=c.record.work_be{return .Err(.ScoreWork)}
+    let sp=if c.selected_parent<a.contexts.len(){a.input[c.selected_parent].id.clone()}else{consumer_origin()}
+    if g.selected!=sp{return .Err(.SelectedParent)}
+    if g.blues!=consumer_ids(a,c.blues)||g.reds!=consumer_ids(a,c.reds){return .Err(.MergeRoles)}
+    let sizes=consumer_sizes(a,row)
+    if !consumer_same_sizes(g.sizes,sizes){return .Err(.AnticoneSizes)}
+    .Ok(sizes.len())
+}
+// Exact selected-chain seed rule from apply.rs, with a source-bound complete
+// verified archive and additional local selected-parent identity check.
+fn consumer_chain(a:VerifiedArchive,point:u64,retained:Vec<u64>,tail:Vec<u64>)->Result<(Vec<u64>,Vec<u64>),ConsumerError>{
+    let n=a.contexts.len()
+    let p=a.contexts[point].selected_parent
+    if p>=n||(!retained.contains(p)&&!tail.contains(p)){return .Err(.ChainContext)}
+    let context=a.contexts[p].record.blue_score
+    let cur=point;let chain:Vec<u64>=[];let parents:Vec<u64>=[];let visited:Vec<u64>=[]
+    while cur<n{
+        if visited.contains(cur)||(!retained.contains(cur)&&!tail.contains(cur)){return .Err(.ChainContext)}
+        visited.push(cur)
+        if a.contexts[cur].record.blue_score+200<=context{break}
+        let c=a.contexts[cur]
+        if c.direct_parents.len()==0{
+            if cur==0{break}
+            return .Err(.ChainContext)
+        }
+        let sp=c.direct_parents[0]
+        if sp!=c.selected_parent||sp>=cur{return .Err(.ChainContext)}
+        chain.push(cur);parents.push(sp);cur=sp
+    }
+    for t in tail{if !visited.contains(t){return .Err(.ChainContext)}}
+    .Ok((move chain,move parents))
+}
+// Raw archive-reconstructed V11 payloads, after structural framing. We
+// independently reconstruct roster from already sealed local archive, then
+// validate every raw field BEFORE the upstream projection can prune refs.
+pub fn consume_archive_trusted(a:VerifiedArchive,point:[u8],expected_archive_pin:[u8],chunks:[Vec<u8>],raw_entries:[Vec<u8>])->Result<ArchiveConsumerReview,ConsumerError>{
+    let .Ok(r)=trusted_roster(a,point,expected_archive_pin) else{return .Err(.WrongArchive)}
+    let s=roster_summary(r);let n=a.contexts.len()
+    if chunks.len()==0||chunks.len()>128||raw_entries.len()>128||raw_entries.len()!=s.body_roster.len()+s.header_only_tail.len(){return .Err(.Bounds)}
+    let total:u64=0
+    let metadata:Vec<kaspa.trustedwire.Daa>=[];let rows:Vec<u64>=[];let raw_sizes:u64=0
+    for b in chunks{
+        if b.len()>2097152-total{return .Err(.Bounds)};total+=b.len()
+        let .Some(m)=kaspa.trustedwire.decode_metadata(b,true) else{return .Err(.MetadataDecode)}
+        for d in m.daa{
+            let .Some(row)=lookup(a.input,d.header.witness.hash) else{return .Err(.HeaderIdentity)}
+            if !s.metadata_rows.contains(row)||rows.contains(row){return .Err(.MetadataRoster)}
+            if !consumer_header(a,row,d.header){return .Err(.HeaderIdentity)}
+            raw_sizes+=consumer_check_metadata(a,row,d.ghost)?
+            rows.push(row);metadata.push(d.clone())
+        }
+    }
+    if rows.len()!=s.metadata_rows.len(){return .Err(.MetadataRoster)}
+    let entries:Vec<kaspa.trustedwire.Entry>=[];let bodies:Vec<u64>=[];let tail:Vec<u64>=[]
+    for i in 0..raw_entries.len(){
+        let data=raw_entries[i]
+        if data.len()>2097152-total{return .Err(.Bounds)};total+=data.len()
+        let .Some(e)=kaspa.trustedwire.decode_entry(data) else{return .Err(.BodyDecode)}
+        let .Some(row)=lookup(a.input,e.header.witness.hash) else{return .Err(.HeaderIdentity)}
+        if !consumer_header(a,row,e.header){return .Err(.HeaderIdentity)}
+        if e.daa_indices.len()!=0||e.ghost_indices.len()!=0{return .Err(.BodyRoster)}
+        if i<s.body_roster.len(){
+            if !e.full||row!=s.body_roster[i]||!rows.contains(row){return .Err(.BodyRoster)}
+            // decoder already binds full tx hashes to canonical header root.
+            if row!=s.point && ancestor(a.past,a.words,s.point,row){return .Err(.BodyRoster)}
+            bodies.push(row)
+        }else{
+            if e.full||row!=s.header_only_tail[i-s.body_roster.len()]{return .Err(.TailRoster)}
+            tail.push(row)
+        }
+        entries.push(move e)
+    }
+    // Apply's anti-future + required-body sanity over actual complete archive.
+    for row in rows{
+        if row!=s.point&&ancestor(a.past,a.words,s.point,row){return .Err(.BodyRoster)}
+        if !ancestor(a.past,a.words,row,s.point)&&!bodies.contains(row){return .Err(.BodyRoster)}
+    }
+    let (chain,parents)=consumer_chain(a,s.point,rows,tail)?
+    let .Ok(projection)=kaspa.trustedwire.project_archive_only(point,move metadata,move entries) else{return .Err(.Projection)}
+    let linked=kaspa.trustedwire.review_blocks(projection)
+    let seen:Vec<u64>=[];let pruned:u64=0;let fallback:u64=0
+    if linked.len()!=rows.len(){return .Err(.Projection)}
+    for b in linked{
+        let .Some(row)=lookup(a.input,b.header.witness.hash) else{return .Err(.Projection)}
+        if !rows.contains(row)||seen.contains(row)||b.full!=bodies.contains(row)||!consumer_header(a,row,b.header){return .Err(.Projection)}
+        if seen.len()>0 && roster_work_cmp(a.contexts[row].record.work_be,a.contexts[seen[seen.len()-1]].record.work_be) is .Less{return .Err(.Projection)}
+        seen.push(row)
+        let c=a.contexts[row];let g=b.ghost
+        let sp=c.selected_parent
+        let selected=if sp<n&&rows.contains(sp){a.input[sp].id.clone()}else{if sp<n{fallback+=1};consumer_origin()}
+        let blue:Vec<u64>=[];let red:Vec<u64>=[]
+        for x in c.blues{if rows.contains(x){blue.push(x)}else{pruned+=1}}
+        for x in c.reds{if rows.contains(x){red.push(x)}else{pruned+=1}}
+        let sz:Vec<kaspa.trustedwire.Anticone>=[]
+        for x in consumer_sizes(a,row){
+            let .Some(k)=lookup(a.input,x.hash) else{return .Err(.Projection)}
+            if rows.contains(k){sz.push(x.clone())}else{pruned+=1}
+        }
+        if g.selected!=selected||g.score!=c.record.blue_score||g.work!=c.record.work_be||g.blues!=consumer_ids(a,blue)||g.reds!=consumer_ids(a,red)||!consumer_same_sizes(g.sizes,sz){return .Err(.Projection)}
+    }
+    if pruned!=kaspa.trustedwire.pruned_refs(projection)||fallback!=kaspa.trustedwire.parent_fallbacks(projection){return .Err(.Projection)}
+    let out=ConsumerSummary{archive_pin:a.pin.clone(),point:a.input[s.point].id.clone(),metadata_rows:s.metadata_rows.clone(),
+        full_body_rows:move bodies,header_tail_rows:move tail,sorted_retained_rows:move seen,chain_rows:move chain,
+        chain_parents:move parents,raw_antichain_sizes:raw_sizes,pruned_refs:pruned,parent_fallbacks:fallback,
+        archive_only:true,current_import_allowed:false}
+    .Ok(ArchiveConsumerReview{summary:move out})
+}

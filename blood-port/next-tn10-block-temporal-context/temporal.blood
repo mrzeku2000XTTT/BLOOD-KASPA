@@ -1,0 +1,140 @@
+// Contextual header/body timeline review using existing sealed full windows.
+// Historical archive only; no current admitted chain, storage mutation or network.
+namespace kaspa.tn10_temporal
+@derive(Copy,Eq)
+pub enum Error{Scope,Proof,Header,Body,MissingParentBody,BlueWork,Daa,MedianTime,Difficulty,Coinbase,Overflow}
+@derive(Copy,Eq)
+pub enum Clock{Checked(u64),MissingDaa(u64),MissingMedian(u64),NotFinalized(u64,u64),Malformed(u64)}
+pub struct ArchiveReceipt{
+ id:Vec<u8>,selected:Vec<u8>,proof_pin:Vec<u8>,source_pin:Vec<u8>,daa:u64,bits:u32,pmt:u64,timestamp:u64,
+ blue_score:u64,selected_work:Vec<u8>,added_work:Vec<u8>,past_work:Vec<u8>,daa_count:u64,pmt_count:u64,
+ retained_daa_evictions:u64,retained_pmt_evictions:u64,parent_bodies:u64,subsidy:u64,body_mass:kaspa.block_body_validation.Totals,
+ temporal:Clock,original_signed_ordinary:u64,archive_scope_only:bool,skip_pow:bool,live_parent_status_authenticated:bool,
+ current_admission_allowed:bool
+}
+pub struct CurrentWait{
+ id:Vec<u8>,missing_direct_predecessors:Vec<Vec<u8>>,unresolved_inputs:u64,declared_daa:u64,
+ actual_fixed_pow_checked:bool,required_daa_capacity:u64,required_pmt_capacity:u64,temporal:Clock,
+ declared_coinbase_subsidy:u64,prior_tn10:bool,predecessor_authorized:bool,activation_history_authenticated:bool,
+ daa_window_authenticated:bool,pmt_window_authenticated:bool,processing_pruning_authenticated:bool,
+ live_parent_body_status_authenticated:bool,past_work_authenticated:bool,live_admission_allowed:bool
+}
+priv fn bytes(a:[u8])->Vec<u8>{let b:Vec<u8>=[];b.push_bytes(a);move b}
+priv fn add24(a:[u8],b:[u8])->Result<Vec<u8>,Error>{
+ if a.len()!=24||b.len()!=24{return .Err(.BlueWork)}
+ let out=Vec.filled(24,0u8);let c:u64=0;let i:u64=24
+ while i>0{i-=1;let n=a[i].to_u64()+b[i].to_u64()+c;out[i]=(n&255).to_u8();c=n>>8}
+ if c!=0{return .Err(.Overflow)};.Ok(move out)
+}
+// Pure finality predicate: exactly the containing block's proven clocks.
+// A missing nonzero lock clock is a dependency even with maxed sequences,
+// just as the upstream body processor resolves the PMT before finality.
+priv fn timing_one(lock:u64,seqs:[u64],ordinal:u64,clock:Option<[u64;2]>)->Clock{
+ if lock==0{return .Checked(1)}
+ let .Some(c)=clock else{return if lock<500000000000{.MissingDaa(ordinal)}else{.MissingMedian(ordinal)}}
+ for j in 0..seqs.len(){if !kaspa.context_validation.absolute_finalized(lock,seqs[j],c[0],c[1]){return .NotFinalized(ordinal,j)}}
+ .Checked(1)
+}
+priv fn body_timing(body:[Vec<u8>],clock:Option<[u64;2]>)->Clock{
+ for i in 0..body.len(){
+   let .Some(t)=kaspa.body.parse_full(body[i]) else{return .Malformed(i)}
+   let seq:Vec<u64>=[];for input in t.inputs{seq.push(input.sequence)}
+   let r=timing_one(t.lock_time,seq,i,clock);if !(r is .Checked(_)){return r}
+ }
+ .Checked(body.len())
+}
+priv fn to_meta(r:kaspa.full_window_authority.Record)->kaspa.archive_windows.Meta{
+ kaspa.archive_windows.Meta{id:r.id.clone(),bits:r.bits,timestamp:r.timestamp,blue_score:r.blue_score,blue_work_be:r.work_be.clone(),daa_score:r.daa_score}
+}
+// Re-evaluate exact sealed retained samples using existing numeric routines,
+// no caller-supplied metadata. The proof's retained lists are canonical ascending work/hash.
+priv fn clocks(c:kaspa.full_window_authority.Claim)->Result<[u64;2],Error>{
+ let m:Vec<kaspa.archive_windows.Meta>=[to_meta(c.selected)];let d:Vec<u64>=[];let p:Vec<u64>=[]
+ for r in c.retained_daa{d.push(m.len());m.push(to_meta(r))}
+ for r in c.retained_pmt{p.push(m.len());m.push(to_meta(r))}
+ let rule=kaspa.archive_windows.custom_1bps()
+ let .Some(t)=kaspa.archive_windows.sampled_target(rule,m,d,0) else{return .Err(.Difficulty)}
+ let .Some(pmt)=kaspa.archive_windows.sampled_pmt(rule,m,p,0) else{return .Err(.MedianTime)}
+ if t.fallback||t.bits!=c.expected_bits||t.bits!=c.subject.bits||m[t.removed].id!=c.excluded_min_id{return .Err(.Difficulty)}
+ if pmt!=c.expected_pmt||c.subject.timestamp<=pmt{return .Err(.MedianTime)}
+ .Ok([c.expected_daa,pmt])
+}
+// Actual Custom450 320-row prior complete archive constructor has verified
+// full original body/header roots and all-blue GHOSTDAG. This adapter
+// consumes that sealed evidence, not a claimed array of past-work values.
+pub fn review_archive(a:kaspa.archive_context.Archive,seed:kaspa.genesis_bootstrap.Bootstrap,
+ row:u64,header:[u8],expected_source:[u8],expected_proof:[u8])->Result<ArchiveReceipt,Error>{
+ let .Ok(w)=kaspa.full_window_authority.seal_archive(a,seed,row,expected_source) else{return .Err(.Proof)}
+ let c=kaspa.full_window_authority.claim(w)
+ let .Ok(e)=kaspa.full_window_authority.verify_claim(w,c,expected_proof) else{return .Err(.Proof)}
+ if e.scope!=.ArchivedCustomDevnetSkipPow||!e.complete_scoped_history||e.measured_pow_matches||e.no_skip_consensus_history||e.current_admission_authorized||e.daa_count!=32||e.pmt_count!=27{return .Err(.Scope)}
+ let .Some(r)=kaspa.archive_context.at(a,row) else{return .Err(.Scope)}
+ let .Some(h)=kaspa.header.parse_preimage(header) else{return .Err(.Header)}
+ if !kaspa.header.matches_preimage_hash(header,r.id)||r.id!=c.subject.id||h.daa_score!=c.subject.daa_score||h.blue_score!=c.subject.blue_score||h.blue_work_be!=c.subject.work_be||h.bits!=c.subject.bits||h.timestamp!=c.subject.timestamp||h.pruning_point!=c.pruning_point{return .Err(.Header)}
+ if h.level_counts.len()==0||h.level_counts[0]==0||h.parents[0..32]!=c.selected.id{return .Err(.Header)}
+ // Archive complete body visibility != independent live BlockStatus.
+ let known_bodies:Vec<Vec<u8>>=[]
+ for j in 1..row{
+  let .Some(p)=kaspa.archive_context.at(a,j) else{return .Err(.MissingParentBody)}
+  if p.current_coinbase.canonical.len()==0{return .Err(.MissingParentBody)}
+  known_bodies.push(p.id.clone())
+ }
+ let parent_count:u64=0
+ for i in 0..h.level_counts[0]{
+  if !known_bodies.contains(bytes(h.parents[i*32..i*32+32])){return .Err(.MissingParentBody)}
+  parent_count+=1
+ }
+ // Only known all-blue row. Compare exact membership/ordering scope
+ // already independently reconstructed in sealed archive; do not infer a
+ // current network color or use candidate-declared cumulative work.
+ if r.window.reds.len()!=0||r.window.blues.len()!=c.ordered_mergeset.len()||c.ordered_mergeset.len()==0||c.ordered_mergeset[0].id!=c.selected.id||c.ordered_mergeset.len()>21{return .Err(.BlueWork)}
+ let added=Vec.filled(24,0u8);let eligible:u64=0
+ let threshold=if h.blue_score>64{h.blue_score-64}else{0}
+ for p in c.ordered_mergeset {
+   let .Some(work)=kaspa.blockwork.calc_work_be(p.bits) else{return .Err(.BlueWork)}
+   added=add24(added,work)?
+   let excluded=p.blue_score<threshold
+   let in_non=false;for q in c.non_daa{if q.id==p.id{in_non=true}}
+   if excluded!=in_non{return .Err(.Daa)}
+   if !excluded{eligible+=1}
+ }
+ let past=add24(c.selected.work_be,added)?
+ if past!=h.blue_work_be||c.selected.blue_score+c.ordered_mergeset.len()!=h.blue_score{return .Err(.BlueWork)}
+ if eligible>std.u64.MAX-c.selected.daa_score||c.selected.daa_score+eligible!=c.expected_daa||h.daa_score!=c.expected_daa{return .Err(.Daa)}
+ let clock=clocks(c)?
+ // Use actual opaque exact archive body bytes and signatures; no caller
+ // can replace the body with a time lock from another canonical header.
+ let txs:Vec<Vec<u8>>=[r.current_coinbase.canonical.clone()];let signed:u64=0
+ for t in r.ordinary_unvalidated{
+   txs.push(t.canonical.clone())
+   if t.tx.inputs.len()>0{let yes=true;for input in t.tx.inputs{if input.signature_script.len()==0{yes=false}};if yes{signed+=1}}
+ }
+ let l=kaspa.block_body_validation.default_limits();l.tx_limits.ghostdag_k=20
+ let .Accepted(mass)=kaspa.block_body_validation.validate_body(txs,h.hash_merkle_root,l) else{return .Err(.Body)}
+ let .Valid(cb)=kaspa.coinbase_reward.deserialize_payload(.Devnet,r.current_coinbase.tx.payload) else{return .Err(.Coinbase)}
+ let schedule=kaspa.coinbase_reward.schedule(.Devnet);schedule.deflation=0;schedule.activation=0;schedule.pre_rate=10;schedule.post_rate=1;schedule.base_subsidy=5000000000
+ if cb.blue_score!=h.blue_score||cb.subsidy!=kaspa.coinbase_reward.subsidy_at(schedule,h.daa_score){return .Err(.Coinbase)}
+ .Ok(ArchiveReceipt{id:r.id.clone(),selected:c.selected.id.clone(),source_pin:e.source_pin.clone(),proof_pin:e.proof_pin.clone(),daa:clock[0],pmt:clock[1],bits:h.bits,timestamp:h.timestamp,
+ blue_score:h.blue_score,selected_work:c.selected.work_be.clone(),added_work:move added,past_work:move past,daa_count:e.daa_count,pmt_count:e.pmt_count,
+ retained_daa_evictions:c.difficulty_evicted,retained_pmt_evictions:c.pmt_evicted,parent_bodies:parent_count,subsidy:cb.subsidy,body_mass:mass,temporal:body_timing(txs,.Some(clock)),
+ original_signed_ordinary:signed,archive_scope_only:true,skip_pow:true,live_parent_status_authenticated:false,current_admission_allowed:false})
+}
+// The real TN10 candidate comes from existing fixed-peer-capture proof and
+// canonical body roster. No opaque current admission issuer exists. Even
+// a known valid own PoW and a zero-lock body cannot fill predecessor, DAA,
+// PMT, accepted state or processing-pruning authority.
+pub fn wait_current(prior:kaspa.full_window_authority.FullWindowProof,b:kaspa.tn10_bundle.VerifiedBundle,
+ input:kaspa.tn10_bundle.Input,body:[Vec<u8>])->Result<CurrentWait,Error>{
+ let .Ok(g)=kaspa.full_window_authority.assess_current(prior,b,input) else{return .Err(.Proof)}
+ if g.current_admission_authorized{return .Err(.Scope)}
+ let .Ok(r)=kaspa.tn10_tx_roster.review(input.preimage,input.id,body) else{return .Err(.Body)}
+ let .Some(h)=kaspa.header.parse_preimage(input.preimage) else{return .Err(.Header)}
+ let .Some(cb)=kaspa.body.parse_full(body[0]) else{return .Err(.Body)}
+ let .Valid(p)=kaspa.coinbase_reward.deserialize_payload(.Testnet10,cb.payload) else{return .Err(.Coinbase)}
+ if p.blue_score!=h.blue_score||p.subsidy!=kaspa.coinbase_reward.block_subsidy(.Testnet10,h.daa_score){return .Err(.Coinbase)}
+ .Ok(CurrentWait{id:r.block_id.clone(),missing_direct_predecessors:g.missing_direct_predecessors.clone(),unresolved_inputs:r.needs.len(),declared_daa:g.declared_daa,actual_fixed_pow_checked:g.actual_fixed_pow_checked,
+ required_daa_capacity:g.required_daa_capacity,required_pmt_capacity:g.required_pmt_capacity,temporal:body_timing(body,.None),declared_coinbase_subsidy:p.subsidy,
+ prior_tn10:g.prior_source_matches_tn10,predecessor_authorized:g.predecessor_authorized,activation_history_authenticated:g.activation_history_authenticated,
+ daa_window_authenticated:g.current_daa_window_authenticated,pmt_window_authenticated:g.current_pmt_window_authenticated,processing_pruning_authenticated:g.processing_pruning_authenticated,
+ live_parent_body_status_authenticated:false,past_work_authenticated:false,live_admission_allowed:false})
+}

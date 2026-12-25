@@ -1,0 +1,95 @@
+// Actual pinned reference genesis wire and local two-pass endpoint review.
+// No assertion that a real IBD completed: the authenticated current
+// missing index and actual orphan queue/executor remain unavailable.
+namespace kaspa.tn10_native_acquisition
+priv fn postbody_now()->u64 needs{std.sys.Clock}{std.sys.Clock.now()/1000000}
+pub fn loopback_postbody_diagnostic_command()->u8 needs{std.sys.Fs,std.sys.Env,std.sys.Stdio,std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Random,http.HostLookup}{
+ let args:Vec<str>=[];for i in 0..9{let .Some(a)=std.sys.Env.arg(i) else{break};args.push(a)}
+ if args.len()!=8||args[7]!="--genesis-diagnostic-only"{return err("Expected loopback-postbody-diagnostic LOOKAHEAD_PIN PORT --genesis-diagnostic-only")}
+ let .Some(pin)=parse_hex(args[5]) else{return err("Invalid lookahead pin")}
+ let .Some(port)=proof_local_port(args[6]) else{return err("Invalid literal localhost port")}
+ let before=match read_postbody_guard(args[1],args[2],args[3],pin){.Ok(q)=>move q,.Err(e)=>return err(e)}
+ let g=before.genesis
+ // Only the actual local configured genesis, with already verified local
+ // empty genesis commitment. Stability flags are a reported DIAGNOSTIC
+ // plan, not proof of current snapshot, SMT or UTXO lane stability.
+ let .Ok(plan)=kaspa.postbody.make_plan(.Ordinary,kaspa.postbody.ReportedFlags{anticone_stable:true,smt_stable:true,utxo_stable:true}) else{return err("Genesis diagnostic plan refused")}
+ let scope=kaspa.postbody.Scope{protocol:11,generation:before.terminal.generation.clone(),source:before.terminal.source.clone(),
+  lifecycle:before.lifecycle.clone(),pruning:g.clone(),commitment:.Some(before.root.clone()),highest_known:g.clone(),sink:g.clone(),relay:g.clone()}
+ let .Ok(ticket)=kaspa.tn10_postbody_generation.begin(before.view,scope,[]) else{return err("Genesis postbody generation ticket refused")}
+ let .Ok(ss)=kaspa.postbody.observe_snapshots(plan,scope,.None,.None,postbody_now()) else{return err("Genesis diagnostic plan observation refused")}
+ // Exact same previously verified actual localhost reference transport.
+ // This diagnostic sends only ordinary locator/range, and the explicit
+ // known-genesis full/split body reads, NO missing-list or orphan query.
+ let .Ok(r)=kaspa.reference.retrieve_genesis_body_diagnostic(port,20000) else{return err("Localhost genesis postbody diagnostic refused or incomplete")}
+ let head=kaspa.reference.genesis_body_headers(r);let o=kaspa.reference.genesis_header_observation(head)
+ let wire=kaspa.reference.genesis_header_locator(head)
+ let req=kaspa.reference.genesis_header_locator_request(head)
+ let .Some(begin)=kaspa.ibd.start(11,1,0) else{return err("Local locator session unavailable")}
+ let s=begin.session
+ let .Some(expected)=kaspa.peerstream.encode_envelope(kaspa.peerstream.Envelope{payload_field:begin.request.field,request_id:begin.request.request_id,response_id:begin.request.response_id,payload:begin.request.payload.clone()},2352) else{return err("Exact locator request unavailable")}
+ if expected!=req||!step_local_locator(before.authority,mut s,wire,1)||s.phase!=.Negotiated||s.known!=g||s.sink!=g||s.prune!=g{return err("Actual locator does not match sealed local genesis")}
+ let ranges=kaspa.headercapture.observation_ranges(o);let hr=kaspa.headercapture.observation_records(o)
+ if kaspa.headercapture.observation_mode(o)!=.Ordinary||kaspa.headercapture.observation_protocol(o)!=11||ranges.len()!=1||
+  ranges[0].low!=g||ranges[0].high!=g||ranges[0].headers!=0||ranges[0].chunks!=0||ranges[0].acknowledgements!=0||
+  kaspa.headercapture.observation_headers(o).len()!=0||kaspa.headercapture.observation_antipast(o).is_some()||
+  hr.len()!=2||hr[0].incoming||!hr[1].incoming||hr[1].bytes!=[218,2,0]{return err("Actual known-genesis empty range disagrees")}
+ let full=kaspa.reference.genesis_body_full(r);let split=kaspa.reference.genesis_body_split(r)
+ let a=kaspa.bodycapture.observation_links(full);let b=kaspa.bodycapture.observation_links(split)
+ let ar=kaspa.bodycapture.observation_records(full);let br=kaspa.bodycapture.observation_records(split)
+ let .Some(seed)=kaspa.genesis_bootstrap.bootstrap(.Testnet10) else{return err("Configured genesis unavailable")}
+ let m=kaspa.genesis_bootstrap.metadata(seed)
+ if a.len()!=1||b.len()!=1||ar.len()!=2||br.len()!=2||ar[0].incoming||!ar[1].incoming||br[0].incoming||!br[1].incoming||
+  a[0].mode!=.FullBlockDiagnostic||a[0].route!=23||b[0].mode!=.OrdinaryBodies||b[0].route!=24||
+  a[0].expected_header.hash!=g||b[0].expected_header.hash!=g||
+  a[0].expected_header.canonical!=kaspa.genesis_bootstrap.header_preimage(seed)||
+  b[0].expected_header.canonical!=a[0].expected_header.canonical||a[0].expected_header_wire!=b[0].expected_header_wire||
+  a[0].body.transactions.len()!=1||b[0].body.transactions.len()!=1||
+  a[0].body.hash_merkle_root!=m.genesis_tx_full_hash||b[0].body.hash_merkle_root!=m.genesis_tx_full_hash{
+   return err("Actual known-genesis full/split evidence disagrees")
+ }
+ let tx=a[0].body.transactions[0];let bv=b[0].body.transactions[0]
+ if tx.canonical!=bv.canonical||tx.id!=m.genesis_tx_id||bv.id!=tx.id||
+  tx.full_hash!=m.genesis_tx_full_hash||bv.full_hash!=tx.full_hash{return err("Exact configured genesis coinbase disagrees")}
+ // Stale state after actual transport must fail before local query.
+ let rr=read_postbody_guard(args[1],args[2],args[3],pin)
+ let after=match rr{.Ok(v)=>move v,.Err(_)=>return err("Stale or changed authority after postbody diagnostic")}
+ if !same_postbody_guard(before,after){return err("Stale or changed authority after postbody diagnostic")}
+ let .Ok(c)=kaspa.postbody.start(plan,scope,o,ss,postbody_now()) else{return err("Actual genesis range postbody diagnostic start refused")}
+ if kaspa.postbody.phase(c)!=.NeedSink{return err("Expected distinct sink pass")}
+ if !(kaspa.tn10_postbody_generation.checkpoint(mut ticket,after.view,.BeforeSink) is .Ok){return err("Stale generation before sink pass")}
+ let sq=postbody_now()
+ let .Ok(sink_missing)=genesis_missing_body_query(after.authority,scope.sink) else{return err("Known genesis sink local query refused")}
+ let sr=postbody_now()
+ // Exact local endpoint is already known; neither pass sends a body
+ // request. The earlier full/split wire reads were diagnostics, not
+ // responses to these local missing-list queries.
+ if sink_missing.len()!=0{return err("Genesis sink missing-list inconsistency")}
+ if !(kaspa.postbody.record_pass(mut c,scope,s.sink,[],.None,sq,sr) is .Ok)||kaspa.postbody.phase(c)!=.NeedRelay{
+  return err("Known genesis sink pass refused")
+ }
+ let fresh=match read_postbody_guard(args[1],args[2],args[3],pin){.Ok(v)=>move v,.Err(_)=>return err("Stale generation after sink pass")}
+ if !same_postbody_guard(before,fresh)||!(kaspa.tn10_postbody_generation.checkpoint(mut ticket,fresh.view,.AfterSink) is .Ok){return err("Stale generation after sink pass")}
+ let fresh=match read_postbody_guard(args[1],args[2],args[3],pin){.Ok(v)=>move v,.Err(_)=>return err("Stale generation before relay pass")}
+ if !same_postbody_guard(before,fresh)||!(kaspa.tn10_postbody_generation.checkpoint(mut ticket,fresh.view,.BeforeRelay) is .Ok){return err("Stale generation before relay pass")}
+ let rq=postbody_now()
+ let .Ok(relay_missing)=genesis_missing_body_query(fresh.authority,scope.relay) else{return err("Known genesis relay local query refused")}
+ let rr_ms=postbody_now()
+ if relay_missing.len()!=0{return err("Genesis relay missing-list inconsistency")}
+ if !(kaspa.postbody.record_pass(mut c,scope,scope.relay,[],.None,rq,rr_ms) is .Ok)||kaspa.postbody.phase(c)!=.NeedOrphans{
+  return err("Known genesis relay pass refused")
+ }
+ let fresh=match read_postbody_guard(args[1],args[2],args[3],pin){.Ok(v)=>move v,.Err(_)=>return err("Stale generation after relay pass")}
+ if !same_postbody_guard(before,fresh)||!(kaspa.tn10_postbody_generation.checkpoint(mut ticket,fresh.view,.AfterRelay) is .Ok){return err("Stale generation after relay pass")}
+ let pending=kaspa.tn10_postbody_generation.pending(ticket)
+ if pending.completed_boundaries!=4||pending.invalidated||pending.current_complete_allowed||pending.state_written{return err("Incomplete postbody generation ticket invalid")}
+ // No real durable current orphan queue or virtual-state processing
+ // exists. Do not record a fabricated empty queue or completed results.
+ // Actually exercise the final gate: it must refuse without orphan stage.
+ if !(kaspa.postbody.finish(mut c,scope,postbody_now()) is .Err(.Incomplete))||
+   kaspa.postbody.phase(c)!=.Failed||kaspa.postbody.failure(c)!=.Some(.Incomplete){return err("Mandatory orphan stage not enforced")}
+ let rr=read_postbody_guard(args[1],args[2],args[3],pin)
+ let final=match rr{.Ok(v)=>move v,.Err(_)=>return err("Stale or changed authority before postbody diagnostic receipt")}
+ if !same_postbody_guard(after,final){return err("Stale or changed authority before postbody diagnostic receipt")}
+ emit("{\"event\":\"native-localhost-genesis-postbody-diagnostic\",\"network\":\"kaspa-testnet-10\",\"protocol\":11,${postbody_current_json(final)},\"locatorRequestSha256\":${quote(sha(req))},\"locatorResponseSha256\":${quote(sha(wire))},\"headerRequestSha256\":${quote(sha(hr[0].bytes))},\"doneHeadersSha256\":${quote(sha(hr[1].bytes))},\"fullRequestSha256\":${quote(sha(ar[0].bytes))},\"fullResponseSha256\":${quote(sha(ar[1].bytes))},\"splitRequestSha256\":${quote(sha(br[0].bytes))},\"splitResponseSha256\":${quote(sha(br[1].bytes))},\"transactionId\":${quote(tx.id)},\"transactionFullHash\":${quote(tx.full_hash)},\"bodyMerkleRoot\":${quote(a[0].body.hash_merkle_root)},\"knownGenesisSinkMissingBodyQueryCount\":${sink_missing.len()},\"knownGenesisRelayMissingBodyQueryCount\":${relay_missing.len()},\"missingBodyQueryTargets\":${hashes([scope.sink.clone(),scope.relay.clone()])},\"localMissingBodyQueryPasses\":2,\"generationBoundaryChecks\":${pending.completed_boundaries},\"generationAuditCompleted\":false,\"generationWritePlanIssued\":false,\"queryChronologyMs\":[${sq},${sr},${rq},${rr_ms}],\"diagnosticSnapshotFlagsReportedOnly\":true,\"currentSnapshotAuthenticated\":false,\"postbodyPhaseBeforeCompletion\":\"NeedOrphans\",\"completionRefusal\":\"Incomplete\",\"ibdCompletionAllowed\":false,\"newBodyRequestsIssuedAfterDiagnostic\":0,\"postTransferAuthorityRechecked\":true}")
+}

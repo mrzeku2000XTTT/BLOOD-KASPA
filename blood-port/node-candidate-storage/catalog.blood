@@ -1,0 +1,146 @@
+namespace kaspa.node_candidates
+// Read-only reference to prior authenticated archival checkpoint. It is
+// deliberately not current TN10 predecessor/state authority.
+pub struct ArchiveRef{
+    priv revision:u64,priv row:u64,priv count:u64,priv id:Vec<u8>,priv root:Vec<u8>,priv sequence:Vec<u8>,priv digest:Vec<u8>
+}
+pub struct ArchiveStatus{
+    pub revision:u64,pub row:u64,pub count:u64,pub id:Vec<u8>,pub root:Vec<u8>,pub sequence:Vec<u8>,pub digest:Vec<u8>,
+    pub archival_only:bool,pub eligible_for_current_tn10:bool
+}
+pub struct ManifestEntry{
+    pub id:Vec<u8>,pub kind:Kind,pub pin:Vec<u8>,pub row:u64,pub route:u32,pub digest:Vec<u8>,pub length:u64
+}
+pub struct Manifest{
+    priv revision:u64,priv previous:Vec<u8>,priv archive:Option<ArchiveRef>,priv entries:Vec<ManifestEntry>
+}
+pub struct View{priv manifest:Manifest,priv bytes:Vec<u8>,priv items:Vec<Candidate>,priv rebound:bool}
+pub struct Plan{priv prior:Option<Vec<u8>>,priv manifest:Manifest,priv bytes:Vec<u8>,priv items:Vec<Candidate>,priv write:Vec<bool>}
+pub struct Status{
+    pub revision:u64,pub digest:Vec<u8>,pub staged_evidence:u64,pub header_proofs:u64,pub isolated_bodies:u64,pub routed_bodies:u64,
+    pub source_rebound:bool,pub admitted_current_blocks:u64,pub active_current_utxo:bool,pub archive:Option<ArchiveStatus>
+}
+pub const MAX_MANIFEST:u64=8192
+pub fn checkpoint_status(prefix:str,w:kaspa.archive_indexed_disk.Witness)->Result<ArchiveRef,Error> needs {std.sys.Fs}{
+    let .Ok(a)=kaspa.archive_indexed_disk.reopen(prefix,w) else{return .Err(.Checkpoint)}
+    let m=kaspa.archive_indexed_disk.marker(a)
+    .Ok(ArchiveRef{revision:m.revision,row:m.row,count:m.count,id:m.id.clone(),root:m.root.clone(),sequence:m.sequence.clone(),digest:kaspa.archive_indexed_disk.active_digest(a)})
+}
+pub fn archive_status(a:ArchiveRef)->ArchiveStatus{
+    ArchiveStatus{revision:a.revision,row:a.row,count:a.count,id:a.id.clone(),root:a.root.clone(),sequence:a.sequence.clone(),digest:a.digest.clone(),
+        archival_only:true,eligible_for_current_tn10:false}
+}
+fn archive_bytes(a:Option<ArchiveRef>)->Vec<u8>{
+    let v:Vec<u8>=[]
+    if a is .Some(r){v.push(1);le(mut v,r.revision,8);le(mut v,r.row,8);le(mut v,r.count,8);put(mut v,r.id);put(mut v,r.root);put(mut v,r.sequence);put(mut v,r.digest)}
+    else{v=Vec.filled(153,0u8)}
+    move v
+}
+fn parse_archive(v:[u8])->Option<Option<ArchiveRef>>{
+    if v.len()!=153{return .None}
+    if v[0]==0{
+        if v!=Vec.filled(153,0u8){return .None};return .Some(.None)
+    }
+    if v[0]!=1{return .None}
+    let row=get(v,9,8);let n=get(v,17,8)
+    if (row!=4994&&row!=4996&&row!=5000)||n>8192{return .None}
+    .Some(.Some(ArchiveRef{revision:get(v,1,8),row:row,count:n,id:cp(v[25..57]),root:cp(v[57..89]),sequence:cp(v[89..121]),digest:cp(v[121..153])}))
+}
+fn entry(c:Candidate)->ManifestEntry{
+    let bytes=encode(c);ManifestEntry{id:c.id.clone(),kind:c.kind,pin:c.pin.clone(),row:c.row,route:c.route,digest:sha(bytes),length:bytes.len()}
+}
+fn key(e:ManifestEntry)->Vec<u8>{
+    let v=e.id.clone();v.push(kind_code(e.kind));put(mut v,e.pin);le(mut v,e.route.to_u64(),4);move v
+}
+fn compare(a:[u8],b:[u8])->std.Ordering{
+    let n=if a.len()<b.len(){a.len()}else{b.len()}
+    for i in 0..n{if a[i]<b[i]{return .Less};if a[i]>b[i]{return .Greater}}
+    if a.len()<b.len(){.Less}else if a.len()>b.len(){.Greater}else{.Equal}
+}
+fn candidate_key(c:Candidate)->Vec<u8>{let v=c.id.clone();v.push(kind_code(c.kind));put(mut v,c.pin);le(mut v,c.route.to_u64(),4);move v}
+fn order(a:Candidate,b:Candidate)->std.Ordering{compare(candidate_key(a),candidate_key(b))}
+fn same(a:ManifestEntry,b:ManifestEntry)->bool{key(a)==key(b)&&a.row==b.row&&a.length==b.length&&a.digest==b.digest}
+fn bytes(m:Manifest)->Vec<u8>{
+    let a=cp(b"KBCAT001");le(mut a,m.revision,8);put(mut a,m.previous);put(mut a,archive_bytes(m.archive))
+    // No accepted/current status serialized or supported.
+    le(mut a,m.entries.len(),2)
+    for e in m.entries{put(mut a,e.id);a.push(kind_code(e.kind));put(mut a,e.pin);le(mut a,e.row,8);le(mut a,e.route.to_u64(),4);put(mut a,e.digest);le(mut a,e.length,4)}
+    let h=sha(a);put(mut a,h);move a
+}
+fn parse(a:[u8])->Option<Manifest>{
+    if a.len()<235||a.len()>MAX_MANIFEST||a[0..8]!=b"KBCAT001"{return .None}
+    let end=a.len()-32;if sha(a[0..end])!=a[end..a.len()]{return .None}
+    let rev=get(a,8,8);let prev=cp(a[16..48]);let archive=parse_archive(a[48..201])?
+    let n=get(a,201,2)
+    if n==0||n>MAX_ITEMS||end!=203+n*113||(rev==0)!=(prev==zero()){return .None}
+    let entries:Vec<ManifestEntry>=[];let total:u64=0
+    for i in 0..n{
+        let p=203+i*113;let k=parse_kind(a[p+32])?;let len=get(a,p+109,4)
+        if len<127||len>MAX_OBJECT||len>MAX_TOTAL-total{return .None};total+=len
+        let e=ManifestEntry{id:cp(a[p..p+32]),kind:k,pin:cp(a[p+33..p+65]),row:get(a,p+65,8),route:get(a,p+73,4).to_u32(),digest:cp(a[p+77..p+109]),length:len}
+        if entries.len()>0&&!(compare(key(entries[entries.len()-1]),key(e)) is .Less){return .None}
+        entries.push(move e)
+    }
+    .Some(Manifest{revision:rev,previous:move prev,archive:move archive,entries:move entries})
+}
+fn locate(entries:[ManifestEntry],e:ManifestEntry)->Option<u64>{
+    for i in 0..entries.len(){if key(entries[i])==key(e){return .Some(i)}};.None
+}
+fn make(old:Option<View>,add:[Candidate],archive:Option<ArchiveRef>)->Result<Plan,Error>{
+    let items:Vec<Candidate>=[];let rev:u64=0;let prev=zero();let prior:Option<Vec<u8>>=.None
+    if old is .Some(v){
+        if !v.rebound||archive_bytes(v.manifest.archive)!=archive_bytes(archive){return .Err(.Authority)}
+        if v.manifest.revision==std.u64.MAX{return .Err(.Bounds)}
+        items=v.items.clone();rev=v.manifest.revision+1;prev=sha(v.bytes);prior=.Some(v.bytes.clone())
+    }
+    let entries:Vec<ManifestEntry>=[];for i in items{entries.push(entry(i))}
+    let additions:u64=0
+    for c in add{
+        validate(c)?
+        let e=entry(c)
+        if locate(entries,e) is .Some(i){if !same(entries[i],e){return .Err(.Existing)};continue}
+        if items.len()>=MAX_ITEMS{return .Err(.Bounds)}
+        items.push(c.clone());entries.push(move e);additions+=1
+    }
+    if old.is_some()&&additions==0{return .Err(.Existing)}
+    if items.len()==0{return .Err(.Bounds)}
+    items.sort_by(order)
+    let outs:Vec<ManifestEntry>=[];let write:Vec<bool>=[];let total:u64=0
+    for c in items{
+        let e=entry(c);if e.length>MAX_TOTAL-total{return .Err(.Bounds)};total+=e.length
+        let new=if old is .Some(v){locate(v.manifest.entries,e).is_none()}else{true}
+        outs.push(move e);write.push(new)
+    }
+    let m=Manifest{revision:rev,previous:move prev,archive:archive.clone(),entries:move outs}
+    .Ok(Plan{prior:move prior,manifest:m.clone(),bytes:bytes(m),items:move items,write:move write})
+}
+pub fn initial(candidates:[Candidate],archive:Option<ArchiveRef>)->Result<Plan,Error>{make(.None,candidates,archive)}
+pub fn prepare(old:View,new:[Candidate],archive:Option<ArchiveRef>)->Result<Plan,Error>{make(.Some(old.clone()),new,archive)}
+pub fn plan_digest(p:Plan)->Vec<u8>{sha(p.bytes)}
+pub fn status(v:View)->Status{
+    let h:u64=0;let b:u64=0;let r:u64=0
+    for c in v.items{match c.kind{.HeaderProof=>h+=1,.BodyIsolated=>b+=1,.RoutedRootMatched=>r+=1}}
+    let a:Option<ArchiveStatus>=if v.manifest.archive is .Some(x){.Some(archive_status(x))}else{.None}
+    Status{revision:v.manifest.revision,digest:sha(v.bytes),staged_evidence:v.items.len(),header_proofs:h,isolated_bodies:b,routed_bodies:r,source_rebound:v.rebound,
+        admitted_current_blocks:0,active_current_utxo:false,archive:move a}
+}
+pub fn items(v:View)->Vec<Item>{
+    let out:Vec<Item>=[];for c in v.items{if item(c) is .Some(i){out.push(move i)}};move out
+}
+// Independent current-pipeline gate. Storage cannot invent a permit;
+// a staged isolated body is explicitly NOT an admitted state transition.
+pub fn request_admission(v:View,p:kaspa.tn10_node_pipeline.Pipeline,row:u64)->Result<kaspa.tn10_node_pipeline.WriteBlocked,Error>{
+    if !v.rebound{return .Err(.Authority)}
+    let .Some(r)=kaspa.tn10_node_pipeline.report(p,row) else{return .Err(.Authority)}
+    let s=kaspa.tn10_node_pipeline.summary(p);let has=false
+    let current=kaspa.tn10_node_pipeline.canonical_body(p,row)
+    for c in v.items{if c.id==r.id&&c.pin==s.bundle_pin&&c.row==row&&c.kind!=.RoutedRootMatched{
+        if current is .Some(e){
+            if c.kind==.BodyIsolated&&c.header==e.header&&c.body==e.canonical_body{has=true}
+        }else if c.kind==.HeaderProof{has=true}
+    }}
+    if !has||r.write_allowed||r.live_admission_allowed||s.writable_candidates!=0{return .Err(.Authority)}
+    let .Ok(w)=kaspa.tn10_node_pipeline.prepare_write(p,row) else{return .Err(.Authority)}
+    if !w.barriers.contains(.DurableCurrentTn10Authority){return .Err(.Authority)}
+    .Ok(move w)
+}

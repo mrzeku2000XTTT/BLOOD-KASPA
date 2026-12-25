@@ -1,0 +1,131 @@
+// Candidate evidence is deliberately not an accepted block/state permit.
+// Rebuild exact source binding from sealed TN10 pipeline or relay session.
+namespace kaspa.node_candidates
+pub const MAX_ITEMS:u64=64
+pub const MAX_HEADER:u64=16384
+pub const MAX_BODY:u64=1048576
+pub const MAX_RELAY:u64=2114560
+pub const MAX_OBJECT:u64=3210000
+pub const MAX_TOTAL:u64=16777216
+@derive(Copy,Eq)
+pub enum Error{Bounds,Authority,Binding,Header,Body,Relay,Corrupt,Missing,Existing,Stale,CommitUnknown,Path,Checkpoint}
+@derive(Copy,Eq)
+pub enum Kind{HeaderProof,BodyIsolated,RoutedRootMatched}
+pub struct Candidate{
+    priv kind:Kind,priv row:u64,priv route:u32,priv pin:Vec<u8>,priv id:Vec<u8>,
+    priv header:Vec<u8>,priv body:Vec<Vec<u8>>,priv wire:Vec<u8>
+}
+pub struct Item{
+    pub kind:Kind,pub row:u64,pub route:u32,pub source_pin:Vec<u8>,pub id:Vec<u8>,
+    pub header:Vec<u8>,pub body:Vec<Vec<u8>>,pub wire:Vec<u8>,pub merkle:Vec<u8>,
+    pub declared_utxo:Vec<u8>,pub declared_sequence:Vec<u8>,pub digest:Vec<u8>,
+    pub current_admission_allowed:bool
+}
+fn cp(a:[u8])->Vec<u8>{let v:Vec<u8>=[];v.push_bytes(a);move v}
+fn put(mut a:Vec<u8>,x:[u8]){a.push_bytes(x)}
+fn le(mut a:Vec<u8>,n:u64,w:u64){for i in 0..w{a.push(((n>>(8*i))&255).to_u8())}}
+fn get(a:[u8],p:u64,w:u64)->u64{let n:u64=0;for i in 0..w{n=n|(a[p+i].to_u64()<<(8*i))};n}
+fn sha(a:[u8])->Vec<u8>{cp(std.crypto.sha256(a))}
+fn zero()->Vec<u8>{Vec.filled(32,0u8)}
+fn kind_code(k:Kind)->u8{match k{.HeaderProof=>1,.BodyIsolated=>2,.RoutedRootMatched=>3}}
+fn parse_kind(k:u8)->Option<Kind>{match k{1=>.Some(.HeaderProof),2=>.Some(.BodyIsolated),3=>.Some(.RoutedRootMatched),_=>.None}}
+fn body_size(body:[Vec<u8>])->Option<u64>{
+    if body.len()>128{return .None}
+    let n:u64=0;for r in body{if r.len()==0||r.len()>65536||r.len()>MAX_BODY-n{return .None};n+=r.len()}
+    .Some(n)
+}
+fn body_digest(id:[u8],body:[Vec<u8>])->Vec<u8>{
+    let a=cp(b"BTN10BODY1");put(mut a,id);le(mut a,body.len(),8)
+    for r in body{le(mut a,r.len(),8);put(mut a,r)};sha(a)
+}
+fn validate(c:Candidate)->Result<(),Error>{
+    if c.pin.len()!=32||c.id.len()!=32||c.header.len()==0||c.header.len()>MAX_HEADER||c.wire.len()>MAX_RELAY||body_size(c.body).is_none(){return .Err(.Bounds)}
+    if !kaspa.header.matches_preimage_hash(c.header,c.id){return .Err(.Header)}
+    let .Some(h)=kaspa.header.parse_preimage(c.header) else{return .Err(.Header)}
+    let .Some(proof)=kaspa.pow_validation.check_claimed_header(h,c.id) else{return .Err(.Header)}
+    if !proof.passed{return .Err(.Header)}
+    match c.kind{
+        .HeaderProof=>{
+            if c.row>=512||c.route!=0||c.body.len()!=0||c.wire.len()!=0{return .Err(.Binding)}
+        },
+        .BodyIsolated=>{
+            if c.row>=512||c.route!=0||c.body.len()==0||c.wire.len()!=0{return .Err(.Binding)}
+            if !(kaspa.block_body_validation.validate_body(c.body,h.hash_merkle_root,kaspa.block_body_validation.default_limits()) is .Accepted(_)){return .Err(.Body)}
+        },
+        .RoutedRootMatched=>{
+            if c.row!=std.u64.MAX||c.route==0||c.body.len()==0||c.wire.len()==0{return .Err(.Binding)}
+            let .Some(env)=kaspa.peerstream.decode_envelope(c.wire,MAX_RELAY) else{return .Err(.Relay)}
+            if env.payload_field!=2||env.request_id!=0||env.response_id!=c.route{return .Err(.Relay)}
+            let .Some(b)=kaspa.peerblockbody.decode_block(env.payload) else{return .Err(.Relay)}
+            if b.header.hash!=c.id||b.header.canonical!=c.header||b.body.hash_merkle_root!=h.hash_merkle_root||b.body.transactions.len()!=c.body.len(){return .Err(.Relay)}
+            for i in 0..c.body.len(){if b.body.transactions[i].canonical!=c.body[i]{return .Err(.Relay)}}
+        }
+    }
+    .Ok(())
+}
+pub fn pipeline(p:kaspa.tn10_node_pipeline.Pipeline,b:kaspa.tn10_bundle.VerifiedBundle,source:kaspa.tn10_bundle.Input,row:u64)->Result<Candidate,Error>{
+    let .Some(r)=kaspa.tn10_node_pipeline.report(p,row) else{return .Err(.Authority)}
+    let s=kaspa.tn10_node_pipeline.summary(p)
+    let pin=kaspa.tn10_bundle.committed_pin(b)
+    if pin!=s.bundle_pin||s.writable_candidates!=0||r.id!=source.id||r.write_allowed||r.live_admission_allowed{return .Err(.Authority)}
+    let .Ok(proof)=kaspa.tn10_bundle.context_for(b,source) else{return .Err(.Binding)}
+    if proof.row!=row||proof.proof.hash!=r.id||!proof.proof.passed_declared_target||proof.live_admission_allowed{return .Err(.Binding)}
+    let k:Kind=.HeaderProof;let body:Vec<Vec<u8>>=[]
+    if kaspa.tn10_node_pipeline.canonical_body(p,row) is .Some(c){
+        let .Some(e)=r.body else{return .Err(.Binding)}
+        if c.id!=source.id||c.header!=source.preimage||c.row!=row||c.accepted_past_authenticated||e.body_digest!=body_digest(c.id,c.canonical_body){return .Err(.Binding)}
+        body=c.canonical_body.clone();k=.BodyIsolated
+    }
+    let c=Candidate{kind:k,row:row,route:0,pin:move pin,id:source.id.clone(),header:source.preimage.clone(),body:move body,wire:[]}
+    validate(c)?;.Ok(move c)
+}
+// Original requested routed response must be retained by the opaque
+// session. Public Receipt struct alone cannot manufacture staging authority.
+pub fn relay(s:kaspa.tn10_relay_intake.Session,wire:[u8])->Result<Candidate,Error>{
+    let .Some(env)=kaspa.peerstream.decode_envelope(wire,MAX_RELAY) else{return .Err(.Relay)}
+    if env.payload_field!=2||env.request_id!=0||env.response_id==0{return .Err(.Relay)}
+    let .Some(block)=kaspa.peerblockbody.decode_block(env.payload) else{return .Err(.Relay)}
+    let digest=sha(wire)
+    let receipts=kaspa.tn10_relay_intake.staged(s);let found=false
+    for r in receipts{
+        if r.id==block.header.hash&&r.request_id==env.response_id&&r.response_sha256==digest&&r.canonical_header==block.header.canonical&&r.body_merkle_root==block.body.hash_merkle_root&&r.transaction_count==block.body.transactions.len()&&
+            r.passes_declared_target&&r.body_root_matched&&!r.historical_context_authenticated&&!r.revealed_in_scheduler&&!r.live_admission_allowed{found=true}
+    }
+    if !found{return .Err(.Authority)}
+    let body:Vec<Vec<u8>>=[];for t in block.body.transactions{body.push(t.canonical.clone())}
+    let c=Candidate{kind:.RoutedRootMatched,row:std.u64.MAX,route:env.response_id,pin:kaspa.tn10_frontier.plan_pin(kaspa.tn10_relay_intake.plan(s)),
+        id:block.header.hash.clone(),header:block.header.canonical.clone(),body:move body,wire:cp(wire)}
+    validate(c)?;.Ok(move c)
+}
+// No writable/current authority field exists in this codec. Candidate
+// file records contain original canonical bytes and source provenance only.
+fn encode(c:Candidate)->Vec<u8>{
+    let a=cp(b"KBCAND01");a.push(kind_code(c.kind));le(mut a,c.row,8);le(mut a,c.route.to_u64(),4);put(mut a,c.pin);put(mut a,c.id)
+    le(mut a,c.header.len(),4);le(mut a,c.body.len(),2);le(mut a,c.wire.len(),4);put(mut a,c.header)
+    for r in c.body{le(mut a,r.len(),4);put(mut a,r)}
+    put(mut a,c.wire);let h=sha(a);put(mut a,h);move a
+}
+fn decode(a:[u8])->Result<Candidate,Error>{
+    if a.len()<127||a.len()>MAX_OBJECT||a[0..8]!=b"KBCAND01"{return .Err(.Corrupt)}
+    let end=a.len()-32
+    if sha(a[0..end])!=a[end..a.len()]{return .Err(.Corrupt)}
+    let .Some(k)=parse_kind(a[8]) else{return .Err(.Corrupt)}
+    let row=get(a,9,8);let route=get(a,17,4).to_u32();let pin=cp(a[21..53]);let id=cp(a[53..85])
+    let h=get(a,85,4);let n=get(a,89,2);let w=get(a,91,4)
+    if h==0||h>MAX_HEADER||n>128||w>MAX_RELAY||h>end-95||w>end-95-h{return .Err(.Bounds)}
+    let header=cp(a[95..95+h]);let p:u64=95+h;let body:Vec<Vec<u8>>=[]
+    for _ in 0..n{
+        if end-p<4{return .Err(.Corrupt)}
+        let len=get(a,p,4);p+=4
+        if len==0||len>65536||len>end-p{return .Err(.Bounds)}
+        body.push(cp(a[p..p+len]));p+=len
+    }
+    if w!=end-p{return .Err(.Corrupt)}
+    let c=Candidate{kind:k,row:row,route:route,pin:move pin,id:move id,header:move header,body:move body,wire:cp(a[p..end])}
+    validate(c)?;.Ok(move c)
+}
+pub fn item(c:Candidate)->Option<Item>{
+    let h=kaspa.header.parse_preimage(c.header)?
+    .Some(Item{kind:c.kind,row:c.row,route:c.route,source_pin:c.pin.clone(),id:c.id.clone(),header:c.header.clone(),body:c.body.clone(),wire:c.wire.clone(),merkle:h.hash_merkle_root,
+        declared_utxo:h.utxo_commitment,declared_sequence:h.accepted_id_merkle_root,digest:sha(encode(c)),current_admission_allowed:false})
+}

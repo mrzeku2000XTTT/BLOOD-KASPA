@@ -1,0 +1,247 @@
+// Current TN10 offline coordinator. Bind actual fixed proof, isolated body,
+// original producer diagnostics and routed rebind to an evidence-only
+// durable candidate catalog. Never create a current admission permit.
+namespace kaspa.tn10_node_evidence
+
+@derive(Copy,Eq)
+pub enum Error {Binding,UnknownRow,Bounds,Body,Relay,Expansion,Transactions,Storage,NoIsolatedBodies}
+pub const MAX_CANDIDATES:u64=64
+pub const MAX_PENDING:u64=64
+pub const MAX_BYTES:u64=4194304
+struct BodySlot {id:Vec<u8>,raw:Vec<Vec<u8>>,bytes:u64,isolated:bool}
+struct Routed {receipt:kaspa.tn10_relay_intake.Receipt,raw:Vec<Vec<u8>>,wire:Vec<u8>,bytes:u64}
+pub struct Coordinator {
+ priv bundle:kaspa.tn10_bundle.VerifiedBundle,priv inputs:Vec<kaspa.tn10_bundle.Input>,
+ priv session:kaspa.tn10_relay_intake.Session,priv pipeline:kaspa.tn10_node_pipeline.Pipeline,
+ priv bodies:Vec<BodySlot>,priv pending:Vec<Routed>,priv bytes:u64,priv queued_bytes:u64
+}
+pub struct Summary {
+ pub pipeline:kaspa.tn10_node_pipeline.Summary,pub pending_relay:u64,pub retained_bytes:u64,
+ pub stored_evidence_may_authorize_state:bool,pub active_current_utxo:bool,pub current_admission_allowed:bool
+}
+pub struct Migration {
+ pub expansion:kaspa.tn10_relay_intake.Expansion,pub old_body_count:u64,pub old_isolated_count:u64,
+ pub new_isolated_count:u64,pub new_retry_count:u64,pub live_admission_allowed:bool
+}
+pub struct Joined {
+ priv p:kaspa.tn10_node_pipeline.Pipeline,priv capture:kaspa.tn10_tx_evidence.Capture,
+ priv rows:Vec<u64>,priv reqs:Vec<kaspa.tn10_tx_evidence.Need>,priv summary:kaspa.tn10_tx_evidence.Summary,
+ priv requirements_pin:Vec<u8>,priv body_identity_pin:Vec<u8>
+}
+pub struct JoinedSummary {
+ pub source_pin:Vec<u8>,pub bodies:Vec<u64>,pub transactions:kaspa.tn10_tx_evidence.Summary,
+ pub requirements_pin:Vec<u8>,pub body_identity_pin:Vec<u8>,pub active_current_utxo:bool,
+ pub write_allowed:bool,pub live_admission_allowed:bool
+}
+pub struct TxDiagnostic {
+ pub block:kaspa.tn10_node_pipeline.RowReport,
+ pub selected_parent:Option<kaspa.tn10_node_pipeline.ParentCommitmentEvidence>,
+ pub transaction:kaspa.tn10_tx_evidence.TxReport,
+ pub write_blocked:kaspa.tn10_node_pipeline.WriteBlocked
+}
+fn row(inputs:[kaspa.tn10_bundle.Input],id:[u8])->Option<u64>{
+ for i in 0..inputs.len(){if inputs[i].id==id{return .Some(i)}};.None
+}
+fn find_body(b:[BodySlot],id:[u8])->Option<u64>{for i in 0..b.len(){if b[i].id==id{return .Some(i)}};.None}
+fn size(body:[Vec<u8>])->Option<u64>{
+ if body.len()==0||body.len()>128{return .None};let n:u64=0
+ for t in body{if t.len()==0||t.len()>65536||t.len()>MAX_BYTES-n{return .None};n+=t.len()};.Some(n)
+}
+fn vbytes(a:[u8])->Vec<u8>{let v:Vec<u8>=[];v.push_bytes(a);move v}
+pub fn start(bundle:kaspa.tn10_bundle.VerifiedBundle,inputs:Vec<kaspa.tn10_bundle.Input>,
+ visible:[u64],batch:u64,route:u32)->Result<Coordinator,Error>{
+ let .Ok(s)=kaspa.tn10_relay_intake.start(bundle,inputs,visible,batch,route) else{return .Err(.Binding)}
+ let .Ok(p)=kaspa.tn10_node_pipeline.prepare(bundle,inputs,kaspa.tn10_relay_intake.plan(s)) else{return .Err(.Binding)}
+ .Ok(Coordinator{bundle:bundle.clone(),inputs:inputs.clone(),session:move s,pipeline:move p,bodies:[],pending:[],bytes:0,queued_bytes:0})
+}
+pub fn summary(c:Coordinator)->Summary{
+ Summary{pipeline:kaspa.tn10_node_pipeline.summary(c.pipeline),pending_relay:c.pending.len(),
+ retained_bytes:c.bytes+c.queued_bytes,stored_evidence_may_authorize_state:false,active_current_utxo:false,current_admission_allowed:false}
+}
+pub fn report(c:Coordinator,row:u64)->Option<kaspa.tn10_node_pipeline.RowReport>{kaspa.tn10_node_pipeline.report(c.pipeline,row)}
+pub fn row_for_id(c:Coordinator,id:[u8])->Option<u64>{row(c.inputs,id)}
+pub fn outstanding(c:Coordinator)->Vec<kaspa.tn10_relay_intake.Outstanding>{kaspa.tn10_relay_intake.outstanding(c.session)}
+pub fn prepare_write(c:Coordinator,row:u64)->Result<kaspa.tn10_node_pipeline.WriteBlocked,Error>{
+ let .Ok(w)=kaspa.tn10_node_pipeline.prepare_write(c.pipeline,row) else{return .Err(.UnknownRow)}
+ if !w.barriers.contains(.DurableCurrentTn10Authority)||!w.barriers.contains(.RootAuthenticatedAcceptedPastUtxos){return .Err(.Binding)}
+ .Ok(move w)
+}
+pub fn offer(mut c:Coordinator,r:u64,raw:Vec<Vec<u8>>)->Result<kaspa.tn10_node_pipeline.BodyEvidence,Error>{
+ if r>=c.inputs.len(){return .Err(.UnknownRow)}
+ let id=c.inputs[r].id.clone()
+ let .Some(n)=size(raw) else{return .Err(.Bounds)}
+ let old=find_body(c.bodies,id);let retained=c.bytes
+ if old is .Some(i){retained-=c.bodies[i].bytes}else if c.bodies.len()+c.pending.len()>=MAX_CANDIDATES{return .Err(.Bounds)}
+ if retained+c.queued_bytes>MAX_BYTES||n>MAX_BYTES-retained-c.queued_bytes{return .Err(.Bounds)}
+ let staged=c.pipeline.clone()
+ let .Ok(e)=kaspa.tn10_node_pipeline.offer_canonical(mut staged,r,raw) else{return .Err(.Body)}
+ if e.block_id!=id||e.queue_phase!=.WaitingHeaders{return .Err(.Binding)}
+ let slot=BodySlot{id:move id,raw:raw.clone(),bytes:n,isolated:e.outcome is .Accepted(_)}
+ if old is .Some(i){c.bodies[i]=slot}else{c.bodies.push(slot)}
+ c.pipeline=move staged;c.bytes=retained+n
+ .Ok(move e)
+}
+// Stage only the exact strict routed response. Keep canonical body bytes
+// and response wire so the evidence catalog may recheck original provenance.
+// A routed root match is not yet body isolation or a scheduler reveal.
+pub fn receive(mut c:Coordinator,wire:[u8])->Result<kaspa.tn10_relay_intake.Receipt,Error>{
+ if c.pending.len()>=MAX_PENDING||c.pending.len()+c.bodies.len()>=MAX_CANDIDATES{return .Err(.Bounds)}
+ let s=c.session.clone()
+ let .Ok(r)=kaspa.tn10_relay_intake.receive(mut s,wire) else{return .Err(.Relay)}
+ let .Some(env)=kaspa.peerstream.decode_envelope(wire,kaspa.tn10_relay_intake.MAX_RELAY_BYTES) else{return .Err(.Relay)}
+ let .Some(b)=kaspa.peerblockbody.decode_block(env.payload) else{return .Err(.Relay)}
+ if r.id!=b.header.hash||r.canonical_header!=b.header.canonical||r.body_merkle_root!=b.body.hash_merkle_root||
+    r.transaction_count!=b.body.transactions.len()||r.response_sha256!=vbytes(std.crypto.sha256(wire))||
+    !r.passes_declared_target||!r.body_root_matched||r.historical_context_authenticated||r.revealed_in_scheduler||r.live_admission_allowed{return .Err(.Binding)}
+ let body:Vec<Vec<u8>>=[];for t in b.body.transactions{body.push(t.canonical.clone())}
+ let .Some(n)=size(body) else{return .Err(.Bounds)}
+ if wire.len()>MAX_BYTES-n{return .Err(.Bounds)}
+ let total=wire.len()+n
+ if c.bytes+c.queued_bytes>MAX_BYTES||total>MAX_BYTES-c.bytes-c.queued_bytes{return .Err(.Bounds)}
+ c.session=move s;c.pending.push(Routed{receipt:r.clone(),raw:move body,wire:vbytes(wire),bytes:total})
+ c.queued_bytes+=total
+ .Ok(move r)
+}
+// Expansion must consume the fresh independently pinned *opaque* verified
+// bundle, not an opaque receipt alone. Rebuild actual candidate pipeline;
+// map retained headers/body by ID (not old ordinal) and rerun body isolation.
+// Commit in-memory replacement only after all old and staged bodies checked.
+pub fn expand(mut c:Coordinator,bundle:kaspa.tn10_bundle.VerifiedBundle,inputs:Vec<kaspa.tn10_bundle.Input>,
+ independent_pin:[u8],next_route:u32)->Result<Migration,Error>{
+ if c.pending.len()==0{return .Err(.Expansion)}
+ let s=c.session.clone()
+ let .Ok(x)=kaspa.tn10_relay_intake.apply_expansion(mut s,bundle,inputs,independent_pin,next_route) else{return .Err(.Expansion)}
+ if x.live_admission_allowed||x.historical_context_authenticated||x.staged_receipts.len()!=c.pending.len(){return .Err(.Binding)}
+ let .Ok(p)=kaspa.tn10_node_pipeline.prepare(bundle,inputs,x.renewed_plan) else{return .Err(.Binding)}
+ let next=Coordinator{bundle:bundle.clone(),inputs:inputs.clone(),session:move s,pipeline:move p,bodies:[],pending:[],bytes:0,queued_bytes:0}
+ let old_good:u64=0
+ for b in c.bodies{
+  let .Some(i)=row(inputs,b.id) else{return .Err(.Binding)}
+  let .Ok(e)=offer(mut next,i,b.raw.clone()) else{return .Err(.Body)}
+  if (e.outcome is .Accepted(_))!=b.isolated{return .Err(.Binding)}
+  if b.isolated{old_good+=1}
+ }
+ let new_good:u64=0;let retry:u64=0
+ for k in 0..c.pending.len(){
+  let a=c.pending[k];let t=x.staged_receipts[k]
+  if t.id!=a.receipt.id||t.response_sha256!=a.receipt.response_sha256||t.canonical_header!=a.receipt.canonical_header||
+    !t.revealed_in_scheduler||t.live_admission_allowed{return .Err(.Binding)}
+  let .Some(i)=row(inputs,t.id) else{return .Err(.Binding)}
+  let .Ok(e)=offer(mut next,i,a.raw.clone()) else{return .Err(.Body)}
+  if e.outcome is .Accepted(_){new_good+=1}else{retry+=1}
+ }
+ let out=Migration{expansion:x,old_body_count:c.bodies.len(),old_isolated_count:old_good,
+ new_isolated_count:new_good,new_retry_count:retry,live_admission_allowed:false}
+ c=move next
+ .Ok(move out)
+}
+fn same_need(a:kaspa.tn10_tx_evidence.Need,b:kaspa.tn10_tx_evidence.Need)->bool{
+ a.consumer==b.consumer&&a.outpoint==b.outpoint&&a.status==b.status&&a.source==b.source&&
+ a.unspent_membership_verified==b.unspent_membership_verified&&a.accepting_daa_available==b.accepting_daa_available
+}
+fn has_need(a:[kaspa.tn10_tx_evidence.Need],target:kaspa.tn10_tx_evidence.Need)->bool{
+ for n in a{if same_need(n,target){return true}};false
+}
+fn same_ref(e:kaspa.tn10_node_pipeline.BodyEvidence,r:kaspa.tn10_tx_evidence.Need)->bool{
+ if r.unspent_membership_verified||r.accepting_daa_available{return false}
+ let a=r.consumer
+ if a.ordinal>=e.tx_ids.len()||a.ordinal>=e.full_hashes.len()||e.tx_ids[a.ordinal]!=a.txid||e.full_hashes[a.ordinal]!=a.full_hash{return false}
+ for z in e.references{
+  if z.ordinal==a.ordinal&&z.input_index==a.input{return z.spending_tx_id==a.txid&&z.previous_id==r.outpoint.id&&z.previous_index==r.outpoint.index}
+ };false
+}
+// Only isolated canonical bodies from the current pipeline can enter the
+// exact 251-source transaction evidence adapter. Compare *every* input
+// requirement against the accepted body byte-derived independent reader.
+pub fn join(c:Coordinator)->Result<Joined,Error>{
+ let raws:Vec<kaspa.tn10_tx_evidence.Body>=[];let rows:Vec<u64>=[]
+ let expected_refs:u64=0;let expected_tx:u64=0
+ for r in 0..c.inputs.len(){
+  if kaspa.tn10_node_pipeline.canonical_body(c.pipeline,r) is .Some(b){
+   let .Some(info)=kaspa.tn10_node_pipeline.report(c.pipeline,r) else{return .Err(.Binding)}
+   let .Some(e)=info.body else{return .Err(.Binding)}
+   if b.id!=c.inputs[r].id||b.header!=c.inputs[r].preimage||b.row!=r||b.accepted_past_authenticated||
+      !(e.outcome is .Accepted(_))||info.live_admission_allowed||info.write_allowed{return .Err(.Binding)}
+   rows.push(r);raws.push(kaspa.tn10_tx_evidence.Body{row:r,header:b.header.clone(),body:b.canonical_body.clone()})
+   expected_refs+=e.references.len();expected_tx+=e.transaction_count
+  }
+ }
+ if raws.len()==0{return .Err(.NoIsolatedBodies)}
+ let .Ok(cap)=kaspa.tn10_tx_evidence.open_capture(c.bundle,c.inputs,raws) else{return .Err(.Transactions)}
+ let .Ok(s)=kaspa.tn10_tx_evidence.summary(cap) else{return .Err(.Transactions)}
+ let .Ok(req)=kaspa.tn10_tx_evidence.requirements(cap) else{return .Err(.Transactions)}
+ if s.bodies!=rows.len()||s.transactions!=expected_tx||s.input_refs!=expected_refs||req.len()!=expected_refs||
+  s.authenticated_prestate_available||s.live_admission_allowed{return .Err(.Binding)}
+ let k:u64=0
+ for r in rows{
+  let .Some(info)=kaspa.tn10_node_pipeline.report(c.pipeline,r) else{return .Err(.Binding)}
+  let .Some(e)=info.body else{return .Err(.Binding)}
+  for n in e.references{
+   if k>=req.len(){return .Err(.Binding)}
+   let q=req[k]
+   if q.consumer.row!=r||q.consumer.ordinal!=n.ordinal||q.consumer.input!=n.input_index||!same_ref(e,q){return .Err(.Binding)}
+   k+=1
+  }
+ }
+ if k!=req.len(){return .Err(.Binding)}
+ let .Ok(pin)=kaspa.tn10_tx_evidence.requirements_pin(cap) else{return .Err(.Transactions)}
+ let bp=kaspa.tn10_tx_evidence.body_identity_pin(cap)
+ .Ok(Joined{p:c.pipeline.clone(),capture:move cap,rows:move rows,reqs:move req,summary:move s,requirements_pin:move pin,body_identity_pin:move bp})
+}
+pub fn joined_summary(j:Joined)->JoinedSummary{
+ JoinedSummary{source_pin:kaspa.tn10_node_pipeline.summary(j.p).bundle_pin,bodies:j.rows.clone(),transactions:j.summary.clone(),
+ requirements_pin:j.requirements_pin.clone(),body_identity_pin:j.body_identity_pin.clone(),active_current_utxo:false,write_allowed:false,live_admission_allowed:false}
+}
+pub fn requirements(j:Joined)->Vec<kaspa.tn10_tx_evidence.Need>{j.reqs.clone()}
+pub fn missing_requirements(j:Joined)->Result<Vec<kaspa.tn10_tx_evidence.MissingRequirement>,Error>{
+ let .Ok(x)=kaspa.tn10_tx_evidence.missing_requirements(j.capture) else{return .Err(.Transactions)};.Ok(move x)
+}
+// Preserve own header declared accepted-past root *and* separate selected
+// parent declaration. Neither is a verified spendable/mature UTXO view.
+// Proof checks remain diagnostic even when all actual signatures match.
+pub fn diagnose(j:Joined,r:u64,ordinal:u64)->Result<TxDiagnostic,Error>{
+ if !j.rows.contains(r){return .Err(.UnknownRow)}
+ let .Some(info)=kaspa.tn10_node_pipeline.report(j.p,r) else{return .Err(.Binding)}
+ let .Some(e)=info.body else{return .Err(.Binding)}
+ let .Ok(t)=kaspa.tn10_tx_evidence.diagnose(j.capture,r,ordinal) else{return .Err(.Transactions)}
+ if ordinal>=e.tx_ids.len()||t.row!=r||t.ordinal!=ordinal||t.id!=e.tx_ids[ordinal]||t.full_hash!=e.full_hashes[ordinal]||
+    t.required_accepted_past_root!=info.declared_utxo||t.authenticated_prestate_available||t.coinbase_maturity_verified||
+    t.sequence_context_verified||t.historical_context_authenticated||t.live_admission_allowed||info.write_allowed{return .Err(.Binding)}
+ for n in t.needs{if n.consumer.row!=r||n.consumer.ordinal!=ordinal||!has_need(j.reqs,n)||!same_ref(e,n){return .Err(.Binding)}}
+ for s in t.signatures{
+  if s.consumer.row!=r||s.consumer.ordinal!=ordinal||!s.produced_output_verified||!s.observed_strict_ancestor||
+    s.unspent_membership_verified||s.accepting_daa_available{return .Err(.Binding)}
+  let ok=false;for n in t.needs{if n.consumer==s.consumer&&n.outpoint==s.outpoint&&n.source==.Some(s.source.clone()){ok=true}}
+  if !ok{return .Err(.Binding)}
+ }
+ let parent=kaspa.tn10_node_pipeline.selected_commitments(j.p,r)
+ if parent is .Some(pc){if pc.predecessor_authenticated{return .Err(.Binding)}}
+ let .Ok(w)=kaspa.tn10_node_pipeline.prepare_write(j.p,r) else{return .Err(.Binding)}
+ if !w.barriers.contains(.RootAuthenticatedAcceptedPastUtxos)||!w.barriers.contains(.ContextualTransactionRules)||!w.barriers.contains(.DurableCurrentTn10Authority){return .Err(.Binding)}
+ .Ok(TxDiagnostic{block:move info,selected_parent:move parent,transaction:move t,write_blocked:move w})
+}
+// Real opaque Candidate creation, not serialization of self-asserted
+// status. Includes currently staged routed root evidence on explicit flag.
+// Disk writes remain candidate-catalog-only via existing storage package.
+pub fn catalog_candidates(c:Coordinator,rows:[u64],include_pending:bool)->Result<Vec<kaspa.node_candidates.Candidate>,Error>{
+ if rows.len()>MAX_CANDIDATES{return .Err(.Bounds)}
+ let out:Vec<kaspa.node_candidates.Candidate>=[];let seen:Vec<u64>=[]
+ for r in rows{
+  if r>=c.inputs.len()||seen.contains(r){return .Err(.UnknownRow)}
+  let .Ok(x)=kaspa.node_candidates.pipeline(c.pipeline,c.bundle,c.inputs[r],r) else{return .Err(.Storage)}
+  out.push(move x);seen.push(r)
+ }
+ if include_pending{
+  if c.pending.len()>MAX_CANDIDATES-out.len(){return .Err(.Bounds)}
+  for r in c.pending{
+   let .Ok(x)=kaspa.node_candidates.relay(c.session,r.wire) else{return .Err(.Storage)}
+   out.push(move x)
+  }
+ }
+ .Ok(move out)
+}
+pub fn catalog_gate(c:Coordinator,view:kaspa.node_candidates.View,r:u64)->Result<kaspa.tn10_node_pipeline.WriteBlocked,Error>{
+ let .Ok(w)=kaspa.node_candidates.request_admission(view,c.pipeline,r) else{return .Err(.Storage)}
+ if !w.barriers.contains(.DurableCurrentTn10Authority)||!w.barriers.contains(.RootAuthenticatedAcceptedPastUtxos){return .Err(.Binding)}
+ .Ok(move w)
+}

@@ -1,0 +1,186 @@
+// Typed canonical nested protobuf payloads for selected Kaspa sync messages.
+namespace kaspa.peersync
+
+pub const MAX_LIST_HASHES:u64 = 1024
+pub const MAX_CHAIN_ENTRIES:u64 = 512
+
+pub struct HeadersRequest { low:Vec<u8>, high:Vec<u8> }
+pub struct LocatorRequest { high:Vec<u8>, limit:u32 }
+
+pub enum SyncPayload {
+    RequestHeaders(HeadersRequest)
+    RequestBlockLocator(LocatorRequest)
+    BlockLocator(Vec<Vec<u8>>)
+    RequestRelayBlocks(Vec<Vec<u8>>)
+    RequestNextHeaders
+    DoneHeaders
+}
+
+pub fn payload_field(msg:SyncPayload)->u32 {
+    match msg {
+        .RequestHeaders(_) => 45,
+        .RequestBlockLocator(_) => 46,
+        .BlockLocator(_) => 5,
+        .RequestRelayBlocks(_) => 10,
+        .RequestNextHeaders => 42,
+        .DoneHeaders => 43
+    }
+}
+
+fn valid_hash(hash:[u8])->bool { hash.len() == 32 }
+
+fn valid_list(hashes:Vec<Vec<u8>>)->bool {
+    if hashes.len() > MAX_LIST_HASHES { return false }
+    for i in 0..hashes.len() {
+        if !valid_hash(hashes[i]) { return false }
+    }
+    true
+}
+
+fn append_hash(mut out:Vec<u8>, field:u8, hash:[u8]) {
+    // All selected Hash message fields and fixed 32-byte length fit one byte.
+    out.push(field)
+    out.push(34)
+    out.push(10)
+    out.push(32)
+    for i in 0..32 { out.push(hash[i]) }
+}
+
+fn append_scalar(mut out:Vec<u8>, value:u32) {
+    if value == 0 { return }
+    out.push(16)
+    let left = value.to_u64()
+    while left >= 128 {
+        out.push(((left & 127) | 128).to_u8())
+        left = left >> 7
+    }
+    out.push(left.to_u8())
+}
+
+pub fn encode_payload(msg:SyncPayload)->Option<Vec<u8>> {
+    let out:Vec<u8> = []
+    if msg is .RequestHeaders(req) {
+        if !valid_hash(req.low) || !valid_hash(req.high) { return .None }
+        append_hash(mut out,10,req.low)
+        append_hash(mut out,18,req.high)
+    } else if msg is .RequestBlockLocator(req) {
+        if !valid_hash(req.high) { return .None }
+        append_hash(mut out,10,req.high)
+        append_scalar(mut out,req.limit)
+    } else if msg is .BlockLocator(hashes) {
+        if !valid_list(hashes) { return .None }
+        for i in 0..hashes.len() { append_hash(mut out,10,hashes[i]) }
+    } else if msg is .RequestRelayBlocks(hashes) {
+        if !valid_list(hashes) { return .None }
+        for i in 0..hashes.len() { append_hash(mut out,10,hashes[i]) }
+    }
+    .Some(move out)
+}
+
+struct HashField { hash:Vec<u8>, next:u64 }
+
+fn read_hash(data:[u8], pos:u64, tag:u8)->Option<HashField> {
+    if pos > data.len() || data.len()-pos < 36 { return .None }
+    if data[pos] != tag || data[pos+1] != 34 || data[pos+2] != 10 || data[pos+3] != 32 { return .None }
+    let hash:Vec<u8> = []
+    for i in pos+4..pos+36 { hash.push(data[i]) }
+    .Some(HashField {hash:move hash,next:pos+36})
+}
+
+@derive(Copy)
+struct ScalarField { value:u32, next:u64 }
+
+fn read_scalar(data:[u8], from:u64)->Option<ScalarField> {
+    let pos = from
+    let result:u64 = 0
+    for i in 0..5 {
+        if pos >= data.len() { return .None }
+        let b = data[pos].to_u64()
+        pos += 1
+        if i == 4 && b > 15 { return .None }
+        if b < 128 {
+            if i != 0 && b == 0 { return .None }
+            result = result | (b << (7*i))
+            return .Some(ScalarField {value:result.to_u32(),next:pos})
+        }
+        result = result | ((b & 127) << (7*i))
+    }
+    .None
+}
+
+fn read_hashes(data:[u8])->Option<Vec<Vec<u8>>> {
+    if data.len()%36 != 0 || data.len()/36 > MAX_LIST_HASHES { return .None }
+    let hashes:Vec<Vec<u8>> = []
+    let pos:u64 = 0
+    while pos < data.len() {
+        let .Some(value)=read_hash(data,pos,10) else { return .None }
+        pos = value.next
+        hashes.push(move value.hash)
+    }
+    .Some(move hashes)
+}
+
+fn read_headers_request(data:[u8])->Option<HeadersRequest> {
+    if data.len() != 72 { return .None }
+    let low:Vec<u8> = []
+    let high:Vec<u8> = []
+    let pos:u64 = 0
+    while pos < data.len() {
+        let tag = data[pos]
+        if tag == 10 && low.len() == 0 {
+            let .Some(f)=read_hash(data,pos,10) else { return .None }
+            pos=f.next
+            low=move f.hash
+        } else if tag == 18 && high.len() == 0 {
+            let .Some(f)=read_hash(data,pos,18) else { return .None }
+            pos=f.next
+            high=move f.hash
+        } else { return .None }
+    }
+    if low.len()!=32 || high.len()!=32 { return .None }
+    .Some(HeadersRequest {low:move low,high:move high})
+}
+
+fn read_locator_request(data:[u8])->Option<LocatorRequest> {
+    if data.len()<36 || data.len()>42 { return .None }
+    let high:Vec<u8> = []
+    let limit:u32 = 0
+    let seen_limit=false
+    let pos:u64=0
+    while pos < data.len() {
+        if data[pos]==10 && high.len()==0 {
+            let .Some(f)=read_hash(data,pos,10) else { return .None }
+            pos=f.next
+            high=move f.hash
+        } else if data[pos]==16 && !seen_limit {
+            let .Some(f)=read_scalar(data,pos+1) else { return .None }
+            pos=f.next
+            limit=f.value
+            seen_limit=true
+        } else { return .None }
+    }
+    if high.len()!=32 { return .None }
+    .Some(LocatorRequest {high:move high,limit:limit})
+}
+
+// Consumes one already-extracted nested body and its KaspadMessage field
+// number. Full envelope and uncompressed record belong to peer-message-stream.
+pub fn decode_payload(field:u32, data:[u8])->Option<SyncPayload> {
+    if data.len()>36*MAX_LIST_HASHES { return .None }
+    if field==5 || field==10 {
+        let .Some(hashes)=read_hashes(data) else { return .None }
+        if field==5 { return .Some(.BlockLocator(move hashes)) }
+        return .Some(.RequestRelayBlocks(move hashes))
+    }
+    if field==45 {
+        let .Some(req)=read_headers_request(data) else { return .None }
+        return .Some(.RequestHeaders(move req))
+    }
+    if field==46 {
+        let .Some(req)=read_locator_request(data) else { return .None }
+        return .Some(.RequestBlockLocator(move req))
+    }
+    if field==42 && data.len()==0 { return .Some(.RequestNextHeaders) }
+    if field==43 && data.len()==0 { return .Some(.DoneHeaders) }
+    .None
+}

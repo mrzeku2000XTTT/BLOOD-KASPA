@@ -1,0 +1,130 @@
+namespace kaspa.peersync
+
+fn test_hash(b:u8)->Vec<u8> {
+    let h:Vec<u8>=[]
+    for i in 0..32 { h.push(b) }
+    move h
+}
+
+fn tn10_genesis()->Vec<u8> {
+    // From archived consensus/core/src/config/genesis.rs TESTNET_GENESIS.
+    [248,150,163,3,72,115,190,23,57,252,67,89,35,104,153,253,61,101,210,188,148,249,120,13,240,208,218,62,177,204,67,112]
+}
+
+fn same_payload(a:SyncPayload,b:SyncPayload)->bool {
+    if payload_field(a)!=payload_field(b) { return false }
+    if a is .RequestHeaders(x) {
+        let .RequestHeaders(y)=b else { return false }
+        return x.low==y.low && x.high==y.high
+    } else if a is .RequestBlockLocator(x) {
+        let .RequestBlockLocator(y)=b else { return false }
+        return x.high==y.high && x.limit==y.limit
+    } else if a is .BlockLocator(x) {
+        let .BlockLocator(y)=b else { return false }
+        return x==y
+    } else if a is .RequestRelayBlocks(x) {
+        let .RequestRelayBlocks(y)=b else { return false }
+        return x==y
+    }
+    true
+}
+fn fixture(field:u32,msg:SyncPayload, expected:Vec<u8>)->bool {
+    if payload_field(msg)!=field { return false }
+    let .Some(encoded)=encode_payload(msg) else { return false }
+    if encoded!=expected { return false }
+    let .Some(decoded)=decode_payload(field,expected) else { return false }
+    same_payload(msg,decoded)
+}
+
+test "pinned TN10 hash locator request bytes and limit zero" {
+    let expected:Vec<u8>=[10,34,10,32,248,150,163,3,72,115,190,23,57,252,67,89,35,104,153,253,61,101,210,188,148,249,120,13,240,208,218,62,177,204,67,112]
+    assert fixture(46,.RequestBlockLocator(LocatorRequest {high:tn10_genesis(),limit:0}),expected)
+}
+test "uint32 maximum locator limit canonical varint" {
+    let expected:Vec<u8>=[10,34,10,32,248,150,163,3,72,115,190,23,57,252,67,89,35,104,153,253,61,101,210,188,148,249,120,13,240,208,218,62,177,204,67,112,16,255,255,255,255,15]
+    assert fixture(46,.RequestBlockLocator(LocatorRequest {high:tn10_genesis(),limit:4294967295}),expected)
+}
+test "request headers low and high fields and order preserving hashes" {
+    let expected:Vec<u8>=[10,34,10,32]
+    let low=test_hash(1)
+    let high=test_hash(2)
+    for i in 0..32 { expected.push(low[i]) }
+    expected.push(18)
+    expected.push(34)
+    expected.push(10)
+    expected.push(32)
+    for i in 0..32 { expected.push(high[i]) }
+    assert fixture(45,.RequestHeaders(HeadersRequest{low:low.clone(),high:high.clone()}),expected)
+    let reordered:Vec<u8>=[]
+    for i in 36..72 { reordered.push(expected[i]) }
+    for i in 0..36 { reordered.push(expected[i]) }
+    let .Some(.RequestHeaders(decoded))=decode_payload(45,reordered) else { assert false; return }
+    assert decoded.low==low
+    assert decoded.high==high
+}
+test "repeated ordered hash list and empty controls" {
+    let expected:Vec<u8>=[10,34,10,32]
+    let low=tn10_genesis()
+    let high=test_hash(8)
+    for i in 0..32 { expected.push(low[i]) }
+    expected.push(10)
+    expected.push(34)
+    expected.push(10)
+    expected.push(32)
+    for i in 0..32 { expected.push(high[i]) }
+    assert fixture(5,.BlockLocator([low.clone(),high.clone()]),expected)
+    assert fixture(10,.RequestRelayBlocks([low,high]),expected)
+    assert fixture(42,.RequestNextHeaders,[])
+    assert fixture(43,.DoneHeaders,[])
+    assert fixture(5,.BlockLocator([]),[])
+}
+test "missing, wrong-width and unknown hash fields rejected" {
+    assert decode_payload(45,[]).is_none()
+    assert decode_payload(46,[]).is_none()
+    assert decode_payload(5,[10,3,10,1,1]).is_none()
+    assert decode_payload(10,[18,34,10,32]).is_none()
+    assert encode_payload(.RequestHeaders(HeadersRequest {low:[0],high:test_hash(1)})).is_none()
+    assert encode_payload(.BlockLocator([[1,2]])).is_none()
+    assert decode_payload(42,[8,0]).is_none()
+    assert decode_payload(41,[]).is_none()
+}
+test "all truncation prefixes of two required header hashes" {
+    let .Some(encoded)=encode_payload(.RequestHeaders(HeadersRequest{low:test_hash(0),high:test_hash(1)})) else { assert false; return }
+    let prefix:Vec<u8>=[]
+    for i in 0..encoded.len() {
+        assert decode_payload(45,prefix).is_none()
+        prefix.push(encoded[i])
+    }
+    assert decode_payload(45,prefix).is_some()
+}
+test "invalid scalar and duplicate limit rejected" {
+    let .Some(body)=encode_payload(.RequestBlockLocator(LocatorRequest{high:test_hash(0),limit:0})) else { assert false; return }
+    let over=body.clone()
+    let bad:Vec<u8>=[16,128,128,128,128,16]
+    for i in 0..bad.len() { over.push(bad[i]) }
+    assert decode_payload(46,over).is_none()
+    let nonminimal=body.clone()
+    nonminimal.push(16)
+    nonminimal.push(128)
+    nonminimal.push(0)
+    assert decode_payload(46,nonminimal).is_none()
+    let duplicate=body.clone()
+    duplicate.push(16)
+    duplicate.push(1)
+    duplicate.push(16)
+    duplicate.push(2)
+    assert decode_payload(46,duplicate).is_none()
+}
+test "list count boundary bounded in both directions" {
+    let hashes:Vec<Vec<u8>>=[]
+    for i in 0..MAX_LIST_HASHES { hashes.push(test_hash(0)) }
+    let .Some(wire)=encode_payload(.BlockLocator(hashes.clone())) else { assert false; return }
+    assert wire.len()==36*MAX_LIST_HASHES
+    assert decode_payload(5,wire).is_some()
+    hashes.push(test_hash(0))
+    assert encode_payload(.BlockLocator(hashes)).is_none()
+    let extra:Vec<u8>=[10,34,10,32]
+    for i in 0..32 { extra.push(0) }
+    for i in 0..extra.len() { wire.push(extra[i]) }
+    assert decode_payload(5,wire).is_none()
+}

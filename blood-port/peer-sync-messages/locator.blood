@@ -1,0 +1,76 @@
+namespace kaspa.peersync
+
+pub struct ChainEntry { hash:Vec<u8>, blue_score:u64 }
+
+// Synthetic selected parent chain from pruning point (first) to high (last).
+// Caller supplies and has already validated ancestry and blue scores. This
+// faithfully selects lowest ancestor at-or-above the exponentially stepped
+// target scores, including repeated hashes if blue-score gaps are large.
+pub fn build_locator(chain:Vec<ChainEntry>, limit:u32)->Option<Vec<Vec<u8>>> {
+    if chain.len()==0 || chain.len()>MAX_CHAIN_ENTRIES { return .None }
+    for i in 0..chain.len() {
+        if !valid_hash(chain[i].hash) { return .None }
+        if i>0 && chain[i].blue_score<=chain[i-1].blue_score { return .None }
+        for j in 0..i { if chain[i].hash==chain[j].hash { return .None } }
+    }
+    let out:Vec<Vec<u8>>=[]
+    let current=chain.len()-1
+    let step:u64=1
+    let low_score=chain[0].blue_score
+    while out.len()<MAX_LIST_HASHES {
+        out.push(chain[current].hash.clone())
+        // Upstream always passes Some(limit); zero cannot match length after push.
+        if limit!=0 && out.len()==limit.to_u64() { return .Some(move out) }
+        if current==0 { return .Some(move out) }
+        let score=chain[current].blue_score
+        let target=low_score
+        if score>=step && score-step>low_score { target=score-step }
+        while current>0 && chain[current-1].blue_score>=target { current-=1 }
+        // Refuse pathological overflow instead of reproducing a runtime trap.
+        if step>9223372036854775807 { return .None }
+        step=step*2
+    }
+    .None
+}
+
+pub struct LocatorSession {
+    request_id:u32
+    high:Vec<u8>
+    limit:u32
+    closed:bool
+}
+
+pub enum LocatorOutcome {
+    KnownBody(Vec<u8>)
+    NoKnownBody
+    WrongRoute
+    InvalidResponse
+    Closed
+}
+
+// Nonzero route IDs are assigned by the actual Router. Caller supplies one.
+pub fn begin_locator(req:LocatorRequest, request_id:u32)->Option<LocatorSession> {
+    if request_id==0 || !valid_hash(req.high) { return .None }
+    .Some(LocatorSession {request_id:request_id,high:req.high.clone(),limit:req.limit,closed:false})
+}
+
+// Pure one-response witness. Reproduces reverse scan for the earliest listed
+// block with a locally known body, using caller-supplied body-presence facts.
+// Stronger lab-only shape checks; no consensus or actual relay action.
+pub fn receive_locator(mut session:LocatorSession, response_id:u32, request_id:u32, payload:SyncPayload, known_bodies:Vec<Vec<u8>>)->LocatorOutcome {
+    if session.closed { return .Closed }
+    session.closed=true
+    if session.request_id!=response_id || request_id!=0 { return .WrongRoute }
+    let .BlockLocator(hashes)=payload else { return .InvalidResponse }
+    if !valid_list(hashes) || !valid_list(known_bodies) || hashes.len()==0 { return .InvalidResponse }
+    if hashes[0]!=session.high { return .InvalidResponse }
+    if session.limit!=0 && hashes.len()>session.limit.to_u64() { return .InvalidResponse }
+    let i=hashes.len()
+    while i>0 {
+        i-=1
+        for j in 0..known_bodies.len() {
+            if hashes[i]==known_bodies[j] { return .KnownBody(hashes[i].clone()) }
+        }
+    }
+    .NoKnownBody
+}

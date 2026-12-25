@@ -1,0 +1,79 @@
+// Public, offline script hash-op primitive and bounded stack-step adapter.
+// Pinned Rusty Kaspa v2.3.0 crypto/txscript/src/opcodes/mod.rs.
+// Uses shipped Blood stdlib hash functions, not private keys or signing.
+// Blood crypto is pre-alpha and unaudited; not for production.
+namespace kaspa.script_crypto
+
+@derive(Copy,Eq)
+pub enum Error {
+    LabLimit, UnsupportedOpcode(u8), InvalidStackOperation(u64,u64),
+    Blake2bKeyTooLong(u64), Blake3KeyLength(u64), ExceededCommittedScriptUnits(u64,u64),
+    HashFailure, InvalidHashType(u8), UnsupportedTxVersion(u16), InputIndex
+}
+pub struct HashStep {stack:Vec<Vec<u8>>, used_script_units:u64}
+fn bytevec(x:[u8]) -> Vec<u8> {
+    let b:Vec<u8>=[]
+    for v in x {b.push(v)}
+    move b
+}
+fn b2(data:[u8],key:[u8]) -> Result<Vec<u8>,Error> {
+    if key.len()>64 {return .Err(.Blake2bKeyTooLong(key.len()))}
+    if data.len()>1048576 {return .Err(.LabLimit)}
+    // An empty key in blake2b_simd is exactly unkeyed hashing.
+    let hash=if key.len()==0 {
+        try {std.crypto.blake2b(data,32)?} catch {std.crypto.Blake2bError.InvalidOutputLength=>return .Err(.HashFailure),std.crypto.Blake2bError.InvalidKeyLength=>return .Err(.HashFailure)}
+    } else {
+        try {std.crypto.blake2b_keyed(key,data,32)?} catch {std.crypto.Blake2bError.InvalidOutputLength=>return .Err(.HashFailure),std.crypto.Blake2bError.InvalidKeyLength=>return .Err(.HashFailure)}
+    }
+    .Ok(move hash)
+}
+fn hash_bytes(code:u8,data:[u8],key:[u8]) -> Result<Vec<u8>,Error> {
+    if data.len()>1048576 {return .Err(.LabLimit)}
+    match code {
+        0xa7=>b2(data,key),
+        0xa8=>.Ok(bytevec(std.crypto.sha256(data))),
+        0xaa=>b2(data,[]),
+        0xd9=>.Ok(bytevec(std.hash.blake3(data))),
+        0xda=>{
+            if key.len()!=32 {return .Err(.Blake3KeyLength(key.len()))}
+            let fixed:[u8;32]=[0u8;32]
+            for i in 0..32 {fixed[i]=key[i]}
+            .Ok(bytevec(std.hash.blake3_keyed(fixed,data)))
+        },
+        _=>.Err(.UnsupportedOpcode(code))
+    }
+}
+pub fn hash_step(code:u8,stack:[Vec<u8>],remaining_units:u64) -> Result<HashStep,Error> {
+    let keyed=code==0xa7 || code==0xda
+    let n:u64=if keyed {2} else {1}
+    if code!=0xa7 && code!=0xa8 && code!=0xaa && code!=0xd9 && code!=0xda {
+        return .Err(.UnsupportedOpcode(code))
+    }
+    if stack.len()<n {return .Err(.InvalidStackOperation(n,stack.len()))}
+    if stack.len()>244 {return .Err(.LabLimit)}
+    let total:u64=0
+    for item in stack {
+        if item.len()>131072 || item.len()>1048576-total {return .Err(.LabLimit)}
+        total+=item.len()
+    }
+    let index=stack.len()-n
+    let data=stack[index]
+    let key:Vec<u8>=if keyed {stack[index+1].clone()} else {[]}
+    // Check lengths before charging exactly as reference keyed opcodes.
+    if code==0xa7 && key.len()>64 {return .Err(.Blake2bKeyTooLong(key.len()))}
+    if code==0xda && key.len()!=32 {return .Err(.Blake3KeyLength(key.len()))}
+    let price:u64=if code==0xa7 || code==0xaa {2} else {1}
+    let stage=price*data.len()
+    if stage>remaining_units {return .Err(.ExceededCommittedScriptUnits(stage,remaining_units))}
+    let digest=hash_bytes(code,data,key)?
+    // In the full reference evaluator the execution opcode pushes 32 bytes,
+    // then the newly-pushed-byte meter charges another 32 units.
+    let used=stage+digest.len()
+    if used>remaining_units {return .Err(.ExceededCommittedScriptUnits(used,remaining_units))}
+    let result:Vec<Vec<u8>>=[]
+    let retained:u64=0
+    for i in 0..index {result.push(stack[i].clone());retained+=stack[i].len()}
+    if digest.len()>1048576-retained {return .Err(.LabLimit)}
+    result.push(move digest)
+    .Ok(HashStep {stack:move result,used_script_units:used})
+}

@@ -1,0 +1,149 @@
+// Pure public signature-hash preimage/digest (not a signature or signer).
+// Pinned Rusty Kaspa v2.3.0 consensus/core/src/hashing/sighash.rs,
+// sighash_type.rs, crypto/hashes/src/hashers.rs.
+namespace kaspa.script_crypto
+
+@derive(Copy,Eq)
+pub enum Commit { Sigops(u8),Budget(u16) }
+pub struct PopulatedInput {
+    txid:[u8;32], index:u32, sequence:u64, commit:Commit,
+    utxo_value:u64, utxo_script_version:u16, utxo_script:Vec<u8>
+}
+@derive(Copy)
+pub struct Covenant {authorizing_input:u16,id:[u8;32]}
+pub struct Output {value:u64,script_version:u16,script:Vec<u8>,covenant:Option<Covenant>}
+pub struct DigestTx {
+    version:u16,inputs:Vec<PopulatedInput>,outputs:Vec<Output>,
+    lock_time:u64,subnet:[u8;20],gas:u64,payload:Vec<u8>
+}
+
+pub fn valid_type(t:u8)->bool {t==1 || t==2 || t==4 || t==129 || t==130 || t==132}
+fn root_hash(bytes:[u8])->Result<Vec<u8>,Error> {
+    let domain:str="TransactionSigningHash"
+    b2(bytes,std.bytes.of_str(domain))
+}
+fn zero()->Vec<u8> {let z:Vec<u8>=[];for i in 0..32 {z.push(0)};move z}
+fn hash_outpoint(mut out:Vec<u8>,input:PopulatedInput) {
+    out.push_bytes(input.txid)
+    out.push_u32_le(input.index)
+}
+fn hash_spk(mut out:Vec<u8>,version:u16,script:[u8]) {
+    out.push_u16_le(version)
+    out.push_u64_le(script.len())
+    out.push_bytes(script)
+}
+fn hash_output(mut out:Vec<u8>,output:Output,version:u16) {
+    out.push_u64_le(output.value)
+    hash_spk(mut out,output.script_version,output.script)
+    if version>=1 {
+        if output.covenant is .Some(c) {
+            out.push(1)
+            out.push_u16_le(c.authorizing_input)
+            out.push_bytes(c.id)
+        } else {out.push(0)}
+    }
+}
+fn sigops(commit:Commit)->u8 {
+    if commit is .Sigops(n) {n} else {0}
+}
+fn native_empty(tx:DigestTx)->bool {
+    if tx.payload.len()!=0 {return false}
+    for b in tx.subnet {if b!=0 {return false}}
+    true
+}
+fn check_shape(tx:DigestTx,index:u64,t:u8)->Result<(),Error> {
+    if !valid_type(t) {return .Err(.InvalidHashType(t))}
+    if tx.version>1 {return .Err(.UnsupportedTxVersion(tx.version))}
+    if index>=tx.inputs.len() {return .Err(.InputIndex)}
+    if tx.inputs.len()>128 || tx.outputs.len()>128 || tx.payload.len()>65536 {return .Err(.LabLimit)}
+    let bytes:u64=tx.payload.len()
+    for input in tx.inputs {
+        if input.utxo_script.len()>65536 || input.utxo_script.len()>1048576-bytes {return .Err(.LabLimit)}
+        bytes+=input.utxo_script.len()
+    }
+    for output in tx.outputs {
+        if output.script.len()>65536 || output.script.len()>1048576-bytes {return .Err(.LabLimit)}
+        bytes+=output.script.len()
+    }
+    .Ok(())
+}
+fn prevouts(tx:DigestTx,anyone:bool)->Result<Vec<u8>,Error> {
+    if anyone {return .Ok(zero())}
+    let bytes:Vec<u8>=[]
+    for input in tx.inputs {hash_outpoint(mut bytes,input)}
+    root_hash(bytes)
+}
+fn sequences(tx:DigestTx,anyone:bool,base:u8)->Result<Vec<u8>,Error> {
+    if anyone || base!=1 {return .Ok(zero())}
+    let bytes:Vec<u8>=[]
+    for input in tx.inputs {bytes.push_u64_le(input.sequence)}
+    root_hash(bytes)
+}
+fn commits(tx:DigestTx,anyone:bool)->Result<Vec<u8>,Error> {
+    if anyone {return .Ok(zero())}
+    let bytes:Vec<u8>=[]
+    for input in tx.inputs {bytes.push(sigops(input.commit))}
+    root_hash(bytes)
+}
+fn out_hash(tx:DigestTx,base:u8,index:u64)->Result<Vec<u8>,Error> {
+    if base==2 || (base==4 && index>=tx.outputs.len()) {return .Ok(zero())}
+    let bytes:Vec<u8>=[]
+    if base==4 {hash_output(mut bytes,tx.outputs[index],tx.version)}
+    else {for output in tx.outputs {hash_output(mut bytes,output,tx.version)}}
+    if bytes.len()>1048576 {return .Err(.LabLimit)}
+    root_hash(bytes)
+}
+fn payload_hash(tx:DigestTx)->Result<Vec<u8>,Error> {
+    if native_empty(tx) {return .Ok(zero())}
+    let bytes:Vec<u8>=[]
+    bytes.push_u64_le(tx.payload.len())
+    bytes.push_bytes(tx.payload)
+    root_hash(bytes)
+}
+
+// This mirrors the reference digest function, NOT isolation/header/UTXO
+// validation. The fixture corpus intentionally changes commit/subnetwork
+// fields to malformed combinations solely to test digest behavior.
+pub fn signature_preimage(tx:DigestTx,index:u64,t:u8)->Result<Vec<u8>,Error> {
+    check_shape(tx,index,t)?
+    let anyone=(t&128)!=0
+    let base=t&7
+    let a=prevouts(tx,anyone)?
+    let b=sequences(tx,anyone,base)?
+    let bytes:Vec<u8>=[]
+    bytes.push_u16_le(tx.version)
+    bytes.push_bytes(a)
+    bytes.push_bytes(b)
+    if tx.version<1 {
+        let c=commits(tx,anyone)?
+        bytes.push_bytes(c)
+    }
+    let input=tx.inputs[index]
+    hash_outpoint(mut bytes,input)
+    hash_spk(mut bytes,input.utxo_script_version,input.utxo_script)
+    bytes.push_u64_le(input.utxo_value)
+    bytes.push_u64_le(input.sequence)
+    if tx.version<1 {bytes.push(sigops(input.commit))}
+    let o=out_hash(tx,base,index)?
+    let p=payload_hash(tx)?
+    bytes.push_bytes(o)
+    bytes.push_u64_le(tx.lock_time)
+    bytes.push_bytes(tx.subnet)
+    bytes.push_u64_le(tx.gas)
+    bytes.push_bytes(p)
+    bytes.push(t)
+    .Ok(move bytes)
+}
+pub fn schnorr_digest(tx:DigestTx,index:u64,t:u8)->Result<Vec<u8>,Error> {
+    let pre=signature_preimage(tx,index,t)?
+    root_hash(pre)
+}
+pub fn ecdsa_digest(tx:DigestTx,index:u64,t:u8)->Result<Vec<u8>,Error> {
+    let pre=schnorr_digest(tx,index,t)?
+    let domain:str="TransactionSigningHashECDSA"
+    let tag=std.crypto.sha256(std.bytes.of_str(domain))
+    let bytes:Vec<u8>=[]
+    bytes.push_bytes(tag)
+    bytes.push_bytes(pre)
+    .Ok(bytevec(std.crypto.sha256(bytes)))
+}

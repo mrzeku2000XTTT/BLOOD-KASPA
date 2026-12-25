@@ -27,6 +27,8 @@ Use `python3 blood-port/cli-replay/fetch_public_corpus.py` from the repository r
 - [Script validation subset](blood-port/script-validation/README.md): 82 VM/native groups, 651 upstream script vectors.
 - [Unsigned wallet CLI](blood-port/core-workspace/node-cli/WALLET-CLI.md): public-address inspection and draft construction only.
 
+Further v0.10 work includes [body isolation](blood-port/block-body-validation/README.md), [DAA score/window](blood-port/daa-score-window/README.md), [virtual-chain updates](blood-port/virtual-chain-state/README.md), [UTXO revision replay](blood-port/storage-revision-replay/README.md), [header/body CLI integration](blood-port/core-workspace/node-cli/ISOLATION-CLI.md), [composed DAA validation](blood-port/daa-consensus-check/README.md), [script hash/sighash primitives](blood-port/script-crypto/README.md), and [peer sync payloads](blood-port/peer-sync-messages/README.md).
+
 These are separately bounded implementations, not an integrated live node. See [full migration roadmap](blood-port/KIP1-BLOOD-ROADMAP.md) and [upstream 70-crate inventory](blood-port/upstream-crates-v2.3.0.json).
 
 ## Roadmap

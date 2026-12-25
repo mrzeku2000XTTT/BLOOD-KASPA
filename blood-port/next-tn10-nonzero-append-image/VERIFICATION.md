@@ -9,7 +9,7 @@ blood test --engine vm
 listed=0 picked=81 executed=77 passed=77 failed=0 skipped=0 refused=4
 ```
 
-Exit code 2. The two cold temp-dir tests and the store-name stage are refused because host effects require native execution. The map batch replay is refused because the VM byte cap is spent. The other seventy-seven tests passed, including the manifest binding check, the journal open, and the shard batch replay. The manifest binding check sums the row 691 shard counts to 1164, and each changed count moves by that journal's removes and adds.
+Exit code 2. The two cold temp-dir tests and the store-name stage are refused because host effects require native execution. The map batch replay is refused because the VM byte cap is spent. The other seventy-seven tests passed, including the manifest binding check, the journal open, and the shard batch replay. The manifest binding check sums the row 691 shard counts to 1164, and each changed count moves by that journal's removes and adds. The before-image row count matches the parent descriptor, and the after-image row count matches the child descriptor.
 
 ```
 blood check

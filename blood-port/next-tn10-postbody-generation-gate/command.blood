@@ -1,0 +1,126 @@
+// Reconstructed native read-only command. The gate/package are original
+// exact recovered sources; this driver requires fresh native verification.
+namespace kaspa.tn10_native_acquisition
+priv fn pb_gen_headers(raw:[u8])->Option<kaspa.headercapture.Observation>{
+ let f=archived_range_frames(raw)?;if f[0].incoming{return .None};let a=kaspa.peerstream.decode_envelope(f[0].bytes,128)?
+ let .RequestHeaders(q)=kaspa.peersync.decode_payload(45,a.payload)? else{return .None}
+ if a.payload_field!=45||a.response_id!=0{return .None}
+ let .Ok(c)=kaspa.headercapture.start(11,.Ordinary,q.low,q.high,f[0].bytes,10) else{return .None}
+ for i in 1..f.len(){let r=f[i];let at=10+i
+  if r.incoming{if kaspa.headercapture.receive(mut c,r.bytes,at) is .Err{return .None}}
+  else{let m=kaspa.peerstream.decode_envelope(r.bytes,128)?
+   if m.payload_field==42{if kaspa.headercapture.ack(mut c,r.bytes,at) is .Err{return .None}}
+   else if m.payload_field==55{let .RequestHeaders(p)=kaspa.peersync.decode_payload(45,m.payload)? else{return .None};if kaspa.headercapture.begin_antipast(mut c,p.high,r.bytes,at) is .Err{return .None}}
+   else{return .None}
+  }
+ }
+ let .Ok(o)=kaspa.headercapture.finish(mut c,10+f.len()) else{return .None};.Some(move o)
+}
+priv fn pb_gen_body(raw:[u8],at:u64)->Option<kaspa.bodycapture.Observation>{
+ let f=decode_body_replay(raw)?
+ let .Ok(c)=kaspa.bodycapture.start(11,.OrdinaryBodies,f.headers,f.frames[0].bytes,at) else{return .None}
+ for i in 1..f.frames.len(){let w=f.frames[i]
+  let x=kaspa.bodycapture.receive(mut c,w.bytes,at+i)
+  if x is .Err{return .None}
+  if i+1<f.frames.len()&&!(x is .Ok(.Body)){return .None}
+  if i+1==f.frames.len()&&!(x is .Ok(.BatchComplete)){return .None}
+ }
+ let .Ok(w)=kaspa.bodycapture.finish(mut c,at+f.frames.len()) else{return .None};.Some(move w)
+}
+priv fn pb_gen_orphans(raw:[u8])->Option<Vec<kaspa.postbody.OrphanResult>>{
+ if raw.len()<10||raw[0..8]!=b"KBPBOR01"{return .None}
+ let n=get(raw,8,2);if n>1024||raw.len()!=10+33*n{return .None}
+ let out:Vec<kaspa.postbody.OrphanResult>=[]
+ for i in 0..n{let p=10+i*33;let id=cp(raw[p..p+32]);let o=raw[p+32]
+  if o!=1&&o!=2{return .None};out.push(kaspa.postbody.OrphanResult{hash:move id,outcome:if o==1{.Revalidated}else{.ValidationFailed}})
+ };.Some(move out)
+}
+priv fn pb_gen_view(prefix:str,roster:str,expected:str)->Option<kaspa.tn10_node_startup.View> needs {std.sys.Fs}{
+ let .Ok(x)=runtime_source(prefix,roster,expected) else{return .None}
+ let .Ok(v)=kaspa.tn10_node_startup.read_only(x.p,x.config,x.roster.sources) else{return .None}
+ if source_view(x,v) is .Err{return .None};.Some(move v)
+}
+priv fn pb_gen_scope(v:kaspa.tn10_node_startup.View,h:kaspa.headercapture.Observation)->Option<kaspa.postbody.Scope>{
+ let st=kaspa.tn10_node_startup.query(v)?;let p=kaspa.tn10_sync_progress.progress(st)
+ let .Ok(s)=kaspa.tn10_sync_progress.inspect(p) else{return .None}
+ let r=kaspa.headercapture.observation_ranges(h);let anti=kaspa.headercapture.observation_antipast(h)?
+ if r.len()!=1||anti.sink!=r[0].high{return .None}
+ let rows=kaspa.tn10_sync_progress.current_inputs(p)
+ let pruning:Option<Vec<u8>>=.None;let root:Option<Vec<u8>>=.None
+ for x in rows{if x.id==r[0].low{let hh=kaspa.header.parse_preimage(x.preimage)?;pruning=.Some(hh.pruning_point.clone())}}
+ let point=pruning?
+ let .Ok(n)=kaspa.tn10_node_startup.readiness(v) else{return .None}
+ if point==n.genesis.genesis_id{root=.Some(n.genesis.empty_utxo_root.clone())}else{
+  for x in rows{if x.id==point{let hh=kaspa.header.parse_preimage(x.preimage)?;root=.Some(hh.utxo_commitment.clone())}}
+ }
+ .Some(kaspa.postbody.Scope{protocol:11,generation:kaspa.tn10_sync_progress.generation_digest(st),source:s.source_pin.clone(),lifecycle:kaspa.tn10_node_startup.startup_digest(v),pruning:move point,commitment:move root,highest_known:r[0].low.clone(),sink:anti.sink.clone(),relay:anti.relay.clone()})
+}
+priv fn pb_gen_add(mut ids:Vec<Vec<u8>>,id:[u8]){let x=cp(id);if !ids.contains(x){ids.push(move x)}}
+priv fn pb_gen_ids(v:kaspa.tn10_node_startup.View,s:kaspa.postbody.Scope,h:kaspa.headercapture.Observation,a:kaspa.bodycapture.Observation,b:kaspa.bodycapture.Observation,o:[kaspa.postbody.OrphanResult])->Option<Vec<Vec<u8>>>{
+ let ids:Vec<Vec<u8>>=[]
+ for x in [s.highest_known.clone(),s.sink.clone(),s.relay.clone()]{pb_gen_add(mut ids,x)}
+ for x in kaspa.headercapture.observation_headers(h){pb_gen_add(mut ids,x.hash)}
+ for w in [a.clone(),b.clone()]{for x in kaspa.bodycapture.observation_links(w){pb_gen_add(mut ids,x.expected_header.hash)}}
+ for x in o{pb_gen_add(mut ids,x.hash)}
+ let st=kaspa.tn10_node_startup.query(v)?;let p=kaspa.tn10_sync_progress.progress(st)
+ let out:Vec<Vec<u8>>=[];for row in kaspa.tn10_sync_progress.current_inputs(p){if ids.contains(row.id){out.push(row.id.clone())}}
+ if out.len()!=ids.len(){return .None};.Some(move out)
+}
+priv fn pb_gen_wire_headers(w:kaspa.bodycapture.Observation)->Vec<Vec<u8>>{
+ let out:Vec<Vec<u8>>=[];for l in kaspa.bodycapture.observation_links(w){out.push(l.expected_header_wire.clone())};move out
+}
+priv fn pb_gen_alt(args:[str],n:u64)->str{
+ if args.len()==17&&args[14]=="alternate"&&args[15]=="${n}"{args[16].clone()}else{args[1].clone()}
+}
+priv fn pb_gen_step(mut t:kaspa.tn10_postbody_generation.Ticket,args:[str],stage:kaspa.tn10_postbody_generation.Stage,n:u64)->bool needs{std.sys.Fs}{
+ let .Some(v)=pb_gen_view(pb_gen_alt(args,n),args[2],args[3]) else{return false}
+ kaspa.tn10_postbody_generation.checkpoint(mut t,v,stage) is .Ok
+}
+pub fn offline_postbody_generation_command()->u8 needs{std.sys.Fs,std.sys.Env,std.sys.Stdio}{
+ let args:Vec<str>=[];for i in 0..18{let .Some(a)=std.sys.Env.arg(i) else{break};args.push(a)}
+ if args.len()!=14&&args.len()!=17{return err("Expected offline-postbody-generation-review LOOKAHEAD H HPIN S SPIN R RPIN O OPIN [recover CP WAL|alternate STAGE PREFIX]")}
+ if args.len()==17&&args[14]!="recover"&&args[14]!="alternate"{return err("Invalid audit option")}
+ if args.len()==17&&args[14]=="alternate"&&args[15]!="0"&&args[15]!="1"&&args[15]!="2"&&args[15]!="3"&&args[15]!="4"&&args[15]!="5"&&args[15]!="6"{return err("Invalid alternate boundary")}
+ let .Some(look)=parse_hex(args[5]) else{return err("Invalid lookahead pin")}
+ let raws:Vec<Vec<u8>>=[]
+ for i in 0..4{let .Some(p)=parse_hex(args[7+i*2]) else{return err("Invalid fixture pin")};let .Ok(w)=read_pinned(args[6+i*2],2097152,p) else{return err("Pinned fixture refused")};raws.push(move w)}
+ let .Some(h)=pb_gen_headers(raws[0]) else{return err("Header chronology refused")}
+ let .Some(a)=pb_gen_body(raws[1],30) else{return err("Sink body refused")}
+ let .Some(b)=pb_gen_body(raws[2],140) else{return err("Relay body refused")}
+ let .Some(o)=pb_gen_orphans(raws[3]) else{return err("Orphan report refused")}
+ let .Ok(x)=runtime_source(args[1],args[2],args[3]) else{return err("Runtime source refused")}
+ let .Ok(v)=kaspa.tn10_node_startup.read_only(x.p,x.config,x.roster.sources) else{return err("Local authority unavailable")}
+ let .Ok(term)=terminal_view(x,look,v,.None) else{return err("Current candidate terminal authority refused")}
+ if term.blocker!=.NeedCompletePeerProof||term.state_import_allowed||term.synced{return err("No current authority expected")}
+ let .Some(s)=pb_gen_scope(v,h) else{return err("Scope refused")}
+ if s.source!=look||s.generation!=term.generation{return err("Scope source mismatch")}
+ let .Some(ids)=pb_gen_ids(v,s,h,a,b,o) else{return err("Exact source batch refused")}
+ let .Ok(plan)=kaspa.postbody.make_plan(.Ordinary,kaspa.postbody.ReportedFlags{anticone_stable:true,smt_stable:true,utxo_stable:true}) else{return err("Plan refused")}
+ let .Ok(ss)=kaspa.postbody.observe_snapshots(plan,s,.None,.None,9) else{return err("Snapshot report refused")}
+ let .Ok(c)=kaspa.postbody.start(plan,s,h,ss,25) else{return err("Header/snapshot phase refused")}
+ let .Ok(t)=kaspa.tn10_postbody_generation.begin(v,s,ids) else{return err("Initial generation refused")}
+ if !pb_gen_step(mut t,args,.BeforeSink,0){return err("Before sink generation refused")}
+ if kaspa.postbody.record_pass(mut c,s,s.sink,pb_gen_wire_headers(a),.Some(a.clone()),29,139) is .Err{return err("Sink pass refused")}
+ if !pb_gen_step(mut t,args,.AfterSink,1){return err("After sink generation refused")}
+ if !pb_gen_step(mut t,args,.BeforeRelay,2){return err("Before relay generation refused")}
+ if kaspa.postbody.record_pass(mut c,s,s.relay,pb_gen_wire_headers(b),.Some(b.clone()),139,250) is .Err{return err("Relay pass refused")}
+ if !pb_gen_step(mut t,args,.AfterRelay,3){return err("After relay generation refused")}
+ if !pb_gen_step(mut t,args,.BeforeOrphans,4){return err("Before orphan generation refused")}
+ let queued:Vec<Vec<u8>>=[];for q in o{queued.push(q.hash.clone())}
+ if kaspa.postbody.record_orphans(mut c,s,queued,o,260) is .Err{return err("Orphan report sequence refused")}
+ if !pb_gen_step(mut t,args,.AfterOrphans,5){return err("After orphan generation refused")}
+ let .Ok(review)=kaspa.postbody.finish(mut c,s,261) else{return err("Incomplete structural chronology")}
+ let .Some(last)=pb_gen_view(pb_gen_alt(args,6),args[2],args[3]) else{return err("Complete generation audit refused")}
+ let .Ok(audit)=kaspa.tn10_postbody_generation.complete(t,last,review) else{return err("Complete generation audit refused")}
+ let base=kaspa.tn10_postbody_generation.base(audit);let wal=kaspa.tn10_postbody_generation.wal(audit)
+ if args.len()==17&&args[14]=="recover"{
+  let .Ok(p)=try std.sys.Fs.read_regular_bounded_nofollow(args[15],4096) else{return err("Read checkpoint refused")}
+  let .Ok(w)=try std.sys.Fs.read_regular_bounded_nofollow(args[16],65536) else{return err("Read WAL refused")}
+  base=cp(p.view_of());wal=cp(w.view_of())
+ }
+ let .Some(cold)=pb_gen_view(args[1],args[2],args[3]) else{return err("Recovery source refused")}
+ let .Ok(recovered)=kaspa.tn10_postbody_generation.recover(cold,s,ids,review,base,wal) else{return err("Complete journal recovery refused")}
+ if kaspa.tn10_postbody_generation.authorize_current(recovered) is .Ok{return err("Unexpected authority")}
+ let rr=kaspa.tn10_postbody_generation.report(recovered)
+ emit("{\"event\":\"offline-postbody-generation-review\",\"generation\":${quote(rr.generation)},\"catalog\":${quote(rr.catalog)},\"lifecycle\":${quote(rr.lifecycle)},\"source\":${quote(rr.source)},\"stampPin\":${quote(rr.stamp_pin)},\"batchPin\":${quote(rr.batch_pin)},\"requirementsPin\":${quote(rr.requirements_pin)},\"transcriptPin\":${quote(rr.transcript_pin)},\"candidateCount\":${rr.candidate_count},\"missingAuthenticatedBodies\":${rr.missing_authenticated_bodies},\"isolatedBodies\":${rr.isolated_bodies},\"unresolvedReferences\":${rr.unresolved_references},\"sinkReported\":${rr.sink_reported},\"relayReported\":${rr.relay_reported},\"orphanReported\":${rr.orphan_reported},\"stageFrames\":${rr.stage_frames},\"checkpointPin\":${quote(rr.checkpoint_pin)},\"walPin\":${quote(rr.wal_pin)},\"imagePin\":${quote(rr.image_pin)},\"checkpoint\":${quote(base)},\"wal\":${quote(wal)},\"structuralAuditComplete\":true,\"localMissingIndexAuthenticated\":false,\"actualOrphanValidationAuthenticated\":false,\"currentStateImportAllowed\":false,\"synced\":false,\"stateWritten\":false}")
+}

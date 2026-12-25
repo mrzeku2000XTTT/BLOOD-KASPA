@@ -1,0 +1,216 @@
+// Native-language relay and orphan-locator raw observation only. The exact
+// local status authority comes from the prior opaque genesis-only proof.
+// No network request, orphan insertion, active IBD, state write or relay.
+namespace kaspa.relayorphan
+pub const ORPHAN_LIMIT:u32=9
+pub const MAX_ORPHANS:u64=1024
+pub const MAX_PACKET:u64=2097152
+pub const MAX_TOTAL:u64=2097152
+pub const READ_MS:u64=120000
+pub const MAX_RECORDS:u64=8
+
+@derive(Copy,Eq)
+pub enum Mode{KnownGenesisDiagnostic,ArchiveCandidateDiagnostic}
+@derive(Copy,Eq)
+pub enum Phase{Block,BlockObserved,Locator,Complete,Sealed,Failed}
+@derive(Copy,Eq)
+pub enum Error{Authority,Scope,Clock,Timeout,Bounds,Route,Malformed,Request,Identity,KnownLocal,Order,PeerReject,Incomplete,Terminal}
+@derive(Copy,Eq)
+pub enum RangeResult{NotProbed,AuthenticatedGenesisWitness,NoAuthenticatedBody}
+pub struct Record{pub bytes:Vec<u8>,pub incoming:bool,pub monotonic_ms:u64}
+pub struct InvObservation{
+ priv local:kaspa.tn10_local_authority.LocalSummary,priv hash:Vec<u8>,
+ priv status:kaspa.tn10_local_authority.Status,priv record:Record
+}
+pub struct Capture{
+ priv phase:Phase,priv mode:Mode,priv local:kaspa.tn10_local_authority.LocalSummary,
+ priv hash:Vec<u8>,priv status:kaspa.tn10_local_authority.Status,priv route:u32,
+ priv block:Option<kaspa.peerblockbody.BlockWitness>,priv loc:Option<kaspa.peersync.LocatorSession>,
+ priv locator_hashes:Vec<Vec<u8>>,priv range_result:RangeResult,priv matched:Option<Vec<u8>>,
+ priv raw:Vec<Record>,priv bytes:u64,priv last_ms:u64,priv start_ms:u64,priv failure:Option<Error>
+}
+pub struct Observation{
+ priv mode:Mode,priv local:kaspa.tn10_local_authority.LocalSummary,priv hash:Vec<u8>,
+ priv status:kaspa.tn10_local_authority.Status,priv route:u32,priv block:kaspa.peerblockbody.BlockWitness,
+ priv locator_hashes:Vec<Vec<u8>>,priv range_result:RangeResult,priv matched:Option<Vec<u8>>,
+ priv raw:Vec<Record>,priv bytes:u64,priv start_ms:u64,priv end_ms:u64
+}
+pub struct Report{
+ pub mode:Mode,pub target:Vec<u8>,pub initial_local_status:kaspa.tn10_local_authority.Status,
+ pub would_skip_the_known_genesis_body:bool,pub route:u32,pub locator:RangeResult,pub matched_authenticated_body:Option<Vec<u8>>,
+ pub locator_rows:u64,pub local_known_status_rows:u64,pub peer_ancestry_authenticated:bool,
+ pub independent_missing_parents_authenticated:bool,pub relay_request_allowed:bool,pub orphan_insert_allowed:bool,
+ pub trigger_ibd_allowed:bool,pub current_admission_allowed:bool,pub synced:bool
+}
+pub fn inv_hash(i:InvObservation)->Vec<u8>{i.hash.clone()}
+pub fn inv_status(i:InvObservation)->kaspa.tn10_local_authority.Status{i.status}
+pub fn inv_request_allowed(_i:InvObservation)->bool{false}
+pub fn capture_phase(c:Capture)->Phase{c.phase}
+pub fn capture_failure(c:Capture)->Option<Error>{c.failure}
+pub fn observation_local(o:Observation)->kaspa.tn10_local_authority.LocalSummary{o.local.clone()}
+pub fn observation_block(o:Observation)->kaspa.peerblockbody.BlockWitness{o.block.clone()}
+pub fn observation_locator(o:Observation)->Vec<Vec<u8>>{o.locator_hashes.clone()}
+pub fn observation_records(o:Observation)->Vec<Record>{o.raw.clone()}
+pub fn observation_window(o:Observation)->Vec<u64>{[o.start_ms,o.end_ms]}
+pub fn report(o:Observation)->Report{
+ Report{mode:o.mode,target:o.hash.clone(),initial_local_status:o.status,
+ would_skip_the_known_genesis_body:o.status==.AuthenticatedLocalGenesisBody,route:o.route,
+ locator:o.range_result,matched_authenticated_body:o.matched.clone(),locator_rows:o.locator_hashes.len(),
+ local_known_status_rows:o.local.known_status_rows,peer_ancestry_authenticated:false,independent_missing_parents_authenticated:false,
+ relay_request_allowed:false,orphan_insert_allowed:false,trigger_ibd_allowed:false,current_admission_allowed:false,synced:false}
+}
+// Pinned current TN10 BPS=10, k=124; 5+ceil(log2(10))=9;
+// min(2^9*k,1024)=1024. Numeric diagnostic only, not IBD state.
+priv fn sat_add(a:u64,b:u64)->u64{if a>std.u64.MAX-b{std.u64.MAX}else{a+b}}
+pub fn orphan_ibd_heuristic(reported_ibd_daa:Option<u64>,orphan_daa:u64)->bool{
+ if reported_ibd_daa is .Some(r){return sat_add(orphan_daa,MAX_ORPHANS/10)>r&&orphan_daa<sat_add(r,MAX_ORPHANS/2)}
+ false
+}
+priv fn cp(data:[u8])->Vec<u8>{let out:Vec<u8>=[];for b in data{out.push(b)};move out}
+priv fn local(a:kaspa.tn10_local_authority.LocalAuthority)->Option<kaspa.tn10_local_authority.LocalSummary>{
+ let s=kaspa.tn10_local_authority.local_summary(a)
+ if s.genesis_id.len()!=32||s.capture_pin.len()!=32||s.checkpoint_image_sha256.len()!=32||s.empty_utxo_root.len()!=32||
+    s.local_pruning_point!=s.genesis_id||s.known_status_rows!=1||!s.local_genesis_body_known||
+    s.current_history_authenticated||s.proof_adoption_allowed||
+    kaspa.tn10_local_authority.local_status(a,s.genesis_id)!=.AuthenticatedLocalGenesisBody{return .None}
+ .Some(move s)
+}
+priv fn same(a:kaspa.tn10_local_authority.LocalSummary,b:kaspa.tn10_local_authority.LocalSummary)->bool{
+ a.genesis_id==b.genesis_id&&a.capture_pin==b.capture_pin&&a.checkpoint_image_sha256==b.checkpoint_image_sha256&&
+ a.empty_utxo_root==b.empty_utxo_root&&a.local_pruning_point==b.local_pruning_point&&a.known_status_rows==b.known_status_rows&&
+ a.genesis_pruning_comparison_verified==b.genesis_pruning_comparison_verified&&a.genesis_proof_pin==b.genesis_proof_pin
+}
+priv fn hash_list(m:kaspa.peerstream.Envelope)->Option<Vec<Vec<u8>>>{
+ // InvRelayBlock's singular Hash and RequestRelayBlocks' repeated Hash
+ // field1 use the same wire shape for *one* hash. Explicit size check.
+ let .Some(.RequestRelayBlocks(ids))=kaspa.peersync.decode_payload(10,m.payload) else{return .None}
+ .Some(move ids)
+}
+priv fn exact(m:kaspa.peerstream.Envelope,field:u32,raw:[u8])->bool{
+ let .Some(ids)=hash_list(m) else{return false}
+ let .Some(p)=kaspa.peersync.encode_payload(.RequestRelayBlocks(ids)) else{return false}
+ let .Some(w)=kaspa.peerstream.encode_envelope(kaspa.peerstream.Envelope{payload_field:field,request_id:m.request_id,response_id:0,payload:move p},128) else{return false}
+ w==raw
+}
+pub fn observe_inv(a:kaspa.tn10_local_authority.LocalAuthority,raw:[u8],now:u64)->Result<InvObservation,Error>{
+ let .Some(s)=local(a) else{return .Err(.Authority)}
+ if now>std.u64.MAX-READ_MS{return .Err(.Clock)}
+ let .Some(m)=kaspa.peerstream.decode_envelope(raw,128) else{return .Err(.Malformed)}
+ if m.payload_field!=14||m.request_id!=0||m.response_id!=0{return .Err(.Route)}
+ let .Some(ids)=hash_list(m) else{return .Err(.Malformed)}
+ if ids.len()!=1||!exact(m,14,raw){return .Err(.Malformed)}
+ let h=ids[0]
+ .Ok(InvObservation{local:move s,hash:h.clone(),status:kaspa.tn10_local_authority.local_status(a,h),record:Record{bytes:cp(raw),incoming:true,monotonic_ms:now}})
+}
+priv fn poison(mut c:Capture,e:Error){
+ c.phase=.Failed;c.failure=.Some(e);c.block=.None;c.loc=.None;c.locator_hashes=[];c.matched=.None;c.raw=[];c.bytes=0
+}
+priv fn check(c:Capture,a:kaspa.tn10_local_authority.LocalAuthority,raw:[u8],now:u64)->Option<Error>{
+ let .Some(s)=local(a) else{return .Some(.Authority)}
+ if !same(c.local,s)||kaspa.tn10_local_authority.local_status(a,c.hash)!=c.status{return .Some(.Scope)}
+ if now<c.last_ms||now>std.u64.MAX-READ_MS{return .Some(.Clock)}
+ if now-c.last_ms>=READ_MS{return .Some(.Timeout)}
+ if raw.len()==0||raw.len()>MAX_PACKET||raw.len()>MAX_TOTAL-c.bytes||c.raw.len()>=MAX_RECORDS{return .Some(.Bounds)}
+ .None
+}
+priv fn keep(mut c:Capture,raw:[u8],incoming:bool,now:u64){
+ c.raw.push(Record{bytes:cp(raw),incoming:incoming,monotonic_ms:now});c.bytes+=raw.len();c.last_ms=now
+}
+// Observed read-only known-genesis diagnostic (no unsolicited actual
+// genesis INV), or a reconstructed candidate transcript with exact INV.
+// This is not eligibility to issue even the initial relay request.
+pub fn start(a:kaspa.tn10_local_authority.LocalAuthority,mode:Mode,inv:Option<InvObservation>,target:[u8],request:[u8],now:u64)->Result<Capture,Error>{
+ let .Some(s)=local(a) else{return .Err(.Authority)}
+ if target.len()!=32{return .Err(.Identity)}
+ if now>std.u64.MAX-READ_MS{return .Err(.Clock)}
+ let status=kaspa.tn10_local_authority.local_status(a,target)
+ let raw:Vec<Record>=[]
+ let bytes:u64=0;let started=now
+ if mode==.KnownGenesisDiagnostic{
+  if inv.is_some()||target!=s.genesis_id||status!=.AuthenticatedLocalGenesisBody{return .Err(.KnownLocal)}
+ }else{
+  let .Some(i)=inv else{return .Err(.Request)}
+  if !same(i.local,s)||i.hash!=target||i.status!=status{return .Err(.Scope)}
+  if status!=.MissingAuthenticatedStatus{return .Err(.KnownLocal)}
+  if i.record.monotonic_ms>now||now-i.record.monotonic_ms>=READ_MS{return .Err(.Clock)}
+  raw.push(i.record.clone());bytes=i.record.bytes.len();started=i.record.monotonic_ms
+ }
+ let .Some(m)=kaspa.peerstream.decode_envelope(request,128) else{return .Err(.Malformed)}
+ if m.payload_field!=10||m.request_id==0||m.response_id!=0{return .Err(.Route)}
+ let .Some(ids)=hash_list(m) else{return .Err(.Malformed)}
+ if ids.len()!=1||ids[0]!=target||!exact(m,10,request){return .Err(.Request)}
+ raw.push(Record{bytes:cp(request),incoming:false,monotonic_ms:now});bytes+=request.len()
+ .Ok(Capture{phase:.Block,mode:mode,local:move s,hash:cp(target),status:status,route:m.request_id,block:.None,loc:.None,
+  locator_hashes:[],range_result:.NotProbed,matched:.None,raw:move raw,bytes:bytes,last_ms:now,start_ms:started,failure:.None})
+}
+pub fn receive_block(mut c:Capture,a:kaspa.tn10_local_authority.LocalAuthority,raw:[u8],now:u64)->Result<(),Error>{
+ if c.phase is .Failed||c.phase is .Sealed{return .Err(.Terminal)}
+ if check(c,a,raw,now) is .Some(e){poison(mut c,e);return .Err(e)}
+ if c.phase!=.Block{poison(mut c,.Order);return .Err(.Order)}
+ let .Some(m)=kaspa.peerstream.decode_envelope(raw,MAX_PACKET) else{poison(mut c,.Malformed);return .Err(.Malformed)}
+ if m.payload_field==22&&m.request_id==0&&m.response_id==0{poison(mut c,.PeerReject);return .Err(.PeerReject)}
+ if m.payload_field!=2||m.request_id!=0||m.response_id!=c.route{poison(mut c,.Route);return .Err(.Route)}
+ let .Some(b)=kaspa.peerblockbody.decode_block(m.payload) else{poison(mut c,.Malformed);return .Err(.Malformed)}
+ if b.header.hash!=c.hash{poison(mut c,.Identity);return .Err(.Identity)}
+ if c.mode==.KnownGenesisDiagnostic&&
+   (b.header.header.utxo_commitment!=c.local.empty_utxo_root||b.header.header.daa_score!=0||b.header.header.blue_score!=0){
+  poison(mut c,.Identity);return .Err(.Identity)
+ }
+ c.block=.Some(move b);keep(mut c,raw,true,now);c.phase=.BlockObserved;.Ok(())
+}
+// Actual reference flow asks this locator *only* after a MissingParents
+// consensus result and other local conditions. No such authority exists
+// here. Accept an already reconstructed/captured diagnostic request,
+// same route and high, exact pinned current TN10 limit, never issue it.
+pub fn begin_locator(mut c:Capture,a:kaspa.tn10_local_authority.LocalAuthority,raw:[u8],now:u64)->Result<(),Error>{
+ if c.phase is .Failed||c.phase is .Sealed{return .Err(.Terminal)}
+ if check(c,a,raw,now) is .Some(e){poison(mut c,e);return .Err(e)}
+ if c.phase!=.BlockObserved{poison(mut c,.Order);return .Err(.Order)}
+ if c.mode==.KnownGenesisDiagnostic||c.status!=.MissingAuthenticatedStatus{poison(mut c,.KnownLocal);return .Err(.KnownLocal)}
+ let .Some(m)=kaspa.peerstream.decode_envelope(raw,128) else{poison(mut c,.Malformed);return .Err(.Malformed)}
+ if m.payload_field!=46||m.request_id!=c.route||m.response_id!=0{poison(mut c,.Route);return .Err(.Route)}
+ let .Some(.RequestBlockLocator(req))=kaspa.peersync.decode_payload(46,m.payload) else{poison(mut c,.Malformed);return .Err(.Malformed)}
+ if req.high!=c.hash||req.limit!=ORPHAN_LIMIT{poison(mut c,.Request);return .Err(.Request)}
+ let .Some(p)=kaspa.peersync.encode_payload(.RequestBlockLocator(req.clone())) else{poison(mut c,.Malformed);return .Err(.Malformed)}
+ let .Some(w)=kaspa.peerstream.encode_envelope(kaspa.peerstream.Envelope{payload_field:46,request_id:c.route,response_id:0,payload:move p},128) else{poison(mut c,.Malformed);return .Err(.Malformed)}
+ if w!=raw{poison(mut c,.Malformed);return .Err(.Malformed)}
+ let .Some(s)=kaspa.peersync.begin_locator(req,c.route) else{poison(mut c,.Request);return .Err(.Request)}
+ c.loc=.Some(move s);keep(mut c,raw,false,now);c.phase=.Locator;.Ok(())
+}
+pub fn receive_locator(mut c:Capture,a:kaspa.tn10_local_authority.LocalAuthority,raw:[u8],now:u64)->Result<(),Error>{
+ if c.phase is .Failed||c.phase is .Sealed{return .Err(.Terminal)}
+ if check(c,a,raw,now) is .Some(e){poison(mut c,e);return .Err(e)}
+ if c.phase!=.Locator{poison(mut c,.Order);return .Err(.Order)}
+ let .Some(m)=kaspa.peerstream.decode_envelope(raw,512) else{poison(mut c,.Malformed);return .Err(.Malformed)}
+ if m.payload_field==22&&m.request_id==0&&m.response_id==0{poison(mut c,.PeerReject);return .Err(.PeerReject)}
+ if m.payload_field!=5||m.request_id!=0||m.response_id!=c.route{poison(mut c,.Route);return .Err(.Route)}
+ let .Some(.BlockLocator(ids))=kaspa.peersync.decode_payload(5,m.payload) else{poison(mut c,.Malformed);return .Err(.Malformed)}
+ if ids.len()==0||ids.len()>ORPHAN_LIMIT.to_u64()||ids[0]!=c.hash{poison(mut c,.Identity);return .Err(.Identity)}
+ // The ONLY known-body facts supplied to the earlier reverse-scan receiver
+ // are derived from the actual sealed local authority (genesis only).
+ let known:Vec<Vec<u8>>=[]
+ for id in ids{
+  if kaspa.tn10_local_authority.local_status(a,id)==.AuthenticatedLocalGenesisBody{known.push(id.clone())}
+ }
+ let .Some(s)=c.loc.clone() else{poison(mut c,.Incomplete);return .Err(.Incomplete)}
+ let result=kaspa.peersync.receive_locator(mut s,m.response_id,m.request_id,.BlockLocator(ids.clone()),known)
+ if result is .KnownBody(k){
+  if k!=c.local.genesis_id{poison(mut c,.Authority);return .Err(.Authority)}
+  c.range_result=.AuthenticatedGenesisWitness;c.matched=.Some(k.clone())
+ }else if result is .NoKnownBody{c.range_result=.NoAuthenticatedBody}
+ else{poison(mut c,.Identity);return .Err(.Identity)}
+ c.loc=.Some(move s);c.locator_hashes=move ids;keep(mut c,raw,true,now);c.phase=.Complete;.Ok(())
+}
+pub fn finish(mut c:Capture,a:kaspa.tn10_local_authority.LocalAuthority,now:u64)->Result<Observation,Error>{
+ if c.phase is .Failed||c.phase is .Sealed{return .Err(.Terminal)}
+ let .Some(s)=local(a) else{poison(mut c,.Authority);return .Err(.Authority)}
+ if !same(c.local,s){poison(mut c,.Scope);return .Err(.Scope)}
+ if now<c.last_ms||now>std.u64.MAX-READ_MS{poison(mut c,.Clock);return .Err(.Clock)}
+ if now-c.last_ms>=READ_MS{poison(mut c,.Timeout);return .Err(.Timeout)}
+ if (c.mode==.KnownGenesisDiagnostic&&c.phase!=.BlockObserved)||
+    (c.mode==.ArchiveCandidateDiagnostic&&c.phase!=.Complete){poison(mut c,.Incomplete);return .Err(.Incomplete)}
+ let .Some(b)=c.block.clone() else{poison(mut c,.Incomplete);return .Err(.Incomplete)}
+ c.phase=.Sealed
+ .Ok(Observation{mode:c.mode,local:c.local.clone(),hash:c.hash.clone(),status:c.status,route:c.route,
+  block:move b,locator_hashes:c.locator_hashes.clone(),range_result:c.range_result,matched:c.matched.clone(),raw:c.raw.clone(),bytes:c.bytes,start_ms:c.start_ms,end_ms:now})
+}

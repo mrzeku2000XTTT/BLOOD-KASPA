@@ -1,0 +1,113 @@
+// Read-only local guard: visible/canonically isolated acquisition bodies
+// are not local consensus statuses. The only queryable selected-chain
+// endpoint is the configured authenticated genesis. No fake empty list.
+namespace kaspa.tn10_native_acquisition
+
+@derive(Copy,Eq)
+enum PostbodyMissingError{MissingAuthenticatedSelectedChain,UnboundGenesis}
+struct PostbodyCurrent{
+ priv terminal:TerminalReport,
+ priv authority:kaspa.tn10_local_authority.LocalAuthority,priv view:kaspa.tn10_node_startup.View,
+ priv catalog:Vec<u8>,priv lifecycle:Vec<u8>,priv genesis:Vec<u8>,
+ priv root:Vec<u8>,priv row:u64,priv isolated:bool,priv body_digest:Option<Vec<u8>>,
+ priv direct:Vec<Vec<u8>>,priv unknown_parents:Vec<Vec<u8>>
+}
+// Exact narrow equal-boundary consequence of pinned SyncManager:
+// selected-chain ancestry check must succeed before empty result. The
+// known local genesis is the only authenticated selected-chain endpoint.
+priv fn genesis_missing_body_query(a:kaspa.tn10_local_authority.LocalAuthority,high:[u8])->Result<Vec<Vec<u8>>,PostbodyMissingError>{
+ let s=kaspa.tn10_local_authority.local_summary(a)
+ if s.known_status_rows!=1||s.local_pruning_point!=s.genesis_id||!s.local_genesis_body_known||
+   !s.genesis_pruning_comparison_verified||s.current_history_authenticated||s.proof_adoption_allowed||
+   kaspa.tn10_local_authority.local_status(a,s.genesis_id)!=.AuthenticatedLocalGenesisBody{return .Err(.UnboundGenesis)}
+ if high!=s.genesis_id||kaspa.tn10_local_authority.local_status(a,high)!=.AuthenticatedLocalGenesisBody{
+   return .Err(.MissingAuthenticatedSelectedChain)
+ }
+ // This exact [genesis,genesis] range has no forward adjacent pair.
+ .Ok([])
+}
+priv fn unbound_orphan_parents(a:kaspa.tn10_local_authority.LocalAuthority,parents:[Vec<u8>])->Vec<Vec<u8>>{
+ let unknown:Vec<Vec<u8>>=[]
+ for p in parents{
+  if kaspa.tn10_local_authority.local_status(a,p)!=.AuthenticatedLocalGenesisBody{unknown.push(p.clone())}
+ }
+ move unknown
+}
+priv fn read_postbody_guard(prefix:str,roster:str,roster_pin:str,pin:[u8])->Result<PostbodyCurrent,str> needs{std.sys.Fs}{
+ let .Ok(x)=runtime_source(prefix,roster,roster_pin) else{return .Err("Runtime source refused")}
+ let .Ok(v)=kaspa.tn10_node_startup.read_only(x.p,x.config,x.roster.sources) else{return .Err("Local authority unavailable")}
+ let .Ok(n)=source_view(x,v) else{return .Err("Current source binding refused")}
+ let snap=kaspa.tn10_native_node.summary(n.snapshot)
+ let .Ok(t)=terminal_view(x,pin,v,.None) else{return .Err("Current candidate terminal authority refused")}
+ let .Some(old)=kaspa.tn10_node_startup.query(v) else{return .Err("No persisted acquisition generation")}
+ let .Some(q)=snap.recovered else{return .Err("No replayed generation")}
+ let auth=kaspa.tn10_node_startup.local_authority(v)
+ let local=kaspa.tn10_local_authority.local_summary(auth)
+ let g=local.genesis_id
+ let .Some(seed)=kaspa.genesis_bootstrap.bootstrap(.Testnet10) else{return .Err("Configured genesis unavailable")}
+ let m=kaspa.genesis_bootstrap.metadata(seed)
+ if g!=m.genesis_hash||snap.genesis.id!=g||t.local_point!=g||t.target==g||
+  local.local_pruning_point!=g||local.empty_utxo_root!=m.header_utxo_commitment||
+  !m.header_matches_local_empty||m.local_utxo_count!=0||!local.local_genesis_body_known||
+  kaspa.tn10_local_authority.local_status(auth,g)!=.AuthenticatedLocalGenesisBody||
+  kaspa.tn10_local_authority.local_status(auth,t.target)!=.MissingAuthenticatedStatus||
+  t.blocker!=.NeedCompletePeerProof||t.state_import_allowed||t.synced||
+  t.next_trusted_request_allowed||t.next_smt_request_allowed||t.next_utxo_request_allowed||
+  !snap.lifecycle.clean_shutdown||!snap.lifecycle.genesis_checkpoint_verified||
+  snap.lifecycle.local_known_status_rows!=1||snap.lifecycle.synced||
+  q.generation_digest!=t.generation||q.generation_digest!=kaspa.tn10_sync_progress.generation_digest(old)||
+  q.catalog_digest!=kaspa.tn10_sync_progress.catalog_digest(old)||q.progress.source_pin!=t.source{
+   return .Err("Only clean sealed configured genesis status is locally known")
+ }
+ let progress=kaspa.tn10_sync_progress.progress(old);let b=kaspa.tn10_sync_progress.current_bundle(progress)
+ let rows=kaspa.tn10_sync_progress.current_inputs(progress);let co=kaspa.tn10_sync_progress.coordinator(progress)
+ if kaspa.tn10_bundle.committed_pin(b)!=t.source{return .Err("Exact source refused")}
+ let .Some(row)=kaspa.tn10_node_evidence.row_for_id(co,t.target) else{return .Err("Current candidate absent")}
+ if row>=rows.len()||rows[row].id!=t.target{return .Err("Current candidate row refused")}
+ let .Ok(h)=kaspa.tn10_bundle.context_for(b,rows[row]) else{return .Err("Current candidate fixed target proof refused")}
+ if h.row!=row||h.proof.hash!=t.target||!h.proof.passed_declared_target||h.live_admission_allowed{return .Err("Current fixed target evidence mismatch")}
+ let .Some(rr)=kaspa.tn10_node_evidence.report(co,row) else{return .Err("Current candidate not visible")}
+ let .Ok(gate)=kaspa.tn10_node_evidence.catalog_gate(co,kaspa.tn10_sync_progress.catalog_view(old),row) else{return .Err("Current candidate catalog refused")}
+ if rr.id!=t.target||rr.write_allowed||rr.live_admission_allowed||gate.id!=t.target||gate.row!=row||
+  gate.barriers!=rr.barriers||!gate.barriers.contains(.DurableCurrentTn10Authority)||
+  !gate.barriers.contains(.RootAuthenticatedAcceptedPastUtxos)||!gate.barriers.contains(.ContextualTransactionRules){
+  return .Err("Current candidate barriers refused")
+ }
+ let isolated=false;let body_digest:Option<Vec<u8>>=.None
+ if rr.body is .Some(e){
+   if e.block_id!=t.target{return .Err("Isolated body identity refused")}
+   isolated=e.outcome is .Accepted(_)
+   if isolated{body_digest=.Some(e.body_digest.clone())}
+ }
+ if isolated==gate.barriers.contains(.BoundBody){return .Err("Isolated body barrier disagrees")}
+ let .Ok(ix)=kaspa.tn10_local_authority.prepare_index(auth,b,rows,t.source) else{return .Err("Current predecessor index refused")}
+ let .Some(ir)=kaspa.tn10_local_authority.indexed_row(ix,row) else{return .Err("Current predecessor row refused")}
+ if ir.id!=t.target||ir.direct_ids.len()==0{return .Err("Current predecessor IDs refused")}
+ let unknown=unbound_orphan_parents(auth,ir.direct_ids)
+ // Local missing-list query must refuse, even if canonical isolated body
+ // has already arrived. No list can be inferred from capture visibility.
+ if !(genesis_missing_body_query(auth,t.target) is .Err(.MissingAuthenticatedSelectedChain)){return .Err("Current missing-list gate disagrees")}
+ .Ok(PostbodyCurrent{terminal:move t,authority:move auth,view:v.clone(),catalog:q.catalog_digest.clone(),lifecycle:snap.lifecycle_digest.clone(),
+   genesis:g.clone(),root:local.empty_utxo_root.clone(),row:row,isolated:isolated,body_digest:move body_digest,
+   direct:ir.direct_ids.clone(),unknown_parents:move unknown})
+}
+priv fn same_postbody_guard(a:PostbodyCurrent,b:PostbodyCurrent)->bool{
+ a.terminal.generation==b.terminal.generation&&a.terminal.source==b.terminal.source&&a.terminal.target==b.terminal.target&&
+ a.terminal.candidate_pin==b.terminal.candidate_pin&&a.terminal.declared_point==b.terminal.declared_point&&
+ a.catalog==b.catalog&&a.lifecycle==b.lifecycle&&a.genesis==b.genesis&&a.root==b.root&&a.row==b.row&&
+ a.isolated==b.isolated&&a.body_digest==b.body_digest&&a.direct==b.direct&&a.unknown_parents==b.unknown_parents
+}
+priv fn postbody_current_json(g:PostbodyCurrent)->str{
+ "\"target\":${quote(g.terminal.target)},\"sourcePin\":${quote(g.terminal.source)},\"generation\":${quote(g.terminal.generation)},\"catalog\":${quote(g.catalog)},\"candidateReviewPin\":${quote(g.terminal.candidate_pin)},\"lifecycleDigest\":${quote(g.lifecycle)},\"localGenesis\":${quote(g.genesis)},\"candidateRow\":${g.row},\"candidateIsolatedBodyPresent\":${jb(g.isolated)},\"candidateBodyDigest\":${optional_id(g.body_digest)},\"directParents\":${hashes(g.direct)},\"missingAuthenticatedOrphanParents\":${hashes(g.unknown_parents)},\"orphanParentPreflightBlocked\":${jb(g.unknown_parents.len()>0)},\"currentMissingBodyQueryRefused\":true,\"currentMissingBodyCount\":null,\"currentMissingBodyIndexAuthenticated\":false,\"currentBlocker\":\"${blocker_label(g.terminal.blocker)}\",\"orphanExecutorAvailable\":false,\"orphanRevalidationAttempted\":false,\"orphanQueueAuthority\":false,\"orphanRevalidationResults\":null,\"currentCompleteAllowed\":false,\"currentAdmissionAllowed\":false,\"stateImportAllowed\":false,\"stateWritten\":false,\"publicNetworkStarted\":false,\"synced\":false"
+}
+pub fn offline_postbody_current_review_command()->u8 needs{std.sys.Fs,std.sys.Env,std.sys.Stdio}{
+ let args:Vec<str>=[];for i in 0..7{let .Some(a)=std.sys.Env.arg(i) else{break};args.push(a)}
+ if args.len()!=6{return err("Expected offline-postbody-current-review LOOKAHEAD_PIN")}
+ let .Some(pin)=parse_hex(args[5]) else{return err("Invalid lookahead pin")}
+ let r=read_postbody_guard(args[1],args[2],args[3],pin)
+ let a=match r{.Ok(q)=>move q,.Err(e)=>return err(e)}
+ let r=read_postbody_guard(args[1],args[2],args[3],pin)
+ let b=match r{.Ok(q)=>move q,.Err(e)=>return err(e)}
+ if !same_postbody_guard(a,b){return err("Stale or changed authority during postbody current review")}
+ emit("{\"event\":\"offline-postbody-current-review\",\"network\":\"kaspa-testnet-10\",\"protocol\":11,${postbody_current_json(a)},\"postTransferAuthorityRechecked\":true}")
+}

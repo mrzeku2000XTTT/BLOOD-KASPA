@@ -1,0 +1,346 @@
+// Current v10/v11 read-only pruning wire evidence. No consensus authority or
+// storage writer. All phase transitions are sealed; a complete frame stream
+// is necessary but not sufficient for authentication/import.
+namespace kaspa.pruningwire
+pub const LEVELS:u64=251
+pub const WAIT:u64=120000
+pub const MAX_PROOF_WIRE:u64=67108864
+pub const MAX_PROOF_REFS:u64=65536
+pub const MAX_PROOF_UNIQUE:u64=4096
+pub const MAX_HEADER_BYTES:u64=262144
+pub const MAX_PROOF_CHUNKS:u64=8192
+pub const MAX_WIRE:u64=20971520
+pub const MAX_UTXO_ROWS:u64=1048576
+pub const MAX_UTXO_CHUNKS:u64=8192
+pub const SMT_CHUNK:u64=4096
+pub const SMT_WINDOW:u64=10
+pub const SMT_PROOF_INTERVAL:u64=1048576
+pub const MAX_SMT_ROWS:u64=2097152
+pub const MAX_SMT_CHUNKS:u64=65536
+@derive(Copy,Eq)
+pub enum Phase {Start,Receive,Ack,Done,Failed}
+@derive(Copy,Eq)
+pub enum Error {Protocol,Point,Bounds,Malformed,Clock,Timeout,Route,Order,Duplicate,Incomplete,UnexpectedPoint,Commitment,Interrupted,Terminal}
+@derive(Copy,Eq)
+pub enum Event {Data,NeedNext,Done}
+@derive(Copy)
+priv struct Var {v:u64,next:u64}
+@derive(Copy)
+priv struct Span {start:u64,end:u64}
+priv fn var(b:[u8],from:u64)->Option<Var> {
+    let p=from
+    let v:u64=0
+    for i in 0..10 {
+        if p>=b.len(){return .None}
+        let c=b[p].to_u64();p+=1
+        if i==9 && c>1 {return .None}
+        v=v|((c&127)<<(7*i))
+        if c<128 {if i>0 && c==0{return .None};return .Some(Var{v:v,next:p})}
+    }
+    .None
+}
+priv fn span(b:[u8],from:u64)->Option<Span>{
+    let .Some(x)=var(b,from) else{return .None}
+    if x.v>b.len()-x.next{return .None}
+    .Some(Span{start:x.next,end:x.next+x.v})
+}
+priv fn cp(b:[u8])->Vec<u8>{let a:Vec<u8>=[];for x in b {a.push(x)};move a}
+priv fn msg(f:u32,r:u32,body:Vec<u8>)->kaspa.peerstream.Envelope{
+    kaspa.peerstream.Envelope{payload_field:f,request_id:r,response_id:0,payload:body.clone()}
+}
+priv fn point_body(h:[u8])->Vec<u8>{let v:Vec<u8>=[10,34,10,32];for x in h{v.push(x)};move v}
+priv fn correct(m:kaspa.peerstream.Envelope,route:u32)->bool{m.request_id==0 && m.response_id==route}
+priv fn time_error(last:u64,now:u64)->Option<Error>{
+    if now<last || now>std.u64.MAX-WAIT{return .Some(.Clock)}
+    if now-last>=WAIT{return .Some(.Timeout)}
+    .None
+}
+priv fn less(a:[u8],b:[u8])->bool{
+    let n=if a.len()<b.len(){a.len()}else{b.len()}
+    for i in 0..n{if a[i]<b[i]{return true};if a[i]>b[i]{return false}}
+    a.len()<b.len()
+}
+
+// Exact PruningPointProofChunk protobuf. Level zero is the proto3 default.
+priv struct ProofChunk {level:u64,headers:Vec<Vec<u8>>}
+priv fn proof_chunk(b:[u8])->Option<ProofChunk>{
+    if b.len()>MAX_WIRE{return .None}
+    let p:u64=0
+    let level:u64=0
+    let seen=false
+    let hs:Vec<Vec<u8>>=[]
+    while p<b.len(){
+        let .Some(k)=var(b,p) else{return .None};p=k.next
+        if k.v==10{
+            if hs.len()>=kaspa.peerheader.MAX_CHUNK_HEADERS{return .None}
+            let .Some(x)=span(b,p) else{return .None}
+            if x.end==x.start || x.end-x.start>MAX_HEADER_BYTES{return .None}
+            hs.push(cp(b[x.start..x.end]));p=x.end
+        }else if k.v==16 && !seen{
+            let .Some(x)=var(b,p) else{return .None}
+            if x.v>=LEVELS{return .None};level=x.v;seen=true;p=x.next
+        }else{return .None}
+    }
+    if hs.len()==0{return .None}
+    .Some(ProofChunk{level:level,headers:move hs})
+}
+// All levels required (descending, chunks within level). Intern equal wire
+// headers; different encodings with equal hash must have equal canonical bytes.
+pub struct ProofSession{
+    priv phase:Phase,priv route:u32,priv point:Vec<u8>,priv last:u64,
+    priv level:u64,priv chunks:u64,priv refs:u64,priv bytes:u64,priv canonical_bytes:u64,
+    priv headers:Vec<kaspa.peerheader.HeaderWitness>,priv wires:Vec<Vec<u8>>,priv rows:Vec<Vec<u64>>,
+    priv error:Option<Error>
+}
+pub struct ProofStarted{pub state:ProofSession,pub request:kaspa.peerstream.Envelope}
+pub struct ProofReview{
+    priv point:Vec<u8>,priv headers:Vec<kaspa.peerheader.HeaderWitness>,priv rows:Vec<Vec<u64>>,priv chunks:u64,priv refs:u64
+}
+pub fn start_proof(protocol:u32,route:u32,point:[u8],now:u64)->Result<ProofStarted,Error>{
+    if protocol!=11{return .Err(.Protocol)}
+    if point.len()!=32{return .Err(.Point)}
+    if now>std.u64.MAX-WAIT{return .Err(.Clock)}
+    let rows:Vec<Vec<u64>>=[];for i in 0..LEVELS{rows.push([])}
+    .Ok(ProofStarted{state:ProofSession{phase:.Receive,route:route,point:cp(point),last:now,
+        level:LEVELS-1,chunks:0,refs:0,bytes:0,canonical_bytes:0,headers:[],wires:[],rows:move rows,error:.None},
+        request:msg(48,route,[])})
+}
+pub fn proof_phase(s:ProofSession)->Phase{s.phase}
+pub fn proof_error(s:ProofSession)->Option<Error>{s.error}
+priv fn poison_proof(mut s:ProofSession,e:Error){s.phase=.Failed;s.headers=[];s.wires=[];s.rows=[];s.error=.Some(e)}
+pub fn interrupt_proof(mut s:ProofSession){if s.phase!=.Done{poison_proof(mut s,.Interrupted)}}
+priv fn intern(mut s:ProofSession,raw:[u8])->Option<u64>{
+    for i in 0..s.wires.len(){if s.wires[i]==raw{return .Some(i)}}
+    let .Some(w)=kaspa.peerheader.decode_header(raw) else{return .None}
+    if w.canonical.len()>MAX_HEADER_BYTES{return .None}
+    for i in 0..s.headers.len(){
+        if s.headers[i].hash==w.hash{if s.headers[i].canonical!=w.canonical{return .None};return .Some(i)}
+    }
+    if s.headers.len()>=MAX_PROOF_UNIQUE || w.canonical.len()>MAX_PROOF_WIRE-s.canonical_bytes{return .None}
+    let i=s.headers.len();s.canonical_bytes+=w.canonical.len();s.headers.push(move w);s.wires.push(cp(raw));.Some(i)
+}
+priv fn proof_data(mut s:ProofSession,raw:[u8])->Option<Error>{
+    if s.chunks>=MAX_PROOF_CHUNKS || raw.len()>MAX_PROOF_WIRE-s.bytes{return .Some(.Bounds)}
+    let .Some(c)=proof_chunk(raw) else{return .Some(.Malformed)}
+    if c.headers.len()>MAX_PROOF_REFS-s.refs{return .Some(.Bounds)}
+    if c.level!=s.level{
+        if s.level==0 || c.level!=s.level-1 || s.rows[s.level].len()==0{return .Some(.Order)}
+        s.level=c.level
+    }
+    for h in c.headers{
+        let .Some(i)=intern(mut s,h) else{return .Some(.Malformed)}
+        for a in s.rows[s.level]{if a==i{return .Some(.Duplicate)}}
+        s.rows[s.level].push(i);s.refs+=1
+    }
+    s.chunks+=1;s.bytes+=raw.len();.None
+}
+pub fn receive_proof(mut s:ProofSession,m:kaspa.peerstream.Envelope,now:u64)->Result<Event,Error>{
+    if s.phase!=.Receive{return .Err(.Terminal)}
+    if time_error(s.last,now) is .Some(e){poison_proof(mut s,e);return .Err(e)}
+    if !correct(m,s.route){poison_proof(mut s,.Route);return .Err(.Route)}
+    if m.payload_field==64{
+        if proof_data(mut s,m.payload) is .Some(e){poison_proof(mut s,e);return .Err(e)}
+        s.last=now;return .Ok(.Data)
+    }
+    if m.payload_field!=65 || m.payload.len()!=0{poison_proof(mut s,.Order);return .Err(.Order)}
+    if s.level!=0 || s.rows[0].len()==0{poison_proof(mut s,.Incomplete);return .Err(.Incomplete)}
+    let i=s.rows[0][s.rows[0].len()-1]
+    if s.headers[i].hash!=s.point{poison_proof(mut s,.Point);return .Err(.Point)}
+    s.phase=.Done;.Ok(.Done)
+}
+pub fn proof_review(s:ProofSession)->Option<ProofReview>{
+    if s.phase!=.Done{return .None}
+    .Some(ProofReview{point:s.point.clone(),headers:s.headers.clone(),rows:s.rows.clone(),chunks:s.chunks,refs:s.refs})
+}
+pub fn proof_point(r:ProofReview)->Vec<u8>{r.point.clone()}
+pub fn proof_headers(r:ProofReview)->Vec<kaspa.peerheader.HeaderWitness>{r.headers.clone()}
+pub fn proof_levels(r:ProofReview)->Vec<Vec<u64>>{r.rows.clone()}
+pub fn proof_chunks(r:ProofReview)->u64{r.chunks}
+pub fn proof_refs(r:ProofReview)->u64{r.refs}
+pub fn proof_import_allowed(r:ProofReview)->bool{false}
+
+// Snapshot stream of actual protobuf UTXO rows. Bind root against a separate
+// independent commitment. This is a capped read-only MuHash check, never import.
+pub struct UtxoSession{
+    priv phase:Phase,priv point:Vec<u8>,priv commit:Vec<u8>,priv last:u64,
+    priv chunks:u64,priv acks:u64,priv bytes:u64,priv short:bool,
+    priv rows:u64,priv last_key:Vec<u8>,priv accumulator:Option<kaspa.utxocommitment.MuHash>,priv root:Option<Vec<u8>>,priv error:Option<Error>
+}
+pub struct UtxoStarted{pub state:UtxoSession,pub request:kaspa.peerstream.Envelope}
+pub struct UtxoReview{priv point:Vec<u8>,priv root:Vec<u8>,priv rows:u64,priv chunks:u64,priv acks:u64}
+pub fn start_utxo(point:[u8],commitment:[u8],now:u64)->Result<UtxoStarted,Error>{
+    if point.len()!=32 || commitment.len()!=32{return .Err(.Point)}
+    if now>std.u64.MAX-WAIT{return .Err(.Clock)}
+    .Ok(UtxoStarted{state:UtxoSession{phase:.Receive,point:cp(point),commit:cp(commitment),last:now,chunks:0,acks:0,
+       bytes:0,short:false,rows:0,last_key:[],accumulator:.Some(kaspa.utxocommitment.empty()),root:.None,error:.None},request:msg(44,0,point_body(point))})
+}
+pub fn utxo_phase(s:UtxoSession)->Phase{s.phase}
+pub fn utxo_error(s:UtxoSession)->Option<Error>{s.error}
+priv fn poison_utxo(mut s:UtxoSession,e:Error){s.phase=.Failed;s.last_key=[];s.accumulator=.None;s.root=.None;s.error=.Some(e)}
+pub fn interrupt_utxo(mut s:UtxoSession){if s.phase!=.Done{poison_utxo(mut s,.Interrupted)}}
+pub fn receive_utxo(mut s:UtxoSession,m:kaspa.peerstream.Envelope,now:u64)->Result<Event,Error>{
+    if s.phase==.Done || s.phase==.Failed{return .Err(.Terminal)}
+    if s.phase!=.Receive{poison_utxo(mut s,.Order);return .Err(.Order)}
+    if time_error(s.last,now) is .Some(e){poison_utxo(mut s,e);return .Err(e)}
+    if !correct(m,0){poison_utxo(mut s,.Route);return .Err(.Route)}
+    if m.payload_field==27 && m.payload.len()==0{poison_utxo(mut s,.UnexpectedPoint);return .Err(.UnexpectedPoint)}
+    if m.payload_field==25{
+        if s.short{poison_utxo(mut s,.Order);return .Err(.Order)}
+        if s.chunks>=MAX_UTXO_CHUNKS || m.payload.len()>MAX_PROOF_WIRE-s.bytes{poison_utxo(mut s,.Bounds);return .Err(.Bounds)}
+        let .Some(rows)=kaspa.pruningimport.decode_chunk(m.payload) else{poison_utxo(mut s,.Malformed);return .Err(.Malformed)}
+        if rows.len()>MAX_UTXO_ROWS-s.rows{poison_utxo(mut s,.Bounds);return .Err(.Bounds)}
+        // Exact DB key ordering is required by the Rust seek-iterator stream.
+        // Keeping only the previous key is sufficient to detect all repeats or regressions.
+        let .Some(acc)=s.accumulator.clone() else{poison_utxo(mut s,.Incomplete);return .Err(.Incomplete)}
+        for x in rows{
+            let .Some(k)=kaspa.utxokey.encode_key(x.tx_id,x.index) else{poison_utxo(mut s,.Malformed);return .Err(.Malformed)}
+            if s.last_key.len()!=0 && !less(s.last_key,k){poison_utxo(mut s,.Duplicate);return .Err(.Duplicate)}
+            let .Some(next)=kaspa.utxocommitment.insert_utxo(acc,x) else{poison_utxo(mut s,.Commitment);return .Err(.Commitment)}
+            acc=move next;s.last_key=move k;s.rows+=1
+        }
+        s.accumulator=.Some(move acc)
+        s.short=rows.len()<kaspa.pruningimport.MAX_CHUNK_ROWS;s.chunks+=1;s.bytes+=m.payload.len();s.last=now
+        if s.chunks%99==0{s.phase=.Ack;return .Ok(.NeedNext)}
+        return .Ok(.Data)
+    }
+    if m.payload_field==34 && m.payload.len()==0{
+        if s.chunks==0 || !s.short{poison_utxo(mut s,.Incomplete);return .Err(.Incomplete)}
+        let .Some(acc)=s.accumulator.clone() else{poison_utxo(mut s,.Commitment);return .Err(.Commitment)}
+        let .Some(root)=kaspa.utxocommitment.finalize(acc) else{poison_utxo(mut s,.Commitment);return .Err(.Commitment)}
+        if root!=s.commit{poison_utxo(mut s,.Commitment);return .Err(.Commitment)}
+        s.root=.Some(move root);s.phase=.Done;return .Ok(.Done)
+    }
+    poison_utxo(mut s,.Order);.Err(.Order)
+}
+pub fn next_utxo(mut s:UtxoSession,now:u64)->Result<kaspa.peerstream.Envelope,Error>{
+    if s.phase!=.Ack{return .Err(.Order)}
+    if time_error(s.last,now) is .Some(e){poison_utxo(mut s,e);return .Err(e)}
+    s.phase=.Receive;s.acks+=1;s.last=now;.Ok(msg(33,0,[]))
+}
+pub fn utxo_review(s:UtxoSession)->Option<UtxoReview>{
+    if s.phase!=.Done{return .None}
+    let .Some(root)=s.root else{return .None}
+    .Some(UtxoReview{point:s.point.clone(),root:root.clone(),rows:s.rows,chunks:s.chunks,acks:s.acks})
+}
+pub fn utxo_root(r:UtxoReview)->Vec<u8>{r.root.clone()}
+pub fn utxo_rows(r:UtxoReview)->u64{r.rows}
+pub fn utxo_chunks(r:UtxoReview)->u64{r.chunks}
+pub fn utxo_acks(r:UtxoReview)->u64{r.acks}
+pub fn utxo_point(r:UtxoReview)->Vec<u8>{r.point.clone()}
+pub fn utxo_import_allowed(r:UtxoReview)->bool{false}
+
+// Current KIP21 SMT wire stream. Shape and pacing only; no proof-root or
+// lane/sequence-commit validation. Caller must independently authenticate
+// metadata and verify every required sample and final streamed root.
+pub struct SmtMeta{pub lanes_root:Vec<u8>,pub payload_and_context:Vec<u8>,pub parent_seq:Vec<u8>,pub count:u64}
+pub struct SmtLane{pub key:Vec<u8>,pub tip:Vec<u8>,pub score:u64,pub proof:Vec<u8>}
+@derive(Copy)
+pub struct SmtProofShape{pub terminal:u8,pub depth:u64,pub siblings:u64}
+pub fn smt_proof_shape(b:[u8])->Option<SmtProofShape>{
+    if b.len()<33{return .None}
+    let tag=b[32];let depth:u64=256;let off:u64=33
+    if tag==1 || tag==2{
+        if b.len()<34{return .None};depth=b[33].to_u64();off=if tag==1{34}else{98}
+    }else if tag!=0{return .None}
+    if b.len()<off{return .None}
+    let n:u64=0
+    for d in 0..depth{if b[d/8]&(1<<(d%8)).to_u8()==0{n+=1}}
+    if b.len()-off!=n*32{return .None}
+    .Some(SmtProofShape{terminal:tag,depth:depth,siblings:n})
+}
+pub fn decode_smt_metadata(b:[u8])->Option<SmtMeta>{
+    if b.len()>109{return .None}
+    let p:u64=0;let data:Vec<u8>=[];let count:u64=0;let seen=false
+    while p<b.len(){
+        let .Some(k)=var(b,p) else{return .None};p=k.next
+        if k.v==10 && data.len()==0{
+            let .Some(x)=span(b,p) else{return .None};if x.end-x.start!=96{return .None};data=cp(b[x.start..x.end]);p=x.end
+        }else if k.v==16 && !seen{
+            let .Some(x)=var(b,p) else{return .None};count=x.v;seen=true;p=x.next
+        }else{return .None}
+    }
+    if data.len()!=96 || count>MAX_SMT_ROWS{return .None}
+    .Some(SmtMeta{lanes_root:cp(data[0..32]),payload_and_context:cp(data[32..64]),parent_seq:cp(data[64..96]),count:count})
+}
+priv fn lane(b:[u8])->Option<SmtLane>{
+    let p:u64=0;let data:Vec<u8>=[];let score:u64=0;let proof:Vec<u8>=[];let have_proof=false;let have_score=false
+    while p<b.len(){
+        let .Some(k)=var(b,p) else{return .None};p=k.next
+        if k.v==10 && data.len()==0{
+            let .Some(x)=span(b,p) else{return .None};if x.end-x.start!=64{return .None};data=cp(b[x.start..x.end]);p=x.end
+        }else if k.v==16 && !have_score{
+            let .Some(x)=var(b,p) else{return .None};score=x.v;have_score=true;p=x.next
+        }else if k.v==26 && !have_proof{
+            let .Some(x)=span(b,p) else{return .None};if x.end-x.start>8290{return .None};proof=cp(b[x.start..x.end]);have_proof=true;p=x.end
+        }else{return .None}
+    }
+    if data.len()!=64{return .None}
+    .Some(SmtLane{key:cp(data[0..32]),tip:cp(data[32..64]),score:score,proof:move proof})
+}
+pub struct SmtSession{
+    priv phase:Phase,priv point:Vec<u8>,priv last:u64,priv meta:Option<SmtMeta>,priv count:u64,
+    priv chunks:u64,priv acks:u64,priv sampled:u64,priv last_key:Vec<u8>,priv error:Option<Error>
+}
+pub struct SmtStarted{pub state:SmtSession,pub request:kaspa.peerstream.Envelope}
+pub struct SmtRead{pub event:Event,pub lanes:Vec<SmtLane>}
+pub struct SmtReview{priv point:Vec<u8>,priv meta:SmtMeta,priv chunks:u64,priv acks:u64,priv samples:u64}
+pub fn start_smt(point:[u8],now:u64)->Result<SmtStarted,Error>{
+    if point.len()!=32{return .Err(.Point)};if now>std.u64.MAX-WAIT{return .Err(.Clock)}
+    .Ok(SmtStarted{state:SmtSession{phase:.Start,point:cp(point),last:now,meta:.None,count:0,chunks:0,acks:0,sampled:0,last_key:[],error:.None},request:msg(59,0,point_body(point))})
+}
+pub fn smt_phase(s:SmtSession)->Phase{s.phase}
+pub fn smt_error(s:SmtSession)->Option<Error>{s.error}
+pub fn smt_metadata(s:SmtSession)->Option<SmtMeta>{s.meta.clone()}
+priv fn poison_smt(mut s:SmtSession,e:Error){s.phase=.Failed;s.meta=.None;s.last_key=[];s.error=.Some(e)}
+pub fn interrupt_smt(mut s:SmtSession){if s.phase!=.Done{poison_smt(mut s,.Interrupted)}}
+priv fn smt_lanes(b:[u8],at:u64,left:u64,last:[u8])->Option<Vec<SmtLane>>{
+    if b.len()>MAX_WIRE || left==0{return .None}
+    let p:u64=0;let out:Vec<SmtLane>=[];let prev=cp(last)
+    while p<b.len(){
+        if out.len()>=SMT_CHUNK || out.len()>=left{return .None}
+        let .Some(k)=var(b,p) else{return .None};if k.v!=10{return .None}
+        let .Some(x)=span(b,k.next) else{return .None};p=x.end
+        let .Some(e)=lane(b[x.start..x.end]) else{return .None}
+        if prev.len()!=0 && !less(prev,e.key){return .None}
+        if (at+out.len())%SMT_PROOF_INTERVAL==0{
+            if smt_proof_shape(e.proof).is_none(){return .None}
+        }else if e.proof.len()!=0{return .None}
+        prev=e.key.clone();out.push(move e)
+    }
+    if out.len()==0{return .None};.Some(move out)
+}
+pub fn receive_smt(mut s:SmtSession,m:kaspa.peerstream.Envelope,now:u64)->Result<SmtRead,Error>{
+    if s.phase==.Done || s.phase==.Failed{return .Err(.Terminal)}
+    if s.phase==.Ack{poison_smt(mut s,.Order);return .Err(.Order)}
+    if time_error(s.last,now) is .Some(e){poison_smt(mut s,e);return .Err(e)}
+    if !correct(m,0){poison_smt(mut s,.Route);return .Err(.Route)}
+    if m.payload_field==27 && m.payload.len()==0{poison_smt(mut s,.UnexpectedPoint);return .Err(.UnexpectedPoint)}
+    if s.phase==.Start && m.payload_field==60{
+        let .Some(md)=decode_smt_metadata(m.payload) else{poison_smt(mut s,.Malformed);return .Err(.Malformed)}
+        s.phase=if md.count==0{.Done}else{.Receive};s.meta=.Some(move md);s.last=now
+        return .Ok(SmtRead{event:if s.phase==.Done{.Done}else{.Data},lanes:[]})
+    }
+    if s.phase!=.Receive || m.payload_field!=61{poison_smt(mut s,.Order);return .Err(.Order)}
+    if s.chunks>=MAX_SMT_CHUNKS{poison_smt(mut s,.Bounds);return .Err(.Bounds)}
+    let .Some(md)=s.meta else{poison_smt(mut s,.Incomplete);return .Err(.Incomplete)}
+    let .Some(rows)=smt_lanes(m.payload,s.count,md.count-s.count,s.last_key) else{poison_smt(mut s,.Malformed);return .Err(.Malformed)}
+    for e in rows{if e.proof.len()!=0{s.sampled+=1}}
+    s.count+=rows.len();s.chunks+=1;s.last_key=rows[rows.len()-1].key.clone();s.last=now
+    let e:Event=if s.count==md.count{s.phase=.Done;.Done}else if s.chunks%SMT_WINDOW==0{s.phase=.Ack;.NeedNext}else{.Data}
+    .Ok(SmtRead{event:e,lanes:move rows})
+}
+pub fn next_smt(mut s:SmtSession,now:u64)->Result<kaspa.peerstream.Envelope,Error>{
+    if s.phase!=.Ack{return .Err(.Order)}
+    if time_error(s.last,now) is .Some(e){poison_smt(mut s,e);return .Err(e)}
+    s.phase=.Receive;s.acks+=1;s.last=now;.Ok(msg(63,0,[]))
+}
+pub fn smt_review(s:SmtSession)->Option<SmtReview>{
+    if s.phase!=.Done{return .None};let .Some(m)=s.meta else{return .None}
+    .Some(SmtReview{point:s.point.clone(),meta:m.clone(),chunks:s.chunks,acks:s.acks,samples:s.sampled})
+}
+pub fn smt_review_metadata(r:SmtReview)->SmtMeta{r.meta.clone()}
+pub fn smt_review_chunks(r:SmtReview)->u64{r.chunks}
+pub fn smt_review_acks(r:SmtReview)->u64{r.acks}
+pub fn smt_review_samples(r:SmtReview)->u64{r.samples}
+pub fn smt_review_point(r:SmtReview)->Vec<u8>{r.point.clone()}
+pub fn smt_import_allowed(r:SmtReview)->bool{false}

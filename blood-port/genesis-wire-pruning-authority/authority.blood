@@ -1,0 +1,159 @@
+// Exact configured local TN10 genesis proof and empty snapshot over real
+// wire framing. No ordinary proof adoption, accepted state, or networking.
+namespace kaspa.genesis_wire_pruning
+@derive(Copy,Eq)
+pub enum Error{Bounds,WrongProtocol,WrongCapturePin,WrongGenesisPin,WrongProofSeal,MalformedWire,WrongPoint,
+    ProofSession,ProofShape,ProofComparison,SnapshotSession,SnapshotRoot,Layout,MissingHistoricalAuthority,UnexpectedProbe}
+pub struct Capture{
+    pub protocol:u32,pub proof_route:u32,pub proof_frames:Vec<Vec<u8>>,pub utxo_frames:Vec<Vec<u8>>,
+    pub trusted_probe_frames:Vec<Vec<u8>>,pub smt_probe_frames:Vec<Vec<u8>>,pub v10_proof_probe_frames:Vec<Vec<u8>>
+}
+pub struct Report{
+    pub capture_pin:Vec<u8>,pub genesis_pin:Vec<u8>,pub proof_seal:Vec<u8>,
+    pub genesis:Vec<u8>,pub empty_utxo_root:Vec<u8>,pub proof_levels:u64,pub proof_chunks:u64,
+    pub proof_refs:u64,pub unique_headers:u64,pub utxo_chunks:u64,pub utxo_rows:u64,
+    pub genesis_body_root_verified:bool,pub genesis_proof_validated:bool,
+    pub genesis_empty_snapshot_matches:bool,pub genesis_chain_layout_verified:bool,
+    pub isolated_configured_genesis_only:bool,pub trusted_genesis_refusal_observed:bool,
+    pub smt_genesis_refusal_observed:bool,pub v10_proof_refusal_observed:bool,pub probe_frames:u64,pub complete_trusted_data_stream:bool,
+    pub ordinary_snapshot_smt_verified:bool,pub complete_current_history_authenticated:bool,
+    pub ordinary_pruning_import_allowed:bool
+}
+pub struct Root{
+    priv local:kaspa.pruning_history.GenesisState,priv receipt:Report
+}
+priv fn bytes(v:[u8])->Vec<u8>{let b:Vec<u8>=[];for x in v{b.push(x)};b}
+priv fn hash(b:[u8])->Vec<u8>{bytes(std.crypto.sha256(b))}
+priv fn append(mut b:Vec<u8>,v:[u8]){for x in v{b.push(x)}}
+priv fn le(mut b:Vec<u8>,n:u64){for k in 0..8{b.push(((n>>(8*k))&255).to_u8())}}
+priv fn blob(mut b:Vec<u8>,v:[u8]){le(mut b,v.len());append(mut b,v)}
+// Exactly bounded observed wire transcript envelope, no external identity
+// proof in the digest. Caller independently pins observed capture bytes.
+pub fn capture_pin(c:Capture)->Option<Vec<u8>>{
+    if c.proof_frames.len()!=252||c.utxo_frames.len()!=2||c.trusted_probe_frames.len()!=2||
+        c.smt_probe_frames.len()!=1||c.v10_proof_probe_frames.len()!=1{return .None}
+    let b=bytes(b"KBGPW001");le(mut b,c.protocol.to_u64());le(mut b,c.proof_route.to_u64())
+    let total:u64=0
+    for group in [c.proof_frames.clone(),c.utxo_frames.clone(),c.trusted_probe_frames.clone(),c.smt_probe_frames.clone(),c.v10_proof_probe_frames.clone()]{
+        le(mut b,group.len())
+        for frame in group{
+            if frame.len()==0||frame.len()>1024||frame.len()>262144-total{return .None}
+            total+=frame.len();blob(mut b,frame)
+        }
+    }
+    .Some(hash(b))
+}
+priv fn exact_reject(wire:[u8],reason:[u8])->bool{
+    let .Some(m)=kaspa.peerstream.decode_envelope(wire,1024) else{return false}
+    if reason.len()>=128||m.payload_field!=22||m.request_id!=0||m.response_id!=0{return false}
+    let expected:Vec<u8>=[10u8,reason.len().to_u8()];append(mut expected,reason)
+    m.payload==expected
+}
+// Separate real negative official reference exchanges. The partial
+// pruning-points list is canonical genesis, explicitly not a completed
+// trusted subdag; actual Reject frames never authorize state.
+priv fn probes(c:Capture,g:kaspa.pruning_history.GenesisReport,seed:kaspa.genesis_bootstrap.Bootstrap)->bool{
+    let .Some(m)=kaspa.peerstream.decode_envelope(c.trusted_probe_frames[0],1024) else{return false}
+    if m.payload_field!=47||m.request_id!=0||m.response_id!=73{return false}
+    let .Some(points)=kaspa.trustedwire.decode_points(m.payload) else{return false}
+    if points.len()!=1||points[0].witness.hash!=g.point||points[0].witness.canonical!=kaspa.genesis_bootstrap.header_preimage(seed){return false}
+    exact_reject(c.trusted_probe_frames[1],b"local pruning point is genesis f896a3034873be1739fc4359236899fd3d65d2bc94f9780df0d0da3eb1cc4370")&&
+      exact_reject(c.smt_probe_frames[0],b"cannot export SMT metadata: pruning point is genesis")&&
+      exact_reject(c.v10_proof_probe_frames[0],b"pruning-proof IBD requires P2P protocol v11 or later because v10 does not support chunked proofs")
+}
+priv fn reference_bundle(seed:kaspa.genesis_bootstrap.Bootstrap)->Option<kaspa.pruningproofstructure.Bundle>{
+    let m=kaspa.genesis_bootstrap.metadata(seed)
+    let .Some(h)=kaspa.header.parse_preimage(kaspa.genesis_bootstrap.header_preimage(seed)) else{return .None}
+    let rows:Vec<kaspa.pruningproofstructure.ProofRows>=[]
+    for k in 0..251{rows.push(kaspa.pruningproofstructure.ProofRows{headers:[0u64]})}
+    .Some(kaspa.pruningproofstructure.Bundle{headers:[kaspa.pruningproofstructure.ClaimedHeader{header:h,claimed_hash:m.genesis_hash.clone()}],
+        proof:rows,daa_contexts:[],relay_work_be:Vec.filled(24,0u8)})
+}
+priv fn bind_reviews(seed:kaspa.genesis_bootstrap.Bootstrap,g:kaspa.pruning_history.GenesisState,
+    proof:kaspa.pruningwire.ProofReview,snap:kaspa.pruningwire.UtxoReview,capture:[u8],expected_proof:[u8])->Result<Root,Error>{
+    let .Ok(local)=kaspa.pruning_history.genesis_report(g) else{return .Err(.WrongGenesisPin)}
+    let id=local.point;let root=local.root
+    let headers=kaspa.pruningwire.proof_headers(proof);let levels=kaspa.pruningwire.proof_levels(proof)
+    if kaspa.pruningwire.proof_point(proof)!=id||kaspa.pruningwire.proof_import_allowed(proof){return .Err(.WrongPoint)}
+    if headers.len()!=1||levels.len()!=251||kaspa.pruningwire.proof_chunks(proof)!=251||kaspa.pruningwire.proof_refs(proof)!=251{return .Err(.ProofShape)}
+    if headers[0].hash!=id||headers[0].canonical!=kaspa.genesis_bootstrap.header_preimage(seed){return .Err(.WrongPoint)}
+    let rows:Vec<kaspa.pruningproofstructure.ProofRows>=[]
+    for l in levels{
+        if l!=[0u64]{return .Err(.ProofShape)}
+        rows.push(kaspa.pruningproofstructure.ProofRows{headers:l.clone()})
+    }
+    // The challenger is derived from the actual decoded proof stream.
+    // The defender is independently constructed from pinned local genesis.
+    let challenger=kaspa.pruningproofstructure.Bundle{
+        headers:[kaspa.pruningproofstructure.ClaimedHeader{header:headers[0].header.clone(),claimed_hash:headers[0].hash.clone()}],
+        proof:rows,daa_contexts:[],relay_work_be:Vec.filled(24,0u8)}
+    let .Some(defender)=reference_bundle(seed) else{return .Err(.WrongGenesisPin)}
+    let policy=kaspa.pruningproofstructure.pinned_tn10()
+    let .Some(local_pin)=kaspa.pruningproofstructure.bundle_pin(defender,policy) else{return .Err(.ProofShape)}
+    let .Some(remote_pin)=kaspa.pruningproofstructure.bundle_pin(challenger,policy) else{return .Err(.ProofShape)}
+    if expected_proof.len()!=32||expected_proof!=local_pin||local_pin!=remote_pin{return .Err(.WrongProofSeal)}
+    let .Ok(r)=kaspa.pruningproofstructure.authenticate_compare(.Some(defender),challenger,policy,.Some(.Genesis),.Some(.Genesis))
+        else{return .Err(.ProofComparison)}
+    if r.defender_pin!=local_pin||r.challenger_pin!=remote_pin||r.lab_projection||r.import_allowed||
+        !(r.comparison.reason is .DefenderGenesis)||r.defender_daa.len()!=1||r.challenger_daa.len()!=1||
+        !r.defender_daa[0].genesis||!r.challenger_daa[0].genesis||r.challenger_daa[0].expected_daa_score!=0{return .Err(.ProofComparison)}
+    if kaspa.pruningwire.utxo_point(snap)!=id||kaspa.pruningwire.utxo_rows(snap)!=0||
+        kaspa.pruningwire.utxo_root(snap)!=root||kaspa.pruningwire.utxo_chunks(snap)!=1||
+        kaspa.pruningwire.utxo_acks(snap)!=0||kaspa.pruningwire.utxo_import_allowed(snap){return .Err(.SnapshotRoot)}
+    // Genesis is exceptional: the local immutable bootstrap already owns
+    // its verified fixed canonical body and empty UTXO state. Do NOT claim
+    // an official trusted anticone or SMT stream for configured genesis.
+    let .Ok(layout)=kaspa.pruning_history.check_apply_layout(.PinnedTn10,kaspa.pruning_history.Request{
+        point:id.clone(),source:[kaspa.pruning_history.Raw{id:id.clone(),preimage:headers[0].canonical.clone()}],
+        proof_ids:[id.clone()],trusted:[kaspa.pruning_history.Member{id:id.clone(),body:.Some(kaspa.genesis_bootstrap.body_fixture(seed))}],tail:[]})
+        else{return .Err(.Layout)}
+    if !layout.structural_apply_checks_pass||!layout.chain.complete||layout.chain.steps!=1||
+        layout.chain.cutoff!=id||layout.chain.shortcut!=id||layout.body_root_matches!=1||
+        !layout.point_body_present||layout.current_import_allowed{return .Err(.Layout)}
+    .Ok(Root{local:g.clone(),receipt:Report{capture_pin:bytes(capture),genesis_pin:local.pin.clone(),proof_seal:remote_pin.clone(),
+        genesis:id.clone(),empty_utxo_root:root.clone(),proof_levels:251,proof_chunks:251,proof_refs:251,unique_headers:1,
+        utxo_chunks:1,utxo_rows:0,genesis_body_root_verified:true,genesis_proof_validated:true,
+        genesis_empty_snapshot_matches:true,genesis_chain_layout_verified:true,isolated_configured_genesis_only:true,
+        trusted_genesis_refusal_observed:true,smt_genesis_refusal_observed:true,v10_proof_refusal_observed:true,probe_frames:4,
+        complete_trusted_data_stream:false,ordinary_snapshot_smt_verified:false,complete_current_history_authenticated:false,
+        ordinary_pruning_import_allowed:false}})
+}
+// The capture lane replays exact raw ordered envelopes through actual sealed
+// wire stream sessions; no public DAA/body validity booleans or raw receipt
+// structs may mint authority. Exact proof shape and empty root are checked
+// independently of any captured peer's claim.
+pub fn verify_capture(seed:kaspa.genesis_bootstrap.Bootstrap,c:Capture,independent_capture:[u8],
+    expected_genesis:[u8],expected_proof:[u8])->Result<Root,Error>{
+    if c.protocol!=11||c.proof_route==0{return .Err(.WrongProtocol)}
+    let .Some(pin)=capture_pin(c) else{return .Err(.Bounds)}
+    if independent_capture.len()!=32||independent_capture!=pin{return .Err(.WrongCapturePin)}
+    let .Ok(g)=kaspa.pruning_history.open_genesis(seed,expected_genesis) else{return .Err(.WrongGenesisPin)}
+    let .Ok(local)=kaspa.pruning_history.genesis_report(g) else{return .Err(.WrongGenesisPin)}
+    if !probes(c,local,seed){return .Err(.UnexpectedProbe)}
+    let .Ok(a)=kaspa.pruningwire.start_proof(c.protocol,c.proof_route,local.point,1) else{return .Err(.ProofSession)}
+    let state=a.state
+    for i in 0..c.proof_frames.len(){
+        let .Some(m)=kaspa.peerstream.decode_envelope(c.proof_frames[i],1024) else{return .Err(.MalformedWire)}
+        let e=kaspa.pruningwire.receive_proof(mut state,m,i+2)
+        if i+1==c.proof_frames.len(){if !(e is .Ok(.Done)){return .Err(.ProofSession)}}
+        else{if !(e is .Ok(.Data)){return .Err(.ProofSession)}}
+    }
+    let .Some(proof)=kaspa.pruningwire.proof_review(state) else{return .Err(.ProofSession)}
+    let .Ok(start)=kaspa.pruningwire.start_utxo(local.point,local.root,1) else{return .Err(.SnapshotSession)}
+    let us=start.state
+    for i in 0..c.utxo_frames.len(){
+        let .Some(m)=kaspa.peerstream.decode_envelope(c.utxo_frames[i],1024) else{return .Err(.MalformedWire)}
+        let e=kaspa.pruningwire.receive_utxo(mut us,m,i+2)
+        if i==1{if !(e is .Ok(.Done)){return .Err(.SnapshotSession)}}
+        else{if !(e is .Ok(.Data)){return .Err(.SnapshotSession)}}
+    }
+    let .Some(snap)=kaspa.pruningwire.utxo_review(us) else{return .Err(.SnapshotSession)}
+    bind_reviews(seed,g,proof,snap,pin,expected_proof)
+}
+pub fn report(root:Root)->Report{root.receipt.clone()}
+// Only immutable configured local genesis. This cannot grant an ordinary
+// block/processing pruning authority even if the caller has valid PoW.
+pub fn local_state_at(root:Root,id:[u8])->Result<kaspa.pruning_history.GenesisState,Error>{
+    if id.len()!=32||id!=root.receipt.genesis{return .Err(.MissingHistoricalAuthority)}
+    .Ok(root.local.clone())
+}

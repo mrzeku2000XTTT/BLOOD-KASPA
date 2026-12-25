@@ -1,0 +1,165 @@
+// Actual read-only independently checked official loopback reference client.
+// General wire state is in the separate sealed package; reference binary is
+// fresh configured TN10 genesis only. No external dial or authority handoff.
+namespace kaspa.reference
+priv fn hex(b:[u8])->str{let a=std.text.Builder.new();for x in b{a.push_hex(x.to_u64(),2,.Lower)};a.finish()}
+priv fn mark(s:str) needs {std.sys.Stdio} fails {std.sys.IoError}{std.sys.Stdio.write_out(s)?}
+priv fn now()->u64 needs {std.sys.Clock}{std.sys.Clock.now()/1000000}
+priv fn send_msg(mut ch:grpc.Channel,tx:grpc.CallSender,m:kaspa.peerstream.Envelope) needs {std.sys.Net,std.sys.Poll,std.sys.Clock} fails {grpc.Status}{
+    let .Some(w)=kaspa.peerstream.encode_envelope(m,kaspa.pruningwire.MAX_WIRE) else{fail grpc.Status.internal("bad request envelope")}
+    grpc.Channel.send(mut ch,tx,w)?
+}
+priv fn send_ibd(mut ch:grpc.Channel,tx:grpc.CallSender,m:kaspa.ibd.Message) needs {std.sys.Net,std.sys.Poll,std.sys.Clock} fails {grpc.Status}{
+    send_msg(mut ch,tx,kaspa.peerstream.Envelope{payload_field:m.field,request_id:m.request_id,response_id:m.response_id,payload:m.payload.clone()})?
+}
+priv fn from_ibd(m:kaspa.peerstream.Envelope)->kaspa.ibd.Message{
+    kaspa.ibd.Message{field:m.payload_field,request_id:m.request_id,response_id:m.response_id,payload:m.payload.clone()}
+}
+priv fn data(mut ch:grpc.Channel,tx:grpc.CallSender,rx:grpc.CallReceiver)->Option<Vec<u8>> needs {std.sys.Net,std.sys.Poll,std.sys.Clock} fails {grpc.Status}{
+    for i in 0..16{
+        let .Some(raw)=grpc.Channel.recv(mut ch,rx)? else{return .None}
+        if raw==[50,0]{grpc.Channel.send(mut ch,tx,[10,0])?;continue}
+        if kaspa.p2pcodec.decode_keepalive(raw) is .Some(k){
+            if !k.pong{grpc.Channel.send(mut ch,tx,ping(true,k.nonce))?;continue}
+        }
+        return .Some(move raw)
+    }
+    fail grpc.Status.internal("application interleave cap")
+}
+priv fn received(mut ch:grpc.Channel,tx:grpc.CallSender,rx:grpc.CallReceiver)->kaspa.peerstream.Envelope needs {std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Stdio} fails {grpc.Status,std.sys.IoError}{
+    let .Some(raw)=data(mut ch,tx,rx)? else{fail grpc.Status.internal("reference stream ended early")}
+    let .Some(m)=kaspa.peerstream.decode_envelope(raw,kaspa.pruningwire.MAX_WIRE) else{fail grpc.Status.internal("malformed actual application frame")}
+    mark("FRAME ${m.payload_field} ${hex(raw)}\n")?
+    move m
+}
+priv fn handshake(mut ch:grpc.Channel,tx:grpc.CallSender,rx:grpc.CallReceiver,p:u32) needs {std.sys.Net,std.sys.Poll,std.sys.Clock} fails {grpc.Status}{
+    let .Some(v)=version(p) else{fail grpc.Status.internal("bad requested protocol")}
+    grpc.Channel.send(mut ch,tx,v)?
+    let a=false;let b=false
+    for i in 0..2{
+        let raw=receive(mut ch,rx)?
+        let .Some(m)=kaspa.peerhandshake.decode_message(raw) else{fail grpc.Status.internal("reference handshake malformed")}
+        if m is .Version(info){
+            check(!a && info.protocol_version==11 && ref_agent(info.user_agent),"reference version/agent")?
+            check(kaspa.peerhandshake.gate(info,peer_id(p.to_u8()),[127,0,0,1],[]) is .Accepted(11),"reference network/identity")?
+            a=true;grpc.Channel.send(mut ch,tx,kaspa.peerhandshake.encode_verack())?
+        }else if m is .Verack{check(!b,"duplicate Verack")?;b=true}else{fail grpc.Status.internal("unexpected handshake field")}
+    }
+    check(a && b,"incomplete handshake")?
+    grpc.Channel.send(mut ch,tx,kaspa.peerhandshake.encode_ready())?
+    check(kaspa.peerhandshake.decode_message(receive(mut ch,rx)?) is .Some(.Ready),"Ready missing")?
+    grpc.Channel.send(mut ch,tx,ping(false,271))?
+    check(want_pong(mut ch,tx,rx,271)?,"Pong mismatch")?
+}
+priv fn normal(mut ch:grpc.Channel,tx:grpc.CallSender,rx:grpc.CallReceiver,p:u32) needs {std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Stdio} fails {grpc.Status,std.sys.IoError}{
+    let g=genesis_hash()
+    let .Some(anchor)=kaspa.peerblockbody.decode_block(independent_genesis_block_wire()) else{fail grpc.Status.internal("independent configured genesis fixture invalid")}
+    check(anchor.header.hash==g && anchor.header.canonical==genesis_canonical_header(),"independent genesis anchor mismatch")?
+    let commit=anchor.header.header.utxo_commitment.clone()
+    let .Some(i)=kaspa.ibd.start(p,71,now()) else{fail grpc.Status.internal("ordinary IBD unavailable")};let ibd=i.session
+    send_ibd(mut ch,tx,i.request)?
+    let loc=received(mut ch,tx,rx)?
+    let .Some(hashes)=kaspa.ibd.decode_locator(loc.payload) else{fail grpc.Status.internal("invalid locator")}
+    check(hashes.len()==1 && hashes[0]==g,"reference is not configured fresh genesis")?
+    check(kaspa.ibd.receive_locator(mut ibd,from_ibd(loc),[1],now()).is_some(),"ordinary locator state rejected")?
+    let .Some(req)=kaspa.ibd.begin_headers(mut ibd,true,g,now()) else{fail grpc.Status.internal("ordinary header request state rejected")}
+    send_ibd(mut ch,tx,req)?
+    let hd=received(mut ch,tx,rx)?
+    check(hd.payload_field==43 && kaspa.ibd.receive_headers(mut ibd,from_ibd(hd),now()).is_some() && ibd.phase==.HeaderGate,"expected no descendants at genesis")?
+    // Leave ordinary session explicitly at external consensus gate. This is
+    // a separate read-only proof query, not the no-shared catch-up route.
+    if p==11{
+        let .Ok(a)=kaspa.pruningwire.start_proof(p,71,g,now()) else{fail grpc.Status.internal("proof start rejected")};let s=a.state
+        send_msg(mut ch,tx,a.request)?
+        for j in 0..kaspa.pruningwire.MAX_PROOF_CHUNKS{
+            let frame=received(mut ch,tx,rx)?
+            let r=kaspa.pruningwire.receive_proof(mut s,frame,now())
+            if r is .Ok(.Done){break}
+            check(r is .Ok(.Data),"proof stream transition rejected")?
+        }
+        let .Some(r)=kaspa.pruningwire.proof_review(s) else{fail grpc.Status.internal("pruning proof incomplete")}
+        let hs=kaspa.pruningwire.proof_headers(r);let levels=kaspa.pruningwire.proof_levels(r)
+        check(kaspa.pruningwire.proof_refs(r)==251 && kaspa.pruningwire.proof_chunks(r)==251 && levels.len()==251 && hs.len()==1 && hs[0].hash==g && hs[0].canonical==genesis_canonical_header() && hs[0].header.utxo_commitment==commit && !kaspa.pruningwire.proof_import_allowed(r),"actual genesis proof mismatch")?
+        for lv in levels{check(lv==[0],"genesis level must be singleton anchor")?}
+        mark("PROOF COMPLETE levels=251 refs=251 unique=1 import=false\n")?
+    }else{check(kaspa.pruningwire.start_proof(p,71,g,now()) is .Err(.Protocol),"v10 proof admitted")?}
+    let .Ok(a)=kaspa.pruningwire.start_utxo(g,commit,now()) else{fail grpc.Status.internal("UTXO query unavailable")};let s=a.state
+    send_msg(mut ch,tx,a.request)?
+    for i in 0..4{
+        let m=received(mut ch,tx,rx)?
+        let e=kaspa.pruningwire.receive_utxo(mut s,m,now())
+        if e is .Ok(.Done){break}
+        check(e is .Ok(.Data),"UTXO state failed")?
+    }
+    let .Some(r)=kaspa.pruningwire.utxo_review(s) else{fail grpc.Status.internal("UTXO stream incomplete")}
+    check(kaspa.pruningwire.utxo_chunks(r)==1 && kaspa.pruningwire.utxo_rows(r)==0 && kaspa.pruningwire.utxo_root(r)==commit && !kaspa.pruningwire.utxo_import_allowed(r),"reference empty UTXO root mismatch")?
+    mark("UTXO COMPLETE count=0 root=${hex(kaspa.pruningwire.utxo_root(r))} import=false\n")?
+    let wrong:Vec<u8>=[];for i in 0..32{wrong.push(1)}
+    let .Ok(u)=kaspa.pruningwire.start_utxo(wrong,commit,now()) else{fail grpc.Status.internal("wrong point UTXO start")};let us=u.state
+    send_msg(mut ch,tx,u.request)?;let ue=received(mut ch,tx,rx)?
+    check(kaspa.pruningwire.receive_utxo(mut us,ue,now()) is .Err(.UnexpectedPoint) && kaspa.pruningwire.utxo_review(us).is_none(),"wrong-point UTXO not refused")?
+    let .Ok(m)=kaspa.pruningwire.start_smt(wrong,now()) else{fail grpc.Status.internal("wrong point SMT start")};let ms=m.state
+    send_msg(mut ch,tx,m.request)?;let me=received(mut ch,tx,rx)?
+    check(kaspa.pruningwire.receive_smt(mut ms,me,now()) is .Err(.UnexpectedPoint) && kaspa.pruningwire.smt_review(ms).is_none(),"wrong-point SMT not refused")?
+    mark("WRONG POINT UTXO=refused SMT=refused\n")?
+}
+priv fn denial(mut ch:grpc.Channel,tx:grpc.CallSender,rx:grpc.CallReceiver,p:u32,mode:str) needs {std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Stdio} fails {grpc.Status,std.sys.IoError}{
+    if mode=="smt-genesis"{
+        let .Ok(a)=kaspa.pruningwire.start_smt(genesis_hash(),now()) else{fail grpc.Status.internal("SMT start invalid")}
+        send_msg(mut ch,tx,a.request)?
+    }else if mode=="trusted-genesis"{
+        send_msg(mut ch,tx,kaspa.peerstream.Envelope{payload_field:40,request_id:73,response_id:0,payload:[]})?
+    }else if mode=="v10-proof" && p==10{
+        check(kaspa.pruningwire.start_proof(10,71,genesis_hash(),now()) is .Err(.Protocol),"local v10 proof gate mismatch")?
+        send_msg(mut ch,tx,kaspa.peerstream.Envelope{payload_field:48,request_id:71,response_id:0,payload:[]})?
+    }else{fail grpc.Status.internal("invalid denial case")}
+    // An independently inspected exact upstream denial log is mandatory in
+    // Python harness. A closure alone or timeout cannot prove a refusal.
+    for i in 0..4{
+        let raw:Option<Vec<u8>>=try{data(mut ch,tx,rx)?}catch{e=>{mark("REFERENCE TRANSPORT END ${e.message}\n")?;return}}
+        if raw.is_none(){mark("REFERENCE STREAM END\n")?;return}
+        let .Some(b)=raw else{fail grpc.Status.internal("unexpected")}
+        let .Some(m)=kaspa.peerstream.decode_envelope(b,kaspa.pruningwire.MAX_WIRE) else{fail grpc.Status.internal("bad denial envelope")}
+        mark("FRAME ${m.payload_field} ${hex(b)}\n")?
+        if m.payload_field==22{return}
+        if mode=="trusted-genesis" && m.payload_field==47 && m.response_id==73 && m.request_id==0{
+            let .Some(rows)=kaspa.trustedwire.decode_points(m.payload) else{fail grpc.Status.internal("malformed partial pruning points")}
+            check(rows.len()==1 && rows[0].witness.hash==genesis_hash() && rows[0].witness.canonical==genesis_canonical_header(),"partial pruning point history wrong")?
+            continue
+        }
+        fail grpc.Status.internal("unexpected successful unsupported stream data")
+    }
+    fail grpc.Status.internal("reference denial stream did not end")
+}
+priv fn exchange_pruning(mut ch:grpc.Channel,p:u32,mode:str) needs {std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Stdio} fails {grpc.Status,std.sys.IoError}{
+    let call=grpc.Channel.bidi_stream(mut ch,PATH,grpc.CallOptions.default().with_timeout_ms(60000))?
+    let tx=call.0;let rx=call.1
+    handshake(mut ch,tx,rx,p)?
+    mark("HANDSHAKE PASS protocol=${p} pong=271\n")?
+    if mode=="normal"{
+        normal(mut ch,tx,rx,p)?
+        grpc.Channel.half_close(mut ch,tx)?
+    }else{denial(mut ch,tx,rx,p,mode)?}
+    grpc.Channel.release(mut ch,rx)
+}
+priv fn run_pruning(port:u16,p:u32,mode:str)->bool needs {std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Random,http.HostLookup,std.sys.Stdio}{
+    let ch:grpc.Channel=try{
+        let cfg=grpc.ChannelConfig.cleartext("127.0.0.1",port)?.with_private_ips().with_connect_timeout_ms(2000).with_default_timeout_ms(60000).with_envelope_limits(grpc.EnvelopeLimits{max_send_message_bytes:2097152,max_recv_message_bytes:2097152}).with_queue_limits(512,16777216)
+        grpc.Channel.open(move cfg)?
+    }catch{e=>{std.sys.Stdio.eprintln("pruning channel: ${e.message}");return false}}
+    let ok:bool=try{exchange_pruning(mut ch,p,mode)?;true}catch{_=>{std.sys.Stdio.eprintln("reference pruning exchange failed");false}}
+    grpc.Channel.close(move ch);ok
+}
+priv fn cli_pruning()->u8 needs {std.sys.Env,std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Random,http.HostLookup,std.sys.Stdio} fails {std.sys.IoError}{
+    let .Some(a)=std.sys.Env.arg(0) else{return 3};let .Some(b)=std.sys.Env.arg(1) else{return 3};let .Some(mode)=std.sys.Env.arg(2) else{return 3}
+    if std.sys.Env.arg(3).is_some(){return 3};let .Some(port)=port_arg(a) else{return 3}
+    let p:u32=if b=="11"{11}else if b=="10"{10}else{return 3}
+    if mode!="normal" && mode!="smt-genesis" && mode!="trusted-genesis" && mode!="v10-proof"{return 3}
+    if !run_pruning(port,p,mode){return 1}
+    mark("LOCAL WIRE REVIEW COMPLETE ${p} ${mode} current_admission=false\n")?;0
+}
+pub fn main()->u8 needs {std.sys.Env}{
+    provide{http.LiteralLookup,std.sys.SystemStdio,std.sys.Net.Live,std.sys.Poll.Live,std.sys.Clock.Live,std.sys.Random.Live}{
+        try{cli_pruning()?}catch{e=>{std.sys.Stdio.eprintln("local wire review: $e");1}}
+    }
+}

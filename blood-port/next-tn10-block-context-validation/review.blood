@@ -1,0 +1,164 @@
+// Bounded actual original archive current-block/mergeset validation review.
+// No authority for current TN10 accepted state, admission or publication.
+namespace kaspa.tn10_block_context
+@derive(Copy,Eq)
+pub enum Error {Scope,Body,Header,Membership,Proof,Amount,Mass,Budget,Reward,MissingContext,Overflow}
+pub struct BodyReceipt {
+ id:Vec<u8>,mass:kaspa.block_body_validation.Totals,ordinary_count:u64,
+ declared_sigops:u64,declared_compute_budget:u64,declared_allowed_script_units:u64,verified_inputs:u64,verified_script_units:u64,allowed_script_units:u64,fees:u64
+}
+pub struct FixtureReceipt {
+ point:Vec<u8>,root:Vec<u8>,source_bodies:Vec<BodyReceipt>,own_body:BodyReceipt,
+ source_fee:u64,source_storage:u64,source_compute:u64,source_transient:u64,
+ source_verified_inputs:u64,source_verified_units:u64,source_allowed_units:u64,
+ own_subsidy:u64,payouts:Vec<u64>,output_total:u64,coinbase_hash:Vec<u8>,
+ archive_value_context_checked:bool,current_accepted_context:bool,live_admission_allowed:bool
+}
+pub struct CurrentWait {
+ body:BodyReceipt,unresolved_inputs:u64,declared_coinbase_subsidy:u64,
+ reward_context_available:bool,accepted_context_available:bool,live_admission_allowed:bool
+}
+priv fn vec(a:[u8])->Vec<u8>{let b:Vec<u8>=[];b.push_bytes(a);move b}
+priv fn add(a:u64,b:u64)->Result<u64,Error>{if b>std.u64.MAX-a{return .Err(.Overflow)};.Ok(a+b)}
+priv fn summarize(header:[u8],body:[Vec<u8>],archive:bool)->Result<BodyReceipt,Error>{
+ let .Some(h)=kaspa.header.parse_preimage(header) else{return .Err(.Header)}
+ let .Some(id)=kaspa.hash.header_hash(h) else{return .Err(.Header)}
+ let limits=kaspa.block_body_validation.default_limits()
+ if archive{limits.tx_limits.ghostdag_k=20}
+ let .Accepted(m)=kaspa.block_body_validation.validate_body(body,h.hash_merkle_root,limits) else{return .Err(.Body)}
+ let r=BodyReceipt{id:move id,mass:m,ordinary_count:body.len()-1,declared_sigops:0,declared_compute_budget:0,declared_allowed_script_units:0,
+   verified_inputs:0,verified_script_units:0,allowed_script_units:0,fees:0}
+ for i in 1..body.len(){
+   let .Some(tx)=kaspa.body.parse_full(body[i]) else{return .Err(.Body)}
+   for input in tx.inputs{
+     if tx.version==0{r.declared_sigops=add(r.declared_sigops,input.sigops.to_u64())?;r.declared_allowed_script_units=add(r.declared_allowed_script_units,input.sigops.to_u64()*100000+9999)?}
+     else{r.declared_compute_budget=add(r.declared_compute_budget,input.budget.to_u64())?;r.declared_allowed_script_units=add(r.declared_allowed_script_units,input.budget.to_u64()*10000+9999)?}
+   }
+ }
+ .Ok(move r)
+}
+// Already independently root-checked archive replay returns per-transaction
+// validated fee, mass and script-context receipts. Require exact body ordinal,
+// two hashes, input outpoints and script form; contextual storage = commitment.
+// No independent block-wide sigop consensus threshold exists in v2.3.0.
+priv fn join_review(b:kaspa.historical_indexed.ArchiveBlock,spends:[kaspa.historical_indexed.Spend])->Result<BodyReceipt,Error>{
+ let r=summarize(b.header,b.body,true)?
+ if spends.len()!=r.ordinary_count{return .Err(.MissingContext)}
+ let c:u64=0;let t:u64=0;let s:u64=0
+ for i in 0..spends.len(){
+   let x=spends[i]
+   let .Some(tx)=kaspa.body.parse_full(b.body[i+1]) else{return .Err(.Body)}
+   if tx.version!=0||tx.inputs.len()!=x.inputs.len()||x.row!=b.row||x.ordinal!=i+1{return .Err(.Proof)}
+   if kaspa.txhash.txid_v0(tx)!=.Some(vec(x.id))||kaspa.txhash.full_hash(tx)!=.Some(vec(x.full_hash)){return .Err(.Proof)}
+   if x.storage!=tx.storage_mass{return .Err(.Mass)}
+   let ins:u64=0;let outs:u64=0
+   for j in 0..tx.inputs.len(){
+     let ip=x.inputs[j];let input=tx.inputs[j]
+     // Exact legacy std P2PK receipt: 1 Schnorr check + 1 stack unit;
+     // per-input allowed is committed sigops*100000 + 9999 free.
+     let allowed=input.sigops.to_u64()*100000+9999
+     if ip.index!=j||ip.spent.tx_id!=input.transaction_id||ip.spent.index!=input.index||ip.digest.len()!=32{return .Err(.Proof)}
+     if input.sigops!=1||ip.used_script_units!=100001||ip.allowed_script_units!=allowed||ip.used_script_units>allowed{return .Err(.Budget)}
+     ins=add(ins,ip.spent.amount)?
+     r.verified_inputs+=1;r.verified_script_units=add(r.verified_script_units,ip.used_script_units)?
+     r.allowed_script_units=add(r.allowed_script_units,allowed)?
+   }
+   for o in tx.outputs{outs=add(outs,o.value)?}
+   if outs>ins||ins-outs!=x.fee{return .Err(.Amount)}
+   r.fees=add(r.fees,x.fee)?;c=add(c,x.compute)?;t=add(t,x.transient)?;s=add(s,x.storage)?
+ }
+ if c!=r.mass.compute||t!=r.mass.transient||s!=r.mass.storage_commitment||r.verified_inputs!=r.declared_sigops||r.declared_compute_budget!=0||r.declared_allowed_script_units!=r.allowed_script_units{return .Err(.Mass)}
+ .Ok(move r)
+}
+// Custom450 normalized original profile, not standard Devnet or TN10.
+priv fn archive_subsidy(daa:u64)->u64{
+ let schedule=kaspa.coinbase_reward.schedule(.Devnet)
+ schedule.deflation=0;schedule.activation=0;schedule.base_subsidy=5000000000;schedule.pre_rate=10;schedule.post_rate=1
+ kaspa.coinbase_reward.subsidy_at(schedule,daa)
+}
+priv fn payload(b:kaspa.historical_indexed.ArchiveBlock)->Result<kaspa.coinbase_reward.Payload,Error>{
+ let .Some(h)=kaspa.header.parse_preimage(b.header) else{return .Err(.Header)}
+ let .Some(cb)=kaspa.body.parse_full(b.body[0]) else{return .Err(.Body)}
+ if cb.version!=1||cb.inputs.len()!=0||cb.lock_time!=0||cb.gas!=0||cb.storage_mass!=0{return .Err(.Body)}
+ // Decoder uses same payload and script bounds (204/150) as archive.
+ let .Valid(p)=kaspa.coinbase_reward.deserialize_payload(.Devnet,cb.payload) else{return .Err(.Reward)}
+ if p.blue_score!=h.blue_score||p.subsidy!=archive_subsidy(h.daa_score){return .Err(.Reward)}
+ .Ok(move p)
+}
+priv fn payout_amounts(blues:Vec<kaspa.coinbase_reward.RewardRecord>,reds:Vec<kaspa.coinbase_reward.RewardRecord>)->Result<Vec<u64>,Error>{
+ if blues.len()>21||reds.len()>64-blues.len(){return .Err(.Membership)}
+ // Existing account_rewards uses profile only for its cap and reported
+ // current subsidy; exact archive subsidy comes from each source above.
+ let .Some(a)=kaspa.coinbase_reward.account_rewards(.Devnet,690,blues,reds) else{return .Err(.Reward)}
+ let out:Vec<u64>=[]
+ for row in a.ordered_nonzero_blues{out.push(row.amount)}
+ if a.has_red_reward{out.push(a.combined_red_reward)}
+ .Ok(move out)
+}
+// Exact archived 688/690/687/689 →691. Prior pinned fixture proof requires
+// exact original identities and complete root before/after; selected own
+// and all merge accepted receipts originate from real native validation.
+pub fn verify_custom691(parent:kaspa.historical_indexed.ArchiveBlock,rows:[kaspa.utxostate.Record],
+ merged:[kaspa.historical_indexed.ArchiveBlock],child:kaspa.historical_indexed.ArchiveBlock)->Result<FixtureReceipt,Error>{
+ if parent.row!=688||child.row!=691||merged.len()!=3{return .Err(.Scope)}
+ if merged[0].row!=690||merged[1].row!=687||merged[2].row!=689{return .Err(.Membership)}
+ let .Ok(base)=kaspa.historical_indexed.bind_source(.Custom450,parent,rows) else{return .Err(.Proof)}
+ let .Ok(proof)=kaspa.historical_indexed.accept_child(base,merged,child) else{return .Err(.Proof)}
+ let next=kaspa.historical_indexed.child_bound(proof)
+ let .Some(ph)=kaspa.header.parse_preimage(parent.header) else{return .Err(.Header)}
+ let .Some(ch)=kaspa.header.parse_preimage(child.header) else{return .Err(.Header)}
+ let own=join_review(child,kaspa.historical_indexed.own_spends(proof))?
+ if own.id!=vec(kaspa.historical_indexed.block_id(next))||kaspa.historical_indexed.root(next)!=ch.utxo_commitment{return .Err(.Proof)}
+ let sources=[parent.clone(),merged[0].clone(),merged[1].clone(),merged[2].clone()]
+ // Original siblings share exact full direct-parent list. Their inclusive
+ // past difference is these four; fixture's known all-blue and eligible
+ // roster agrees with actual declared score increment and order.
+ if ch.level_counts.len()==0||ch.level_counts[0]!=4||ch.parents[0..32]!=vec(kaspa.historical_indexed.block_id(base))||
+ ch.blue_score!=ph.blue_score+4||ch.daa_score!=ph.daa_score+4||kaspa.historical_indexed.source_count(proof)!=4{return .Err(.Membership)}
+ let sr:Vec<BodyReceipt>=[];let rewards:Vec<kaspa.coinbase_reward.RewardRecord>=[];let scripts:Vec<Vec<u8>>=[];let versions:Vec<u16>=[]
+ let fee:u64=0;let c:u64=0;let t:u64=0;let s:u64=0;let inputs:u64=0;let used:u64=0;let allowed:u64=0
+ for i in 0..sources.len(){
+   let b=sources[i];let .Some(h)=kaspa.header.parse_preimage(b.header) else{return .Err(.Header)}
+   let .Some(id)=kaspa.hash.header_hash(h) else{return .Err(.Header)}
+   if h.level_counts.len()==0||ph.level_counts.len()==0||h.level_counts[0]!=ph.level_counts[0]||
+       h.parents[0..h.level_counts[0]*32]!=ph.parents[0..ph.level_counts[0]*32]||h.blue_score+4!=ch.blue_score||h.daa_score+4!=ch.daa_score||
+       h.blue_work_be!=ph.blue_work_be{return .Err(.Membership)}
+   let found:u64=0
+   for j in 0..4{if ch.parents[j*32..j*32+32]==id{found+=1}}
+   if found!=1{return .Err(.Membership)}
+   let .Some(r)=kaspa.historical_indexed.source_receipt(proof,i) else{return .Err(.MissingContext)}
+   if r.row!=b.row||vec(r.id)!=id||r.declined.len()!=0{return .Err(.MissingContext)}
+   let checked=join_review(b,r.accepted)?
+   if checked.fees!=r.fees||checked.mass.compute!=r.compute||checked.mass.transient!=r.transient||checked.mass.storage_commitment!=r.storage{return .Err(.Mass)}
+   let p=payload(b)?
+   rewards.push(kaspa.coinbase_reward.RewardRecord{block_id:id,subsidy:p.subsidy,total_fees:checked.fees,non_daa:false})
+   scripts.push(p.script_public_key.clone());versions.push(p.script_version)
+   fee=add(fee,checked.fees)?;c=add(c,checked.mass.compute)?;t=add(t,checked.mass.transient)?;s=add(s,checked.mass.storage_commitment)?
+   inputs=add(inputs,checked.verified_inputs)?;used=add(used,checked.verified_script_units)?;allowed=add(allowed,checked.allowed_script_units)?
+   sr.push(move checked)
+ }
+ if fee!=kaspa.historical_indexed.fees(proof)||[s,c,t]!=kaspa.historical_indexed.masses(proof)||inputs!=4||
+ kaspa.historical_indexed.accepted_count(proof)!=4||kaspa.historical_indexed.declined_count(proof)!=0{return .Err(.Proof)}
+ let p=payload(child)?
+ let expected=payout_amounts(rewards,[])?
+ let .Some(cb)=kaspa.body.parse_full(child.body[0]) else{return .Err(.Body)}
+ if cb.outputs.len()!=expected.len()||expected.len()!=4{return .Err(.Reward)}
+ let sum:u64=0
+ for i in 0..cb.outputs.len(){let o=cb.outputs[i];if o.has_covenant||o.value!=expected[i]||o.script!=scripts[i]||o.script_version!=versions[i]{return .Err(.Reward)};sum=add(sum,o.value)?}
+ let .Some(hash)=kaspa.txhash.full_hash(cb) else{return .Err(.Reward)}
+ .Ok(FixtureReceipt{point:own.id.clone(),root:ch.utxo_commitment.clone(),source_bodies:move sr,own_body:move own,
+ source_fee:fee,source_storage:s,source_compute:c,source_transient:t,source_verified_inputs:inputs,source_verified_units:used,source_allowed_units:allowed,
+ own_subsidy:p.subsidy,payouts:move expected,output_total:sum,coinbase_hash:move hash,
+ archive_value_context_checked:true,current_accepted_context:false,live_admission_allowed:false})
+}
+// Real current TN10 body review proves identity, declared mass and subsidy;
+// no archive values, script budgets, rewards or fees can authorize this.
+pub fn wait_current(header:[u8],id:[u8],body:[Vec<u8>])->Result<CurrentWait,Error>{
+ let .Ok(r)=kaspa.tn10_tx_roster.review(header,id,body) else{return .Err(.Body)}
+ let .Some(h)=kaspa.header.parse_preimage(header) else{return .Err(.Header)}
+ let .Some(cb)=kaspa.body.parse_full(body[0]) else{return .Err(.Body)}
+ let .Valid(p)=kaspa.coinbase_reward.deserialize_payload(.Testnet10,cb.payload) else{return .Err(.Reward)}
+ if p.blue_score!=h.blue_score||p.subsidy!=kaspa.coinbase_reward.block_subsidy(.Testnet10,h.daa_score){return .Err(.Reward)}
+ .Ok(CurrentWait{body:summarize(header,body,false)?,unresolved_inputs:r.needs.len(),declared_coinbase_subsidy:p.subsidy,
+ reward_context_available:false,accepted_context_available:false,live_admission_allowed:false})
+}

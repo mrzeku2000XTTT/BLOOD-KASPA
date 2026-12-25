@@ -1,0 +1,188 @@
+// Reconstruct source trusted-data producer's retained sub-DAG from already
+// verified COMPLETE archived ancestry. Custom Devnet reference, not TN10.
+namespace kaspa.archive_authority
+
+@derive(Copy,Eq)
+pub enum RosterError {WrongArchive,PointMissing,PointNotChainQualified,UnknownCover,TraversalBound,ScopeNotCurrent}
+pub struct RosterSummary {
+    archive_pin:Vec<u8>,point:u64,tips:Vec<u64>,
+    antipast:Vec<u64>,body_roster:Vec<u64>,
+    sampled_cover:Vec<u64>,legacy_ghostdag_roster:Vec<u64>,min_work_be:Vec<u8>,
+    metadata_before_closure:Vec<u64>,contiguous_added:Vec<u64>,below_floor_skipped:Vec<u64>,
+    metadata_rows:Vec<u64>,header_only_tail:Vec<u64>,threshold_cutoff:Option<u64>,
+    archive_only:bool,skip_pow:bool,proof_to_trusted_allowed:bool
+}
+pub struct ArchiveRoster{
+    priv report:RosterSummary,priv ordered_headers:Vec<HeaderInput>,
+    priv ordered_contexts:Vec<Context>,priv tail_headers:Vec<HeaderInput>
+}
+
+// Exactly the two immutable source prefixes independently pinned by the
+// previous actual archive capture receipt. This is not an issuer signature.
+fn known_source(pin:[u8])->bool{
+    pin==[158,125,120,138,175,77,129,251,115,67,3,94,57,251,87,194,215,240,205,115,248,46,17,242,255,162,223,189,41,231,210,247] ||
+    pin==[187,194,253,21,124,119,131,171,148,134,81,77,127,46,165,108,3,169,145,122,109,173,217,75,237,35,138,145,46,13,61,245]
+}
+fn roster_add(mut rows:Vec<u64>,row:u64){
+    if !rows.contains(row){rows.push(row)}
+}
+fn roster_sort(mut rows:Vec<u64>){
+    rows.sort_by{a,b=>if a<b{.Less}else{if a>b{.Greater}else{.Equal}}}
+}
+fn roster_work_cmp(a:[u8],b:[u8])->std.Ordering{
+    for j in 0..a.len(){if a[j]<b[j]{return .Less};if a[j]>b[j]{return .Greater}}
+    .Equal
+}
+fn roster_rank(a:VerifiedArchive,x:u64,y:u64)->std.Ordering{
+    let c=roster_work_cmp(a.contexts[x].record.work_be,a.contexts[y].record.work_be)
+    if c!=.Equal{return c}
+    roster_work_cmp(a.contexts[x].record.id,a.contexts[y].record.id)
+}
+fn roster_tips(a:VerifiedArchive)->Vec<u64>{
+    let n=a.contexts.len()
+    let used=Vec.filled(n,0u8)
+    for c in a.contexts{for p in c.direct_parents{used[p]=1}}
+    let out:Vec<u64>=[]
+    for i in 0..n{if used[i]==0{out.push(i)}}
+    move out
+}
+// Exact source antipast traversal: stop BFS at past(point), count only
+// the antipast; include descendant rows only when anticone_only=false.
+fn roster_traverse(a:VerifiedArchive,point:u64,tips:[u64],anticone_only:bool,max_walk:u64)->Result<Vec<u64>,RosterError>{
+    let n=a.contexts.len();let queue:Vec<u64>=[]
+    let seen=Vec.filled(n,0u8);let out:Vec<u64>=[]
+    for tip in tips{
+        if tip>=n{return .Err(.PointMissing)}
+        if seen[tip]==0{seen[tip]=1;queue.push(tip)}
+    }
+    let at:u64=0;let count:u64=0
+    while at<queue.len(){
+        let cur=queue[at];at+=1
+        if ancestor(a.past,a.words,cur,point){continue}
+        count+=1
+        if count>max_walk{return .Err(.TraversalBound)}
+        if !anticone_only||!ancestor(a.past,a.words,point,cur){out.push(cur)}
+        for p in a.contexts[cur].direct_parents{
+            if seen[p]==0{seen[p]=1;queue.push(p)}
+        }
+    }
+    .Ok(move out)
+}
+// Exposes the bounded source traversal for independent limit/ordering tests;
+// all roots still belong to the existing complete archive, not network state.
+pub fn archive_antipast(a:VerifiedArchive,point:u64,anticone_only:bool,max_walk:u64)->Result<Vec<u64>,RosterError>{
+    if !known_source(a.pin)||a.profile!=.CustomPruning{return .Err(.WrongArchive)}
+    if point>=a.contexts.len(){return .Err(.PointMissing)}
+    roster_traverse(a,point,roster_tips(a),anticone_only,max_walk)
+}
+fn cover_window(a:VerifiedArchive,row:u64)->Result<Vec<u64>,RosterError>{
+    let n=a.contexts.len()
+    let un=a.contexts[row].difficulty_cache.clone()
+    let visited=Vec.filled(n,0u8)
+    for r in un{visited[r]=1}
+    let remaining=un.len();let cur=row;let cover:Vec<u64>=[]
+    while remaining!=0 {
+        let gd=a.contexts[cur]
+        if gd.selected_parent>=n{return .Err(.UnknownCover)}
+        for merged in gd.ordered_mergeset{
+            roster_add(mut cover,merged)
+            if visited[merged]!=0{
+                visited[merged]=0;remaining-=1
+                let sp=a.contexts[merged].selected_parent
+                // Source removes ORIGIN from union; genesis itself remains.
+                if sp<n{roster_add(mut cover,sp)}
+            }
+        }
+        if remaining==0{break}
+        if gd.selected_parent>=cur{return .Err(.UnknownCover)}
+        cur=gd.selected_parent
+    }
+    .Ok(move cover)
+}
+fn chain_k(a:VerifiedArchive,row:u64)->Vec<u64>{
+    let out:Vec<u64>=[];let cur=row
+    for _ in 0..21{ // original archive K=20, inclusive K+1
+        out.push(cur)
+        let p=a.contexts[cur].selected_parent
+        if p==0||p>=a.contexts.len(){break}
+        cur=p
+    }
+    move out
+}
+// No requested live proof ID or caller-supplied metadata; source roles
+// derive only from approved exact archive and chosen archived POV.
+pub fn trusted_roster(a:VerifiedArchive,point_id:[u8],expected_archive_pin:[u8])->Result<ArchiveRoster,RosterError>{
+    if a.pin!=expected_archive_pin||a.profile!=.CustomPruning||!known_source(a.pin){return .Err(.WrongArchive)}
+    let .Some(point)=lookup(a.input,point_id) else{return .Err(.PointMissing)}
+    let n=a.contexts.len()
+    if point==0{return .Err(.PointNotChainQualified)}
+    let c=a.contexts[point]
+    if c.direct_parents.len()==0||c.direct_parents[0]!=c.selected_parent{return .Err(.PointNotChainQualified)}
+    let tips=roster_tips(a)
+    let in_future=false
+    for tip in tips{if ancestor(a.past,a.words,point,tip){in_future=true}}
+    if !in_future{return .Err(.PointNotChainQualified)}
+    let anti=roster_traverse(a,point,tips,true,n)?
+    // Source sorts anticone by cumulative work then hash, puts point first.
+    let sorted=anti.clone()
+    sorted.sort_by{l,r=>roster_rank(a,l,r)}
+    let bodies:Vec<u64>=[point];for row in sorted{bodies.push(row)}
+    let ap=roster_traverse(a,point,tips,false,n)?
+    let sampled:Vec<u64>=[];let legacy:Vec<u64>=[];let metadata:Vec<u64>=[]
+    for row in bodies{
+        let cover=cover_window(a,row)?
+        for member in cover{roster_add(mut sampled,member);roster_add(mut metadata,member)}
+        for member in chain_k(a,row){roster_add(mut legacy,member);roster_add(mut metadata,member)}
+    }
+    if metadata.len()==0{return .Err(.UnknownCover)}
+    let floor=metadata[0]
+    for i in metadata{
+        if roster_work_cmp(a.contexts[i].record.work_be,a.contexts[floor].record.work_be) is .Less{floor=i}
+    }
+    let min=a.contexts[floor].record.work_be.clone()
+    let initial=metadata.clone()
+    let queue=bodies.clone();let seen=Vec.filled(n,0u8)
+    for i in bodies{seen[i]=1}
+    let head:u64=0;let added:Vec<u64>=[];let skipped:Vec<u64>=[]
+    while head<queue.len(){
+        let cur=queue[head];head+=1
+        if !metadata.contains(cur){
+            if roster_work_cmp(a.contexts[cur].record.work_be,min) is .Less{skipped.push(cur);continue}
+            metadata.push(cur);added.push(cur)
+        }
+        for p in a.contexts[cur].direct_parents{if seen[p]==0{seen[p]=1;queue.push(p)}}
+    }
+    // Source threshold comes from custom archive F=200; selected parent's
+    // context score, not point's own score, and push BEFORE strict cutoff.
+    let context=a.contexts[c.selected_parent].record.blue_score
+    let cur=point;let tail:Vec<u64>=[];let cutoff:Option<u64>=.None
+    while cur<n{
+        if !metadata.contains(cur){tail.push(cur)}
+        if a.contexts[cur].record.blue_score+200<=context{cutoff=.Some(cur);break}
+        cur=a.contexts[cur].selected_parent
+    }
+    // Rust's HashMap values order is unspecified. Canonicalize membership
+    // sets by original archive row, not a claim about actual wire order.
+    roster_sort(mut sampled);roster_sort(mut legacy);roster_sort(mut metadata)
+    roster_sort(mut initial);roster_sort(mut added);roster_sort(mut skipped)
+    let headers:Vec<HeaderInput>=[];let contexts:Vec<Context>=[];let tail_headers:Vec<HeaderInput>=[]
+    for r in metadata{headers.push(a.input[r].clone());contexts.push(a.contexts[r].clone())}
+    for r in tail{tail_headers.push(a.input[r].clone())}
+    .Ok(ArchiveRoster{report:RosterSummary{archive_pin:a.pin.clone(),point:point,tips:move tips,antipast:move ap,body_roster:move bodies,
+       sampled_cover:move sampled,legacy_ghostdag_roster:move legacy,min_work_be:move min,metadata_before_closure:move initial,
+       contiguous_added:move added,below_floor_skipped:move skipped,metadata_rows:move metadata,header_only_tail:move tail,
+       threshold_cutoff:cutoff,archive_only:true,skip_pow:true,proof_to_trusted_allowed:false},
+       ordered_headers:move headers,ordered_contexts:move contexts,tail_headers:move tail_headers})
+}
+pub fn roster_summary(r:ArchiveRoster)->RosterSummary{r.report.clone()}
+pub fn roster_header(r:ArchiveRoster,i:u64)->Option<HeaderInput>{
+    if i>=r.ordered_headers.len(){return .None};.Some(r.ordered_headers[i].clone())
+}
+pub fn roster_context(r:ArchiveRoster,i:u64)->Option<Context>{
+    if i>=r.ordered_contexts.len(){return .None};.Some(r.ordered_contexts[i].clone())
+}
+pub fn roster_tail_header(r:ArchiveRoster,i:u64)->Option<HeaderInput>{
+    if i>=r.tail_headers.len(){return .None};.Some(r.tail_headers[i].clone())
+}
+// Unconditionally unavailable for this historical test-only scope.
+pub fn current_trusted_request(_r:ArchiveRoster)->Result<Vec<u8>,RosterError>{.Err(.ScopeNotCurrent)}

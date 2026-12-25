@@ -1,0 +1,59 @@
+// Native public-capable opt-in route: all local proof-request/endpoint
+// authorization gates precede transport; verify the entire persisted
+// authority chain again after I/O, including the reviewed endpoint list.
+namespace kaspa.tn10_native_acquisition
+priv fn optin_list(path:str,pin:[u8])->Result<kaspa.tn10_public_proof_policy.Allowlist,kaspa.tn10_public_proof_policy.Error> needs{std.sys.Fs}{
+ let .Ok(raw)=read_pinned(path,106,pin) else{return .Err(.Pin)}
+ kaspa.tn10_public_proof_policy.authorize_allowlist(raw,pin)
+}
+pub fn public_proof_once_command()->u8 needs {std.sys.Fs,std.sys.Env,std.sys.Stdio,std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Random}{
+ let args:Vec<str>=[];for i in 0..15{let .Some(a)=std.sys.Env.arg(i) else{break};args.push(a)}
+ if args.len()!=14{return err("Expected public-proof-once LOOKAHEAD_PIN LOCATOR SHA ALLOWLIST SHA HOST PORT MODE --approve-one-proof-request")}
+ if args[13]!="--approve-one-proof-request"{return err("Explicit one-proof operator opt-in required")}
+ let diagnostic=args[12]=="reference-genesis-diagnostic"
+ if !diagnostic&&args[12]!="reference-current"{return err("Only explicit pinned reference profile allowed")}
+ let .Some(port)=proof_local_port(args[11]) else{return err("Invalid numeric port")}
+ let .Some(ap)=parse_hex(args[9]) else{return err("Independent allowlist pin refused")}
+ let .Ok(allow)=optin_list(args[8],ap) else{return err("Independently pinned allowlist refused")}
+ let .Ok(endpoint)=kaspa.tn10_public_proof_policy.plan(allow,args[10],port,"kaspa-testnet-10",11,"public-proof-review-offline",20000,1048576) else{return err("Explicit endpoint policy refused")}
+ let ep=kaspa.tn10_public_proof_policy.summary(endpoint)
+ let .Some(w)=kaspa.tn10_public_proof_policy.proof_request(endpoint) else{return err("Exact application request refused")}
+ if !kaspa.tn10_public_proof_policy.review_request(endpoint,w)||!ep.request_plan_only||ep.transmission_allowed||ep.current_import_allowed{return err("Proof request policy disagrees")}
+ // All persisted state preconditions are also required before socket
+ // open. A successful endpoint preflight never grants state admission.
+ let .Some(pin)=parse_hex(args[5]) else{return err("Invalid lookahead pin")}
+ let .Ok(x)=runtime_source(args[1],args[2],args[3]) else{return err("Runtime source refused")}
+ let .Ok(v)=kaspa.tn10_node_startup.read_only(x.p,x.config,x.roster.sources) else{return err("Local authority unavailable")}
+ let .Ok(f)=locator_file(args[6],args[7]) else{return err("Pinned locator refused")}
+ let .Ok(a)=proof_request_view(x,v,f) else{return err("Pruning proof request plan refused")}
+ let .Ok(before)=terminal_view(x,pin,v,.None) else{return err("Persisted terminal authority refused")}
+ if a.target!=before.target||a.source!=before.source||a.generation!=before.generation||a.declared_point!=before.declared_point||
+  before.blocker!=.NeedCompletePeerProof||before.state_import_allowed||before.synced{return err("Preflight binding disagrees")}
+ let point=if diagnostic{before.local_point.clone()}else{before.declared_point.clone()}
+ let proof=kaspa.reference.retrieve_optin_proof(endpoint,args[13],point)
+ let .Ok(p)=proof else{
+  if proof is .Err(e){
+   let label=match e{.Config=>"Config",.Handshake=>"Handshake",.Timeout=>"Timeout",.Bounds=>"Bounds",.Route=>"Route",.Transport=>"Transport",.Incomplete=>"Incomplete",.Proof=>"Proof"}
+   return err("Opt-in proof transport refused: ${label}")
+  };return err("Opt-in proof transport refused")
+ }
+ if kaspa.pruningwire.proof_point(p)!=point||kaspa.pruningwire.proof_import_allowed(p){return err("Receipt point or authority disagrees")}
+ // Reopen all independent files and the exact active generation, including
+ // the endpoint authorization file. No stale success or follow-on requests.
+ let .Ok(allow_after)=optin_list(args[8],ap) else{return err("Allowlist changed during transfer")}
+ let .Ok(ep_after)=kaspa.tn10_public_proof_policy.plan(allow_after,args[10],port,"kaspa-testnet-10",11,"public-proof-review-offline",20000,1048576) else{return err("Endpoint authority changed during transfer")}
+ let e=kaspa.tn10_public_proof_policy.summary(ep_after)
+ if e.address!=ep.address||e.host!=ep.host||e.port!=ep.port||e.allowlist_pin!=ep.allowlist_pin||e.max_ms!=ep.max_ms||e.max_wire!=ep.max_wire{return err("Endpoint policy changed during transfer")}
+ let .Ok(xx)=runtime_source(args[1],args[2],args[3]) else{return err("Runtime source changed during transfer")}
+ let .Ok(vv)=kaspa.tn10_node_startup.read_only(xx.p,xx.config,xx.roster.sources) else{return err("Local authority changed during transfer")}
+ let .Ok(ff)=locator_file(args[6],args[7]) else{return err("Pinned locator changed during transfer")}
+ let .Ok(aa)=proof_request_view(xx,vv,ff) else{return err("Request plan changed during transfer")}
+ if a.target!=aa.target||a.source!=aa.source||a.generation!=aa.generation||a.declared_point!=aa.declared_point||a.lifecycle!=aa.lifecycle||a.request!=aa.request{return err("Stale generation after transfer")}
+ let .Ok(t)=terminal_view(xx,pin,vv,.Some(p.clone())) else{return err("Terminal authority changed during transfer")}
+ if before.target!=t.target||before.declared_point!=t.declared_point||before.generation!=t.generation||before.source!=t.source||
+  before.local_point!=t.local_point||before.candidate_pin!=t.candidate_pin||t.proof_point!=point||
+  t.blocker==.NeedCompletePeerProof||t.next_trusted_request_allowed||t.next_smt_request_allowed||t.next_utxo_request_allowed||t.state_import_allowed||t.synced{return err("Post-transfer terminal binding disagrees")}
+ if diagnostic&&t.blocker!=.LocalGenesisCannotAdvance{return err("Local genesis is not a current advancement")}
+ let .Some(snap)=snapshot_content_after_loopback(aa,t,vv,p) else{return err("Proof snapshot content binding refused")}
+ emit("{\"event\":\"opt-in-single-proof-review\",\"network\":\"kaspa-testnet-10\",\"protocol\":11,\"numericEndpoint\":\"${ep.host}\",\"p2pPort\":${ep.port},\"allowlistPin\":${quote(ep.allowlist_pin)},\"explicitOperatorOptIn\":true,\"mode\":\"${args[12]}\",\"route\":71,\"proofRequestHex\":${quote(w)},\"maxElapsedMs\":${ep.max_ms},\"maxProofWireBytes\":${ep.max_wire},\"target\":${quote(t.target)},\"declaredPruningPoint\":${quote(t.declared_point)},\"localPruningPoint\":${quote(t.local_point)},\"requestedPoint\":${quote(point)},\"proofPoint\":${quote(t.proof_point)},\"sourcePin\":${quote(t.source)},\"generation\":${quote(t.generation)},\"lifecycleDigest\":${quote(a.lifecycle)},\"candidateReviewPin\":${quote(t.candidate_pin)},\"blocker\":\"${blocker_label(t.blocker)}\",\"proofChunks\":${t.chunks},\"proofReferences\":${t.refs},\"wireReceiptComplete\":true,\"wireResponseCorrelatedToRequest\":true,\"postTransferAuthorityRechecked\":true,\"snapshotProofDigest\":${quote(snap.proof_digest)},\"snapshotCommitment\":${quote(snap.root)},\"snapshotScopePin\":${quote(snap.scope_pin)},\"snapshotContentSourceMatched\":${jb(snap.source_header_content_matched)},\"snapshotRequestBlocker\":\"${snapshot_blocker(snap.barrier)}\",\"snapshotRequestEligible\":false,\"currentProofAuthenticated\":false,\"nextTrustedRequestAllowed\":false,\"nextSmtRequestAllowed\":false,\"nextUtxoRequestAllowed\":false,\"stateImportAllowed\":false,\"synced\":false}")
+}

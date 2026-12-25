@@ -1,0 +1,166 @@
+// Raw-wire observation only. A complete capture is not an authenticated proof,
+// historical finality, trusted GHOSTDAG context, or permission to request/apply state.
+namespace kaspa.trustedcapture
+
+pub const MAX_TOTAL:u64=2097152
+pub const MAX_PACKET:u64=2097152
+pub const MAX_RECORDS:u64=512
+pub const TOTAL_MS:u64=900000
+pub const READ_MS:u64=120000
+pub const METADATA_MS:u64=240000
+pub const BATCH:u64=99
+pub const MAX_ITEMS:u64=128
+
+@derive(Copy,Eq)
+pub enum Mode {Candidate,GenesisDiagnostic}
+@derive(Copy,Eq)
+pub enum Phase {History,GenesisRefusal,Metadata,Entries,Credit,Done,Sealed,Failed}
+@derive(Copy,Eq)
+pub enum Error {Protocol,Point,Clock,Timeout,Bounds,Malformed,Route,Order,History,Metadata,Body,PeerReject,Incomplete,Terminal}
+@derive(Copy,Eq)
+pub enum Event {History,GenesisHistory,MetadataChunk,MetadataDone,Entry,NeedCredit,Done}
+pub struct Capture {
+    priv phase:Phase,priv mode:Mode,priv point:Vec<u8>,priv route:u32,
+    priv started:u64,priv last:u64,priv meta_start:u64,priv total:u64,
+    priv history_count:u64,priv meta_hashes:Vec<Vec<u8>>,priv entries:Vec<Vec<u8>>,
+    priv full_count:u64,priv credits:u64,priv raw:Vec<Vec<u8>>,priv failure:Option<Error>
+}
+pub struct Observation {
+    priv point:Vec<u8>,priv route:u32,priv history_count:u64,priv metadata_count:u64,
+    priv entry_count:u64,priv full_count:u64,priv credits:u64,priv total:u64,priv raw:Vec<Vec<u8>>
+}
+pub fn tn10_genesis()->Vec<u8> {
+    [248,150,163,3,72,115,190,23,57,252,67,89,35,104,153,253,61,101,210,188,148,249,120,13,240,208,218,62,177,204,67,112]
+}
+pub fn phase(c:Capture)->Phase {c.phase}
+pub fn failure(c:Capture)->Option<Error> {c.failure}
+pub fn observation_point(o:Observation)->Vec<u8> {o.point.clone()}
+pub fn observation_route(o:Observation)->u32 {o.route}
+pub fn observation_counts(o:Observation)->Vec<u64> {[o.history_count,o.metadata_count,o.entry_count,o.full_count,o.credits,o.total,o.raw.len()]}
+pub fn observation_records(o:Observation)->Vec<Vec<u8>> {o.raw.clone()}
+
+priv fn copy(data:[u8])->Vec<u8> {
+    let r:Vec<u8>=[]
+    for b in data {r.push(b)}
+    move r
+}
+priv fn duplicate(list:[Vec<u8>],h:[u8])->bool {
+    for a in list {if a==h {return true}}
+    false
+}
+priv fn poison(mut c:Capture,e:Error) {
+    c.phase=.Failed;c.failure=.Some(e);c.raw=[];c.meta_hashes=[];c.entries=[]
+    c.total=0;c.history_count=0;c.full_count=0;c.credits=0
+}
+priv fn timed(c:Capture,now:u64)->Option<Error> {
+    if now<c.last || now>std.u64.MAX-TOTAL_MS {return .Some(.Clock)}
+    if now-c.last>=READ_MS || now-c.started>=TOTAL_MS {return .Some(.Timeout)}
+    // Strict local resource budget: also cap the metadata terminator,
+    // whereas pinned Rust measures cumulative elapsed at each chunk.
+    if c.phase is .Metadata && now-c.meta_start>METADATA_MS {return .Some(.Timeout)}
+    .None
+}
+priv fn room(c:Capture,raw:[u8])->bool {
+    raw.len()>0 && raw.len()<=MAX_PACKET && raw.len()<=MAX_TOTAL-c.total && c.raw.len()<MAX_RECORDS
+}
+priv fn keep(mut c:Capture,raw:[u8],now:u64) {
+    c.total+=raw.len();c.raw.push(copy(raw));c.last=now
+}
+
+// Require an observed exact request. Route 0 is the normal pinned IBD request;
+// a nonzero route is also accepted when matched exactly by all responses.
+pub fn start(protocol:u32,mode:Mode,point:[u8],request:[u8],now:u64)->Result<Capture,Error> {
+    if protocol!=11 {return .Err(.Protocol)}
+    if point.len()!=32 || (mode is .Candidate && point==tn10_genesis()) ||
+       (mode is .GenesisDiagnostic && point!=tn10_genesis()) {return .Err(.Point)}
+    if now>std.u64.MAX-TOTAL_MS {return .Err(.Clock)}
+    let .Some(m)=kaspa.peerstream.decode_envelope(request,64) else {return .Err(.Malformed)}
+    if m.payload_field!=40 || m.payload.len()!=0 || m.response_id!=0 {return .Err(.Protocol)}
+    let .Some(canonical)=kaspa.peerstream.encode_envelope(m,64) else {return .Err(.Malformed)}
+    if canonical!=request {return .Err(.Malformed)}
+    .Ok(Capture {phase:.History,mode:mode,point:copy(point),route:m.request_id,
+        started:now,last:now,meta_start:now,total:request.len(),history_count:0,
+        meta_hashes:[],entries:[],full_count:0,credits:0,raw:[copy(request)],failure:.None})
+}
+
+pub fn receive(mut c:Capture,raw:[u8],now:u64)->Result<Event,Error> {
+    if c.phase is .Failed || c.phase is .Sealed {return .Err(.Terminal)}
+    if c.phase is .Done {poison(mut c,.Order);return .Err(.Order)}
+    if timed(c,now) is .Some(e) {poison(mut c,e);return .Err(e)}
+    if !room(c,raw) {poison(mut c,.Bounds);return .Err(.Bounds)}
+    let .Some(m)=kaspa.peerstream.decode_envelope(raw,MAX_PACKET) else {poison(mut c,.Malformed);return .Err(.Malformed)}
+    // Reject is the actual reference daemon's *blank-route* connection
+    // error, not a successful terminal. Never use its text as evidence.
+    if m.payload_field==22 && m.request_id==0 && m.response_id==0 {
+        poison(mut c,.PeerReject);return .Err(.PeerReject)
+    }
+    if m.request_id!=0 || m.response_id!=c.route {poison(mut c,.Route);return .Err(.Route)}
+    if c.phase is .History && m.payload_field==47 {
+        let .Some(pts)=kaspa.trustedwire.decode_points(m.payload) else {poison(mut c,.Malformed);return .Err(.Malformed)}
+        if pts.len()==0 || pts[0].witness.hash!=tn10_genesis() ||
+            pts[pts.len()-1].witness.hash!=c.point {poison(mut c,.History);return .Err(.History)}
+        c.history_count=pts.len();keep(mut c,raw,now)
+        if c.mode is .GenesisDiagnostic {
+            c.phase=.GenesisRefusal
+            return .Ok(.GenesisHistory)
+        }
+        c.phase=.Metadata;c.meta_start=now
+        return .Ok(.History)
+    }
+    if c.phase is .Metadata && m.payload_field==66 {
+        let .Some(meta)=kaspa.trustedwire.decode_metadata(m.payload,true) else {poison(mut c,.Malformed);return .Err(.Malformed)}
+        if meta.daa.len()>MAX_ITEMS-c.meta_hashes.len() {poison(mut c,.Bounds);return .Err(.Bounds)}
+        for d in meta.daa {
+            if duplicate(c.meta_hashes,d.header.witness.hash) {poison(mut c,.Metadata);return .Err(.Metadata)}
+            c.meta_hashes.push(d.header.witness.hash.clone())
+        }
+        keep(mut c,raw,now);return .Ok(.MetadataChunk)
+    }
+    if c.phase is .Metadata && m.payload_field==67 && m.payload.len()==0 {
+        // Empty metadata is syntactically permitted by Rust; it still cannot
+        // grant consensus authority. Retain the exact stream for later review.
+        keep(mut c,raw,now);c.phase=.Entries
+        return .Ok(.MetadataDone)
+    }
+    if c.phase is .Entries && m.payload_field==51 {
+        if c.entries.len()>=MAX_ITEMS {poison(mut c,.Bounds);return .Err(.Bounds)}
+        let .Some(e)=kaspa.trustedwire.decode_entry(m.payload) else {poison(mut c,.Malformed);return .Err(.Malformed)}
+        if c.entries.len()==0 && (!e.full || e.header.witness.hash!=c.point) {
+            poison(mut c,.Body);return .Err(.Body)
+        }
+        if duplicate(c.entries,e.header.witness.hash) || (e.full && c.full_count!=c.entries.len()) {
+            poison(mut c,.Body);return .Err(.Body)
+        }
+        c.entries.push(e.header.witness.hash.clone())
+        if e.full {c.full_count+=1}
+        keep(mut c,raw,now)
+        if c.entries.len()%BATCH==0 {c.phase=.Credit;return .Ok(.NeedCredit)}
+        return .Ok(.Entry)
+    }
+    if c.phase is .Entries && m.payload_field==37 && m.payload.len()==0 {
+        if c.full_count==0 {poison(mut c,.Incomplete);return .Err(.Incomplete)}
+        keep(mut c,raw,now);c.phase=.Done
+        return .Ok(.Done)
+    }
+    poison(mut c,.Order);.Err(.Order)
+}
+
+// An already observed outbound field56 grants exactly one batch; this does
+// not send anything. Upstream make_message! leaves both route fields blank.
+pub fn credit(mut c:Capture,raw:[u8],now:u64)->Result<(),Error> {
+    if c.phase is .Failed || c.phase is .Sealed {return .Err(.Terminal)}
+    if timed(c,now) is .Some(e) {poison(mut c,e);return .Err(e)}
+    if c.phase!=.Credit || raw!=[194,3,0] {poison(mut c,.Order);return .Err(.Order)}
+    if !room(c,raw) {poison(mut c,.Bounds);return .Err(.Bounds)}
+    keep(mut c,raw,now);c.phase=.Entries;c.credits+=1
+    .Ok(())
+}
+pub fn finish(mut c:Capture,now:u64)->Result<Observation,Error> {
+    if c.phase is .Failed || c.phase is .Sealed {return .Err(.Terminal)}
+    if timed(c,now) is .Some(e) {poison(mut c,e);return .Err(e)}
+    if c.phase!=.Done {poison(mut c,.Incomplete);return .Err(.Incomplete)}
+    c.phase=.Sealed
+    .Ok(Observation {point:c.point.clone(),route:c.route,history_count:c.history_count,
+        metadata_count:c.meta_hashes.len(),entry_count:c.entries.len(),full_count:c.full_count,
+        credits:c.credits,total:c.total,raw:c.raw.clone()})
+}

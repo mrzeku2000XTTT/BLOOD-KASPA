@@ -1,0 +1,145 @@
+// Local-only diagnostic carrier of identity-compressed gRPC records on raw TCP.
+// NOT an HTTP/2 or gRPC implementation. No external address accepted.
+namespace kaspa.loopback
+
+const LIMIT:u64=512
+const WAIT_NS:u64=2000000000
+
+@derive(Copy)
+pub enum Outcome {Good,WrongNetwork,Truncated,UnsupportedCompression,Unexpected,Timeout}
+priv fn addr(port:u16)->std.sys.SocketAddr { std.sys.SocketAddr.localhost(port) }
+priv fn local_id(n:u8)->Vec<u8> {
+    let out:Vec<u8>=[]
+    for i in 0..16 { out.push(n) }
+    move out
+}
+priv fn version(n:u8,network:Vec<u8>)->Option<Vec<u8>> {
+    kaspa.peerhandshake.encode_version(kaspa.peerhandshake.VersionInfo {
+        protocol_version:11,services:0,timestamp_bits:123,address:.None,
+        peer_id:local_id(n),user_agent:[66,108,111,111,100,45,76,97,98],
+        disable_relay_tx:true,subnetwork_id:.None,network:network.clone()
+    })
+}
+// Send a small bounded record in two calls. No new connection or address.
+priv fn send_record(fd:std.os.Fd,wire:[u8])->bool needs {std.sys.Net} fails {std.sys.IoError} {
+    let .Some(frame)=kaspa.grpc_record.frame_message(wire,LIMIT) else { return false }
+    std.sys.Net.send(fd,frame[0..2])?
+    std.sys.Net.send(fd,frame[2..frame.len()])?
+    true
+}
+// Read only a single record; actual socket data deliberately delivered to the
+// existing incremental decoder one byte at a time. One monotonic 2s deadline.
+pub enum ReadOutcome {
+    Event(kaspa.peerstream.SessionEvent),
+    Fault(kaspa.peerstream.StreamError),
+    End(kaspa.peerstream.EndEvent),
+    Timeout
+}
+priv fn read_with_poller(fd:std.os.Fd,mut p:std.sys.Poller)->ReadOutcome needs {std.sys.Net,std.sys.Poll,std.sys.Clock} fails {std.sys.IoError} {
+    let .Some(decoder)=kaspa.peerstream.new_decoder(LIMIT) else { return .Timeout }
+    std.sys.Poll.register_fd(mut p,fd.borrow(),std.sys.Token {raw:1},std.sys.Interest.of(.Readable))?
+    let began=std.sys.Clock.now()
+    let events:Vec<std.sys.PollEvent>=[]
+    let buf=std.bytes.Bytes.new()
+    for i in 0..LIMIT+5 {
+        let now=std.sys.Clock.now()
+        if now<began || now-began>=WAIT_NS { return .Timeout }
+        let n=std.sys.Poll.wait(mut p,mut events,.Some(WAIT_NS-(now-began)))?
+        if n==0 { return .Timeout }
+        buf.clear()
+        let nread=std.sys.Net.recv_upto(fd,mut buf,1)?
+        if nread==0 { return .End(kaspa.peerstream.finish(mut decoder)) }
+        match kaspa.peerstream.feed(mut decoder,buf.view_of()) {
+            .NeedMore(_,_) => {},
+            .Event(_,event) => return .Event(move event),
+            .Fault(_,error) => return .Fault(error),
+            .Closed => return .End(.AlreadyClosed)
+        }
+    }
+    .Timeout
+}
+priv fn read_record(fd:std.os.Fd)->ReadOutcome needs {std.sys.Net,std.sys.Poll,std.sys.Clock} fails {std.sys.IoError} {
+    let p=std.sys.Poll.open()?
+    let res=try { read_with_poller(fd,mut p)? }
+    std.sys.Poll.close(mut p)?
+    match res {
+        .Ok(event) => move event,
+        .Err(err) => fail err
+    }
+}
+priv fn verack(fd:std.os.Fd)->bool needs {std.sys.Net,std.sys.Poll,std.sys.Clock} fails {std.sys.IoError} {
+    read_record(fd)? is .Event(.Handshake(.Verack))
+}
+priv fn ready(fd:std.os.Fd)->bool needs {std.sys.Net,std.sys.Poll,std.sys.Clock} fails {std.sys.IoError} {
+    read_record(fd)? is .Event(.Handshake(.Ready))
+}
+priv fn expect_keepalive(fd:std.os.Fd,pong:bool,nonce:u64)->bool needs {std.sys.Net,std.sys.Poll,std.sys.Clock} fails {std.sys.IoError} {
+    let .Event(.Keepalive(k))=read_record(fd)? else { return false }
+    k.pong==pong && k.nonce==nonce
+}
+// No address input: only an OS-assigned ephemeral local port. Each endpoint is
+// a real independent TCP socket in this one bounded process, not a public peer.
+pub fn roundtrip(wrong_network:bool)->Outcome needs {std.sys.Net,std.sys.Poll,std.sys.Clock} fails {std.sys.IoError} {
+    let listener=std.sys.Net.listen(addr(0),std.sys.ListenOptions {backlog:1,reuse_addr:false})?
+    defer std.sys.Net.close_quiet(move listener)
+    let port=std.sys.Net.local_port(listener)?
+    if port==0 { return .Unexpected }
+    let a=std.sys.Net.connect(addr(port),.Some(std.os.Timespec {sec:2,nsec:0}))?
+    defer std.sys.Net.close_quiet(move a)
+    let b=std.sys.Net.accept_nonblocking(listener)?
+    defer std.sys.Net.close_quiet(move b)
+    let id_a=local_id(1)
+    let id_b=local_id(2)
+    let .Some(va)=version(1,kaspa.peerhandshake.tn10_name()) else { return .Unexpected }
+    let network:Vec<u8>=if wrong_network { [109u8,97,105,110] } else { kaspa.peerhandshake.tn10_name() }
+    let .Some(vb)=version(2,network) else { return .Unexpected }
+    if !send_record(a,va)? || !send_record(b,vb)? { return .Unexpected }
+    let .Event(.Handshake(.Version(from_b)))=read_record(a)? else { return .Unexpected }
+    let .Event(.Handshake(.Version(from_a)))=read_record(b)? else { return .Unexpected }
+    if from_a.peer_id!=id_a || from_b.peer_id!=id_b { return .Unexpected }
+    if !send_record(a,kaspa.peerhandshake.encode_verack())? || !send_record(b,kaspa.peerhandshake.encode_verack())? { return .Unexpected }
+    if !verack(a)? || !verack(b)? { return .Unexpected }
+    // Transport binds both endpoints to 127.0.0.1; the policy uses this actual
+    // transport IP rather than an advertised network address.
+    let ip:Vec<u8>=[127,0,0,1]
+    let d_a=kaspa.peerhandshake.gate(from_b,id_a,ip,[])
+    let d_b=kaspa.peerhandshake.gate(from_a,id_b,ip,[])
+    if d_a is .WrongNetwork { return .WrongNetwork }
+    if !(d_a is .Accepted(11)) || !(d_b is .Accepted(11)) { return .Unexpected }
+    if !send_record(a,kaspa.peerhandshake.encode_ready())? || !send_record(b,kaspa.peerhandshake.encode_ready())? { return .Unexpected }
+    if !ready(a)? || !ready(b)? { return .Unexpected }
+    // Post-ready keepalive and exact nonce echo in both directions.
+    let p=kaspa.p2pcodec.encode_keepalive(kaspa.p2pcodec.Keepalive {pong:false,nonce:150})
+    let q=kaspa.p2pcodec.encode_keepalive(kaspa.p2pcodec.Keepalive {pong:true,nonce:150})
+    if !send_record(a,p)? || !expect_keepalive(b,false,150)? { return .Unexpected }
+    if !send_record(b,q)? || !expect_keepalive(a,true,150)? { return .Unexpected }
+    // Second uncompressed record with independent large nonce.
+    let nonce:u64=18446744073709551615
+    if !send_record(b,kaspa.p2pcodec.encode_keepalive(kaspa.p2pcodec.Keepalive {pong:false,nonce:nonce}))? || !expect_keepalive(a,false,nonce)? { return .Unexpected }
+    if !send_record(a,kaspa.p2pcodec.encode_keepalive(kaspa.p2pcodec.Keepalive {pong:true,nonce:nonce}))? || !expect_keepalive(b,true,nonce)? { return .Unexpected }
+    .Good
+}
+pub fn negative_case(mode:u8)->Outcome needs {std.sys.Net,std.sys.Poll,std.sys.Clock} fails {std.sys.IoError} {
+    let listener=std.sys.Net.listen(addr(0),std.sys.ListenOptions {backlog:1,reuse_addr:false})?
+    defer std.sys.Net.close_quiet(move listener)
+    let port=std.sys.Net.local_port(listener)?
+    if port==0 { return .Unexpected }
+    let a=std.sys.Net.connect(addr(port),.Some(std.os.Timespec {sec:2,nsec:0}))?
+    defer std.sys.Net.close_quiet(move a)
+    let b=std.sys.Net.accept_nonblocking(listener)?
+    defer std.sys.Net.close_quiet(move b)
+    if mode==0 {
+        // Partial record + an orderly half-close; must not report clean end.
+        std.sys.Net.send(a,[0,0,0,0,6,130])?
+        std.sys.Net.shutdown_write(a)?
+        if read_record(b)? is .End(.Truncated(6)) { return .Truncated }
+    } else if mode==1 {
+        // Unsupported compression header, refuse immediately.
+        std.sys.Net.send(a,[1,0,0,0,0])?
+        if read_record(b)? is .Fault(.UnsupportedCompression) { return .UnsupportedCompression }
+    } else if mode==2 {
+        // No message; verify the real poll timeout rather than block forever.
+        if read_record(b)? is .Timeout { return .Timeout }
+    }
+    .Unexpected
+}

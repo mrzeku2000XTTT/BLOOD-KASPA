@@ -1,0 +1,220 @@
+// Complete UTXO state evidence, not a fabricated MuHash membership path.
+// Only opaque genuine fixture-root authority may prove available/absent
+// entries here; current TN10 declared root is independently distinct.
+namespace kaspa.utxo_availability
+
+pub const MAX_ROWS:u64=8192
+pub const MAX_BYTES:u64=8388608
+pub const MAX_INPUTS:u64=128
+@derive(Copy,Eq)
+pub enum Scope{ArchiveFixtureRoot,CurrentDeclaredRoot}
+@derive(Copy,Eq)
+pub struct Key{id:[u8;32],index:u32}
+pub struct Anchor{
+    priv scope:Scope,priv row:u64,priv id:Option<[u8;32]>,priv root:Vec<u8>,
+    priv daa:u64,priv expected_count:Option<u64>,
+    priv current_tx:Option<[u8;32]>,priv current_full:Option<[u8;32]>
+}
+pub struct FullState{
+    priv anchor:Anchor,priv index:std.BTreeMap<Vec<u8>,kaspa.utxostate.Record>,priv bytes:u64
+}
+@derive(Copy,Eq)
+pub enum Error{InvalidAnchor,WrongAnchor,Bounds,MalformedRow,DuplicateOutpoint,CountMismatch,RootMismatch,
+    Arithmetic,DeclaredRootOnly,InvalidInput,DuplicateInput,AbsentInput(u64),ArchiveSignature,RecordMismatch(u64),
+    CurrentEvidence(kaspa.tn10_tx_evidence.Error),InvalidCurrentEvidence}
+pub struct Presence{
+    key:Key,scope:Scope,row:u64,root:Vec<u8>,record:Option<kaspa.utxostate.Record>,
+    content_present:bool,authenticated_membership:bool,authenticated_absence:bool,
+    live_admission_allowed:bool
+}
+pub struct Available{
+    scope:Scope,row:u64,root:Vec<u8>,inputs:Vec<kaspa.utxostate.Record>,
+    fixture_authenticated:bool,live_admission_allowed:bool
+}
+pub struct ArchivedSpendEvidence{
+    spend:kaspa.historical_indexed.Spend,availability:Available,
+    fixture_only:bool,live_admission_allowed:bool
+}
+@derive(Copy,Eq)
+pub enum CurrentWait{MissingProducerOutputs,MissingAuthenticatedAcceptedPast,MissingAuthenticatedHistory,
+    UnsupportedSignatureContext,SignatureContextFailed,StorageMassMismatch}
+pub struct CurrentGate{
+    row:u64,ordinal:u64,txid:[u8;32],full_hash:[u8;32],declared_daa:u64,
+    required_accepted_past_root:Vec<u8>,all_required_outpoints:Vec<Key>,
+    missing_producer_outpoints:Vec<Key>,conditional_absent_outpoints:Vec<Key>,
+    actual_signatures_verified:u64,actual_economics:Option<kaspa.tn10_tx_evidence.Economics>,
+    conditional_complete_root_matched:bool,conditional_content_present:u64,
+    authenticated_membership_count:u64,authenticated_absence_count:u64,
+    authenticated_prestate_available:bool,history_authenticated:bool,
+    coinbase_maturity_verified:bool,sequence_context_verified:bool,
+    wait:CurrentWait,live_admission_allowed:bool
+}
+fn as32(a:[u8])->Option<[u8;32]>{
+    if a.len()!=32{return .None}
+    let r:[u8;32]=[0u8;32];for i in 0..32{r[i]=a[i]};.Some(r)
+}
+fn key_bytes(k:Key)->Vec<u8>{let r:Vec<u8>=[];r.push_bytes(k.id);r.push_u32_le(k.index);move r}
+fn key_of(r:kaspa.utxostate.Record)->Option<Key>{
+    let .Some(id)=as32(r.tx_id) else{return .None}
+    .Some(Key{id:id,index:r.index})
+}
+fn exact(a:kaspa.utxostate.Record,b:kaspa.utxostate.Record)->bool{
+    a.tx_id==b.tx_id&&a.index==b.index&&a.amount==b.amount&&a.script_version==b.script_version&&a.script==b.script&&
+    a.daa_score==b.daa_score&&a.coinbase==b.coinbase&&a.covenant_id==b.covenant_id
+}
+fn same_anchor(a:Anchor,b:Anchor)->bool{
+    a.scope==b.scope&&a.row==b.row&&a.id==b.id&&a.root==b.root&&a.daa==b.daa&&a.expected_count==b.expected_count&&
+    a.current_tx==b.current_tx&&a.current_full==b.current_full
+}
+pub fn anchor_scope(a:Anchor)->Scope{a.scope}
+pub fn row(a:Anchor)->u64{a.row}
+pub fn expected_root(a:Anchor)->Vec<u8>{a.root.clone()}
+pub fn full_count(s:FullState)->u64{s.index.len()}
+pub fn full_bytes(s:FullState)->u64{s.bytes}
+pub fn state_anchor(s:FullState)->Anchor{s.anchor.clone()}
+pub fn full_rows(s:FullState)->Vec<kaspa.utxostate.Record>{
+    let rows:Vec<kaspa.utxostate.Record>=[]
+    for e in s.index.entries_cloned(){rows.push(e.1.clone())}
+    move rows
+}
+// The only positive authenticated fixture anchor constructor takes opaque
+// actual historical-indexed Bound; its exact header, known archive roster,
+// complete state root and source provenance have already been verified.
+pub fn archive_anchor(b:kaspa.historical_indexed.Bound)->Result<Anchor,Error>{
+    let root=kaspa.historical_indexed.root(b)
+    if root.len()!=32||kaspa.historical_indexed.count(b)>MAX_ROWS{return .Err(.InvalidAnchor)}
+    .Ok(Anchor{scope:.ArchiveFixtureRoot,row:kaspa.historical_indexed.at(b),
+      id:.Some(kaspa.historical_indexed.block_id(b)),root:move root,daa:kaspa.historical_indexed.daa(b),
+      expected_count:.Some(kaspa.historical_indexed.count(b)),current_tx:.None,current_full:.None})
+}
+fn current_from_report(r:kaspa.tn10_tx_evidence.TxReport)->Result<Anchor,Error>{
+    if r.required_accepted_past_root.len()!=32||r.authenticated_prestate_available||
+       r.coinbase_maturity_verified||r.sequence_context_verified||r.historical_context_authenticated||r.live_admission_allowed{
+        return .Err(.InvalidCurrentEvidence)
+    }
+    // Do not promote this original declared root or any caller report into
+    // an authenticated network state. Only a conditional content check.
+    .Ok(Anchor{scope:.CurrentDeclaredRoot,row:r.row,id:.None,root:r.required_accepted_past_root.clone(),
+        daa:r.declared_header_daa,expected_count:.None,current_tx:.Some(r.id),current_full:.Some(r.full_hash)})
+}
+pub fn current_anchor(c:kaspa.tn10_tx_evidence.Capture,row:u64,ordinal:u64)->Result<Anchor,Error>{
+    let result=kaspa.tn10_tx_evidence.diagnose(c,row,ordinal)
+    if result is .Err(e){return .Err(.CurrentEvidence(e))}
+    let .Ok(r)=result else{return .Err(.InvalidCurrentEvidence)}
+    current_from_report(r)
+}
+// The full witness must supply every exact canonical record. No caller
+// supplied MuHash complement, Merkle path, arbitrary trusted-root boolean
+// or incomplete witness is accepted in place of complete state.
+pub fn verify_complete(anchor:Anchor,rows:[kaspa.utxostate.Record])->Result<FullState,Error>{
+    if anchor.root.len()!=32{return .Err(.InvalidAnchor)}
+    if rows.len()>MAX_ROWS{return .Err(.Bounds)}
+    if anchor.expected_count is .Some(n){if n!=rows.len(){return .Err(.CountMismatch)}}
+    let index:std.BTreeMap<Vec<u8>,kaspa.utxostate.Record>=std.BTreeMap.new()
+    let total:u64=0;let acc=kaspa.utxocommitment.empty()
+    for r in rows{
+        if r.amount==0||r.amount>kaspa.mass.max_sompi()||r.daa_score>std.i64.MAX.to_u64(){return .Err(.MalformedRow)}
+        let .Some(k)=key_of(r) else{return .Err(.MalformedRow)}
+        let bytes=key_bytes(k)
+        if index.contains(bytes){return .Err(.DuplicateOutpoint)}
+        let .Some(pre)=kaspa.utxocommitment.utxo_bytes(r) else{return .Err(.MalformedRow)}
+        if pre.len()>MAX_BYTES-total{return .Err(.Bounds)};total+=pre.len()
+        let .Some(next)=kaspa.utxocommitment.insert(acc,pre) else{return .Err(.Arithmetic)}
+        acc=move next;index.insert(move bytes,r.clone())
+    }
+    let .Some(root)=kaspa.utxocommitment.finalize(acc) else{return .Err(.Arithmetic)}
+    if root!=anchor.root{return .Err(.RootMismatch)}
+    .Ok(FullState{anchor:anchor.clone(),index:move index,bytes:total})
+}
+pub fn from_archive(b:kaspa.historical_indexed.Bound)->Result<FullState,Error>{
+    let a=archive_anchor(b)?
+    verify_complete(a,kaspa.historical_indexed.rows(b))
+}
+pub fn check_current_complete(c:kaspa.tn10_tx_evidence.Capture,row:u64,ordinal:u64,rows:[kaspa.utxostate.Record])->Result<FullState,Error>{
+    let a=current_anchor(c,row,ordinal)?
+    verify_complete(a,rows)
+}
+// Conditional content membership is not unspent authentication when the
+// only anchor is a current captured header's unauthenticated declared root.
+pub fn content_status(s:FullState,k:Key)->Presence{
+    let record=s.index.get_cloned(key_bytes(k))
+    let present=record.is_some();let auth=s.anchor.scope==Scope.ArchiveFixtureRoot
+    Presence{key:k,scope:s.anchor.scope,row:s.anchor.row,root:s.anchor.root.clone(),record:record,
+        content_present:present,authenticated_membership:auth&&present,authenticated_absence:auth&&!present,
+        live_admission_allowed:false}
+}
+pub fn prove_presence(s:FullState,k:Key)->Result<Presence,Error>{
+    if s.anchor.scope!=Scope.ArchiveFixtureRoot{return .Err(.DeclaredRootOnly)}
+    .Ok(content_status(s,k))
+}
+// Exact ordered availability for a bounded transaction's entire input
+// roster; no duplicate input and no partial success on absent entry.
+pub fn prove_available(s:FullState,keys:[Key])->Result<Available,Error>{
+    if s.anchor.scope!=Scope.ArchiveFixtureRoot{return .Err(.DeclaredRootOnly)}
+    if keys.len()==0||keys.len()>MAX_INPUTS{return .Err(.InvalidInput)}
+    let seen:std.BTreeMap<Vec<u8>,bool>=std.BTreeMap.new()
+    let records:Vec<kaspa.utxostate.Record>=[]
+    for j in 0..keys.len(){
+        let k=key_bytes(keys[j])
+        if seen.contains(k){return .Err(.DuplicateInput)}
+        let .Some(r)=s.index.get_cloned(k) else{return .Err(.AbsentInput(j))}
+        records.push(move r);seen.insert(move k,true)
+    }
+    .Ok(Available{scope:s.anchor.scope,row:s.anchor.row,root:s.anchor.root.clone(),inputs:move records,
+        fixture_authenticated:true,live_admission_allowed:false})
+}
+// Actual archived original signed spend. Cross-check its every consumed
+// record against a separately complete root-reconstructed row witness.
+pub fn archive_own(b:kaspa.historical_indexed.Bound,s:FullState,ordinal:u64)->Result<ArchivedSpendEvidence,Error>{
+    let a=archive_anchor(b)?
+    if !same_anchor(a,s.anchor){return .Err(.WrongAnchor)}
+    let .Ok(spend)=kaspa.historical_indexed.verify_own_input(b,ordinal) else{return .Err(.ArchiveSignature)}
+    let keys:Vec<Key>=[]
+    for i in spend.inputs{let .Some(k)=key_of(i.spent) else{return .Err(.MalformedRow)};keys.push(k)}
+    let available=prove_available(s,keys)?
+    for j in 0..available.inputs.len(){if !exact(available.inputs[j],spend.inputs[j].spent){return .Err(.RecordMismatch(j))}}
+    .Ok(ArchivedSpendEvidence{spend:move spend,availability:move available,fixture_only:true,live_admission_allowed:false})
+}
+fn wait(r:kaspa.tn10_tx_evidence.TxReport,matched:bool)->CurrentWait{
+    match r.gate{
+      .AwaitingProducerOutputs=>.MissingProducerOutputs,
+      .AwaitingAuthenticatedAcceptedPast=>if matched{.MissingAuthenticatedHistory}else{.MissingAuthenticatedAcceptedPast},
+      .UnsupportedContext=>.UnsupportedSignatureContext,.SignatureContextFailed=>.SignatureContextFailed,
+      .MassMismatch=>.StorageMassMismatch
+    }
+}
+// Display/coordination adapter for already diagnosed report. A report alone
+// cannot open a Current FullState or elevate availability. Use current_gate
+// with opaque original Capture for recomputed provenance.
+pub fn current_gate_from_report(r:kaspa.tn10_tx_evidence.TxReport,s:Option<FullState>)->Result<CurrentGate,Error>{
+    let a=current_from_report(r)?
+    let keys:Vec<Key>=[];let missing:Vec<Key>=[];let absent:Vec<Key>=[]
+    let matched=false;let present:u64=0
+    if s is .Some(state){
+        if !same_anchor(a,state.anchor){return .Err(.WrongAnchor)}
+        matched=true
+    }
+    for n in r.needs{
+        if n.unspent_membership_verified||n.accepting_daa_available{return .Err(.InvalidCurrentEvidence)}
+        let k=Key{id:n.outpoint.id,index:n.outpoint.index};keys.push(k)
+        if n.status!=kaspa.tn10_tx_evidence.ProducerStatus.PresentObservedPast{missing.push(k)}
+        if s is .Some(state){
+            let p=content_status(state,k)
+            if p.content_present{present+=1}else{absent.push(k)}
+        }
+    }
+    for p in r.signatures{if p.unspent_membership_verified||p.accepting_daa_available{return .Err(.InvalidCurrentEvidence)}}
+    .Ok(CurrentGate{row:r.row,ordinal:r.ordinal,txid:r.id,full_hash:r.full_hash,declared_daa:r.declared_header_daa,
+        required_accepted_past_root:r.required_accepted_past_root.clone(),all_required_outpoints:move keys,
+        missing_producer_outpoints:move missing,conditional_absent_outpoints:move absent,actual_signatures_verified:r.signatures.len(),
+        actual_economics:r.economics,conditional_complete_root_matched:matched,conditional_content_present:present,
+        authenticated_membership_count:0,authenticated_absence_count:0,authenticated_prestate_available:false,
+        history_authenticated:false,coinbase_maturity_verified:false,sequence_context_verified:false,
+        wait:wait(r,matched),live_admission_allowed:false})
+}
+pub fn current_gate(c:kaspa.tn10_tx_evidence.Capture,row:u64,ordinal:u64,s:Option<FullState>)->Result<CurrentGate,Error>{
+    let v=kaspa.tn10_tx_evidence.diagnose(c,row,ordinal)
+    if v is .Err(e){return .Err(.CurrentEvidence(e))}
+    let .Ok(r)=v else{return .Err(.InvalidCurrentEvidence)}
+    current_gate_from_report(r,s)
+}

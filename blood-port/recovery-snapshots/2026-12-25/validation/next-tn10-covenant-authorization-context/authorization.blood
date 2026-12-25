@@ -1,0 +1,104 @@
+// V0 covenant-bearing spent-output context, no v0 covenant output creation.
+// Contextual content only: caller-supplied unspent view is not network proof.
+namespace kaspa.tn10_covenant_authorization
+@derive(Copy,Eq)
+pub enum Error{Isolation(kaspa.validation.Rule),Version,Scope,Bounds,Missing(u64),Ambiguous(u64),Source,Input(u64),Output(u64),Stack,Number,Negative,HashLength,AuthIndex(u64,u64),CovInputIndex, CovOutputIndex,Opcode,Budget}
+pub struct Group{priv id:[u8;32],priv inputs:Vec<u64>}
+pub struct Content{priv input_ids:Vec<Option<[u8;32]>>,priv commits:Vec<u8>,priv groups:Vec<Group>,priv outputs:u64}
+pub struct Step{pub stack:Vec<Vec<u8>>,pub charged:u64,pub units:u64,pub allowed:u64,pub live_admission:bool}
+fn cp(b:[u8])->Vec<u8>{let a:Vec<u8>=[];a.push_bytes(b);move a}
+fn fixed32(b:[u8])->Result<[u8;32],Error>{if b.len()!=32{return .Err(.HashLength)};let x:[u8;32]=[0u8;32];for i in 0..32{x[i]=b[i]};.Ok(x)}
+fn same(a:[u8;32],b:[u8;32])->bool{for i in 0..32{if a[i]!=b[i]{return false}};true}
+fn group_at(c:Content,id:[u8;32])->Option<u64>{for j in 0..c.groups.len(){if same(c.groups[j].id,id){return .Some(j)}};.None}
+pub fn group_inputs(c:Content,id:[u8;32])->Vec<u64>{
+ if group_at(c,id) is .Some(j){return c.groups[j].inputs.clone()};[]
+}
+pub fn input_count(c:Content)->u64{c.input_ids.len()}
+pub fn group_count(c:Content)->u64{c.groups.len()}
+pub fn current_authority(_c:Content)->bool{false}
+pub fn build_content(tx:kaspa.validation.Tx,view:[kaspa.context_validation.UtxoEntry])->Result<Content,Error>{
+ let iso=kaspa.validation.validate(tx,kaspa.validation.default_limits())
+ if iso is .Err(e){return .Err(.Isolation(e))}
+ if tx.version!=0{return .Err(.Version)}
+ if tx.inputs.len()==0||tx.inputs.len()>128||tx.outputs.len()==0||tx.outputs.len()>128||view.len()>4096{return .Err(.Bounds)}
+ if tx.gas!=0||tx.subnet!=[0u8;20]||tx.payload.len()!=0{return .Err(.Scope)}
+ let c=Content{input_ids:[],commits:[],groups:[],outputs:tx.outputs.len()}
+ for i in 0..tx.inputs.len(){
+  let t=tx.inputs[i];let found:Option<u64>=.None
+  for j in 0..view.len(){
+   let u=view[j]
+   if t.index==u.index&&same(t.transaction_id,u.transaction_id){
+    if found.is_some(){return .Err(.Ambiguous(i))}
+    found=.Some(j)
+   }
+  }
+  let .Some(j)=found else{return .Err(.Missing(i))}
+  let u=view[j]
+  if !u.unspent{return .Err(.Missing(i))}
+  let .Sigops(k)=t.commit else{return .Err(.Version)}
+  c.commits.push(k);c.input_ids.push(u.covenant_id)
+  if u.covenant_id is .Some(id){
+   if group_at(c,id) is .Some(g){c.groups[g].inputs.push(i)}
+   else{c.groups.push(Group{id:id,inputs:[i]})}
+  }
+ }
+ // Version-specific isolation prohibits all v0 output bindings. Existing
+ // input IDs, including Some(ZERO_HASH), are not erased by that rule.
+ .Ok(move c)
+}
+fn decode_i32(raw:[u8])->Result<i64,Error>{
+ let .Ok(n)=kaspa.script.decode_number(raw) else{return .Err(.Number)}
+ if n< -2147483648 || n>2147483647{return .Err(.Number)}
+ .Ok(n)
+}
+fn index(n:i64)->Result<u64,Error>{if n<0{return .Err(.Negative)};.Ok(n.to_u64())}
+fn idx(b:[u8])->Result<u64,Error>{index(decode_i32(b)?)}
+fn number(v:i64)->Result<Vec<u8>,Error>{
+ let .Ok(b)=kaspa.script.encode_number(v) else{return .Err(.Number)};.Ok(move b)
+}
+fn input(c:Content,x:u64)->Result<bool,Error>{if x>=c.input_ids.len(){return .Err(.Input(x))};.Ok(true)}
+fn output(c:Content,x:u64)->Result<bool,Error>{if x>=c.outputs{return .Err(.Output(x))};.Ok(true)}
+// Exact pinned contextual opcode error/operand order; notably two i32
+// operands are both decoded before either is narrowed to usize.
+fn value(c:Content,code:u8,a:[u8],b:[u8])->Result<Vec<u8>,Error>{
+ match code{
+  0xcb=>{let x=idx(a)?;input(c,x)?;.Ok([])},
+  0xcc=>{let p=decode_i32(a)?;let q=decode_i32(b)?;let x=index(p)?;let k=index(q)?;input(c,x)?;.Err(.AuthIndex(k,x))},
+  0xcf=>{let x=idx(a)?;input(c,x)?;.Ok(cp(if c.input_ids[x] is .Some(id){id}else{[0u8;32]}))},
+  0xd0=>{let id=fixed32(a)?;number(group_inputs(c,id).len().to_i64())},
+  0xd1=>{let k=idx(b)?;let id=fixed32(a)?;let g=group_inputs(c,id);if k>=g.len(){return .Err(.CovInputIndex)};number(g[k].to_i64())},
+  0xd2=>{let _id=fixed32(a)?;.Ok([])},
+  0xd3=>{let _k=idx(b)?;let _id=fixed32(a)?;.Err(.CovOutputIndex)},
+  0xd5=>{let x=idx(a)?;output(c,x)?;.Ok(cp([0u8;32]))},
+  0xd6=>{let x=idx(a)?;output(c,x)?;number(-1)},
+  _=>.Err(.Opcode)
+ }
+}
+pub fn step(c:Content,source_input:Option<u64>,code:u8,stack:[Vec<u8>],already_used:u64)->Result<Step,Error>{
+ if !(code==0xcb||code==0xcc||code==0xcf||code==0xd0||code==0xd1||code==0xd2||code==0xd3||code==0xd5||code==0xd6){return .Err(.Opcode)}
+ let .Some(src)=source_input else{return .Err(.Source)}
+ input(c,src)?
+ let allowed=c.commits[src].to_u64()*100000+9999
+ if already_used>allowed||stack.len()>244{return .Err(.Bounds)}
+ let n:u64=if code==0xcc||code==0xd1||code==0xd3{2}else{1}
+ // D1/D3 pop the scalar k first, not an all-at-once pair.
+ if (code==0xd1||code==0xd3)&&stack.len()==1{idx(stack[0])?;return .Err(.Stack)}
+ if stack.len()<n{return .Err(.Stack)}
+ let total:u64=0
+ for a in stack{if a.len()>1000000||a.len()>1048576-total{return .Err(.Bounds)};total+=a.len()}
+ let i=stack.len()-n;let b=if n==2{stack[i+1].clone()}else{[]}
+ let v=value(c,code,stack[i],b)?
+ if v.len()>allowed-already_used{return .Err(.Budget)}
+ let out:Vec<Vec<u8>>=[];let outbytes:u64=0
+ for j in 0..i{out.push(stack[j].clone());outbytes+=stack[j].len()}
+ if v.len()>1048576-outbytes{return .Err(.Bounds)}
+ let n=v.len();out.push(move v)
+ .Ok(Step{stack:move out,charged:n,units:already_used+n,allowed:allowed,live_admission:false})
+}
+// Current real candidate never imports a caller covenant ID. Reuse the
+// previous body-bound current input gate, which needs authenticated state.
+pub fn wait_current(header:[u8],id:[u8],body:[Vec<u8>],ordinal:u64,input:u64)->Result<kaspa.tn10_covenant_context.CurrentInput,Error>{
+ let .Ok(d)=kaspa.tn10_covenant_context.inspect_current(header,id,body,ordinal,input) else{return .Err(.Source)}
+ if d.selected_context_authenticated||d.spent_output_authenticated||d.opcode_execution_allowed||d.live_admission{return .Err(.Source)}
+ .Ok(move d)
+}

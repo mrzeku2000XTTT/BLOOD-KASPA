@@ -1,0 +1,188 @@
+// Bounded deterministic single unsigned archive draft. All selected
+// inputs must be proved from a sealed actual complete accepted-past root.
+// No local wallet custody, signature synthesis or live tx acceptance.
+namespace kaspa.wallet_plan
+
+@derive(Copy,Eq)
+pub enum Order{SmallestFirst,LargestFirst}
+pub struct Eligible{
+    priv watch:Watch,priv row:u64,priv root:Vec<u8>,priv block_id:[u8;32],
+    priv eligible:Vec<kaspa.utxostate.Record>,priv wallet_balance:kaspa.wallet_readonly.Balance,
+    priv total:u64,priv immature:u64,priv unsupported:u64
+}
+pub struct Payment{
+    recipient:str,change_address:str,amount:u64,explicit_fee:u64,fee_ceiling:u64,
+    order:Order,max_inputs:u64,priority:Vec<kaspa.utxo_availability.Key>
+}
+@derive(Copy,Eq)
+pub struct Estimate{estimated_size:u64,compute:u64,transient:u64,min_relay_fee:u64,archive_storage:u64,sdk_storage:u64}
+pub struct Plan{
+    priv eligible:Eligible,priv selected:Vec<kaspa.utxostate.Record>,priv draft:kaspa.rpc_transaction_admission.Draft,
+    priv estimate:Estimate,priv total:u64,priv amount:u64,priv fee:u64,priv change:u64
+}
+pub fn candidate_count(e:Eligible)->u64{e.eligible.len()}
+pub fn candidate_total(e:Eligible)->u64{e.total}
+pub fn candidate_balance(e:Eligible)->kaspa.wallet_readonly.Balance{e.wallet_balance}
+priv fn candidate_rows(e:Eligible)->Vec<kaspa.utxostate.Record>{e.eligible.clone()}
+priv fn a32(a:[u8])->Option<[u8;32]>{
+    if a.len()!=32{return .None};let r:[u8;32]=[0u8;32];for i in 0..32{r[i]=a[i]};.Some(r)
+}
+priv fn key(r:kaspa.utxostate.Record)->Option<kaspa.utxo_availability.Key>{
+    .Some(kaspa.utxo_availability.Key{id:a32(r.tx_id)?,index:r.index})
+}
+priv fn key_bytes(r:kaspa.utxostate.Record)->Vec<u8>{
+    let b:Vec<u8>=[];b.push_bytes(r.tx_id);b.push_u32_le(r.index);move b
+}
+priv fn key_cmp(a:kaspa.utxostate.Record,b:kaspa.utxostate.Record)->std.Ordering{
+    for i in 0..32{if a.tx_id[i]<b.tx_id[i]{return .Less};if a.tx_id[i]>b.tx_id[i]{return .Greater}}
+    if a.index<b.index{.Less}else if a.index>b.index{.Greater}else{.Equal}
+}
+priv fn asc(a:kaspa.utxostate.Record,b:kaspa.utxostate.Record)->std.Ordering{
+    if a.amount<b.amount{.Less}else if a.amount>b.amount{.Greater}else{key_cmp(a,b)}
+}
+priv fn desc(a:kaspa.utxostate.Record,b:kaspa.utxostate.Record)->std.Ordering{
+    if a.amount>b.amount{.Less}else if a.amount<b.amount{.Greater}else{key_cmp(a,b)}
+}
+priv fn same_root(b:kaspa.historical_indexed.Bound,s:kaspa.utxo_availability.FullState)->bool{
+    let a=kaspa.utxo_availability.state_anchor(s)
+    kaspa.utxo_availability.anchor_scope(a)==kaspa.utxo_availability.Scope.ArchiveFixtureRoot&&
+      kaspa.utxo_availability.row(a)==kaspa.historical_indexed.at(b)&&
+      kaspa.utxo_availability.expected_root(a)==kaspa.historical_indexed.root(b)
+}
+// SDK wallet display maturity + actual archived consensus rule (200 DAA
+// coinbase) are distinct. A wallet-mature output may still be excluded.
+pub fn candidates(b:kaspa.historical_indexed.Bound,s:kaspa.utxo_availability.FullState,w:Watch)->Result<Eligible,Error>{
+    if w.network!=kaspa.wallet_readonly.Network.Devnet{return .Err(.WrongNetwork)}
+    if !same_root(b,s){return .Err(.WrongAnchor)}
+    if w.addresses.len()==0{return .Err(.Bounds)}
+    let params=kaspa.wallet_readonly.parameters(w.network)
+    let .Ok(snapshot)=kaspa.wallet_readonly.archive_snapshot(b,s,w.addresses,w.network,params) else{return .Err(.Review)}
+    let scripts:std.BTreeMap<Vec<u8>,bool>=std.BTreeMap.new()
+    for a in w.addresses{
+        let .Ok(p)=kaspa.wallet_readonly.script_for_address(w.network,a) else{return .Err(.InvalidAddress)}
+        scripts.insert(p.script.clone(),true)
+    }
+    let daa=kaspa.historical_indexed.daa(b)
+    let out:Vec<kaspa.utxostate.Record>=[];let total:u64=0;let immature:u64=0;let unsupported:u64=0
+    for r in kaspa.utxo_availability.full_rows(s){
+        if r.script_version!=0||!scripts.contains(r.script){continue}
+        let m=kaspa.wallet_readonly.maturity(params,daa,r.daa_score,r.coinbase)
+        if !(m is .Ok(.Confirmed))||r.daa_score>daa||(r.coinbase&&daa-r.daa_score<200){immature+=1;continue}
+        let cls=kaspa.mempool_validation.script_class(r.script_version,r.script)
+        if r.covenant_id.is_some()||cls!=kaspa.mempool_validation.ScriptClass.PubKey{unsupported+=1;continue}
+        if r.tx_id.len()!=32||r.amount==0||r.amount>kaspa.mass.max_sompi()-total{return .Err(.Amount)}
+        total+=r.amount;out.push(r.clone())
+    }
+    out.sort_by(asc)
+    .Ok(Eligible{watch:w.clone(),row:kaspa.historical_indexed.at(b),root:kaspa.historical_indexed.root(b),
+        block_id:kaspa.historical_indexed.block_id(b),eligible:move out,wallet_balance:kaspa.wallet_readonly.balance_total(snapshot),
+        total:total,immature:immature,unsupported:unsupported})
+}
+// Compare pinned wallet heuristic (not mempool dust policy). Exact maximum
+// standard script length 35 => (18+35+148)*3*100 = 60,300 sompi.
+pub fn sdk_change_dust(amount:u64)->bool{amount/603<100}
+pub fn sdk_output_dust(amount:u64,script_length:u64)->Result<bool,Error>{
+    if script_length>8192{return .Err(.Bounds)}
+    if script_length<33{return .Ok(true)}
+    .Ok(amount/(3*(18+script_length+148))<100)
+}
+// Pinned SDK minimum 1 signature per input uses 66 extra bytes. Compute
+// from lengths directly; no dummy signature script is ever put in a tx.
+// Current SDK storage is reported separately from historical fixture mass.
+pub fn estimate_v0(input_amounts:[u64],input_script_lengths:[u64],output_amounts:[u64],output_script_lengths:[u64])->Result<Estimate,Error>{
+    if input_amounts.len()==0||input_amounts.len()>128||input_amounts.len()!=input_script_lengths.len()||
+       output_amounts.len()==0||output_amounts.len()>2||output_amounts.len()!=output_script_lengths.len(){return .Err(.Bounds)}
+    let size:u64=94+118*input_amounts.len();let spk:u64=0
+    let ins:Vec<kaspa.mass.Cell>=[];let outs:Vec<kaspa.mass.Cell>=[]
+    for j in 0..input_amounts.len(){
+        if input_script_lengths[j]!=34{return .Err(.UnsupportedScript)}
+        ins.push(kaspa.mass.Cell{amount:input_amounts[j],plurality:1})
+    }
+    for j in 0..output_amounts.len(){
+        let n=output_script_lengths[j]
+        if n!=34&&n!=35{return .Err(.UnsupportedScript)}
+        size+=18+n;spk+=2+n;let .Some(k)=kaspa.mass.plurality(n,false) else{return .Err(.Amount)}
+        outs.push(kaspa.mass.Cell{amount:output_amounts[j],plurality:k})
+    }
+    let compute=size+spk*10+1000*input_amounts.len();let transient=4*size
+    let min=kaspa.mempool_validation.minimum_fee(kaspa.mempool_validation.fee_mass(compute,transient),100000)
+    let .Some(historical)=kaspa.mass.calculate(false,ins,outs,10000) else{return .Err(.Amount)}
+    let .Some(current)=kaspa.mass.calculate(false,ins,outs,kaspa.mass.storage_param()) else{return .Err(.Amount)}
+    .Ok(Estimate{estimated_size:size,compute:compute,transient:transient,min_relay_fee:min,archive_storage:historical,sdk_storage:current})
+}
+priv fn order_candidates(e:Eligible,p:Payment)->Result<Vec<kaspa.utxostate.Record>,Error>{
+    if p.priority.len()>p.max_inputs{return .Err(.SelectionLimit)}
+    let out:Vec<kaspa.utxostate.Record>=[];let seen:std.BTreeMap<Vec<u8>,bool>=std.BTreeMap.new()
+    let sorted=e.eligible.clone()
+    if p.order==Order.LargestFirst{sorted.sort_by(desc)}
+    // Exact explicit priorities first; SDK source iterator filters already
+    // consumed priority entries. Never trust caller supplied UTXO values.
+    for k in p.priority{
+        let found=for r in sorted{
+            if key(r)==.Some(k){
+                let b=key_bytes(r)
+                if seen.contains(b){return .Err(.DuplicatePriority)}
+                seen.insert(move b,true);out.push(r.clone());break true
+            }
+        }else{false};if !found{return .Err(.IneligiblePriority)}
+    }
+    for r in sorted{if !seen.contains(key_bytes(r)){out.push(r.clone())}}
+    .Ok(move out)
+}
+pub fn select_unsigned(e:Eligible,b:kaspa.historical_indexed.Bound,s:kaspa.utxo_availability.FullState,p:Payment)->Result<Plan,Error>{
+    if !same_root(b,s)||e.row!=kaspa.historical_indexed.at(b)||e.root!=kaspa.historical_indexed.root(b)||e.block_id!=kaspa.historical_indexed.block_id(b){return .Err(.WrongAnchor)}
+    if p.max_inputs==0||p.max_inputs>128{return .Err(.Bounds)}
+    if p.amount==0||p.amount>kaspa.mass.max_sompi()||p.explicit_fee==0||p.explicit_fee>p.fee_ceiling{return .Err(.FeeCap)}
+    if p.explicit_fee>kaspa.mass.max_sompi()-p.amount{return .Err(.Amount)}
+    let need=p.amount+p.explicit_fee
+    if need>e.total{return .Err(.InsufficientEligibleFunds)}
+    if p.recipient==p.change_address{return .Err(.InvalidAddress)}
+    let watched=false;for a in e.watch.addresses{if a==p.change_address{watched=true}}
+    if !watched{return .Err(.UnknownWatch)}
+    let .Ok(dest)=kaspa.wallet_readonly.script_for_address(.Devnet,p.recipient) else{return .Err(.InvalidAddress)}
+    let .Ok(change_script)=kaspa.wallet_readonly.script_for_address(.Devnet,p.change_address) else{return .Err(.InvalidAddress)}
+    if sdk_output_dust(p.amount,dest.script.len())?{return .Err(.DustOutput)}
+    let ordered=order_candidates(e,p)?
+    let chosen:Vec<kaspa.utxostate.Record>=[];let keys:Vec<kaspa.utxo_availability.Key>=[]
+    let amounts:Vec<u64>=[];let scripts:Vec<u64>=[];let sum:u64=0
+    for r in ordered{
+        if chosen.len()>=p.max_inputs{break}
+        if r.amount>kaspa.mass.max_sompi()-sum{return .Err(.Amount)}
+        sum+=r.amount;chosen.push(r.clone())
+        let .Some(k)=key(r) else{return .Err(.Encoding)}
+        keys.push(k);amounts.push(r.amount);scripts.push(r.script.len())
+        if sum<need||chosen.len()<p.priority.len(){continue}
+        let change=sum-need
+        // Unlike SDK dust donation, explicit fee stays exact; attempt next
+        // prefix or refuse. No hidden increase or output dropping.
+        if change>0&&sdk_change_dust(change){continue}
+        let oa:Vec<u64>=[p.amount];let ol:Vec<u64>=[dest.script.len()]
+        if change>0{oa.push(change);ol.push(change_script.script.len())}
+        let est=estimate_v0(amounts,scripts,oa,ol)?
+        if est.compute>500000||est.transient>1000000||est.archive_storage>500000||est.sdk_storage>500000||p.explicit_fee<est.min_relay_fee{continue}
+        // Re-prove every chosen record in supplied actual root and check
+        // exact input order and values before building a new unsigned draft.
+        let .Ok(proof)=kaspa.utxo_availability.prove_available(s,keys) else{return .Err(.WrongAnchor)}
+        if !proof.fixture_authenticated||proof.inputs.len()!=chosen.len()||proof.live_admission_allowed{return .Err(.WrongAnchor)}
+        let ins:Vec<kaspa.txlab.Input>=[]
+        for i in 0..proof.inputs.len(){
+            let x=proof.inputs[i]
+            if key(x)!=key(chosen[i])||x.amount!=chosen[i].amount||x.script!=chosen[i].script||
+              x.daa_score!=chosen[i].daa_score||x.coinbase!=chosen[i].coinbase||x.covenant_id.is_some(){return .Err(.WrongAnchor)}
+            ins.push(kaspa.txlab.Input{transaction_id:x.tx_id.clone(),index:x.index,signature_script:[],sequence:0,sigops:1,budget:0})
+        }
+        let outs:Vec<kaspa.txlab.Output>=[kaspa.txlab.Output{value:p.amount,script_version:0,script:dest.script.clone(),has_covenant:false}]
+        if change>0{outs.push(kaspa.txlab.Output{value:change,script_version:0,script:change_script.script.clone(),has_covenant:false})}
+        let tx=kaspa.txlab.Tx{version:0,inputs:move ins,outputs:move outs,lock_time:0,subnet:[0u8;20].to_vec(),gas:0,payload:[],storage_mass:est.archive_storage}
+        let .Ok(d)=kaspa.rpc_transaction_admission.from_fields(tx) else{return .Err(.Review)}
+        let .Ok(review)=kaspa.rpc_transaction_admission.review_fixture_economics(d,b,s) else{return .Err(.Review)}
+        if review.input_total!=sum||review.output_total!=sum-p.explicit_fee||review.fee!=p.explicit_fee||!review.storage_mass_matches||
+           !review.coinbase_maturity_verified||!review.sequence_finalized||review.signatures_verified||review.live_admission_allowed||
+           kaspa.rpc_transaction_admission.review(d).witness!=kaspa.rpc_transaction_admission.WitnessState.Unsigned{return .Err(.Review)}
+        return .Ok(Plan{eligible:e.clone(),selected:move chosen,draft:move d,estimate:est,total:sum,amount:p.amount,fee:p.explicit_fee,change:change})
+    }
+    if sum<need{return .Err(.SelectionLimit)};.Err(.NoFeasiblePrefix)
+}
+pub fn draft(p:Plan)->kaspa.rpc_transaction_admission.Draft{p.draft.clone()}
+pub fn selected(p:Plan)->Vec<kaspa.utxostate.Record>{p.selected.clone()}
+pub fn plan_estimate(p:Plan)->Estimate{p.estimate}

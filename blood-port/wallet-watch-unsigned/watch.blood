@@ -1,0 +1,96 @@
+// Immutable, checksummed public watch list; no secret/account derivation.
+// CLI returns the canonical portable token, never writes wallet files.
+namespace kaspa.wallet_plan
+
+pub const MAX_WATCHES:u64=64
+@derive(Copy,Eq)
+pub enum Error{Bounds,Encoding,Checksum,DuplicateWatch,UnknownWatch,WrongNetwork,InvalidAddress,
+    WrongAnchor,UnsupportedArchive,IneligiblePriority,DuplicatePriority,Amount,FeeCap,DustOutput,
+    InsufficientEligibleFunds,SelectionLimit,NoFeasiblePrefix,UnsupportedScript,Review,UnavailableCurrent}
+pub struct Watch{priv network:kaspa.wallet_readonly.Network,priv addresses:Vec<str>}
+pub fn network(w:Watch)->kaspa.wallet_readonly.Network{w.network}
+pub fn addresses(w:Watch)->Vec<str>{w.addresses.clone()}
+priv fn bytes_str(s:str)->Vec<u8>{let v:Vec<u8>=[];for i in 0..s.len(){v.push(s.byte(i))};move v}
+priv fn from_ascii(a:[u8])->Option<str>{
+    let b=std.bytes.Bytes.new()
+    for c in a{if c<32||c>126{return .None};b.push_byte(c)}
+    try{.Some(b.to_str()?)}catch{std.Malformed{..}=>.None}
+}
+priv fn str_cmp(a:str,b:str)->std.Ordering{
+    let n=if a.len()<b.len(){a.len()}else{b.len()}
+    for i in 0..n{if a.byte(i)<b.byte(i){return .Less};if a.byte(i)>b.byte(i){return .Greater}}
+    if a.len()<b.len(){.Less}else if a.len()>b.len(){.Greater}else{.Equal}
+}
+priv fn net_code(n:kaspa.wallet_readonly.Network)->u8{
+    match n{.Mainnet=>0,.Testnet10=>1,.Testnet12=>2,.Simnet=>3,.Devnet=>4}
+}
+priv fn net_decode(v:u8)->Option<kaspa.wallet_readonly.Network>{
+    match v{0=>.Some(.Mainnet),1=>.Some(.Testnet10),2=>.Some(.Testnet12),3=>.Some(.Simnet),4=>.Some(.Devnet),_=>.None}
+}
+pub fn empty(n:kaspa.wallet_readonly.Network)->Watch{Watch{network:n,addresses:[]}}
+pub fn add_watch(w:Watch,address:str)->Result<Watch,Error>{
+    if w.addresses.len()>=MAX_WATCHES{return .Err(.Bounds)}
+    let .Ok(s)=kaspa.wallet_readonly.script_for_address(w.network,address) else{return .Err(.InvalidAddress)}
+    let .Ok(a)=kaspa.wallet_readonly.address_for_script(w.network,s.version,s.script) else{return .Err(.InvalidAddress)}
+    if a!=address{return .Err(.InvalidAddress)}
+    for x in w.addresses{if x==a{return .Err(.DuplicateWatch)}}
+    let out=w.clone();out.addresses.push(move a);out.addresses.sort_by(str_cmp)
+    .Ok(move out)
+}
+pub fn remove_watch(w:Watch,address:str)->Result<Watch,Error>{
+    let out=empty(w.network);let found=false
+    for a in w.addresses{if a==address{found=true}else{out.addresses.push(a.clone())}}
+    if !found{return .Err(.UnknownWatch)};.Ok(move out)
+}
+pub fn create(n:kaspa.wallet_readonly.Network,watch:[str])->Result<Watch,Error>{
+    let w=empty(n);for a in watch{w=add_watch(w,a)?};.Ok(move w)
+}
+// Canonical exact byte schema: ASCII KBWATCH1 (8), network byte, count
+// byte, each address length byte + canonical ASCII, SHA256 of all prior
+// bytes. SHA protects integrity only, not identity or chain authority.
+pub fn encode_watch(w:Watch)->Vec<u8>{
+    let b:Vec<u8>=[];b.push_bytes(b"KBWATCH1");b.push(net_code(w.network));b.push(w.addresses.len().to_u8())
+    for a in w.addresses{b.push(a.len().to_u8());b.push_bytes(bytes_str(a))}
+    let digest=std.crypto.sha256(b);b.push_bytes(digest);move b
+}
+pub fn decode_watch(data:[u8])->Result<Watch,Error>{
+    if data.len()<42||data.len()>42+MAX_WATCHES*81{return .Err(.Bounds)}
+    if data[0..8]!=b"KBWATCH1"{return .Err(.Encoding)}
+    let n=data.len()-32;if std.crypto.sha256(data[0..n])!=data[n..data.len()]{return .Err(.Checksum)}
+    let .Some(net)=net_decode(data[8]) else{return .Err(.Encoding)}
+    let count=data[9].to_u64();if count>MAX_WATCHES{return .Err(.Bounds)}
+    let w=empty(net);let at:u64=10
+    for _ in 0..count{
+        if at>=n{return .Err(.Encoding)}
+        let len=data[at].to_u64();at+=1
+        if len==0||len>80||len>n-at{return .Err(.Encoding)}
+        let .Some(a)=from_ascii(data[at..at+len]) else{return .Err(.Encoding)}
+        w=add_watch(w,a)?;at+=len
+    }
+    if at!=n||encode_watch(w)!=data{return .Err(.Encoding)}
+    .Ok(move w)
+}
+priv fn hex(a:[u8])->str{
+    let b=std.bytes.Bytes.new();let d=b"0123456789abcdef"
+    for x in a{b.push_byte(d[(x>>4).to_u64()]);b.push_byte(d[(x&15).to_u64()])}
+    try{b.to_str()?}catch{std.Malformed{..}=>"invalid"}
+}
+priv fn nib(b:u8)->Option<u8>{
+    if b>=48&&b<=57{.Some(b-48)}else if b>=97&&b<=102{.Some(b-87)}else{.None}
+}
+priv fn parse_hex(s:str,max:u64)->Option<Vec<u8>>{
+    if s.len()%2!=0||s.len()/2>max{return .None}
+    let b:Vec<u8>=[];for i in 0..s.len()/2{b.push(nib(s.byte(2*i))?*16+nib(s.byte(2*i+1))?)};.Some(move b)
+}
+pub fn token(w:Watch)->str{hex(encode_watch(w))}
+pub fn from_token(s:str)->Result<Watch,Error>{
+    let .Some(b)=parse_hex(s,42+MAX_WATCHES*81) else{return .Err(.Encoding)}
+    decode_watch(b)
+}
+priv fn net_name(n:kaspa.wallet_readonly.Network)->str{
+    match n{.Mainnet=>"mainnet",.Testnet10=>"testnet-10",.Testnet12=>"testnet-12",.Simnet=>"simnet",.Devnet=>"devnet"}
+}
+pub fn watch_json(w:Watch)->str{
+    let a="[";for i in 0..w.addresses.len(){if i>0{a="${a},"};a="${a}\"${w.addresses[i]}\""};a="${a}]"
+    "{\"watchOnly\":true,\"ownershipVerified\":false,\"network\":\"${net_name(network(w))}\",\"addresses\":${a},\"token\":\"${token(w)}\"}"
+}

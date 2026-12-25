@@ -1,0 +1,123 @@
+namespace kaspa.wallet_plan
+priv struct ArchiveInput{bound:kaspa.historical_indexed.Bound,state:kaspa.utxo_availability.FullState}
+priv fn rooted_archive(prefix:str,row:u64)->Result<ArchiveInput,Error> needs {std.sys.Fs}{
+    if prefix.len()==0||prefix.len()>2048{return .Err(.Bounds)}
+    let .Ok(f)=archive_fixture(row) else{return .Err(.UnsupportedArchive)}
+    let .Ok(w)=kaspa.archive_indexed_disk.bind(f.bound,f.block.header) else{return .Err(.WrongAnchor)}
+    let .Ok(a)=kaspa.archive_indexed_disk.reopen(prefix,w) else{return .Err(.WrongAnchor)}
+    let .Ok(idx)=kaspa.archive_indexed_disk.restore_index(a) else{return .Err(.WrongAnchor)}
+    let .Ok(b)=kaspa.historical_indexed.bind_source(.Custom450,f.block,kaspa.historical_indexed.index_rows(idx)) else{return .Err(.WrongAnchor)}
+    if kaspa.historical_indexed.block_id(b)!=kaspa.historical_indexed.block_id(f.bound)||
+       kaspa.historical_indexed.root(b)!=kaspa.historical_indexed.root(f.bound)||
+       kaspa.historical_indexed.count(b)!=kaspa.historical_indexed.count(f.bound){return .Err(.WrongAnchor)}
+    let .Ok(s)=kaspa.utxo_availability.from_archive(b) else{return .Err(.WrongAnchor)}
+    .Ok(ArchiveInput{bound:move b,state:move s})
+}
+priv fn current_refusal(prefix:str,w:Watch)->Result<str,Error> needs {std.sys.Fs}{
+    if w.network!=kaspa.wallet_readonly.Network.Testnet10{return .Err(.WrongNetwork)}
+    if prefix.len()==0||prefix.len()>2048{return .Err(.Bounds)}
+    let .Some(p)=kaspa.tn10_node_startup.paths_for_prefix(prefix) else{return .Err(.Bounds)}
+    let .Ok(c)=configured() else{return .Err(.UnavailableCurrent)}
+    let .Ok(ss)=sources() else{return .Err(.UnavailableCurrent)}
+    let .Ok(v)=kaspa.tn10_node_startup.read_only(p,c,ss) else{return .Err(.UnavailableCurrent)}
+    let .Ok(current)=kaspa.wallet_cli.bind_current(v) else{return .Err(.UnavailableCurrent)}
+    let node=kaspa.wallet_cli.current_status_json(current)
+    .Ok("{\"mode\":\"watch-only-unsigned-planner\",\"watchCount\":${w.addresses.len()},\"node\":${node},\"availability\":\"UnavailableUnsynced\",\"draft\":null,\"liveAdmissionAllowed\":false}")
+}
+priv fn jhex(a:[u8])->str{"\"${hex(a)}\""}
+priv fn plan_json(p:Plan)->Result<str,Error>{
+    let d=draft(p);let r=kaspa.rpc_transaction_admission.review(d);let s=plan_estimate(p);let selected=selected(p)
+    if r.witness!=kaspa.rpc_transaction_admission.WitnessState.Unsigned||r.signatures_verified||r.live_admission_allowed{return .Err(.Review)}
+    let canonical=kaspa.rpc_transaction_admission.canonical(d)
+    let .Ok(wire)=kaspa.rpc_transaction_admission.encode_wire(d) else{return .Err(.Review)}
+    let list="["
+    for i in 0..selected.len(){
+        let a=selected[i];if i!=0{list="${list},"}
+        list="${list}{\"txid\":${jhex(a.tx_id)},\"index\":${a.index},\"amountSompi\":\"${a.amount}\",\"acceptingDaa\":${a.daa_score},\"coinbase\":${if a.coinbase{"true"}else{"false"}}}"
+    }
+    list="${list}]"
+    let e=p.eligible
+    .Ok("{\"mode\":\"public-archive-watch-only-unsigned\",\"network\":\"devnet-reference\",\"row\":${e.row},\"root\":${jhex(e.root)},\"blockId\":${jhex(e.block_id)},\"walletMatureSompi\":\"${candidate_balance(e).mature}\",\"eligibleSompi\":\"${candidate_total(e)}\",\"eligibleCount\":${candidate_count(e)},\"excludedImmature\":${e.immature},\"excludedUnsupported\":${e.unsupported},\"selectedInputs\":${list},\"inputSompi\":\"${p.total}\",\"recipientSompi\":\"${p.amount}\",\"feeSompi\":\"${p.fee}\",\"changeSompi\":\"${p.change}\",\"estimatedSignedBytes\":${s.estimated_size},\"estimatedComputeMass\":${s.compute},\"estimatedTransientMass\":${s.transient},\"sdkMinRelayHeuristicSompi\":\"${s.min_relay_fee}\",\"historicalStorageMass\":${s.archive_storage},\"sdkStorageMassDiagnostic\":${s.sdk_storage},\"unsignedTransactionId\":${jhex(r.id)},\"unsignedFullHash\":${jhex(r.full_hash)},\"canonicalUnsignedHex\":${jhex(canonical)},\"rpcUnsignedProjectionHex\":${jhex(wire)},\"signaturesVerified\":false,\"ownershipVerified\":false,\"liveAdmissionAllowed\":false}")
+}
+priv fn number(s:str)->Option<u64>{
+    if s.len()==0||s.len()>20{return .None}
+    let n:u64=0
+    for i in 0..s.len(){
+        let c=s.byte(i);if c<48||c>57{return .None}
+        let d=(c-48).to_u64();if n>(std.u64.MAX-d)/10{return .None};n=n*10+d
+    };.Some(n)
+}
+priv fn priority_key(s:str)->Option<kaspa.utxo_availability.Key>{
+    let parts=s.split(":");if parts.len()!=2{return .None}
+    let b=parse_hex(parts[0],32)?;let id=a32(b)?;let i=number(parts[1])?
+    if i>4294967295{return .None};.Some(kaspa.utxo_availability.Key{id:id,index:i.to_u32()})
+}
+priv fn emit(msg:str,rc:u8)->u8 needs {std.sys.Stdio}{
+    try{std.sys.Stdio.write_out("${msg}\n")?;rc}catch{std.sys.IoError{..}=>1}
+}
+priv fn error(e:Error)->u8 needs {std.sys.Stdio}{
+    let t=match e{
+        .Bounds=>"Invalid or oversized arguments",.Encoding=>"Invalid canonical watch token or outpoint",
+        .Checksum=>"Watch list integrity mismatch",.DuplicateWatch=>"Duplicate watch address",.UnknownWatch=>"Unknown watched change address",
+        .WrongNetwork=>"Wrong network for selected fixture",.InvalidAddress=>"Invalid address",
+        .WrongAnchor=>"Missing or corrupt exact historical rooted state",.UnsupportedArchive=>"Unsupported public archive row",
+        .IneligiblePriority=>"Priority input absent or not an eligible watched mature output",.DuplicatePriority=>"Duplicate priority input",
+        .Amount=>"Invalid amount or conservation overflow",.FeeCap=>"Explicit fee or fee ceiling invalid",
+        .DustOutput=>"Destination fails conservative SDK wallet dust check",
+        .InsufficientEligibleFunds=>"Insufficient eligible fixture value",.SelectionLimit=>"Bounded input count cannot reach amount",
+        .NoFeasiblePrefix=>"No deterministic prefix under fee, mass and dust constraints",
+        .UnsupportedScript=>"Unsupported standard script type",.Review=>"Unsigned draft independent rooted review refused",
+        .UnavailableCurrent=>"Verified local node status unavailable; no current draft"
+    }
+    std.sys.Stdio.eprintln(t);2
+}
+priv fn run()->u8 needs {std.sys.Fs,std.sys.Env,std.sys.Stdio}{
+    let a:Vec<str>=[];for i in 0..80{let .Some(s)=std.sys.Env.arg(i) else{break};a.push(s)}
+    if std.sys.Env.arg(80).is_some(){return error(.Bounds)}
+    if a.len()==1&&a[0]=="--help"{
+        return emit("blood-wallet-watch-unsigned: public fixture drafts only, no wallet keys/signing.\nwatch-create <network> [address ...]\nwatch-add <token> <address>\nwatch-remove <token> <address>\nwatch-show <token>\narchive-plan <existing-prefix> <4996|5000> <watch-token> <recipient> <watched-change> <amount-sompi> <fee-sompi> <fee-ceiling-sompi> <smallest|largest> <max-inputs> [txid:index ...]\ncurrent-plan <existing-tn10-prefix> <testnet-watch-token> (unavailable while unsynced)\nWatch list token is public, checksummed, immutable; no automatic files written.",0)
+    }
+    if a.len()>=2&&a[0]=="watch-create"{
+        let .Some(n)=kaspa.wallet_cli.parse_network(a[1]) else{return error(.WrongNetwork)}
+        let w=create(n,a[2..a.len()]);if w is .Err(e){return error(e)}
+        let .Ok(v)=w else{return error(.Encoding)};return emit(watch_json(v),0)
+    }
+    if (a.len()==2&&a[0]=="watch-show")||(a.len()==3&&(a[0]=="watch-add"||a[0]=="watch-remove")){
+        let r=from_token(a[1]);if r is .Err(e){return error(e)}
+        let .Ok(w)=r else{return error(.Encoding)}
+        if a[0]=="watch-show"{return emit(watch_json(w),0)}
+        let next=if a[0]=="watch-add"{add_watch(w,a[2])}else{remove_watch(w,a[2])}
+        if next is .Err(e){return error(e)}
+        let .Ok(v)=next else{return error(.Encoding)};return emit(watch_json(v),0)
+    }
+    if a.len()==3&&a[0]=="current-plan"{
+        let r=from_token(a[2]);if r is .Err(e){return error(e)}
+        let .Ok(w)=r else{return error(.Encoding)}
+        let current=current_refusal(a[1],w);if current is .Err(e){return error(e)}
+        let .Ok(j)=current else{return error(.UnavailableCurrent)};return emit(j,3)
+    }
+    if a.len()>=11&&a[0]=="archive-plan"{
+        let .Some(row)=number(a[2]) else{return error(.UnsupportedArchive)}
+        let r=from_token(a[3]);if r is .Err(e){return error(e)}
+        let .Ok(w)=r else{return error(.Encoding)}
+        let .Some(amount)=number(a[6]) else{return error(.Amount)}
+        let .Some(fee)=number(a[7]) else{return error(.FeeCap)}
+        let .Some(ceiling)=number(a[8]) else{return error(.FeeCap)}
+        let order=if a[9]=="smallest"{Order.SmallestFirst}else if a[9]=="largest"{Order.LargestFirst}else{return error(.Bounds)}
+        let .Some(max)=number(a[10]) else{return error(.Bounds)}
+        let priorities:Vec<kaspa.utxo_availability.Key>=[]
+        for j in 11..a.len(){let .Some(k)=priority_key(a[j]) else{return error(.Encoding)};priorities.push(k)}
+        let p=Payment{recipient:a[4].clone(),change_address:a[5].clone(),amount:amount,explicit_fee:fee,fee_ceiling:ceiling,
+          order:order,max_inputs:max,priority:move priorities}
+        let x=rooted_archive(a[1],row);if x is .Err(e){return error(e)}
+        let .Ok(root)=x else{return error(.WrongAnchor)}
+        let z=candidates(root.bound,root.state,w);if z is .Err(e){return error(e)}
+        let .Ok(e)=z else{return error(.Review)}
+        let y=select_unsigned(e,root.bound,root.state,p);if y is .Err(v){return error(v)}
+        let .Ok(plan)=y else{return error(.Review)}
+        let .Ok(json)=plan_json(plan) else{return error(.Review)}
+        return emit(json,0)
+    }
+    error(.Bounds)
+}
+pub fn main()->u8{provide {std.sys.Host}{run()}}

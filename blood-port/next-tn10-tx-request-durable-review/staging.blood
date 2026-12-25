@@ -1,0 +1,212 @@
+// Diagnostic transaction request lifecycle journal. All actual logical
+// transitions run the existing opaque acquisition Registry/Job APIs.
+// Persisted rows never re-issue a request or become live mempool authority.
+namespace kaspa.tn10_tx_request_durable
+pub const MAX_JOBS:u64=4
+pub const MAX_ACTIVE:u64=16
+pub const MAX_EVENTS:u64=24
+@derive(Copy,Eq)
+pub enum Error{Scope,Bounds,Clock,Owner,Order,Stale,Incomplete,Corrupt,Existing,CommitUnknown,CurrentAuthority}
+@derive(Copy,Eq)
+pub enum Kind{Claim,Found,ReportedNotFound,Disconnect,Expire,Failed,Finish}
+priv struct Scope{priv mode:u8,priv protocol:u32,priv generation:Vec<u8>,priv source:Vec<u8>,priv catalog:Vec<u8>,priv lifecycle:Vec<u8>,priv local:Vec<u8>,priv pin:Vec<u8>}
+priv struct Live{priv owner:u64,priv token:u64,priv ids:Vec<Vec<u8>>,priv job:kaspa.txrequestlife.Job}
+pub struct EventReport{pub kind:Kind,pub owner:u64,pub token:u64,pub now:u64,pub packet_pin:Vec<u8>,pub txid:Option<Vec<u8>>,pub full_hash:Option<Vec<u8>>,pub canonical_pin:Option<Vec<u8>>,pub summary:kaspa.txrequestlife.Summary,pub before_rows_pin:Vec<u8>,pub after_rows_pin:Vec<u8>,pub retention_pin:Option<Vec<u8>>,pub pin:Vec<u8>}
+priv struct Memory{priv scope:Scope,priv registry:kaspa.txrequestlife.Registry,priv live:Vec<Live>,priv clock:u64,priv chain:Vec<u8>,priv events:Vec<EventReport>}
+priv struct Stage{priv before:kaspa.persist.Row,priv after:kaspa.persist.Row,priv image:Vec<u8>,priv wal:Vec<u8>}
+pub struct Plan{priv m:Memory,priv base:Vec<u8>,priv current:kaspa.persist.Snapshot,priv wal:Vec<u8>,priv stages:Vec<Stage>}
+priv struct Prepared{priv m:Memory,priv complete:kaspa.txrequestlife.Completed,priv wire:Vec<u8>,priv now:u64}
+pub struct Receipt{pub scope:Vec<u8>,pub revision:u64,pub clock_ms:u64,pub live_jobs:u64,pub active_rows:Vec<kaspa.txrequestlife.ActiveReview>,pub events:Vec<EventReport>,pub base_pin:Vec<u8>,pub wal_pin:Vec<u8>,pub image_pin:Vec<u8>,pub diagnostic_only:bool,pub actual_requests_allowed:bool,pub actual_mempool_authenticated:bool,pub current_admission_allowed:bool,pub synced:bool}
+pub struct Paths{priv checkpoint:str,priv wal:str}
+pub struct Pending{priv paths:Paths,priv plan:Plan,priv done:u64}
+priv fn cp(x:[u8])->Vec<u8>{let o:Vec<u8>=[];o.push_bytes(x);move o}
+priv fn sha(x:[u8])->Vec<u8>{cp(std.crypto.sha256(x))}
+priv fn ids(mut o:Vec<u8>,v:[Vec<u8>]){o.push_u64_le(v.len());for x in v{o.push_bytes(x)}}
+priv fn opt(mut o:Vec<u8>,a:Option<Vec<u8>>){if a is .Some(x){o.push(1);o.push_bytes(x)}else{o.push(0)}}
+priv fn local_pin(s:kaspa.tn10_local_authority.LocalSummary)->Result<Vec<u8>,Error>{
+ if s.known_status_rows!=1||!s.local_genesis_body_known||s.proof_adoption_allowed||s.current_history_authenticated||s.local_pruning_point!=s.genesis_id{return .Err(.Scope)}
+ let x=cp(b"KBTXJLC1")
+ for a in [s.genesis_id.clone(),s.capture_pin.clone(),s.checkpoint_image_sha256.clone(),s.empty_utxo_root.clone(),s.local_pruning_point.clone()]{if a.len()!=32{return .Err(.Scope)};x.push_bytes(a)}
+ if s.genesis_pruning_comparison_verified&&s.genesis_proof_pin.len()!=32{return .Err(.Scope)}
+ if !s.genesis_pruning_comparison_verified&&s.genesis_proof_pin.len()!=0{return .Err(.Scope)}
+ x.push(if s.genesis_pruning_comparison_verified{1}else{0});x.push_u64_le(s.genesis_proof_pin.len());x.push_bytes(s.genesis_proof_pin);.Ok(sha(x))
+}
+priv fn make_scope(mode:u8,proto:u32,g:[u8],s:[u8],c:[u8],l:[u8],local:[u8])->Result<Scope,Error>{
+ if (mode!=1&&mode!=2)||(proto!=10&&proto!=11){return .Err(.Scope)}
+ for a in [cp(g),cp(s),cp(c),cp(l),cp(local)]{if a.len()!=32{return .Err(.Scope)}}
+ let o=cp(b"KBTXJSC1");o.push(mode);o.push_u32_le(proto);for a in [cp(g),cp(s),cp(c),cp(l),cp(local)]{o.push_bytes(a)}
+ .Ok(Scope{mode:mode,protocol:proto,generation:cp(g),source:cp(s),catalog:cp(c),lifecycle:cp(l),local:cp(local),pin:sha(o)})
+}
+priv fn owner_scope(s:Scope,owner:u64)->kaspa.txrelaycapture.Scope{kaspa.txrelaycapture.Scope{owner:owner,protocol:s.protocol,generation:s.generation.clone(),source:s.source.clone(),lifecycle:s.lifecycle.clone()}}
+priv fn phase(s:kaspa.txrequestlife.Phase)->u8{match s{.Pending=>1,.ResponsesComplete=>2,.Finished=>3,.Disconnected=>4,.Expired=>5,.Failed=>6}}
+priv fn kind(k:Kind)->u8{match k{.Claim=>1,.Found=>2,.ReportedNotFound=>3,.Disconnect=>4,.Expire=>5,.Failed=>6,.Finish=>7}}
+priv fn noauth(s:kaspa.txrequestlife.Summary)->bool{!s.request_scope_authenticated&&!s.actual_requests_allowed&&!s.local_mempool_authenticated&&!s.admission_allowed&&!s.synced}
+priv fn summary_bytes(mut o:Vec<u8>,s:kaspa.txrequestlife.Summary){
+ o.push_u64_le(s.active_ids);o.push_u64_le(s.active_jobs);o.push_u64_le(s.owner);o.push_u64_le(s.token);o.push(phase(s.phase))
+ o.push_u64_le(s.requested);o.push_u64_le(s.responses);o.push_u64_le(s.transaction_releases);o.push_u64_le(s.notfound_releases);o.push_u64_le(s.released);o.push_u64_le(s.retained_successor)
+}
+priv fn state_bytes(m:Memory)->Vec<u8>{
+ let o=cp(b"KBTXJRS1");let r=kaspa.txrequestlife.registry_rows(m.registry);o.push_u64_le(r.len())
+ for x in r{o.push_bytes(x.id);o.push_u64_le(x.owner);o.push_u64_le(x.token);o.push_u64_le(x.stamp_ms)}
+ o.push_u64_le(m.live.len())
+ for j in m.live{o.push_u64_le(j.owner);o.push_u64_le(j.token);ids(mut o,j.ids);summary_bytes(mut o,kaspa.txrequestlife.job_summary(m.registry,j.job))}
+ move o
+}
+priv fn event_bytes(e:EventReport)->Vec<u8>{
+ let o=cp(b"KBTXJEV1");o.push(kind(e.kind));o.push_u64_le(e.owner);o.push_u64_le(e.token);o.push_u64_le(e.now);o.push_bytes(e.packet_pin)
+ opt(mut o,e.txid);opt(mut o,e.full_hash);opt(mut o,e.canonical_pin);summary_bytes(mut o,e.summary)
+ o.push_bytes(e.before_rows_pin);o.push_bytes(e.after_rows_pin);opt(mut o,e.retention_pin);move o
+}
+priv fn marker(m:Memory)->kaspa.persist.Row{
+ let o=cp(b"KBTXJST1");o.push(m.scope.mode);o.push_u32_le(m.scope.protocol)
+ for x in [m.scope.generation.clone(),m.scope.source.clone(),m.scope.catalog.clone(),m.scope.lifecycle.clone(),m.scope.local.clone(),m.scope.pin.clone(),m.chain.clone()]{o.push_bytes(x)}
+ o.push_u64_le(m.clock);o.push_u64_le(m.events.len());let st=state_bytes(m);o.push_u64_le(st.len());o.push_bytes(st)
+ if m.events.len()>0{let e=event_bytes(m.events[m.events.len()-1]);o.push_u64_le(e.len());o.push_bytes(e)}else{o.push_u64_le(0)}
+ kaspa.persist.Row{key:[28,1],value:move o}
+}
+priv fn begin(s:Scope,a:kaspa.tn10_local_authority.LocalAuthority,now:u64)->Result<Plan,Error>{
+ if local_pin(kaspa.tn10_local_authority.local_summary(a))!=.Ok(s.local.clone()){return .Err(.Scope)}
+ let .Ok(r)=kaspa.txrequestlife.open(a,owner_scope(s,1),now) else{return .Err(.Scope)}
+ let o=cp(b"KBTXJIN1");o.push_bytes(s.pin);o.push_u64_le(now)
+ let m=Memory{scope:s.clone(),registry:move r,live:[],clock:now,chain:sha(o),events:[]}
+ let .Ok(b)=kaspa.persist.initial([marker(m)]) else{return .Err(.Corrupt)}
+ .Ok(Plan{m:move m,base:kaspa.persist.encode(b),wal:kaspa.journal.wal_header(b),current:move b,stages:[]})
+}
+priv fn idx(m:Memory,owner:u64,token:u64)->Option<u64>{
+ for i in 0..m.live.len(){if m.live[i].owner==owner&&m.live[i].token==token{return .Some(i)}};.None
+}
+priv fn remove(mut m:Memory,i:u64){
+ let j:Vec<Live>=[];for k in 0..m.live.len(){if k!=i{j.push(m.live[k].clone())}};m.live=move j
+}
+priv fn check(m:Memory)->bool{
+ let r=kaspa.txrequestlife.registry_rows(m.registry)
+ if r.len()>MAX_ACTIVE||m.live.len()>MAX_JOBS||m.live.len()!=kaspa.txrequestlife.registry_job_count(m.registry){return false}
+ for i in 0..m.live.len(){let j=m.live[i];let q=kaspa.txrequestlife.job_summary(m.registry,j.job)
+  if !noauth(q)||q.owner!=j.owner||q.token!=j.token||q.requested!=j.ids.len()||(q.phase!=.Pending&&q.phase!=.ResponsesComplete){return false}
+  for k in i+1..m.live.len(){if m.live[k].owner==j.owner||m.live[k].token==j.token{return false}}
+ }
+ for x in r{let .Some(i)=idx(m,x.owner,x.token) else{return false};let j=m.live[i];let q=kaspa.txrequestlife.job_summary(m.registry,j.job)
+  let found=false;for k in q.responses..j.ids.len(){if j.ids[k]==x.id{found=true}};if !found{return false}
+ };true
+}
+priv fn event(p:Plan,m:Memory,k:Kind,summary:kaspa.txrequestlife.Summary,now:u64,wire:[u8],id:Option<Vec<u8>>,full:Option<Vec<u8>>,canonical:Option<Vec<u8>>,retention:Option<Vec<u8>>)->Result<EventReport,Error>{
+ if !noauth(summary)||wire.len()!=32||now<p.m.clock{return .Err(.Scope)}
+ for x in [id.clone(),full.clone(),canonical.clone(),retention.clone()]{if x is .Some(h){if h.len()!=32{return .Err(.Bounds)}}}
+ let e=EventReport{kind:k,owner:summary.owner,token:summary.token,now:now,packet_pin:cp(wire),txid:id.clone(),full_hash:full.clone(),canonical_pin:canonical.clone(),summary:summary.clone(),before_rows_pin:sha(state_bytes(p.m)),after_rows_pin:sha(state_bytes(m)),retention_pin:retention.clone(),pin:[]}
+ e.pin=sha(event_bytes(e));.Ok(move e)
+}
+priv fn commit(mut p:Plan,move m:Memory,e:EventReport)->Result<(),Error>{
+ if p.stages.len()>=MAX_EVENTS||!check(m)||e.before_rows_pin!=sha(state_bytes(p.m))||e.after_rows_pin!=sha(state_bytes(m))||e.pin!=sha(event_bytes(e)){return .Err(.Bounds)}
+ m.clock=e.now;let s=cp(b"KBTXJCH1");s.push_bytes(p.m.chain);s.push_bytes(e.pin);m.chain=sha(s);m.events.push(e.clone())
+ let old=marker(p.m);let next=marker(m);let .Ok(x)=kaspa.journal.encode_frame(p.current,kaspa.persist.revision(p.current),kaspa.persist.Batch{remove:[old.clone()],add:[next.clone()]}) else{return .Err(.Corrupt)}
+ if x.frame.len()>kaspa.journal.MAX_WAL-p.wal.len(){return .Err(.Bounds)}
+ let w=p.wal.clone();w.push_bytes(x.frame);let .Ok(b)=kaspa.persist.decode(p.base) else{return .Err(.Corrupt)}
+ let .Ok(z)=kaspa.journal.replay(b,w) else{return .Err(.Corrupt)};let im=kaspa.persist.encode(x.snapshot)
+ if z.incomplete_tail||z.frames!=p.stages.len()+1||z.valid_bytes!=w.len()||kaspa.persist.encode(z.snapshot)!=im{return .Err(.Corrupt)}
+ p.stages.push(Stage{before:move old,after:move next,image:im,wal:w.clone()});p.m=move m;p.wal=move w;p.current=x.snapshot.clone();.Ok(())
+}
+priv fn claim(mut p:Plan,a:kaspa.tn10_local_authority.LocalAuthority,owner:u64,inv:[u8],policy:kaspa.txrelaycapture.Policy,f:kaspa.txrelaycapture.Filters,request:[u8],im:u64,pm:u64,rm:u64)->Result<u64,Error>{
+ if owner==0||im<p.m.clock||pm<im||rm<pm||p.m.live.len()>=MAX_JOBS{return .Err(.Clock)}
+ let m=p.m.clone()
+ let .Ok(j)=kaspa.txrequestlife.claim(mut m.registry,a,owner_scope(m.scope,owner),inv,policy,f,request,im,pm,rm) else{return .Err(.Owner)}
+ let q=kaspa.txrequestlife.job_summary(m.registry,j);let list=kaspa.txrequestlife.job_ids(j)
+ if q.owner!=owner||q.phase!=.Pending||q.responses!=0||list.len()==0||list.len()>MAX_ACTIVE{return .Err(.Order)}
+ m.live.push(Live{owner:owner,token:q.token,ids:move list,job:move j})
+ let raw=cp(b"KBTXJCL1");raw.push_u64_le(im);raw.push_u64_le(pm);raw.push_u64_le(rm);raw.push_bytes(sha(inv));raw.push_bytes(sha(request))
+ raw.push(if policy.reported_nearly_synced{1}else{0});raw.push(if policy.reported_throttle{1}else{0});raw.push_u64_le(policy.reported_tps)
+ for v in [f.ready.clone(),f.orphan.clone(),f.accepted.clone(),f.in_flight.clone()]{ids(mut raw,v)}
+ let e=event(p,m,.Claim,q,rm,sha(raw),.None,.None,.None,.None)?;commit(mut p,move m,e)?;.Ok(q.token)
+}
+// Every successful byte goes through actual opaque ownership and strict
+// wire decoder first. Terminal failures/disconnects keep successor leases.
+priv fn response(mut p:Plan,a:kaspa.tn10_local_authority.LocalAuthority,owner:u64,token:u64,raw:[u8],now:u64)->Result<Kind,Error>{
+ if now<p.m.clock{return .Err(.Clock)};let .Some(i)=idx(p.m,owner,token) else{return .Err(.Owner)}
+ let m=p.m.clone();let j=m.live[i].job.clone();let old=kaspa.txrequestlife.job_summary(m.registry,j)
+ if old.responses>=m.live[i].ids.len(){return .Err(.Order)};let id=m.live[i].ids[old.responses].clone()
+ let result=kaspa.txrequestlife.receive(mut m.registry,mut j,a,owner_scope(m.scope,owner),raw,now)
+ let q=kaspa.txrequestlife.job_summary(m.registry,j)
+ let k:Kind=.Failed;let full:Option<Vec<u8>>=.None;let canonical:Option<Vec<u8>>=.None
+ if result is .Ok{
+  if q.responses!=old.responses+1||q.released!=old.released+1{return .Err(.Order)}
+  let .Some(w)=kaspa.peerstream.decode_envelope(raw,kaspa.txrelaycapture.MAX_PACKET) else{return .Err(.Order)}
+  if w.payload_field==3{
+   let .Some(tx)=kaspa.peerblockbody.decode_transaction(w.payload) else{return .Err(.Order)}
+   if tx.id!=id||q.transaction_releases!=old.transaction_releases+1||q.notfound_releases!=old.notfound_releases{return .Err(.Order)}
+   full=.Some(tx.full_hash.clone());canonical=.Some(sha(tx.canonical));k=.Found
+  }else if w.payload_field==21{
+   if q.notfound_releases!=old.notfound_releases+1||q.transaction_releases!=old.transaction_releases{return .Err(.Order)};k=.ReportedNotFound
+  }else{return .Err(.Order)}
+  m.live[i].job=j.clone()
+ }else{
+  if q.phase!=.Failed&&q.phase!=.Expired{return .Err(.Order)}
+  k=if q.phase==.Expired{.Expire}else{.Failed};remove(mut m,i)
+ }
+ let e=event(p,m,k,q,now,sha(raw),.Some(id.clone()),full,canonical,.None)?;commit(mut p,move m,e)?;.Ok(k)
+}
+priv fn terminate(mut p:Plan,a:kaspa.tn10_local_authority.LocalAuthority,owner:u64,token:u64,now:u64,expired:bool)->Result<(),Error>{
+ if now<p.m.clock{return .Err(.Clock)};let .Some(i)=idx(p.m,owner,token) else{return .Err(.Owner)}
+ let m=p.m.clone();let j=m.live[i].job.clone()
+ let r=if expired{kaspa.txrequestlife.expire(mut m.registry,mut j,a,owner_scope(m.scope,owner),now)}else{kaspa.txrequestlife.disconnect(mut m.registry,mut j,a,owner_scope(m.scope,owner),now)}
+ if r is .Err{return .Err(.Order)}
+ let q=kaspa.txrequestlife.job_summary(m.registry,j);let k:Kind=if expired{.Expire}else{.Disconnect};remove(mut m,i)
+ let e=event(p,m,k,q,now,sha(b"KBTXJTERM"),.None,.None,.None,.None)?;commit(mut p,move m,e)
+}
+priv fn prepare_finish(p:Plan,a:kaspa.tn10_local_authority.LocalAuthority,owner:u64,token:u64,now:u64)->Result<Prepared,Error>{
+ if now<p.m.clock{return .Err(.Clock)};let .Some(i)=idx(p.m,owner,token) else{return .Err(.Owner)}
+ let m=p.m.clone();let j=m.live[i].job.clone()
+ if kaspa.txrequestlife.job_phase(j)!=.ResponsesComplete{return .Err(.Order)}
+ let .Ok(c)=kaspa.txrequestlife.finish(mut m.registry,mut j,a,owner_scope(m.scope,owner),now) else{return .Err(.Order)}
+ remove(mut m,i);let q=kaspa.txrequestlife.completed_review(c);let w=cp(b"KBTXJFIN1")
+ let win=kaspa.txrelaycapture.reviewed_window(q);for x in win{w.push_u64_le(x)}
+ let r=kaspa.txrelaycapture.reviewed_records(q);w.push_u64_le(r.len())
+ for x in r{w.push(if x.incoming{1}else{0});w.push_u64_le(x.monotonic_ms);w.push_u64_le(x.bytes.len());w.push_bytes(x.bytes)}
+ .Ok(Prepared{m:move m,complete:move c,wire:sha(w),now:now})
+}
+priv fn complete(mut p:Plan,q:Prepared,link:Option<Vec<u8>>)->Result<(),Error>{
+ if p.m.scope.mode==1&&link.is_none(){return .Err(.Scope)}
+ let s=kaspa.txrequestlife.completed_summary(q.complete)
+ let e=event(p,q.m,.Finish,s,q.now,q.wire,.None,.None,.None,link)?
+ commit(mut p,q.m.clone(),e)
+}
+pub fn report(p:Plan)->Receipt{
+ Receipt{scope:p.m.scope.pin.clone(),revision:p.stages.len(),clock_ms:p.m.clock,live_jobs:p.m.live.len(),active_rows:kaspa.txrequestlife.registry_rows(p.m.registry),events:p.m.events.clone(),base_pin:sha(p.base),wal_pin:sha(p.wal),image_pin:sha(kaspa.persist.encode(p.current)),diagnostic_only:true,actual_requests_allowed:false,actual_mempool_authenticated:false,current_admission_allowed:false,synced:false}
+}
+pub fn base(p:Plan)->Vec<u8>{p.base.clone()}
+pub fn wal(p:Plan)->Vec<u8>{p.wal.clone()}
+pub fn image(p:Plan)->Vec<u8>{kaspa.persist.encode(p.current)}
+pub fn authorize_current(_p:Plan)->Result<(),Error>{.Err(.CurrentAuthority)}
+pub fn paths(root:str)->Option<Paths>{
+ let prefix="/tmp/blood-tx-request-";if !root.starts_with(prefix)||root.len()<prefix.len()+8||root.len()>prefix.len()+64{return .None}
+ for i in prefix.len()..root.len(){let x=root.byte(i);if !((x>=48&&x<=57)||(x>=65&&x<=90)||(x>=97&&x<=122)||x==45||x==95){return .None}}
+ .Some(Paths{checkpoint:"${root}/tx-request-diagnostic.snap",wal:"${root}/tx-request-diagnostic.wal"})
+}
+priv fn absent(p:str)->bool needs{std.sys.Fs}{let x=try std.sys.Fs.lstat(p);if x is .Err(e){return e.kind is .NotFound};false}
+priv fn read(p:str,cap:u64)->Result<Vec<u8>,Error> needs{std.sys.Fs}{
+ let .Ok(x)=try std.sys.Fs.read_regular_bounded_nofollow(p,cap) else{return .Err(.Corrupt)};.Ok(cp(x.view_of()))
+}
+priv fn reopen_prefix(p:Paths,plan:Plan,n:u64)->Result<(),Error> needs{std.sys.Fs}{
+ if n>plan.stages.len(){return .Err(.Bounds)}
+ let b=read(p.checkpoint,kaspa.persist.MAX_IMAGE_BYTES)?;let w=read(p.wal,kaspa.journal.MAX_WAL)?
+ if b!=plan.base{return .Err(.Corrupt)};let .Ok(cp0)=kaspa.persist.decode(b) else{return .Err(.Corrupt)}
+ let expected=if n==0{kaspa.journal.wal_header(cp0)}else{plan.stages[n-1].wal.clone()}
+ let im=if n==0{plan.base.clone()}else{plan.stages[n-1].image.clone()}
+ if w!=expected{if w.len()<expected.len()&&expected[0..w.len()]==w{return .Err(.Incomplete)};return .Err(.Corrupt)}
+ let .Ok(q)=kaspa.journal.recover(p.checkpoint,p.wal) else{return .Err(.Corrupt)}
+ if q.incomplete_tail||q.frames!=n||q.valid_bytes!=w.len()||kaspa.persist.encode(q.snapshot)!=im{return .Err(.Corrupt)}
+ .Ok(())
+}
+pub fn start_disk(p:Paths,plan:Plan)->Result<Pending,Error> needs{std.sys.Fs}{
+ if !absent(p.checkpoint)||!absent(p.wal){return .Err(.Existing)}
+ let .Ok(b)=kaspa.persist.decode(plan.base) else{return .Err(.Corrupt)};let .Some(row)=kaspa.persist.get(b,[28,1]) else{return .Err(.Corrupt)}
+ if !(kaspa.journal.create_pair(p.checkpoint,p.wal,[kaspa.persist.Row{key:[28,1],value:row}]) is .Ok){return .Err(.CommitUnknown)}
+ reopen_prefix(p,plan,0)?;.Ok(Pending{paths:p.clone(),plan:plan.clone(),done:0})
+}
+pub fn append_next(mut p:Pending)->Result<(),Error> needs{std.sys.Fs}{
+ if p.done>=p.plan.stages.len(){return .Err(.Bounds)};reopen_prefix(p.paths,p.plan,p.done)?
+ let s=p.plan.stages[p.done];let .Ok(x)=kaspa.journal.append_commit(p.paths.checkpoint,p.paths.wal,p.done,kaspa.persist.Batch{remove:[s.before.clone()],add:[s.after.clone()]}) else{return .Err(.CommitUnknown)}
+ if kaspa.persist.encode(x)!=s.image{return .Err(.CommitUnknown)}
+ reopen_prefix(p.paths,p.plan,p.done+1)?;p.done+=1;.Ok(())
+}
+pub fn recover(p:Paths,plan:Plan)->Result<Receipt,Error> needs{std.sys.Fs}{
+ if plan.stages.len()==0{return .Err(.Incomplete)};reopen_prefix(p,plan,plan.stages.len())?;.Ok(report(plan))
+}

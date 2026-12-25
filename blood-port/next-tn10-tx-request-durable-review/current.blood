@@ -1,0 +1,60 @@
+// Actual sealed current View gate. Owner and job token are local
+// diagnostics, not authenticated peer or actual request authority.
+namespace kaspa.tn10_tx_request_durable
+priv fn actual(v:kaspa.tn10_node_startup.View,protocol:u32)->Result<Scope,Error>{
+ let .Ok(s)=kaspa.tn10_node_startup.readiness(v) else{return .Err(.Scope)}
+ if !s.clean_shutdown||!s.genesis_checkpoint_verified||s.local_known_status_rows!=1||s.synced||s.current_admission_allowed||s.current_active_utxo{return .Err(.Scope)}
+ let a=kaspa.tn10_node_startup.local_authority(v);let local=local_pin(kaspa.tn10_local_authority.local_summary(a))?
+ let .Some(st)=kaspa.tn10_node_startup.query(v) else{return .Err(.Scope)}
+ let p=kaspa.tn10_sync_progress.progress(st);let .Ok(r)=kaspa.tn10_sync_progress.inspect(p) else{return .Err(.Scope)}
+ make_scope(1,protocol,kaspa.tn10_sync_progress.generation_digest(st),r.source_pin,kaspa.tn10_sync_progress.catalog_digest(st),kaspa.tn10_node_startup.startup_digest(v),local)
+}
+priv fn rechecked(p:Plan,v:kaspa.tn10_node_startup.View)->Result<kaspa.tn10_local_authority.LocalAuthority,Error>{
+ let s=actual(v,p.m.scope.protocol)?;if s.pin!=p.m.scope.pin{return .Err(.Stale)}
+ .Ok(kaspa.tn10_node_startup.local_authority(v))
+}
+pub fn current_begin(v:kaspa.tn10_node_startup.View,protocol:u32,now:u64)->Result<Plan,Error>{
+ begin(actual(v,protocol)?,kaspa.tn10_node_startup.local_authority(v),now)
+}
+pub fn current_claim(mut p:Plan,v:kaspa.tn10_node_startup.View,owner:u64,inv:[u8],policy:kaspa.txrelaycapture.Policy,f:kaspa.txrelaycapture.Filters,request:[u8],im:u64,pm:u64,rm:u64)->Result<u64,Error>{
+ let a=rechecked(p,v)?;claim(mut p,a,owner,inv,policy,f,request,im,pm,rm)
+}
+pub fn current_receive(mut p:Plan,v:kaspa.tn10_node_startup.View,owner:u64,token:u64,raw:[u8],now:u64)->Result<Kind,Error>{
+ let a=rechecked(p,v)?;response(mut p,a,owner,token,raw,now)
+}
+pub fn current_disconnect(mut p:Plan,v:kaspa.tn10_node_startup.View,owner:u64,token:u64,now:u64)->Result<(),Error>{
+ let a=rechecked(p,v)?;terminate(mut p,a,owner,token,now,false)
+}
+pub fn current_expire(mut p:Plan,v:kaspa.tn10_node_startup.View,owner:u64,token:u64,now:u64)->Result<(),Error>{
+ let a=rechecked(p,v)?;terminate(mut p,a,owner,token,now,true)
+}
+// Finish binds the typed Completed review to the existing independently
+// verified retention Plan, using its actual current-source stage. Both
+// in-memory projections publish only after all bindings check. This is
+// not an atomic physical commit of two stores or actual request ownership.
+priv fn link(owner:u64,token:u64,retention:kaspa.tn10_tx_relay_durable.Plan)->Result<Vec<u8>,Error>{
+ let r=kaspa.tn10_tx_relay_durable.report(retention)
+ if !r.diagnostic_only||r.local_tx_status_authenticated||r.actual_mempool_written||r.mempool_admission_allowed||r.broadcast_allowed||r.synced||r.revision==0{return .Err(.Scope)}
+ let o=cp(b"KBTXJLINK");o.push_u64_le(owner);o.push_u64_le(token);o.push_bytes(r.scope);o.push_u64_le(r.revision);o.push_bytes(r.base_pin);o.push_bytes(r.wal_pin);o.push_bytes(r.image_pin)
+ ids(mut o,r.active_batch_pins);.Ok(sha(o))
+}
+pub fn current_finish(mut p:Plan,v:kaspa.tn10_node_startup.View,owner:u64,token:u64,now:u64,mut retention:kaspa.tn10_tx_relay_durable.Plan)->Result<(),Error>{
+ let a=rechecked(p,v)?;let q=prepare_finish(p,a,owner,token,now)?
+ let next=retention.clone();let r=kaspa.txrequestlife.completed_review(q.complete)
+ if kaspa.tn10_tx_relay_durable.current_stage(mut next,v,[r],now) is .Err{return .Err(.Scope)}
+ let lp=link(owner,token,next)?;complete(mut p,q,.Some(lp))?
+ retention=move next;.Ok(())
+}
+// Provide the exact private retention snapshots from each committed
+// Finish, in their recorded order. Complete recovery never resumes or
+// reissues a persisted job, even if structural rows were still pending.
+pub fn current_recover(p:Paths,plan:Plan,v:kaspa.tn10_node_startup.View,retention_snapshots:[kaspa.tn10_tx_relay_durable.Plan])->Result<Receipt,Error> needs{std.sys.Fs}{
+ let _=rechecked(plan,v)?
+ let n:u64=0;for e in plan.m.events{
+  if e.kind==.Finish{
+   if n>=retention_snapshots.len(){return .Err(.Incomplete)}
+   if e.retention_pin!=.Some(link(e.owner,e.token,retention_snapshots[n])?){return .Err(.Corrupt)};n+=1
+  }else if e.retention_pin.is_some(){return .Err(.Corrupt)}
+ }
+ if n!=retention_snapshots.len(){return .Err(.Scope)};recover(p,plan)
+}

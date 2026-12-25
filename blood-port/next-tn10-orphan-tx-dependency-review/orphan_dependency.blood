@@ -1,0 +1,204 @@
+// Exact output-index provisional dependency population from prior opaque
+// relay receipts. Reported producer acceptance, never actual UTXO/mempool
+// or contextual admission. Noncascading scheduling only.
+namespace kaspa.orphantxreview
+pub const MAX_ROWS:u64=128
+pub const MAX_INPUTS:u64=128
+pub const MAX_CONTENT_BYTES:u64=2097152
+pub const UNACCEPTED_DAA_SCORE:u64=18446744073709551615
+@derive(Copy,Eq)
+pub enum Error{Authority,Scope,Clock,Bounds,Content,Identity,Unsupported,Duplicate,Conflict,Outpoint,Order}
+@derive(Copy,Eq)
+pub enum Priority{LowP2P,HighRpc}
+@derive(Copy,Eq)
+pub enum Rbf{Allowed,Forbidden}
+@derive(Copy,Eq)
+pub enum Phase{Unpopulated,PartiallyPopulated,AwaitingRevalidation}
+pub struct InputSlot{
+ pub producer_id:Vec<u8>,pub producer_full:Vec<u8>,pub output_index:u32,pub value:u64,
+ pub script_version:u16,pub script:Vec<u8>,pub daa_score:u64,pub coinbase:bool,pub accepted_utxo_authenticated:bool
+}
+pub struct Candidate{pub id:Vec<u8>,pub priority:Priority}
+priv struct Row{
+ witness:kaspa.peerblockbody.TxWitness,priority:Priority,entries:Vec<Option<InputSlot>>,phase:Phase
+}
+priv struct Applied{hash:Vec<u8>,full:Vec<u8>,canonical:Vec<u8>}
+pub struct Roster{
+ priv local:kaspa.tn10_local_authority.LocalSummary,priv base:kaspa.txrelaycapture.Scope,
+ priv rows:Vec<Row>,priv applied:Vec<Applied>,priv used_bytes:u64,priv last_ms:u64
+}
+pub struct Fill{pub candidate:Vec<u8>,pub input_index:u64,pub slot:InputSlot}
+pub struct Scheduled{
+ pub candidate:Vec<u8>,pub full:Vec<u8>,pub priority:Priority,pub rbf:Rbf,
+ pub slots:Vec<Option<InputSlot>>,pub recheck_unacceptance:bool,pub recheck_rbf_policy:bool,
+ pub needs_contextual_and_signature_validation:bool,pub admitted:bool
+}
+pub struct ResultEvidence{
+ priv producer:Vec<u8>,priv full:Vec<u8>,priv fills:Vec<Fill>,priv scheduled:Vec<Scheduled>,priv repeated:bool
+}
+pub struct RowReview{
+ pub id:Vec<u8>,pub phase:Phase,pub priority:Priority,pub slots:Vec<Option<InputSlot>>
+}
+@derive(Copy)
+pub struct Summary{
+ pub rows:u64,pub awaiting_revalidation:u64,pub populated_slots:u64,pub unpopulated_slots:u64,
+ pub reported_accepted_producers:u64,pub current_pool_authenticated:bool,pub actual_missing_utxo_authenticated:bool,
+ pub producer_acceptance_authenticated:bool,pub provisional_entries_authenticated:bool,pub admission_allowed:bool,
+ pub announcement_allowed:bool,pub synced:bool
+}
+pub fn rbf_policy(p:Priority)->Rbf{if p==.LowP2P{.Allowed}else{.Forbidden}}
+pub fn reviewed_rows(r:Roster)->Vec<RowReview>{
+ let out:Vec<RowReview>=[];for x in r.rows{out.push(RowReview{id:x.witness.id.clone(),phase:x.phase,priority:x.priority,slots:x.entries.clone()})}
+ move out
+}
+pub fn reviewed_local(r:Roster)->kaspa.tn10_local_authority.LocalSummary{r.local.clone()}
+pub fn reviewed_fills(r:ResultEvidence)->Vec<Fill>{r.fills.clone()}
+pub fn reviewed_scheduled(r:ResultEvidence)->Vec<Scheduled>{r.scheduled.clone()}
+pub fn reviewed_producer(r:ResultEvidence)->Vec<u8>{r.producer.clone()}
+pub fn repeated(r:ResultEvidence)->bool{r.repeated}
+pub fn summary(r:Roster)->Summary{
+ let ready:u64=0;let yes:u64=0;let no:u64=0
+ for x in r.rows{if x.phase==.AwaitingRevalidation{ready+=1};for p in x.entries{if p.is_some(){yes+=1}else{no+=1}}}
+ Summary{rows:r.rows.len(),awaiting_revalidation:ready,populated_slots:yes,unpopulated_slots:no,reported_accepted_producers:r.applied.len(),
+ current_pool_authenticated:false,actual_missing_utxo_authenticated:false,producer_acceptance_authenticated:false,
+ provisional_entries_authenticated:false,admission_allowed:false,announcement_allowed:false,synced:false}
+}
+priv fn local(a:kaspa.tn10_local_authority.LocalAuthority)->Option<kaspa.tn10_local_authority.LocalSummary>{
+ let s=kaspa.tn10_local_authority.local_summary(a)
+ if s.genesis_id.len()!=32||s.capture_pin.len()!=32||s.checkpoint_image_sha256.len()!=32||s.empty_utxo_root.len()!=32||
+    s.local_pruning_point!=s.genesis_id||s.known_status_rows!=1||!s.local_genesis_body_known||
+    s.current_history_authenticated||s.proof_adoption_allowed||
+    kaspa.tn10_local_authority.local_status(a,s.genesis_id)!=.AuthenticatedLocalGenesisBody{return .None}
+ .Some(move s)
+}
+priv fn same_local(a:kaspa.tn10_local_authority.LocalSummary,b:kaspa.tn10_local_authority.LocalSummary)->bool{
+ a.genesis_id==b.genesis_id&&a.capture_pin==b.capture_pin&&a.checkpoint_image_sha256==b.checkpoint_image_sha256&&
+ a.empty_utxo_root==b.empty_utxo_root&&a.local_pruning_point==b.local_pruning_point&&a.known_status_rows==b.known_status_rows&&
+ a.genesis_pruning_comparison_verified==b.genesis_pruning_comparison_verified&&a.genesis_proof_pin==b.genesis_proof_pin
+}
+priv fn same_base(a:kaspa.txrelaycapture.Scope,b:kaspa.txrelaycapture.Scope)->bool{
+ a.protocol==b.protocol&&a.generation==b.generation&&a.source==b.source&&a.lifecycle==b.lifecycle
+}
+priv fn scope_ok(s:kaspa.txrelaycapture.Scope)->bool{s.owner!=0&&(s.protocol==10||s.protocol==11)&&s.generation.len()==32&&s.source.len()==32&&s.lifecycle.len()==32}
+priv fn contains(xs:[Vec<u8>],id:[u8])->bool{for x in xs{if x==id{return true}};false}
+// Content only, obtained via an earlier completed diagnostic capture;
+// no actual current mempool or accepted state.
+priv fn content(a:kaspa.tn10_local_authority.LocalSummary,s:kaspa.txrelaycapture.Scope,c:kaspa.txrequestlife.Completed,now:u64)->Result<Vec<kaspa.peerblockbody.TxWitness>,Error>{
+ let d=kaspa.txrequestlife.completed_summary(c);let r=kaspa.txrequestlife.completed_review(c);let q=kaspa.txrelaycapture.summary(r)
+ if !same_local(a,kaspa.txrelaycapture.reviewed_local(r))||!same_base(s,kaspa.txrelaycapture.reviewed_scope(r)){return .Err(.Scope)}
+ let w=kaspa.txrelaycapture.reviewed_window(r)
+ if w.len()!=2||w[0]>w[1]||now<w[1]{return .Err(.Clock)}
+ if d.phase!=.Finished||d.requested==0||d.responses!=d.requested||d.released!=d.requested||d.retained_successor!=0||
+    !q.transcript_structurally_complete||q.mempool_admission_allowed||q.local_tx_status_authenticated||d.actual_requests_allowed{return .Err(.Content)}
+ let txs:Vec<kaspa.peerblockbody.TxWitness>=[]
+ for res in kaspa.txrelaycapture.reviewed_responses(r){
+  if res.kind==.Transaction{
+   let .Some(t)=res.transaction else{return .Err(.Content)}
+   if t.id!=res.id||t.id.len()!=32||t.full_hash.len()!=32{return .Err(.Identity)}
+   txs.push(t.clone())
+  }
+ }
+ .Ok(move txs)
+}
+priv fn supported(t:kaspa.peerblockbody.TxWitness)->bool{
+ if t.tx.subnet!=Vec.filled(20,0u8)||t.tx.inputs.len()==0||t.tx.inputs.len()>MAX_INPUTS||t.tx.outputs.len()==0||t.tx.outputs.len()>128{return false}
+ for o in t.tx.outputs{if o.has_covenant{return false}}
+ true
+}
+priv fn same_witness(a:kaspa.peerblockbody.TxWitness,b:kaspa.peerblockbody.TxWitness)->bool{a.id==b.id&&a.full_hash==b.full_hash&&a.canonical==b.canonical}
+priv fn row_index(r:Roster,id:[u8])->Option<u64>{for i in 0..r.rows.len(){if r.rows[i].witness.id==id{return .Some(i)}};.None}
+// Scope is actual local genesis only, and the initial slots have no
+// authenticated availability whatsoever. Reported orphan selection
+// does not claim actual missing UTXO or actual mempool membership.
+pub fn open(a:kaspa.tn10_local_authority.LocalAuthority,s:kaspa.txrelaycapture.Scope,receipts:[kaspa.txrequestlife.Completed],candidates:[Candidate],now:u64)->Result<Roster,Error>{
+ let .Some(l)=local(a)else{return .Err(.Authority)}
+ if !scope_ok(s){return .Err(.Scope)}
+ if receipts.len()==0||receipts.len()>MAX_ROWS||candidates.len()==0||candidates.len()>MAX_ROWS{return .Err(.Bounds)}
+ let catalogue:Vec<kaspa.peerblockbody.TxWitness>=[];let bytes:u64=0
+ for c in receipts{
+  let ts=match content(l,s,c,now){.Ok(v)=>v,.Err(e)=>return .Err(e)}
+  for t in ts{if t.canonical.len()>MAX_CONTENT_BYTES-bytes{return .Err(.Bounds)};bytes+=t.canonical.len();catalogue.push(t.clone())}
+ }
+ let rows:Vec<Row>=[];let ids:Vec<Vec<u8>>=[]
+ let owner_points:Vec<Vec<u8>>=[]
+ for c in candidates{
+  if c.id.len()!=32||contains(ids,c.id){return .Err(.Duplicate)}
+  let found:Option<kaspa.peerblockbody.TxWitness>=.None
+  for t in catalogue{
+   if t.id==c.id{
+    if found is .Some(w){if !same_witness(w,t){return .Err(.Conflict)}}
+    found=.Some(t.clone())
+   }
+  }
+  let .Some(t)=found else{return .Err(.Content)}
+  if !supported(t){return .Err(.Unsupported)}
+  let slots:Vec<Option<InputSlot>>=[]
+  for i in t.tx.inputs{
+   if i.transaction_id.len()!=32||i.transaction_id==t.id{return .Err(.Outpoint)}
+   let key=i.transaction_id.clone();key.push_u32_le(i.index)
+   if contains(owner_points,key){return .Err(.Conflict)}
+   owner_points.push(move key);slots.push(.None)
+  }
+  ids.push(c.id.clone());rows.push(Row{witness:move t,priority:c.priority,entries:move slots,phase:.Unpopulated})
+ }
+ .Ok(Roster{local:move l,base:s.clone(),rows:move rows,applied:[],used_bytes:bytes,last_ms:now})
+}
+priv fn filled(r:Row)->bool{for x in r.entries{if x.is_none(){return false}};true}
+// Pinned upstream walks accepted producer OUTPUTS in index order,
+// finds exact matching input outpoint, fills only an unset slot with
+// UNACCEPTED_DAA_SCORE and false coinbase, and schedules all-populated
+// rows. Here producer acceptance is explicitly reported; slots are
+// hypothetical provisional content, not actual authenticated UTXOs.
+// A scheduled row is not internally considered an accepted producer.
+pub fn apply_reported_producer(mut r:Roster,a:kaspa.tn10_local_authority.LocalAuthority,s:kaspa.txrelaycapture.Scope,c:kaspa.txrequestlife.Completed,producer:[u8],now:u64)->Result<ResultEvidence,Error>{
+ let .Some(l)=local(a)else{return .Err(.Authority)}
+ if !same_local(l,r.local)||!scope_ok(s)||!same_base(r.base,s){return .Err(.Scope)}
+ if now<r.last_ms{return .Err(.Clock)}
+ if producer.len()!=32{return .Err(.Identity)}
+ let ts=match content(l,s,c,now){.Ok(v)=>v,.Err(e)=>return .Err(e)}
+ let found:Option<kaspa.peerblockbody.TxWitness>=.None
+ for t in ts{if t.id==producer{if found is .Some(w){if !same_witness(w,t){return .Err(.Conflict)}};found=.Some(t.clone())}}
+ let .Some(t)=found else{return .Err(.Content)}
+ if !supported(t){return .Err(.Unsupported)}
+ for x in r.applied{
+  if x.hash==t.id{
+   if x.full!=t.full_hash||x.canonical!=t.canonical{return .Err(.Conflict)}
+   r.last_ms=now
+   return .Ok(ResultEvidence{producer:t.id.clone(),full:t.full_hash.clone(),fills:[],scheduled:[],repeated:true})
+  }
+ }
+ if r.applied.len()>=MAX_ROWS||t.canonical.len()>MAX_CONTENT_BYTES-r.used_bytes{return .Err(.Bounds)}
+ if row_index(r,t.id) is .Some(i){if !same_witness(r.rows[i].witness,t){return .Err(.Conflict)}}
+ // A producer-linked input referring past the exact producer's output
+ // range is invalid content, not an unfilled phantom dependency.
+ for x in r.rows{
+  for i in x.witness.tx.inputs{if i.transaction_id==t.id&&i.index.to_u64()>=t.tx.outputs.len(){return .Err(.Outpoint)}}
+ }
+ let fills:Vec<Fill>=[];let scheduled:Vec<Scheduled>=[]
+ for oi in 0..t.tx.outputs.len(){
+  let o=t.tx.outputs[oi]
+  for i in 0..r.rows.len(){
+   if r.rows[i].phase==.AwaitingRevalidation{continue}
+   let ins=r.rows[i].witness.tx.inputs
+   for j in 0..ins.len(){
+    let input=ins[j]
+    if input.transaction_id==t.id&&input.index.to_u64()==oi{
+     if r.rows[i].entries[j].is_none(){
+      let sl=InputSlot{producer_id:t.id.clone(),producer_full:t.full_hash.clone(),output_index:oi.to_u32(),
+        value:o.value,script_version:o.script_version,script:o.script.clone(),daa_score:UNACCEPTED_DAA_SCORE,coinbase:false,accepted_utxo_authenticated:false}
+      r.rows[i].entries[j]=.Some(sl.clone());fills.push(Fill{candidate:r.rows[i].witness.id.clone(),input_index:j,slot:move sl})
+      if filled(r.rows[i]){
+       r.rows[i].phase=.AwaitingRevalidation
+       scheduled.push(Scheduled{candidate:r.rows[i].witness.id.clone(),full:r.rows[i].witness.full_hash.clone(),priority:r.rows[i].priority,
+         rbf:rbf_policy(r.rows[i].priority),slots:r.rows[i].entries.clone(),recheck_unacceptance:true,recheck_rbf_policy:true,
+         needs_contextual_and_signature_validation:true,admitted:false})
+      }else{r.rows[i].phase=.PartiallyPopulated}
+     }
+     break
+    }
+   }
+  }
+ }
+ r.applied.push(Applied{hash:t.id.clone(),full:t.full_hash.clone(),canonical:t.canonical.clone()});r.used_bytes+=t.canonical.len();r.last_ms=now
+ .Ok(ResultEvidence{producer:t.id.clone(),full:t.full_hash.clone(),fills:move fills,scheduled:move scheduled,repeated:false})
+}

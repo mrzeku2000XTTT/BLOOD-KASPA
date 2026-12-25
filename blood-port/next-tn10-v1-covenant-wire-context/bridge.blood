@@ -1,0 +1,75 @@
+// Offline normalized protobuf and content-only verification bridge.
+namespace kaspa.tn10_covenant_wire
+pub struct TxReport{
+    pub transaction:kaspa.validation.Tx,pub canonical:Vec<u8>,pub id:Vec<u8>,pub full_hash:Vec<u8>,
+    pub ignored_v0_covenants:u64,pub hash_preimage_only:bool,pub live_admission:bool
+}
+pub fn report(w:TxWitness)->TxReport{
+    TxReport{transaction:w.tx.clone(),canonical:w.canonical.clone(),id:w.id.clone(),full_hash:w.full_hash.clone(),
+        ignored_v0_covenants:w.ignored_v0_covenants,hash_preimage_only:true,live_admission:false}
+}
+pub fn decoded_transactions(w:BodyWitness)->Vec<TxWitness>{w.transactions.clone()}
+pub fn canonical_body(w:BodyWitness)->Vec<Vec<u8>>{
+    let r:Vec<Vec<u8>>=[];for t in w.transactions{r.push(t.canonical.clone())};move r
+}
+pub fn body_root(w:BodyWitness)->Vec<u8>{w.hash_merkle_root.clone()}
+pub fn block_id(w:BlockWitness)->Vec<u8>{w.header.hash.clone()}
+pub fn block_body(w:BlockWitness)->BodyWitness{w.body.clone()}
+fn put_var(mut b:Vec<u8>,v:u64){
+    let n=v
+    while n>=128{b.push(((n&127)|128).to_u8());n=n>>7}
+    b.push(n.to_u8())
+}
+fn scalar(mut b:Vec<u8>,f:u64,v:u64){if v==0{return};put_var(mut b,f<<3);put_var(mut b,v)}
+fn nested(mut b:Vec<u8>,f:u64,v:[u8]){put_var(mut b,(f<<3)|2);put_var(mut b,v.len());b.push_bytes(v)}
+fn data_field(mut b:Vec<u8>,f:u64,v:[u8]){if v.len()!=0{nested(mut b,f,v)}}
+fn hash_msg(v:[u8])->Vec<u8>{let b:Vec<u8>=[];data_field(mut b,1,v);move b}
+// Canonical normal-form protobuf emitted locally only. It has no transport
+// side effects and uses the checked typed transaction, not caller hash claims.
+pub fn encode_transaction(tx:kaspa.validation.Tx)->Option<Vec<u8>>{
+    let _=kaspa.tn10_covenant_codec.preimage(tx,0)?
+    let b:Vec<u8>=[];scalar(mut b,1,tx.version.to_u64())
+    for i in tx.inputs{
+        let point:Vec<u8>=[];nested(mut point,1,hash_msg(i.transaction_id));scalar(mut point,2,i.index.to_u64())
+        let input:Vec<u8>=[];nested(mut input,1,point);data_field(mut input,2,i.signature_script);scalar(mut input,3,i.sequence)
+        let k=match i.commit{.Sigops(n)=>n.to_u64(),.Budget(n)=>n.to_u64()}
+        scalar(mut input,4,k);nested(mut b,2,input)
+    }
+    for o in tx.outputs{
+        let out:Vec<u8>=[];scalar(mut out,1,o.value)
+        let key:Vec<u8>=[];data_field(mut key,1,o.script);scalar(mut key,2,o.script_version.to_u64());nested(mut out,2,key)
+        if o.covenant is .Some(c){
+            let binding:Vec<u8>=[];scalar(mut binding,1,c.authorizing_input.to_u64());nested(mut binding,2,hash_msg(c.id));nested(mut out,3,binding)
+        }
+        nested(mut b,3,out)
+    }
+    scalar(mut b,4,tx.lock_time);nested(mut b,5,hash_msg(tx.subnet));scalar(mut b,6,tx.gas)
+    data_field(mut b,8,tx.payload);scalar(mut b,9,tx.storage_mass)
+    if b.len()>MAX_TX_WIRE{return .None}
+    .Some(move b)
+}
+pub fn normalized_body(w:BodyWitness)->Option<Vec<u8>>{
+    let b:Vec<u8>=[]
+    for t in w.transactions{let tx=encode_transaction(t.tx)?;nested(mut b,1,tx);if b.len()>MAX_BODY_WIRE{return .None}}
+    .Some(move b)
+}
+@derive(Copy,Eq)
+pub enum ReviewError{Malformed,Root,Header,Content(kaspa.tn10_user_lane_admission.Error)}
+// The prior exact covenant-aware body/resource/script bridge receives actual
+// canonical bytes from the strict wire decoder, not caller transaction IDs.
+pub fn review_lane_wire(wire:[u8],root:[u8],ordinal:u64,proposed:u32,view:[kaspa.context_validation.UtxoEntry],ctx:kaspa.v1_context.V1Context)->Result<kaspa.tn10_user_lane_admission.Bound,ReviewError>{
+    let .Some(w)=decode_body(wire) else{return .Err(.Malformed)}
+    if w.hash_merkle_root!=root{return .Err(.Root)}
+    let r=kaspa.tn10_user_lane_admission.review_content(canonical_body(w),root,ordinal,proposed,view,ctx)
+    if r is .Err(e){return .Err(.Content(e))}
+    let .Ok(v)=r else{return .Err(.Malformed)};.Ok(move v)
+}
+// Exact full header/body envelope witness. Current accepted-past authority
+// remains unavailable even when the network capture structurally matches.
+pub fn inspect_current_wire(wire:[u8],expected_id:[u8],ordinal:u64)->Result<kaspa.tn10_user_lane_admission.CurrentReview,ReviewError>{
+    let .Some(w)=decode_block(wire) else{return .Err(.Malformed)}
+    if w.header.hash!=expected_id{return .Err(.Header)}
+    let v=kaspa.tn10_user_lane_admission.inspect_current(w.header.canonical,expected_id,canonical_body(w.body),ordinal)
+    if v is .Err(e){return .Err(.Content(e))}
+    let .Ok(r)=v else{return .Err(.Malformed)};.Ok(move r)
+}

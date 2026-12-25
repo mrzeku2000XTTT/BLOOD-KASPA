@@ -1,0 +1,343 @@
+// Pinned Rusty Kaspa v2.3.0 covenant ID and contextual binding checks.
+// All APIs are public data/hash/context diagnostics, not signed-spend approval.
+namespace kaspa.covenant
+
+@derive(Copy,Eq)
+pub enum Rule {
+    Isolation(kaspa.validation.Rule), ActivationNotEstablished, UnsupportedVersion(u16), LabLimit,
+    UnsupportedSubnet,UnsupportedGas,NoSuchInput(u64,u64),NoSuchOutput(u64,u64),EmptyOutputs,
+    OutputsNotOrdered,OutputsNotDisjoint(u32),CovenantAlreadyPopulated(u32),HashFailure,
+    ViewLimit,MissingOutpoint(u64),AmbiguousOutpoint(u64),NotFinalized(u64),ContextRange(u64),
+    ImmatureCoinbase(u64),InputAmountZero(u64),InputAmountOverflow(u64),InputAmountTooHigh(u64),
+    SpendTooHigh(u64,u64),MassIncomputable,WrongMass(u64,u64),SequenceLock(u64),
+    AuthInputOutOfBounds(u64,u16),WrongGenesisCovenantId(u64,[u8;32],[u8;32]),
+    InvalidHashType(u8),DigestFailure,UnsupportedCommit(u64),UnsupportedOpcode(u8),
+    InvalidSource,InvalidStackOperation(u64,u64),StackLimit,NumberEncoding,NegativeIndex,
+    HashLength(u64),InvalidInputIndex(u64,u64),InvalidOutputIndex(u64,u64),
+    InvalidAuthCovOutIndex(u64,u64,u64),InvalidCovInIndex([u8;32],u64),InvalidCovOutIndex([u8;32],u64),
+    ExceededScriptUnits(u64,u64)
+}
+pub struct GenesisGroup {authorizing_input:u16,outputs:Vec<u32>}
+@derive(Copy)
+pub struct Assignment {output_index:u32,authorizing_input:u16,covenant_id:[u8;32]}
+pub struct SharedContext {id:[u8;32],input_indices:Vec<u64>,output_indices:Vec<u64>}
+pub struct ValidatedGenesis {authorizing_input:u64,id:[u8;32],output_indices:Vec<u32>}
+pub struct Context {
+    input_ids:Vec<Option<[u8;32]>>,output_bindings:Vec<Option<kaspa.validation.Covenant>>,
+    auth_outputs:Vec<Vec<u64>>,shared:Vec<SharedContext>,genesis:Vec<ValidatedGenesis>,
+    dtx:kaspa.script_crypto.DigestTx,fee:u64,storage_mass:u64
+}
+pub struct Step {stack:Vec<Vec<u8>>,used_script_units:u64}
+fn same_id(a:[u8;32],b:[u8;32])->bool{
+    for i in 0..32{if a[i]!=b[i]{return false}}
+    true
+}
+fn bytes32(a:[u8])->Result<[u8;32],Rule>{
+    if a.len()!=32{return .Err(.HashLength(a.len()))}
+    let b:[u8;32]=[0u8;32]
+    for i in 0..32{b[i]=a[i]}
+    .Ok(b)
+}
+fn to_vec(a:[u8])->Vec<u8>{
+    let b:Vec<u8>=[]
+    for x in a{b.push(x)}
+    move b
+}
+// Exact reference preimage, with a safe sorted ascending nonempty unique
+// index-list scope matching Transaction.populate_genesis_covenants.
+pub fn genesis_preimage(tx:kaspa.validation.Tx,auth:u16,indices:[u32])->Result<Vec<u8>,Rule>{
+    let i=auth.to_u64()
+    if tx.inputs.len()>128||tx.outputs.len()>128||indices.len()>128{return .Err(.LabLimit)}
+    if i>=tx.inputs.len(){return .Err(.NoSuchInput(i,tx.inputs.len()))}
+    if indices.len()==0{return .Err(.EmptyOutputs)}
+    for j in 1..indices.len(){
+        if indices[j]<indices[j-1]{return .Err(.OutputsNotOrdered)}
+        if indices[j]==indices[j-1]{return .Err(.OutputsNotDisjoint(indices[j]))}
+    }
+    let p=tx.inputs[i]
+    let out:Vec<u8>=[]
+    out.push_bytes(p.transaction_id);out.push_u32_le(p.index);out.push_u64_le(indices.len())
+    for index in indices{
+        let j=index.to_u64()
+        if j>=tx.outputs.len(){return .Err(.NoSuchOutput(j,tx.outputs.len()))}
+        let o=tx.outputs[j]
+        if o.script.len()>65536||out.len()+22+o.script.len()>1048576{return .Err(.LabLimit)}
+        out.push_u32_le(index);out.push_u64_le(o.value);out.push_u16_le(o.script_version);out.push_u64_le(o.script.len());out.push_bytes(o.script)
+    }
+    .Ok(move out)
+}
+pub fn genesis_id(tx:kaspa.validation.Tx,auth:u16,indices:[u32])->Result<[u8;32],Rule>{
+    let p=genesis_preimage(tx,auth,indices)?
+    let digest=try{std.crypto.blake2b_keyed(std.bytes.of_str("CovenantID"),p,32)?}
+      catch{std.crypto.Blake2bError.InvalidOutputLength=>return .Err(.HashFailure),std.crypto.Blake2bError.InvalidKeyLength=>return .Err(.HashFailure)}
+    bytes32(digest)
+}
+// Validate every group before any assignment. No caller transaction mutation;
+// computed assignments can be used to construct a new unsigned transaction copy.
+pub fn plan_genesis_bindings(tx:kaspa.validation.Tx,groups:[GenesisGroup])->Result<Vec<Assignment>,Rule>{
+    if tx.version!=1{return .Err(.UnsupportedVersion(tx.version))}
+    if tx.inputs.len()>128||tx.outputs.len()>128||groups.len()>128{return .Err(.LabLimit)}
+    let seen:Vec<bool>=[]
+    for j in 0..tx.outputs.len(){seen.push(false)}
+    for group in groups{
+        let auth=group.authorizing_input.to_u64()
+        if auth>=tx.inputs.len(){return .Err(.NoSuchInput(auth,tx.inputs.len()))}
+        let indices=group.outputs
+        if indices.len()==0{return .Err(.EmptyOutputs)}
+        if indices.len()>128{return .Err(.LabLimit)}
+        for j in 1..indices.len(){if indices[j]<indices[j-1]{return .Err(.OutputsNotOrdered)}}
+        let last=indices[indices.len()-1].to_u64()
+        if last>=tx.outputs.len(){return .Err(.NoSuchOutput(last,tx.outputs.len()))}
+        for original in indices{
+            let index=original.to_u64()
+            if seen[index]{return .Err(.OutputsNotDisjoint(original))}
+            seen[index]=true
+            if tx.outputs[index].covenant is .Some(_){return .Err(.CovenantAlreadyPopulated(original))}
+        }
+    }
+    let result:Vec<Assignment>=[]
+    for g in groups{
+        let id=genesis_id(tx,g.authorizing_input,g.outputs)?
+        for out in g.outputs{result.push(Assignment{output_index:out,authorizing_input:g.authorizing_input,covenant_id:id})}
+    }
+    .Ok(move result)
+}
+pub fn populate_genesis_bindings(tx:kaspa.validation.Tx,groups:[GenesisGroup])->Result<kaspa.validation.Tx,Rule>{
+    let assignments=plan_genesis_bindings(tx,groups)?
+    let copy=tx.clone()
+    for a in assignments{
+        copy.outputs[a.output_index.to_u64()].covenant=.Some(kaspa.validation.Covenant{authorizing_input:a.authorizing_input,id:a.covenant_id})
+    }
+    // Existing storage mass and signatures are deliberately not repaired or attested.
+    .Ok(move copy)
+}
+fn find_entry(input:kaspa.validation.Input,idx:u64,view:[kaspa.context_validation.UtxoEntry])->Result<u64,Rule>{
+    let found:Option<u64>=.None
+    for i in 0..view.len(){
+        if view[i].index==input.index&&same_id(view[i].transaction_id,input.transaction_id){
+            if found is .Some(_){return .Err(.AmbiguousOutpoint(idx))}
+            found=.Some(i)
+        }
+    }
+    let .Some(i)=found else{return .Err(.MissingOutpoint(idx))}
+    if !view[i].unspent{return .Err(.MissingOutpoint(idx))}
+    .Ok(i)
+}
+fn shared_index(shared:[SharedContext],id:[u8;32])->Option<u64>{
+    for i in 0..shared.len(){if same_id(shared[i].id,id){return .Some(i)}}
+    .None
+}
+fn genesis_index(groups:[ValidatedGenesis],auth:u64,id:[u8;32])->Option<u64>{
+    for i in 0..groups.len(){if groups[i].authorizing_input==auth&&same_id(groups[i].id,id){return .Some(i)}}
+    .None
+}
+fn populate_digest(tx:kaspa.validation.Tx,view:[kaspa.context_validation.UtxoEntry],matched:[u64])->Result<kaspa.script_crypto.DigestTx,Rule>{
+    let inputs:Vec<kaspa.script_crypto.PopulatedInput>=[]
+    for idx in 0..tx.inputs.len(){
+        let i=tx.inputs[idx];let e=view[matched[idx]]
+        let .Budget(k)=i.commit else{return .Err(.UnsupportedCommit(idx))}
+        inputs.push(kaspa.script_crypto.PopulatedInput{txid:i.transaction_id,index:i.index,sequence:i.sequence,commit:.Budget(k),utxo_value:e.amount,
+            utxo_script_version:e.script_version,utxo_script:e.script.clone()})
+    }
+    let outputs:Vec<kaspa.script_crypto.Output>=[]
+    for o in tx.outputs{
+        let cov:Option<kaspa.script_crypto.Covenant>=if o.covenant is .Some(c){.Some(kaspa.script_crypto.Covenant{authorizing_input:c.authorizing_input,id:c.id})}else{.None}
+        outputs.push(kaspa.script_crypto.Output{value:o.value,script_version:o.script_version,script:o.script.clone(),covenant:cov})
+    }
+    .Ok(kaspa.script_crypto.DigestTx{version:1,inputs:move inputs,outputs:move outputs,lock_time:tx.lock_time,
+        subnet:tx.subnet,gas:tx.gas,payload:tx.payload.clone()})
+}
+// Context-level validation only. Same native post-Toccata premise as v1 adapter;
+// unlike that P2PK adapter, covenant bindings and scripts are accepted for
+// contextual grouping but NOT executed here as a complete script.
+pub fn check_context(tx:kaspa.validation.Tx,view:[kaspa.context_validation.UtxoEntry],current:kaspa.v1_context.V1Context)->Result<Context,Rule>{
+    if !current.post_toccata{return .Err(.ActivationNotEstablished)}
+    let iso=kaspa.validation.validate(tx,kaspa.validation.default_limits())
+    if iso is .Err(e){return .Err(.Isolation(e))}
+    if tx.version!=1{return .Err(.UnsupportedVersion(tx.version))}
+    if tx.inputs.len()==0||tx.inputs.len()>128||tx.outputs.len()==0||tx.outputs.len()>128||tx.payload.len()>65536{return .Err(.LabLimit)}
+    if tx.gas!=0{return .Err(.UnsupportedGas)}
+    for b in tx.subnet{if b!=0{return .Err(.UnsupportedSubnet)}}
+    let h=current.header
+    for idx in 0..tx.inputs.len(){
+        if !kaspa.context_validation.absolute_finalized(tx.lock_time,tx.inputs[idx].sequence,h.header_daa_score,h.past_median_time_ms){return .Err(.NotFinalized(idx))}
+    }
+    if view.len()>4096{return .Err(.ViewLimit)}
+    let matched:Vec<u64>=[]
+    for idx in 0..tx.inputs.len(){matched.push(find_entry(tx.inputs[idx],idx,view)?)}
+    for idx in 0..matched.len(){
+        let e=view[matched[idx]]
+        let .Ok(mature)=kaspa.context_validation.coinbase_mature(e.is_coinbase,e.block_daa_score,h.pov_daa_score) else{return .Err(.ContextRange(idx))}
+        if !mature{return .Err(.ImmatureCoinbase(idx))}
+    }
+    let total_in:u64=0
+    let icells:Vec<kaspa.mass.Cell>=[]
+    for idx in 0..matched.len(){
+        let e=view[matched[idx]]
+        if e.amount==0{return .Err(.InputAmountZero(idx))}
+        if e.amount>std.u64.MAX-total_in{return .Err(.InputAmountOverflow(idx))}
+        total_in+=e.amount
+        if total_in>kaspa.mass.max_sompi(){return .Err(.InputAmountTooHigh(idx))}
+        let .Some(p)=kaspa.mass.plurality(e.script.len(),e.covenant_id is .Some(_)) else{return .Err(.MassIncomputable)}
+        icells.push(kaspa.mass.Cell{amount:e.amount,plurality:p})
+    }
+    let total_out:u64=0
+    let ocells:Vec<kaspa.mass.Cell>=[]
+    for o in tx.outputs{
+        total_out+=o.value
+        let .Some(p)=kaspa.mass.plurality(o.script.len(),o.covenant is .Some(_)) else{return .Err(.MassIncomputable)}
+        ocells.push(kaspa.mass.Cell{amount:o.value,plurality:p})
+    }
+    if total_out>total_in{return .Err(.SpendTooHigh(total_out,total_in))}
+    let .Some(m)=kaspa.mass.calculate(false,icells,ocells,kaspa.mass.storage_param()) else{return .Err(.MassIncomputable)}
+    if m!=tx.storage_mass{return .Err(.WrongMass(m,tx.storage_mass))}
+    for idx in 0..matched.len(){
+        let e=view[matched[idx]]
+        let .Ok(seq)=kaspa.context_validation.relative_finalized(tx.inputs[idx].sequence,e.block_daa_score,h.pov_daa_score) else{return .Err(.ContextRange(idx))}
+        if !seq{return .Err(.SequenceLock(idx))}
+    }
+    // Exact pinned CovenantContext.from_tx grouping.
+    let input_ids:Vec<Option<[u8;32]>>=[]
+    let output_bindings:Vec<Option<kaspa.validation.Covenant>>=[]
+    let auth_outputs:Vec<Vec<u64>>=[]
+    let shared:Vec<SharedContext>=[]
+    let genesis:Vec<ValidatedGenesis>=[]
+    for idx in 0..matched.len(){
+        let e=view[matched[idx]]
+        input_ids.push(e.covenant_id);auth_outputs.push([])
+        if e.covenant_id is .Some(id){
+            if shared_index(shared,id) is .Some(j){shared[j].input_indices.push(idx)}
+            else{shared.push(SharedContext{id:id,input_indices:[idx],output_indices:[]})}
+        }
+    }
+    for idx in 0..tx.outputs.len(){
+        let o=tx.outputs[idx];output_bindings.push(o.covenant)
+        if o.covenant is .Some(binding){
+            let auth=binding.authorizing_input.to_u64()
+            if auth>=matched.len(){return .Err(.AuthInputOutOfBounds(idx,binding.authorizing_input))}
+            let continuation=if input_ids[auth] is .Some(id){same_id(id,binding.id)}else{false}
+            if continuation{
+                auth_outputs[auth].push(idx)
+                let .Some(si)=shared_index(shared,binding.id) else{return .Err(.HashFailure)}
+                shared[si].output_indices.push(idx)
+            }else{
+                if genesis_index(genesis,auth,binding.id) is .Some(gi){genesis[gi].output_indices.push(idx.to_u32())}
+                else{genesis.push(ValidatedGenesis{authorizing_input:auth,id:binding.id,output_indices:[idx.to_u32()]})}
+            }
+        }
+    }
+    for group in genesis{
+        let expected=genesis_id(tx,group.authorizing_input.to_u16(),group.output_indices)?
+        if !same_id(expected,group.id){return .Err(.WrongGenesisCovenantId(group.authorizing_input,group.id,expected))}
+    }
+    .Ok(Context{input_ids:move input_ids,output_bindings:move output_bindings,auth_outputs:move auth_outputs,
+        shared:move shared,genesis:move genesis,dtx:populate_digest(tx,view,matched)?,fee:total_in-total_out,storage_mass:m})
+}
+// Digest diagnostic only: compose actual v1 covenant marker, authorizing input
+// and ID in the existing sighash engine, after checking the covenant context.
+pub fn covenant_digest(tx:kaspa.validation.Tx,view:[kaspa.context_validation.UtxoEntry],current:kaspa.v1_context.V1Context,idx:u64,mode:u8,ecdsa:bool)->Result<Vec<u8>,Rule>{
+    let c=check_context(tx,view,current)?
+    if idx>=c.input_ids.len(){return .Err(.InvalidInputIndex(idx,c.input_ids.len()))}
+    if !kaspa.script_crypto.valid_type(mode){return .Err(.InvalidHashType(mode))}
+    let result=if ecdsa{kaspa.script_crypto.ecdsa_digest(c.dtx,idx,mode)}else{kaspa.script_crypto.schnorr_digest(c.dtx,idx,mode)}
+    let .Ok(d)=result else{return .Err(.DigestFailure)}
+    .Ok(move d)
+}
+fn index_arg(raw:[u8])->Result<u64,Rule>{
+    if raw.len()>4{return .Err(.NumberEncoding)}
+    let .Ok(n)=kaspa.script.decode_number(raw) else{return .Err(.NumberEncoding)}
+    if n<0{return .Err(.NegativeIndex)}
+    .Ok(n.to_u64())
+}
+fn number(n:i64)->Result<Vec<u8>,Rule>{
+    let .Ok(bytes)=kaspa.script.encode_number(n) else{return .Err(.NumberEncoding)}
+    .Ok(move bytes)
+}
+fn input_ok(c:Context,i:u64)->Result<(),Rule>{
+    if i>=c.input_ids.len(){return .Err(.InvalidInputIndex(i,c.input_ids.len()))}
+    .Ok(())
+}
+fn output_ok(c:Context,i:u64)->Result<(),Rule>{
+    if i>=c.output_bindings.len(){return .Err(.InvalidOutputIndex(i,c.output_bindings.len()))}
+    .Ok(())
+}
+// Execute the bounded covenant-introspection opcode semantics on actual
+// validated context. Genesis outputs are absent from continuation maps, but
+// direct output-covenant-ID / authorizing-input access sees the actual binding.
+fn output_value(c:Context,code:u8,a:[u8],b:[u8])->Result<Vec<u8>,Rule>{
+    match code{
+       0xcb=>{
+           let i=index_arg(a)?;input_ok(c,i)?
+           number(c.auth_outputs[i].len().to_i64())
+       },
+       0xcc=>{
+           let i=index_arg(a)?;let k=index_arg(b)?;input_ok(c,i)?
+           let n=c.auth_outputs[i].len()
+           if k>=n{return .Err(.InvalidAuthCovOutIndex(k,i,n))}
+           number(c.auth_outputs[i][k].to_i64())
+       },
+       0xcf=>{
+           let i=index_arg(a)?;input_ok(c,i)?
+           let id=if c.input_ids[i] is .Some(v){v}else{[0u8;32]}
+           .Ok(to_vec(id))
+       },
+       0xd0|0xd2=>{
+           let id=bytes32(a)?
+           if shared_index(c.shared,id) is .Some(si){
+               let n=if code==0xd0{c.shared[si].input_indices.len()}else{c.shared[si].output_indices.len()}
+               number(n.to_i64())
+           }else{.Ok([])}
+       },
+       0xd1|0xd3=>{
+           let k=index_arg(b)?;let id=bytes32(a)?
+           let si=shared_index(c.shared,id)
+           if code==0xd1{
+               let .Some(i)=si else{return .Err(.InvalidCovInIndex(id,k))}
+               if k>=c.shared[i].input_indices.len(){return .Err(.InvalidCovInIndex(id,k))}
+               number(c.shared[i].input_indices[k].to_i64())
+           }else{
+               let .Some(i)=si else{return .Err(.InvalidCovOutIndex(id,k))}
+               if k>=c.shared[i].output_indices.len(){return .Err(.InvalidCovOutIndex(id,k))}
+               number(c.shared[i].output_indices[k].to_i64())
+           }
+       },
+       0xd5|0xd6=>{
+           let i=index_arg(a)?;output_ok(c,i)?
+           if code==0xd5{
+               let id=if c.output_bindings[i] is .Some(v){v.id}else{[0u8;32]}
+               .Ok(to_vec(id))
+           }else{
+               let value:i64=if c.output_bindings[i] is .Some(v){v.authorizing_input.to_i64()}else{-1}
+               number(value)
+           }
+       },
+       _=>.Err(.UnsupportedOpcode(code))
+    }
+}
+// One raw stack step only, never whole-script acceptance. No externally provided
+// context is trusted. Out-of-scope opcodes fail rather than pass or synthesize values.
+pub fn covenant_step(tx:kaspa.validation.Tx,view:[kaspa.context_validation.UtxoEntry],current:kaspa.v1_context.V1Context,
+    source_input:Option<u64>,code:u8,stack:[Vec<u8>],remaining_units:u64)->Result<Step,Rule>{
+    if !(code==0xcb||code==0xcc||code==0xcf||code==0xd0||code==0xd1||code==0xd2||code==0xd3||code==0xd5||code==0xd6){return .Err(.UnsupportedOpcode(code))}
+    let .Some(src)=source_input else{return .Err(.InvalidSource)}
+    let c=check_context(tx,view,current)?
+    input_ok(c,src)?
+    let n:u64=if code==0xcc||code==0xd1||code==0xd3{2}else{1}
+    if stack.len()<n{return .Err(.InvalidStackOperation(n,stack.len()))}
+    if stack.len()>244{return .Err(.StackLimit)}
+    let total:u64=0
+    for v in stack{
+        if v.len()>131072||v.len()>1048576-total{return .Err(.LabLimit)}
+        total+=v.len()
+    }
+    let i=stack.len()-n
+    let b:Vec<u8>=if n==2{stack[i+1].clone()}else{[]}
+    let value=output_value(c,code,stack[i],b)?
+    if value.len()>remaining_units{return .Err(.ExceededScriptUnits(value.len(),remaining_units))}
+    let out:Vec<Vec<u8>>=[]
+    let bytes:u64=0
+    for j in 0..i{out.push(stack[j].clone());bytes+=stack[j].len()}
+    if value.len()>1048576-bytes{return .Err(.LabLimit)}
+    let used=value.len();out.push(move value)
+    .Ok(Step{stack:move out,used_script_units:used})
+}

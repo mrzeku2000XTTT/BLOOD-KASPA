@@ -1,0 +1,31 @@
+# KIP-21 TN10 SMT lane evidence context
+
+A bounded, read-only Blood bridge between the existing canonical header/pruning-proof receiver, compact cryptographic lane reader, and ordered lane roster needed by a later sequence transition. It does not authenticate consensus selected-chain membership, perform pruning-point acceptance, implement a complete SMT importer, emit outbound requests, or write storage.
+
+**Reference:** Rusty Kaspa v2.3.0 commit `2607c4629fe3eddad4e957247c6955358fc96e04`; pinned exact source hashes in `verify.py`. The latter retrieves the specified commit's blobs locally and compares their bytes to the supplied checkout. No peer, mainnet, keys, transfers, signer, mining or live state is accessed.
+
+## What is implemented
+
+* Stable TN10 current-scope profile: v11 wire, version 2, finality depth 432,000, Crescendo DAA 88,657,000. These are the existing pinned stable parameters. A pre-Crescendo or wrong-suffix/protocol/version/activation claim is refused; this is not a claim that Crescendo was KIP-21/Toccata activation. The pinned source does **not** expose a configurable `toccata_activation` parameter.
+* Inclusive active-lane read bounds `[blue_score.saturating_sub(finality_depth), blue_score]`. The latest inactivity shortcut has blue score at most `blue_score-finality_depth-1`; shallow history resolves the actual configured genesis header. The path witness must include every intervening first-parent header, decrease in score, contain the exact latest cutoff/anchor, and contain the first parent. A numeric zero or substituted earlier ancestor is insufficient. First-parent content links alone do not authenticate GHOSTDAG selected-chain status.
+* Decode each exact raw envelope through both previous Blood receivers: the cryptographic root-only proof reader and the ordered wire lane reader. Require complete metadata, root, counts, sampled compact verification, exact point, pacing/ACK equality and no extra input after completion. Preserve a private roster of at most 128 confirmed lane values; a typed lane ID is hashed with the existing sequence commitment primitive and must match the retained sampled compact proof. No detached root/proof is accepted as a lane roster.
+* Current diagnostic derives the candidate-declared pruning point from canonical header bytes whose hash matches the candidate ID; it takes an opaque complete wire proof review, not a caller-provided proof-complete Boolean. The terminal proof header and all candidate path header canonical bytes must match the actual bounded proof roster before lane-content replay. That is **content membership**, not independently accepted chain or pruning authority. Full real IBD may need separately authenticated selected headers beyond this bounded roster and is not yet implemented. A mere complete proof (including a complete real configured-genesis proof) cannot authorize current non-genesis import.
+* A replay-complete content receipt has sealed path/roster fields; no API grants import or current authority. Diagnostic booleans describe evidence, not admissibility; the only current fully content-matched branch explicitly reports `NoConsensusAuthority`.
+
+## Evidence and limitations
+
+* The official method `inactivity_shortcut_block_for_pov` and `SmtReadBounds::for_pov` are extracted unchanged and compiled under Rust with in-memory selected-header stores. Compare 104 boundary/seeded cases; these are diagnostic mocks of already ordered histories, not real consensus selection. Shallow cases still require an actual genesis header witness, stricter than returning a configured hash alone. Cross-check actual metadata and lane-window export/IBD source paths.
+* The exact genuine current public TN10 candidate `8fd74661768b785833da64364a6091a2415d3c925c97a544f0c88ee9e0a33860` has blue score 646,451,196 and DAA 658,139,602, declares pruning point `640d362f902a8e47d751f41114261adf63347495ca829e9324a64de54d7177a5`. Its canonical header is rehashed independently and decoded from its original recorded data. Current authenticated proof and full selected-history anchor are absent. It refuses omitted proof/path and rejects the genuine separately captured official genesis proof as a different point. There is no current non-genesis lane state or accepted-history authority in this fixture.
+* Original direct official fresh TN10 loopback genesis wire source: 251 proof chunks plus Done. A single original canonical genesis header and exact level sequence reconstruct all 252 received raw packets byte-for-byte and check original packet SHA-256. The original recorded field-22 response explicitly rejects genesis SMT metadata export. This is an actual historical local reference transcript, not a new network connection.
+* A wholly synthetic case, with synthetic (not archived) roots, independently computes a real BLAKE3 lane key, leaf, compressed inclusion proof, complete SLO tree and sequence commitment. It has a canonically linked path whose latest shortcut is not its immediate parent. Test exact replay, incorrect typed lane ID/tip, partial frame, altered proof, extra frame, wrong finality, omitted and skipped anchors. A synthetic full v11 proof-shaped roster path is deliberately marked structural test evidence and still refuses authorization even when content checks pass. No claim of valid mining, GHOSTDAG acceptance or real TN10 state.
+* Hard bounds: 4,096 path headers, 16 MiB path input, 128 frames/retained lanes, 2 MiB lane transcript aggregate. This subset is not a scalable full network snapshot mechanism.
+
+## Reproduction
+
+Use Blood 0.0.22 on PATH (native and VM), Rust 1.95.0, Python 3 and protoc. Local supplied pinned v2.3.0 source checkout; no dependency downloads. The verifier stages only exact required prior project sources, strips the unrelated UTXO section of the wire observer, embeds separately labeled test data in a temporary workspace and removes that staging directory afterwards.
+
+```sh
+python blood-port/next-tn10-smt-lane-authority/verify.py --upstream /path/to/pinned/kaspa-v2.3.0 --native
+```
+
+See `VERIFICATION.txt` for actual execution counts. This is useful bounded native consensus evidence, not full current TN10 admission, SMT import, node synchronization or a change to the project's parity score.

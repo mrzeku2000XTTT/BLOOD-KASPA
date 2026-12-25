@@ -1,0 +1,92 @@
+// Explicit pinned reconstructed protocol replay over real canonical
+// archived TN10 headers in the actual persisted current source bundle.
+// No network, locally accepted status, selection authority, or writes.
+namespace kaspa.tn10_native_acquisition
+priv fn archived_range_frames(raw:[u8])->Option<Vec<kaspa.headercapture.Record>>{
+ if raw.len()<15||raw.len()>2097152||raw[0..8]!=b"KBNHDR01"{return .None}
+ let count=get(raw,8,2);if count<2||count>96{return .None}
+ let out:Vec<kaspa.headercapture.Record>=[];let pos:u64=10
+ for i in 0..count{
+  if raw.len()-pos<5{return .None}
+  let direction=raw[pos];let n=get(raw,pos+1,4);pos+=5
+  if direction>1||n==0||n>2097152||n>raw.len()-pos{return .None}
+  // Deterministic fixture ordinal time, NOT an observed historic time.
+  out.push(kaspa.headercapture.Record{bytes:cp(raw[pos..pos+n]),incoming:direction==1,monotonic_ms:i});pos+=n
+ }
+ if pos!=raw.len(){return .None};.Some(move out)
+}
+pub fn offline_header_range_review_command()->u8 needs{std.sys.Fs,std.sys.Env,std.sys.Stdio}{
+ let args:Vec<str>=[];for i in 0..9{let .Some(a)=std.sys.Env.arg(i) else{break};args.push(a)}
+ if args.len()!=8{return err("Expected offline-header-range-review LOOKAHEAD_PIN FRAME_BUNDLE SHA")}
+ let .Some(pin)=parse_hex(args[5]) else{return err("Invalid lookahead pin")}
+ let .Some(wp)=parse_hex(args[7]) else{return err("Invalid independent wire fixture pin")}
+ let .Ok(raw)=read_pinned(args[6],2097152,wp) else{return err("Pinned reconstructed fixture refused")}
+ let .Some(frames)=archived_range_frames(raw) else{return err("Malformed reconstructed frame bundle")}
+ if frames[0].incoming{return err("Expected outbound RequestHeaders")}
+ let .Some(m)=kaspa.peerstream.decode_envelope(frames[0].bytes,128) else{return err("Header request refused")}
+ let .Some(.RequestHeaders(req))=kaspa.peersync.decode_payload(45,m.payload) else{return err("Header endpoint decode refused")}
+ if m.payload_field!=45||m.response_id!=0||req.low==req.high{return err("Expected explicit nonempty historical range")}
+ let .Ok(c)=kaspa.headercapture.start(11,.Ordinary,req.low,req.high,frames[0].bytes,0) else{return err("Header capture start refused")}
+ for i in 1..frames.len(){
+  let q=frames[i]
+  if q.incoming{
+   if kaspa.headercapture.receive(mut c,q.bytes,q.monotonic_ms) is .Err{return err("Reconstructed header response refused")}
+  }else if kaspa.headercapture.ack(mut c,q.bytes,q.monotonic_ms) is .Err{return err("Missing or incorrect header chunk credit")}
+ }
+ let .Ok(o)=kaspa.headercapture.finish(mut c,frames.len()) else{return err("Incomplete reconstructed range")}
+ let ranges=kaspa.headercapture.observation_ranges(o);let headers=kaspa.headercapture.observation_headers(o)
+ if ranges.len()!=1||headers.len()==0||ranges[0].headers!=headers.len()||ranges[0].low!=req.low||ranges[0].high!=req.high||
+  ranges[0].acknowledgements!=ranges[0].chunks||kaspa.headercapture.observation_records(o).len()!=frames.len()||
+  kaspa.headercapture.observation_antipast(o).is_some(){return err("Reconstructed range scope refused")}
+ let .Ok(x)=runtime_source(args[1],args[2],args[3]) else{return err("Runtime source refused")}
+ let .Ok(v)=kaspa.tn10_node_startup.read_only(x.p,x.config,x.roster.sources) else{return err("Local authority unavailable")}
+ let .Ok(r)=source_view(x,v) else{return err("Current source binding refused")}
+ let snap=kaspa.tn10_native_node.summary(r.snapshot)
+ let .Ok(t)=terminal_view(x,pin,v,.None) else{return err("Current candidate terminal authority refused")}
+ let .Some(old)=kaspa.tn10_node_startup.query(v) else{return err("No persisted acquisition generation")}
+ let p=kaspa.tn10_sync_progress.progress(old);let rows=kaspa.tn10_sync_progress.current_inputs(p);let b=kaspa.tn10_sync_progress.current_bundle(p)
+ if !snap.lifecycle.clean_shutdown||snap.lifecycle.local_known_status_rows!=1||snap.lifecycle.synced||
+  t.blocker!=.NeedCompletePeerProof||t.state_import_allowed||t.synced||t.generation!=kaspa.tn10_sync_progress.generation_digest(old)||
+  t.source!=kaspa.tn10_bundle.committed_pin(b){return err("Reconstructed replay requires same sealed current source")}
+ let auth=kaspa.tn10_node_startup.local_authority(v)
+ let low:Vec<u8>=[]
+ for row in rows{
+  if row.id==req.low{
+   let .Ok(ctx)=kaspa.tn10_bundle.context_for(b,row) else{return err("Low source proof refused")}
+   if ctx.proof.hash!=row.id||!ctx.proof.passed_declared_target{return err("Low source proof refused")}
+   low=row.preimage.clone()
+  }
+ }
+ let .Some(head)=kaspa.header.parse_preimage(low) else{return err("Range low is absent from persisted current source")}
+ if kaspa.tn10_local_authority.local_status(auth,req.low)!=.MissingAuthenticatedStatus{return err("Reconstructed low cannot be presented as authenticated local status")}
+ let prev=req.low.clone();let score=head.blue_score;let daa=head.daa_score;let ids:Vec<Vec<u8>>=[]
+ for w in headers{
+  let matched=false
+  for row in rows{
+   if row.id==w.hash{
+    if row.preimage!=w.canonical{return err("Reconstructed canonical header differs from persisted source")}
+    let .Ok(ctx)=kaspa.tn10_bundle.context_for(b,row) else{return err("Reconstructed header source proof refused")}
+    if ctx.proof.hash!=row.id||!ctx.proof.passed_declared_target{return err("Reconstructed header source proof refused")}
+    matched=true
+   }
+  }
+  if !matched{return err("Reconstructed header absent from persisted source")}
+  let h=w.header
+  if h.level_counts.len()==0||h.level_counts[0]!=1||h.parents.len()<32||h.parents[0..32]!=prev||
+   score==std.u64.MAX||daa==std.u64.MAX||h.blue_score!=score+1||h.daa_score!=daa+1||
+   kaspa.tn10_local_authority.local_status(auth,w.hash)!=.MissingAuthenticatedStatus{return err("Not exact consecutive source-only single-parent range")}
+  prev=w.hash.clone();score=h.blue_score;daa=h.daa_score;ids.push(w.hash.clone())
+ }
+ if prev!=req.high{return err("Reconstructed terminal high mismatch")}
+ // Reopen current authority; no externally supplied frame bundle can
+ // authorize current ordinary IBD, attached history or atomic state.
+ let .Ok(xx)=runtime_source(args[1],args[2],args[3]) else{return err("Runtime source changed during replay")}
+ let .Ok(vv)=kaspa.tn10_node_startup.read_only(xx.p,xx.config,xx.roster.sources) else{return err("Local authority changed during replay")}
+ let .Ok(nn)=source_view(xx,vv) else{return err("Current source changed during replay")}
+ let ss=kaspa.tn10_native_node.summary(nn.snapshot)
+ let .Ok(tt)=terminal_view(xx,pin,vv,.None) else{return err("Terminal authority changed during replay")}
+ if snap.lifecycle_digest!=ss.lifecycle_digest||t.source!=tt.source||t.generation!=tt.generation||t.target!=tt.target||t.candidate_pin!=tt.candidate_pin||
+  tt.blocker!=.NeedCompletePeerProof||tt.state_import_allowed||tt.synced{return err("Stale current authority after replay")}
+ let sizes=kaspa.headercapture.observation_sizes(o)
+ emit("{\"event\":\"offline-reconstructed-header-range-review\",\"network\":\"kaspa-testnet-10\",\"protocol\":11,\"wireBundlePin\":${quote(wp)},\"sourcePin\":${quote(t.source)},\"generation\":${quote(t.generation)},\"candidate\":${quote(t.target)},\"candidateReviewPin\":${quote(t.candidate_pin)},\"lifecycleDigest\":${quote(snap.lifecycle_digest)},\"rangeLow\":${quote(req.low)},\"rangeHigh\":${quote(req.high)},\"route\":${ranges[0].route},\"headerIds\":${hashes(ids)},\"headerCount\":${ids.len()},\"chunkCount\":${ranges[0].chunks},\"ackCount\":${ranges[0].acknowledgements},\"rawBytes\":${sizes[0]},\"canonicalBytes\":${sizes[1]},\"frameCount\":${frames.len()},\"exactPersistedCanonicalAndDeclaredTargetProofs\":true,\"sourceOnlySingleParentConsecutive\":true,\"independentHistoricalClockVerified\":false,\"actualObservedNetworkTranscript\":false,\"locallyAuthenticatedHeaderCount\":0,\"localKnownStatusRows\":1,\"currentBlocker\":\"${blocker_label(tt.blocker)}\",\"ordinaryCurrentSyncAuthorized\":false,\"currentHeaderAccepted\":false,\"nextBodyRequestAllowed\":false,\"stateImportAllowed\":false,\"publicNetworkStarted\":false,\"synced\":false}")
+}

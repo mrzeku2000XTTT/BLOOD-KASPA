@@ -1,0 +1,55 @@
+// Literal localhost, pinned v2.3.0 fresh genesis reference only. Actual
+// ordinary locator and equal-genesis header range, not current IBD authority.
+namespace kaspa.reference
+@derive(Copy,Eq)
+pub enum HeaderReadError{Config,Handshake,Timeout,Bounds,Transport,Locator,Header(kaspa.headercapture.Error),Incomplete}
+pub struct GenesisHeaderRead{
+ priv locator_request:Vec<u8>,priv locator:Vec<u8>,priv observation:kaspa.headercapture.Observation
+}
+pub fn genesis_header_locator_request(r:GenesisHeaderRead)->Vec<u8>{r.locator_request.clone()}
+pub fn genesis_header_locator(r:GenesisHeaderRead)->Vec<u8>{r.locator.clone()}
+pub fn genesis_header_observation(r:GenesisHeaderRead)->kaspa.headercapture.Observation{r.observation.clone()}
+priv fn header_status(e:grpc.Status)->HeaderReadError{
+ if e.code==.DeadlineExceeded{return .Timeout}
+ if e.code==.ResourceExhausted{return .Bounds}
+ .Transport
+}
+priv fn header_on_call(mut ch:grpc.Channel,tx:grpc.CallSender,rx:grpc.CallReceiver)->Result<GenesisHeaderRead,HeaderReadError> needs{std.sys.Net,std.sys.Poll,std.sys.Clock}{
+ let g=genesis_hash()
+ let .Some(locator_request)=kaspa.peerstream.encode_envelope(kaspa.peerstream.Envelope{payload_field:53,request_id:0,response_id:0,payload:[]},128) else{return .Err(.Config)}
+ try{
+  grpc.Channel.send(mut ch,tx,locator_request)?
+  let .Some(locator)=data(mut ch,tx,rx)? else{return .Err(.Incomplete)}
+  let .Some(m)=kaspa.peerstream.decode_envelope(locator,2352) else{return .Err(.Locator)}
+  if m.payload_field!=54||m.request_id!=0||m.response_id!=0{return .Err(.Locator)}
+  let .Some(hashes)=kaspa.ibd.decode_locator(m.payload) else{return .Err(.Locator)}
+  if hashes.len()!=1||hashes[0]!=g{return .Err(.Locator)}
+  // Exact bounded request using canonical codec directly. Do not call
+  // kaspa.ibd.begin_headers(..., ordinary_sync_allowed=true): this is a
+  // read-only fixed equal-known-genesis diagnostic, not current authority.
+  let .Some(payload)=kaspa.peersync.encode_payload(.RequestHeaders(kaspa.peersync.HeadersRequest{low:g.clone(),high:g.clone()})) else{return .Err(.Config)}
+  let .Some(w)=kaspa.peerstream.encode_envelope(kaspa.peerstream.Envelope{payload_field:45,request_id:0,response_id:0,payload:move payload},128) else{return .Err(.Config)}
+  let .Ok(c)=kaspa.headercapture.start(11,.Ordinary,g,g,w,now()) else{return .Err(.Config)}
+  grpc.Channel.send(mut ch,tx,w)?
+  let .Some(raw)=data(mut ch,tx,rx)? else{return .Err(.Incomplete)}
+  let e=kaspa.headercapture.receive(mut c,raw,now())
+  if e is .Err(r){return .Err(.Header(r))}
+  // The exact equal-genesis range contains no nonempty chunks and needs
+  // no credit. A received header or any attempted continuation refuses.
+  if !(e is .Ok(.RangeDone)){return .Err(.Incomplete)}
+  let .Ok(o)=kaspa.headercapture.finish(mut c,now()) else{return .Err(.Incomplete)}
+  let ranges=kaspa.headercapture.observation_ranges(o)
+  if ranges.len()!=1||ranges[0].low!=g||ranges[0].high!=g||ranges[0].route!=0||ranges[0].headers!=0||ranges[0].chunks!=0||ranges[0].acknowledgements!=0||
+   kaspa.headercapture.observation_headers(o).len()!=0||kaspa.headercapture.observation_antipast(o).is_some(){return .Err(.Incomplete)}
+  .Ok(GenesisHeaderRead{locator_request:move locator_request,locator:move locator,observation:move o})
+ }catch{e=>.Err(header_status(e))}
+}
+pub fn retrieve_genesis_header_diagnostic(port:u16,max_ms:u64)->Result<GenesisHeaderRead,HeaderReadError> needs{std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Random,http.HostLookup}{
+ let c=trusted_local_channel(port,max_ms)
+ let ch=match c{.Ok(v)=>move v,.Err(_)=>return .Err(.Transport)}
+ let opened=trusted_open(mut ch,max_ms,false)
+ let .Ok(call)=opened else{grpc.Channel.close(move ch);return .Err(.Handshake)}
+ let result=header_on_call(mut ch,call.0,call.1)
+ grpc.Channel.cancel(mut ch,call.1);grpc.Channel.release(mut ch,call.1)
+ grpc.Channel.close(move ch);move result
+}

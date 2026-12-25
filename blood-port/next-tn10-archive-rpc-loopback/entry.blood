@@ -1,0 +1,61 @@
+// Native loopback read-only service; no address/port selection and no writes
+// on server path. Setup is separate exact archival fixture CLI operation.
+namespace kaspa.archive_rpc_loopback
+const CURRENT_PATH:str="/protowire.RPC/MessageStream"
+const ARCHIVE_PATH:str="/blood.lab.Archive/Read"
+const MAX_CALLS:u64=32
+struct Service{view:kaspa.rpc_lab.ArchiveView,mode:u8=0,calls:u64=0}
+impl grpc.ServerHandler for Service{
+ fn start(mut h:Self,mut call:grpc.ServerCall) fails {grpc.Status}{
+  if h.mode!=0{fail grpc.Status.failed_precondition("one stream only")}
+  if !(call.encoding() is .Identity){fail grpc.Status.invalid_argument("identity encoding only")}
+  if call.path_eq(CURRENT_PATH){h.mode=1}else if call.path_eq(ARCHIVE_PATH){h.mode=2}else{fail grpc.Status.unimplemented("archive diagnostics or current refusal only")}
+  call.negotiate_response_encoding(.IdentityOnly)
+ }
+ fn message(mut h:Self,mut call:grpc.ServerCall,payload:Vec<u8>) fails {grpc.Status}{
+  if h.calls>=MAX_CALLS{fail grpc.Status.resource_exhausted("local call budget")};h.calls+=1
+  let r=if h.mode==1{kaspa.rpc_lab.dispatch_current(h.view,payload)}else if h.mode==2{dispatch_archive(h.view,payload)}else{fail grpc.Status.failed_precondition("stream not initialized")}
+  match r{.Message(b)=>{call.send_message(b)?},.Unsupported=>{fail grpc.Status.unimplemented("method unavailable: archive diagnostics only")},.Malformed=>{fail grpc.Status.invalid_argument("malformed bounded request")}}
+ }
+ fn half_close(mut h:Self,mut call:grpc.ServerCall) fails {grpc.Status}{
+  if h.calls==0{fail grpc.Status.invalid_argument("empty request stream")};call.finish(grpc.Status.ok())
+ }
+ fn cancel(mut h:Self,mut call:grpc.ServerCall,cause:grpc.CancelCause){h.mode=3}
+}
+priv fn marker(s:str) needs {std.sys.Stdio} fails {std.sys.IoError}{std.sys.Stdio.write_out(s)?}
+priv fn wait_connection(listener:std.os.Fd)->bool needs {std.sys.Poll} fails {std.sys.IoError}{
+ let p=std.sys.Poll.open()?
+ let result=try{
+  std.sys.Poll.register_fd(mut p,listener.borrow(),std.sys.Token{raw:1},std.sys.Interest.of(.Readable))?
+  let events:Vec<std.sys.PollEvent>=[];let count=std.sys.Poll.wait(mut p,mut events,.Some(4000000000))?
+  count>0&&events.len()>0&&events[0].readable
+ }
+ std.sys.Poll.close(mut p)?;match result{.Ok(ready)=>ready,.Err(err)=>fail err}
+}
+priv fn run_server(root:str)->u8 needs {std.sys.Fs,std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Process,std.sys.Stdio} fails {std.sys.IoError}{
+ // Cold reopen both exact source-bound child state and selected index
+ // through existing private ArchiveView issuer, before listener creation.
+ let .Some(v)=kaspa.rpc_lab.lab_reopen(root) else{std.sys.Stdio.eprintln("archive recovery refused");return 1}
+ let listener=std.sys.Net.listen(std.sys.SocketAddr.localhost(0),std.sys.ListenOptions{backlog:1,reuse_addr:false})?
+ defer std.sys.Net.close_quiet(move listener)
+ let port=std.sys.Net.local_port(listener)?;let pid=std.sys.Process.pid()
+ if port<1024{return 1};marker("READY 127.0.0.1 ${port} PID ${pid}\n")?
+ if !wait_connection(listener)?{marker("SERVER ACCEPT_TIMEOUT PID ${pid}\n")?;return 2}
+ let peer=std.sys.Net.accept_nonblocking(listener)?
+ let cfg=http.H2Config{mode:.Streaming,max_streams:1,max_body:65536,max_send_body:65536,max_buffered:131072,max_send_buffered:131072}
+ let sock:http.H2Socket=try{http.H2Socket.accept(move peer,cfg)?}catch{e=>{std.sys.Stdio.eprintln("h2 accept: $e");return 1}}
+ let conn=grpc.ServerConnection.new_with_limits(move sock,Service{view:move v},grpc.EnvelopeLimits{max_recv_message_bytes:MAX_MESSAGE,max_send_message_bytes:MAX_MESSAGE})
+ let start=std.sys.Clock.now()
+ while !conn.is_closed()&&std.sys.Clock.now()-start<8000000000{conn.poll(std.sys.Clock.now()+2000000)}
+ let closed=conn.is_closed();conn.close()
+ if !closed{marker("SERVER STREAM_TIMEOUT PID ${pid}\n")?;return 2};marker("SERVER CLOSED PID ${pid}\n")?;0
+}
+priv fn command()->u8 needs {std.sys.Env,std.sys.Fs,std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Process,std.sys.Stdio} fails {std.sys.IoError}{
+ let .Some(op)=std.sys.Env.arg(0) else{return 3};let .Some(root)=std.sys.Env.arg(1) else{return 3}
+ if std.sys.Env.arg(2).is_some(){return 3}
+ if op=="prepare-archive"{if kaspa.rpc_lab.lab_prepare(root){marker("ARCHIVE PREPARED\n")?;return 0};return 1}
+ if op=="server"{return run_server(root)?};3
+}
+pub fn main()->u8{
+ provide {std.sys.Host,http.LiteralLookup}{try{command()?}catch{e=>{std.sys.Stdio.eprintln("archive RPC: $e");1}}}
+}

@@ -10,20 +10,20 @@ Every user-visible functional capability of the pinned release works in the inde
 
 ## Engineering estimate (not translated-file percentage)
 
-Score each category for delivered, independently tested **integrated capability**, not file count, test count, or worker activity. Partial points are conservative judgment. No category is complete until end-to-end acceptance criteria pass. Report a new integer only after meaningful evidence, along with the checkpoint and limitation. The current estimate is 17/100, not a measured statistic.
+Score each category for delivered, independently tested **integrated capability**, not file count, test count, or worker activity. Partial points are conservative judgment. No category is complete until end-to-end acceptance criteria pass. Report a new integer only after meaningful evidence, along with the checkpoint and limitation. The current estimate is 18/100, not a measured statistic.
 
 | Area | Weight | Current estimate | Required acceptance evidence |
 |---|---:|---:|---|
 | Fundamental codecs, math, crypto and network profiles | 15 | 5 | complete canonical encodings/crypto and activation parity, invalid cases, native independent execution |
 | Consensus, DAG, transaction/rule/commitment validation | 25 | 4 | independent full consensus across active rules, reorgs and real blocks |
 | Durable state, pruning and recovery | 15 | 3 | current authenticated states, restart/reorg integrity, proven pruning and resource bounds |
-| P2P, IBD, peer management and relay | 15 | 4 | real peer sync, full flows, unsolicited/adversarial handling and recovery |
+| P2P, IBD, peer management and relay | 15 | 5 | real peer sync, full flows, unsolicited/adversarial handling and recovery |
 | RPC, notifications, indexing and client interfaces | 10 | 1 | full compatible method and event coverage against reference behavior |
 | Wallet, mining interfaces, CLI and additional services | 10 | 0 | compatible end-to-end user features with audited signing and production safety |
 | Release parity, performance, security and operations | 10 | 0 | reproducible native releases, interoperability/soak/fuzz/security audits and supported platform behavior |
-| **Total** | **100** | **17** | **all acceptance criteria required** |
+| **Total** | **100** | **18** | **all acceptance criteria required** |
 
-The prior 16 included actual isolated official-reference proof transport. Score 17 adds independently observed integrated, same-session native trusted-history request and real official genesis history/refusal, plus separate controlled complete structural history-stream and archive consumer checks. It does not establish authenticated current metadata, public sync, or a full consensus implementation. The next candidate gate is actual integrated bounded IBD header progression and provenance validation; the final score remains calibrated against all categories.
+The prior 16 included actual isolated official-reference proof transport. Score 17 adds independently observed integrated, same-session native trusted-history request and real official genesis history/refusal, plus separate controlled complete structural history-stream and archive consumer checks. It does not establish authenticated current metadata, public sync, or a full consensus implementation. 18 adds the actual current-source native header diagnostic (real isolated official locator/equal-genesis empty range) plus a separately reconstructed nonempty range of three original canonical headers verified against captured source, fixed PoW, ordered credits and direct parent/DAA/blue-work context. It does not authenticate current history. The next candidate gate is the bounded native IBD body receipt and provenance path; the final score remains calibrated against all categories.
 
 ## Source inventory
 
@@ -50,6 +50,7 @@ On every relevant assignment: map exact source feature and network-specific acti
 - Actual native bounded proof transport exchanged a real official reference genesis proof in an isolated environment; independent 27-case transport safety regression passed.
 - Historical archives and fixtures have precise labels; public current authenticated Testnet 10 history is still missing.
 - 17/100: native trusted-history diagnostic verified on exact official reference connection; 16 independent transport cases (including actual same-session wire and separate synthetic positive) passed; current state still refused. See `../next-tn10-native-trusted-progression/verified-reference.json` and `../next-tn10-trusted-native-regression/README.md`.
+- 18/100: integrated header-receive progression and same-generation evidence, independently verified 31 native integrated cases (genuine empty reference range, true archived nonempty replay, preflight and stale race negatives). See `../next-tn10-native-header-progression/verified-reference.json` and `../next-tn10-ibd-header-regression/README.md`.
 - Main remains owner-controlled. No real funds or mainnet testing without separate scope.
 
 This register does not change the protocol or assign completion to Rust-backed wrappers. Read it alongside `../NORTH_STAR.md`.

@@ -1,0 +1,175 @@
+// Read-only KIP21 lane content with canonical pruning-point/first-parent path
+// binding. No accepted-chain authority issuer and no request or storage API.
+namespace kaspa.tn10_lane_authority
+@derive(Copy,Eq)
+pub enum Error {Profile,Version,Activation,Header,Point,Genesis,MissingProof,MissingAnchor,Chain,ProofRoster,Bounds,Metadata,Wire,Incomplete,Lane,Score,CompactProof,NoConsensusAuthority}
+@derive(Copy)
+pub struct Profile{pub suffix:u64,pub protocol:u32,pub version:u16,pub finality:u64,pub crescendo:u64}
+@derive(Copy)
+pub struct Bounds{pub min:u64,pub max:u64,pub cutoff:Option<u64>}
+pub struct PathContent{priv point:Vec<u8>,priv parent:Vec<u8>,priv shortcut:Vec<u8>,priv bounds:Bounds,priv genesis:Vec<u8>,priv finality:u64,priv wires:Vec<Vec<u8>>}
+pub struct LaneClaim{pub key:Vec<u8>,pub tip:Vec<u8>,pub score:u64,pub proof:Vec<u8>}
+pub struct LaneContent{priv point:Vec<u8>,priv sequence:Vec<u8>,priv root:Vec<u8>,priv rows:Vec<kaspa.pruningwire.SmtLane>,priv chunks:u64,priv samples:u64}
+pub struct Diagnostic{pub candidate:Vec<u8>,pub declared_point:Vec<u8>,pub proof_point:Option<Vec<u8>>,pub barrier:Error,pub canonical_header_content:bool,pub proof_point_matches:bool,pub selected_history_authenticated:bool,pub lane_content_checked:bool,pub smt_request_allowed:bool,pub import_allowed:bool}
+pub fn configured()->Profile{
+ let p=kaspa.consensus_params.parameters(.Testnet10)
+ Profile{suffix:10,protocol:11,version:kaspa.consensus_params.core_constants().block_version,finality:p.blockrate.finality_depth,crescendo:p.crescendo_activation.daa_score}
+}
+pub fn check_profile(p:Profile)->Result<bool,Error>{
+ let c=configured()
+ if p.suffix!=c.suffix || p.protocol!=c.protocol || p.finality!=c.finality{return .Err(.Profile)}
+ if p.version!=c.version{return .Err(.Version)}
+ if p.crescendo!=c.crescendo{return .Err(.Activation)}
+ .Ok(true)
+}
+pub fn active_bounds(blue:u64,finality:u64)->Result<Bounds,Error>{
+ if finality==0 || finality==std.u64.MAX{return .Err(.Bounds)}
+ let min=if blue>finality{blue-finality}else{0}
+ .Ok(Bounds{min:min,max:blue,cutoff:if blue<finality+1{.None}else{.Some(blue-finality-1)}})
+}
+// Score-only view of the exact selected-chain search. This helper never
+// authenticates the supplied chain. For path binding below genesis is the
+// configured header, not a fabricated 0 or default root.
+pub fn latest_cutoff(scores:[u64],genesis_index:Option<u64>,finality:u64)->Result<u64,Error>{
+ if scores.len()==0 || scores.len()>4096{return .Err(.MissingAnchor)}
+ let b=active_bounds(scores[0],finality)?
+ if genesis_index is .Some(g){if g>=scores.len()||scores[g]!=0||g+1!=scores.len(){return .Err(.Chain)}}
+ for i in 1..scores.len(){if scores[i]>=scores[i-1]{return .Err(.Chain)}}
+ if b.cutoff is .Some(c){
+  for i in 0..scores.len(){if genesis_index==.Some(i)||scores[i]<=c{return .Ok(i)}}
+ }else if genesis_index is .Some(g){return .Ok(g)}
+ .Err(.MissingAnchor)
+}
+fn first(h:kaspa.peerheader.HeaderWitness)->Option<Vec<u8>>{
+ if h.header.level_counts.len()==0 || h.header.level_counts[0]==0 || h.header.parents.len()<32{return .None}
+ let p:Vec<u8>=[];for i in 0..32{p.push(h.header.parents[i])};.Some(move p)
+}
+// Exact, bounded complete canonical *content path*. First parent is checked
+// against the previous header, not declared separately; merely being a
+// direct-first parent is not locally verified GHOSTDAG selected status.
+pub fn bind_path(point:[u8],wires:[Vec<u8>],genesis:[u8],finality:u64)->Result<PathContent,Error>{
+ if point.len()!=32||genesis.len()!=32||point==genesis{return .Err(.Genesis)}
+ if wires.len()==0||wires.len()>4096{return .Err(.MissingAnchor)}
+ let scores:Vec<u64>=[];let hs:Vec<kaspa.peerheader.HeaderWitness>=[]
+ let total:u64=0;let g:Option<u64>=.None
+ for w in wires{
+  if w.len()>262144||w.len()>16777216-total{return .Err(.Bounds)};total+=w.len()
+  let .Some(h)=kaspa.peerheader.decode_header(w) else{return .Err(.Header)}
+  let i=hs.len()
+  if i==0{if h.hash!=point{return .Err(.Point)}}else if first(hs[i-1])!=.Some(h.hash.clone()){return .Err(.Chain)}
+  if h.hash==genesis{g=.Some(i)}else if h.header.blue_score==0{return .Err(.Chain)}
+  scores.push(h.header.blue_score);hs.push(move h)
+ }
+ let index=latest_cutoff(scores,g,finality)?
+ // Need first parent even if shallow, and exact latest anchor, no trailing
+ // older ancestor can silently replace a more recent eligible shortcut.
+ if wires.len()<2 || index==0 || index+1!=wires.len(){return .Err(.MissingAnchor)}
+ let bounds=active_bounds(scores[0],finality)?
+ let all:Vec<Vec<u8>>=[];for w in wires{all.push(w.clone())}
+ .Ok(PathContent{point:hs[0].hash.clone(),parent:hs[1].hash.clone(),shortcut:hs[index].hash.clone(),bounds:move bounds,genesis:cp(genesis),finality:finality,wires:move all})
+}
+pub fn path_point(p:PathContent)->Vec<u8>{p.point.clone()}
+pub fn path_parent(p:PathContent)->Vec<u8>{p.parent.clone()}
+pub fn path_shortcut(p:PathContent)->Vec<u8>{p.shortcut.clone()}
+pub fn path_bounds(p:PathContent)->Bounds{p.bounds}
+// Both actual preexisting receivers consume identical decoded envelopes.
+// Root-only receiver verifies full tree/sample proofs and ordered counts.
+// Wire-only receiver retains bounded exact lane values needed by the next
+// transition. No detached proof/root/receipt is accepted as a lane roster.
+pub fn replay_content(p:PathContent,genesis:[u8],finality:u64,raw:[Vec<u8>])->Result<LaneContent,Error>{
+ if p.genesis!=genesis||p.finality!=finality{return .Err(.Bounds)}
+ let b=active_bounds(p.bounds.max,finality)?;if p.bounds.min!=b.min||p.bounds.max!=b.max||p.bounds.cutoff!=b.cutoff{return .Err(.Bounds)}
+ if raw.len()==0||raw.len()>128{return .Err(.Incomplete)}
+ let q=kaspa.kip21_smt.ContextPins{point:p.point.clone(),parent:p.parent.clone(),shortcut:p.shortcut.clone(),genesis:cp(genesis),finality:finality}
+ let .Ok(a)=kaspa.kip21_smt.bind_context(q,p.wires[0],p.wires[1],p.wires[p.wires.len()-1]) else{return .Err(.Metadata)}
+ let .Ok(k)=kaspa.kip21_smt.start(a,0) else{return .Err(.Metadata)}
+ let .Ok(w)=kaspa.pruningwire.start_smt(p.point,0) else{return .Err(.Wire)}
+ let x=k.state;let y=w.state;let clock:u64=1;let rows:Vec<kaspa.pruningwire.SmtLane>=[];let bytes:u64=0
+ for b in raw{
+  if b.len()>262144||b.len()>2097152-bytes{return .Err(.Bounds)};bytes+=b.len()
+  let .Some(m)=kaspa.peerstream.decode_envelope(b,262144) else{return .Err(.Wire)}
+  let .Ok(l)=kaspa.pruningwire.receive_smt(mut y,m,clock) else{return .Err(.Wire)}
+  let .Ok(e)=kaspa.kip21_smt.receive(mut x,m,clock) else{return .Err(.CompactProof)}
+  for r in l.lanes{
+   if rows.len()>=128{return .Err(.Bounds)}
+   if r.score<p.bounds.min||r.score>p.bounds.max{return .Err(.Score)}
+   rows.push(r.clone())
+  }
+  clock+=1
+  if l.event==.NeedNext{
+   if e!=.NeedNext{return .Err(.Wire)}
+   let .Ok(i)=kaspa.pruningwire.next_smt(mut y,clock) else{return .Err(.Wire)}
+   let .Ok(j)=kaspa.kip21_smt.next(mut x,clock) else{return .Err(.Wire)}
+   if i.payload_field!=63||j.payload_field!=63||i.payload!=j.payload||i.request_id!=j.request_id||i.response_id!=j.response_id{return .Err(.Wire)}
+   clock+=1
+  }else if (l.event==.Done)!=(e==.Complete){return .Err(.Wire)}
+ }
+ let .Some(k)=kaspa.kip21_smt.review(x) else{return .Err(.Incomplete)}
+ let .Some(w)=kaspa.pruningwire.smt_review(y) else{return .Err(.Incomplete)}
+ let md=kaspa.pruningwire.smt_review_metadata(w)
+ if md.lanes_root!=kaspa.kip21_smt.review_root(k)||md.count!=rows.len()||md.count!=kaspa.kip21_smt.review_lanes(k)||
+ kaspa.pruningwire.smt_review_samples(w)!=kaspa.kip21_smt.review_samples(k)||kaspa.pruningwire.smt_review_chunks(w)!=kaspa.kip21_smt.review_chunks(k)||
+ kaspa.pruningwire.smt_review_acks(w)!=kaspa.kip21_smt.review_acks(k)||kaspa.pruningwire.smt_review_point(w)!=p.point||kaspa.kip21_smt.review_point(k)!=p.point{return .Err(.Metadata)}
+ .Ok(LaneContent{point:p.point.clone(),sequence:kaspa.kip21_smt.review_seq(k),root:md.lanes_root.clone(),rows:move rows,chunks:kaspa.kip21_smt.review_chunks(k),samples:kaspa.kip21_smt.review_samples(k)})
+}
+fn cp(a:[u8])->Vec<u8>{let b:Vec<u8>=[];for v in a{b.push(v)};move b}
+pub fn roster_count(c:LaneContent)->u64{c.rows.len()}
+pub fn content_root(c:LaneContent)->Vec<u8>{c.root.clone()}
+pub fn content_sequence(c:LaneContent)->Vec<u8>{c.sequence.clone()}
+pub fn roster_row(c:LaneContent,i:u64)->Option<LaneClaim>{
+ if i>=c.rows.len(){return .None}
+ let r=c.rows[i];.Some(LaneClaim{key:r.key.clone(),tip:r.tip.clone(),score:r.score,proof:r.proof.clone()})
+}
+pub fn verify_sample(c:LaneContent,q:LaneClaim)->Result<bool,Error>{
+ if q.key.len()!=32||q.tip.len()!=32||q.proof.len()==0{return .Err(.Lane)}
+ for r in c.rows{
+  if r.key==q.key{
+   if r.tip!=q.tip||r.score!=q.score||r.proof!=q.proof{return .Err(.Lane)}
+   if kaspa.kip21_smt.verify_lane(kaspa.kip21_smt.engine(),q.key,q.tip,q.score,q.proof,c.root) is .Ok(true){return .Ok(true)}
+   return .Err(.CompactProof)
+  }
+ }
+ .Err(.Lane)
+}
+pub fn verify_lane_id(c:LaneContent,lane:[u8],q:LaneClaim)->Result<bool,Error>{
+ let .Some(k)=kaspa.seqcommit.lane_key(lane) else{return .Err(.Lane)}
+ if k!=q.key{return .Err(.Lane)}
+ verify_sample(c,q)
+}
+// Current diagnostic only, no fallback archive or zero commitment. Candidate
+// declared point must match terminal proof header. Complete path rows must
+// also be present in actual proof roster before content is bound. The
+// selected-chain authority and pruning point acceptance remain absent.
+pub fn inspect_current(profile:Profile,candidate:[u8],candidate_id:[u8],proof:Option<kaspa.pruningwire.ProofReview>,path:[Vec<u8>],frames:[Vec<u8>])->Result<Diagnostic,Error>{
+ check_profile(profile)?
+ let .Some(h)=kaspa.header.parse_preimage(candidate) else{return .Err(.Header)}
+ if !kaspa.header.matches_preimage_hash(candidate,candidate_id){return .Err(.Header)}
+ let g=kaspa.consensus_params.parameters(.Testnet10).genesis.hash
+ if candidate_id==g{return .Err(.Genesis)}
+ if h.version!=profile.version{return .Err(.Version)}
+ if h.daa_score<profile.crescendo{return .Err(.Activation)}
+ let d=Diagnostic{candidate:cp(candidate_id),declared_point:h.pruning_point.clone(),proof_point:.None,barrier:.MissingProof,canonical_header_content:true,proof_point_matches:false,selected_history_authenticated:false,lane_content_checked:false,smt_request_allowed:false,import_allowed:false}
+ let .Some(p)=proof else{return .Ok(move d)}
+ let point=kaspa.pruningwire.proof_point(p);d.proof_point=.Some(point.clone())
+ if point!=h.pruning_point{d.barrier=.Point;return .Ok(move d)}
+ d.proof_point_matches=true
+ if point==g{d.barrier=.Genesis;return .Ok(move d)}
+ let rows=kaspa.pruningwire.proof_headers(p);let levels=kaspa.pruningwire.proof_levels(p)
+ if levels.len()!=251||levels[0].len()==0{return .Err(.MissingProof)}
+ let i=levels[0][levels[0].len()-1];if i>=rows.len()||rows[i].hash!=point{return .Err(.Point)}
+ if rows[i].header.version!=profile.version{return .Err(.Version)}
+ if rows[i].header.daa_score<profile.crescendo{return .Err(.Activation)}
+ let q=bind_path(point,path,g,profile.finality)?
+ // Content membership is necessary, not evidence of selected-chain
+ // validity. Keep this small proof-only path fail-closed if roster is absent.
+ for raw in path{
+  let .Some(v)=kaspa.peerheader.decode_header(raw) else{return .Err(.Header)}
+  let found=false
+  for r in rows{if r.hash==v.hash&&r.canonical==v.canonical{found=true}}
+  if !found{return .Err(.ProofRoster)}
+ }
+ let _r=replay_content(q,g,profile.finality,frames)?
+ d.lane_content_checked=true;d.barrier=.NoConsensusAuthority;.Ok(move d)
+}
+pub fn import_allowed(_c:LaneContent)->bool{false}
+pub fn path_authority(_p:PathContent)->bool{false}

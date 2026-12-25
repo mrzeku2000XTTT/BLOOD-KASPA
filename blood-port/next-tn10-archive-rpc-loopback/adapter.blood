@@ -1,0 +1,70 @@
+// Read-only archival diagnostic wire. No official method alias and no authority.
+namespace kaspa.archive_rpc_loopback
+const MAGIC:[u8;8]=[75,66,65,82,80,67,48,49] // KBARPC01
+const MAX_MESSAGE:u64=4096
+pub enum ArchiveRequest{Scope,Header(Vec<u8>,bool),Locator(Vec<u8>,Vec<u8>),Outpoint(Vec<u8>,u32)}
+priv fn cp(v:[u8])->Vec<u8>{let o:Vec<u8>=[];o.push_bytes(v);move o}
+pub fn parse_archive(raw:[u8])->Option<ArchiveRequest>{
+ if raw.len()<9||raw[0..8]!=MAGIC{return .None}
+ match raw[8]{
+  0=>if raw.len()==9{.Some(.Scope)}else{.None},
+  1=>if raw.len()==42&&raw[41]<=1{.Some(.Header(cp(raw[9..41]),raw[41]==1))}else{.None},
+  2=>if raw.len()==73{.Some(.Locator(cp(raw[9..41]),cp(raw[41..73])))}else{.None},
+  3=>if raw.len()==45{let ix=raw[41].to_u32()|(raw[42].to_u32()<<8)|(raw[43].to_u32()<<16)|(raw[44].to_u32()<<24);.Some(.Outpoint(cp(raw[9..41]),ix))}else{.None},
+  _=>.None
+ }
+}
+// Fixed magic, opcode, result status, explicit archive/sync/active UTXO
+// availability flags, then six exact 32-byte scope bindings. Remaining
+// bytes are operation-specific. No caller supplies any returned scope.
+priv fn response(v:kaspa.rpc_lab.ArchiveView,op:u8,status:u8,payload:[u8])->kaspa.rpc_lab.Reply{
+ let s=kaspa.rpc_lab.archive_scope(v)
+ if !s.archival_only||s.current_synced||s.current_utxo_index_available||s.scope_label!="Custom450 Devnet skip-PoW archive"{return .Unsupported}
+ let o:Vec<u8>=cp(MAGIC);o.push_bytes([op,status,1,0,0]);
+ for a in [s.point,s.root,s.generation,s.index_pin,s.pair_pin,s.archive_sha]{if a.len()!=32{return .Unsupported};o.push_bytes(a)}
+ if payload.len()>MAX_MESSAGE-o.len(){return .Unsupported};o.push_bytes(payload)
+ .Message(move o)
+}
+priv fn err(v:kaspa.rpc_lab.ArchiveView,op:u8,e:kaspa.rpc_lab.ArchiveError)->kaspa.rpc_lab.Reply{
+ match e{
+  .Unavailable=>response(v,op,1,[]),
+  .BodyUnavailable=>response(v,op,2,[]),
+  .Reversed=>response(v,op,3,[]),
+  .Malformed=>.Malformed,
+  _=>.Unsupported
+ }
+}
+pub fn dispatch_archive(v:kaspa.rpc_lab.ArchiveView,raw:[u8])->kaspa.rpc_lab.Reply{
+ let .Some(q)=parse_archive(raw) else{return .Malformed}
+ match q{
+  .Scope=>response(v,0,0,b"Custom450 Devnet skip-PoW archive"),
+  .Header(hash,transactions)=>match kaspa.rpc_lab.archive_header(v,hash,transactions){
+   .Ok(r)=>if !r.current_consensus_authenticated&&!r.transactions_exposed&&r.scope.archival_only{response(v,1,0,r.rpc_header)}else{.Unsupported},
+   .Err(e)=>err(v,1,e)
+  },
+  .Locator(low,high)=>match kaspa.rpc_lab.archive_locator(v,low,high){
+   .Ok(r)=>{
+    if !r.scope.archival_only||r.hashes.len()==0||r.hashes.len()>68{return .Unsupported}
+    let o:Vec<u8>=[r.hashes.len().to_u8()]
+    for h in r.hashes{if h.len()!=32{return .Unsupported};o.push_bytes(h)}
+    response(v,2,0,o)
+   },.Err(e)=>err(v,2,e)
+  },
+  .Outpoint(hash,index)=>match kaspa.rpc_lab.archive_outpoint(v,hash,index){
+   .Ok(r)=>{
+    if !r.scope.archival_only||r.current_membership_proven{return .Unsupported}
+    if r.rpc_utxo is .Some(w){if r.absence_only_within_archive{return .Unsupported};response(v,3,0,w)}
+    else{if !r.absence_only_within_archive{return .Unsupported};response(v,3,4,[])}
+   },.Err(e)=>err(v,3,e)
+  }
+ }
+}
+test "pure exact scoped archive diagnostic request lengths and endian"{
+ assert parse_archive([75,66,65,82,80,67,48,49,0]) is .Some(.Scope)
+ assert parse_archive([75,66,65,82,80,67,48,49,0,0]).is_none()
+ assert parse_archive([75,66,65,82,80,67,48,49,4]).is_none()
+ let req:Vec<u8>=cp(MAGIC);req.push(3);req.push_bytes(Vec.filled(32,0u8));req.push_bytes([4,3,2,1])
+ let .Some(.Outpoint(hash,index))=parse_archive(req) else{assert false;return}
+ assert hash==Vec.filled(32,0u8)&&index==16909060
+ req.push(0);assert parse_archive(req).is_none()
+}

@@ -7,7 +7,7 @@ Q='ed515fc3b6d60249315744d758cb469c58a79367bf848b5969f03173e9b0dc95'
 def overlay(w):
  dirs=[]
  for p in w.glob('*/package.blood'):
-  if re.search(r'name\s*:\s*"kaspa_historical_consensus_qualification"',p.read_text()):dirs.append(p.parent)
+  if (p.parent/'qualification.blood').is_file() and re.search(r'Package\s*\{\s*name\s*:\s*"kaspa_historical_consensus_qualification"',p.read_text()):dirs.append(p.parent)
  assert len(dirs)==1,dirs
  d=dirs[0];f=d/'qualification.blood';original=f.read_bytes();assert hashlib.sha256(original).hexdigest()==Q,'requires frozen 25 source'
  s=original.decode();old='pub struct Qualification{priv r:Report}'

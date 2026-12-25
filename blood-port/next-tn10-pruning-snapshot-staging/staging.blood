@@ -1,0 +1,163 @@
+// Ordered, generation-bound local staging of pruning UTXO content.
+// No proof authority, no current-state activation, no filesystem call.
+namespace kaspa.tn10_pruning_stage
+
+pub const MAX_BATCH_ROWS:u64=127
+pub const MAX_STAGE_ROWS:u64=255
+pub const MAX_STAGE_CHUNKS:u64=16
+pub const MAX_STAGE_WAL:u64=2097152
+
+@derive(Copy,Eq)
+pub enum Error{Manifest,Pin,Generation,Order,ChunkBinding,Chunk,Rows,State,Root,Incomplete,Journal,Corrupt,Scope}
+pub struct Manifest{
+ pub source_generation:Vec<u8>,pub header_wire:Vec<u8>,pub point:Vec<u8>,pub root:Vec<u8>,
+ pub chunk_pins:Vec<Vec<u8>>,pub chunk_counts:Vec<u64>,pub rows:u64
+}
+pub struct Stage{
+ priv spec:Manifest,priv manifest:Vec<u8>,priv importer:kaspa.pruningimport.Stage,
+ priv checkpoint:Vec<u8>,priv snapshot:kaspa.persist.Snapshot,priv wal:Vec<u8>,
+ priv marker:Vec<u8>,priv last:Vec<u8>,priv generation:Vec<u8>,priv accepted:u64
+}
+pub struct Report{
+ pub point:Vec<u8>,pub root:Vec<u8>,pub source:Vec<u8>,pub manifest:Vec<u8>,pub generation:Vec<u8>,
+ pub rows:u64,pub chunks:u64,pub revision:u64,pub base_sha:Vec<u8>,pub image_sha:Vec<u8>,
+ pub wal_sha:Vec<u8>,pub artifact_sha:Vec<u8>
+}
+pub struct LocalPlan{priv report:Report,priv checkpoint:Vec<u8>,priv wal:Vec<u8>,priv image:Vec<u8>,priv artifact:Vec<u8>}
+
+priv fn cp(a:[u8])->Vec<u8>{let v:Vec<u8>=[];v.push_bytes(a);move v}
+priv fn sha(a:[u8])->Vec<u8>{cp(std.crypto.sha256(a))}
+priv fn put(mut v:Vec<u8>,a:[u8]){v.push_bytes(a)}
+priv fn le(mut v:Vec<u8>,n:u64){v.push_u64_le(n)}
+pub fn manifest_pin(m:Manifest)->Option<Vec<u8>>{
+ if m.source_generation.len()!=32||m.point.len()!=32||m.root.len()!=32||m.header_wire.len()==0||
+    m.header_wire.len()>kaspa.pruningimport.MAX_HEADER_WIRE||m.chunk_pins.len()==0||m.chunk_pins.len()>MAX_STAGE_CHUNKS||
+    m.chunk_pins.len()!=m.chunk_counts.len()||m.rows>MAX_STAGE_ROWS{return .None}
+ let v=cp(b"KBPSMNF1");put(mut v,m.source_generation);put(mut v,sha(m.header_wire));put(mut v,m.point);put(mut v,m.root)
+ le(mut v,m.rows);le(mut v,m.chunk_pins.len())
+ let total:u64=0
+ for i in 0..m.chunk_pins.len(){
+  let n=m.chunk_counts[i]
+  if m.chunk_pins[i].len()!=32||n>MAX_BATCH_ROWS||n>MAX_STAGE_ROWS-total||
+     (n==0&&i+1!=m.chunk_pins.len()){return .None}
+  total+=n;put(mut v,m.chunk_pins[i]);le(mut v,n)
+ }
+ if total!=m.rows{return .None};.Some(sha(v))
+}
+priv fn pin(m:Manifest)->kaspa.pruningimport.Pin{
+ kaspa.pruningimport.Pin{header_wire:m.header_wire.clone(),expected_hash:m.point.clone(),expected_commitment:m.root.clone(),externally_authenticated:false}
+}
+priv fn marker(m:[u8],chunks:u64,rows:u64)->Vec<u8>{
+ let v=cp(b"KBPSSTG1");put(mut v,m);le(mut v,chunks);le(mut v,rows);move v
+}
+priv fn terminal_marker(m:[u8],root:[u8],artifact:[u8],rows:u64)->Vec<u8>{
+ let v=cp(b"KBPSFIN1");put(mut v,m);put(mut v,root);put(mut v,artifact);le(mut v,rows);move v
+}
+priv fn gen(m:[u8],s:kaspa.persist.Snapshot,w:[u8])->Vec<u8>{
+ let v=cp(b"KBPSGEN1");put(mut v,m);le(mut v,kaspa.persist.revision(s));put(mut v,sha(kaspa.persist.encode(s)));put(mut v,sha(w));sha(v)
+}
+priv fn meta(v:[u8])->kaspa.persist.Row{kaspa.persist.Row{key:[28,1],value:cp(v)}}
+priv fn less(a:[u8],b:[u8])->bool{
+ let n=if a.len()<b.len(){a.len()}else{b.len()}
+ for i in 0..n{if a[i]<b[i]{return true};if a[i]>b[i]{return false}}
+ a.len()<b.len()
+}
+priv fn physical(r:kaspa.utxostate.Record)->Option<kaspa.persist.Row>{
+ let key:Vec<u8>=[27];put(mut key,kaspa.utxokey.encode_key(r.tx_id,r.index)?)
+ let value=kaspa.utxovalue.encode_entry(kaspa.utxovalue.Entry{amount:r.amount,
+   version:r.script_version,script:r.script.clone(),block_daa_score:r.daa_score,
+   is_coinbase:r.coinbase,covenant_id:r.covenant_id.clone()},false)?
+ .Some(kaspa.persist.Row{key:move key,value:move value})
+}
+pub fn begin(m:Manifest,expected_manifest:[u8])->Result<Stage,Error>{
+ let .Some(p)=manifest_pin(m) else{return .Err(.Manifest)}
+ if expected_manifest!=p{return .Err(.Pin)}
+ let .Ok(i)=kaspa.pruningimport.begin(pin(m)) else{return .Err(.Pin)}
+ let mark=marker(p,0,0)
+ let .Ok(s)=kaspa.persist.initial([meta(mark)]) else{return .Err(.State)}
+ let w=kaspa.journal.wal_header(s);let g=gen(p,s,w)
+ .Ok(Stage{spec:m.clone(),manifest:move p,importer:move i,checkpoint:kaspa.persist.encode(s),
+ snapshot:move s,wal:move w,marker:move mark,last:[],generation:move g,accepted:0})
+}
+pub fn generation(s:Stage)->Vec<u8>{s.generation.clone()}
+pub fn revision(s:Stage)->u64{kaspa.persist.revision(s.snapshot)}
+pub fn count(s:Stage)->u64{kaspa.pruningimport.count(s.importer)}
+
+// Manifest commits order and each exact canonical wire. Its source pin is
+// provenance supplied independently, not proof authentication. Each chunk
+// is an immutable local WAL transaction; none is exposed for active state.
+pub fn append(s:Stage,expected:[u8],point:[u8],ordinal:u64,raw:[u8])->Result<Stage,Error>{
+ if s.generation!=expected||s.generation!=gen(s.manifest,s.snapshot,s.wal){return .Err(.Generation)}
+ if point!=s.spec.point||ordinal!=s.accepted||ordinal>=s.spec.chunk_pins.len(){return .Err(.Order)}
+ if raw.len()>kaspa.pruningimport.MAX_CHUNK_WIRE{return .Err(.Chunk)}
+ if sha(raw)!=s.spec.chunk_pins[ordinal]{return .Err(.ChunkBinding)}
+ let .Some(r)=kaspa.pruningimport.decode_chunk(raw) else{return .Err(.Chunk)}
+ if r.len()!=s.spec.chunk_counts[ordinal]||kaspa.pruningimport.encode_chunk(r)!=.Some(cp(raw)){return .Err(.Chunk)}
+ let last=s.last.clone();let rows:Vec<kaspa.persist.Row>=[]
+ for v in r{
+    let .Some(p)=physical(v) else{return .Err(.Rows)}
+    if last.len()!=0&&!less(last,p.key){return .Err(.Rows)}
+    last=p.key.clone();rows.push(p)
+ }
+ let .Ok(i)=kaspa.pruningimport.append(s.importer,point,ordinal,raw) else{return .Err(.State)}
+ let n=kaspa.pruningimport.count(i)
+ if n!=count(s)+r.len()||kaspa.pruningimport.chunk_count(i)!=ordinal+1{return .Err(.State)}
+ let mark=marker(s.manifest,ordinal+1,n);rows.push(meta(mark))
+ let batch=kaspa.persist.Batch{remove:[meta(s.marker)],add:move rows}
+ let .Ok(f)=kaspa.journal.encode_frame(s.snapshot,revision(s),batch) else{return .Err(.Journal)}
+ if f.frame.len()>MAX_STAGE_WAL-s.wal.len(){return .Err(.Journal)}
+ let w=s.wal.clone();put(mut w,f.frame)
+ let g=gen(s.manifest,f.snapshot,w)
+ .Ok(Stage{spec:s.spec.clone(),manifest:s.manifest.clone(),importer:move i,checkpoint:s.checkpoint.clone(),
+ snapshot:f.snapshot.clone(),wal:move w,marker:move mark,last:move last,generation:move g,accepted:ordinal+1})
+}
+pub fn finish(s:Stage,expected:[u8],point:[u8],observed:u64,done:[u8])->Result<LocalPlan,Error>{
+ if expected!=s.generation||expected!=gen(s.manifest,s.snapshot,s.wal){return .Err(.Generation)}
+ if point!=s.spec.point||s.accepted!=observed||observed!=s.spec.chunk_pins.len()||
+    count(s)!=s.spec.rows||done.len()!=0{return .Err(.Incomplete)}
+ let .Ok(v)=kaspa.pruningimport.finish(s.importer,point,observed,done) else{return .Err(.Root)}
+ if kaspa.pruningimport.externally_authenticated(v)||kaspa.pruningimport.root(v)!=s.spec.root||
+    kaspa.pruningimport.verified_count(v)!=s.spec.rows{return .Err(.Scope)}
+ let artifact=kaspa.pruningimport.artifact(v);let ar=sha(artifact)
+ let .Ok(reopened)=kaspa.pruningimport.inspect_artifact(artifact,pin(s.spec)) else{return .Err(.Root)}
+ if kaspa.pruningimport.externally_authenticated(reopened)||kaspa.pruningimport.root(reopened)!=s.spec.root{return .Err(.Scope)}
+ let imported=kaspa.pruningimport.snapshot(reopened)
+ if kaspa.persist.count(s.snapshot)!=s.spec.rows+1||kaspa.persist.count(imported)!=s.spec.rows{return .Err(.Rows)}
+ for r in kaspa.pruningimport.rows(reopened){
+    let .Some(row)=physical(r) else{return .Err(.Rows)}
+    if kaspa.persist.get(s.snapshot,row.key)!=.Some(row.value.clone())||
+       kaspa.persist.get(imported,row.key)!=.Some(row.value.clone()){return .Err(.Rows)}
+ }
+ let mark=terminal_marker(s.manifest,s.spec.root,ar,s.spec.rows)
+ let batch=kaspa.persist.Batch{remove:[meta(s.marker)],add:[meta(mark)]}
+ let .Ok(f)=kaspa.journal.encode_frame(s.snapshot,revision(s),batch) else{return .Err(.Journal)}
+ if f.frame.len()>MAX_STAGE_WAL-s.wal.len(){return .Err(.Journal)}
+ let wal=s.wal.clone();put(mut wal,f.frame)
+ let .Ok(base)=kaspa.persist.decode(s.checkpoint) else{return .Err(.Journal)}
+ let .Ok(r)=kaspa.journal.replay(base,wal) else{return .Err(.Journal)}
+ let image=kaspa.persist.encode(f.snapshot)
+ if r.incomplete_tail||r.frames!=observed+1||r.valid_bytes!=wal.len()||
+    kaspa.persist.encode(r.snapshot)!=image||kaspa.persist.revision(r.snapshot)!=observed+1{return .Err(.Corrupt)}
+ let g=gen(s.manifest,r.snapshot,wal)
+ let rep=Report{point:s.spec.point.clone(),root:s.spec.root.clone(),source:s.spec.source_generation.clone(),
+ manifest:s.manifest.clone(),generation:move g,rows:s.spec.rows,chunks:observed,revision:kaspa.persist.revision(r.snapshot),
+ base_sha:sha(s.checkpoint),image_sha:sha(image),wal_sha:sha(wal),artifact_sha:move ar}
+ .Ok(LocalPlan{report:move rep,checkpoint:s.checkpoint.clone(),wal:move wal,image:move image,artifact:move artifact})
+}
+pub fn report(p:LocalPlan)->Report{p.report.clone()}
+pub fn checkpoint(p:LocalPlan)->Vec<u8>{p.checkpoint.clone()}
+pub fn journal(p:LocalPlan)->Vec<u8>{p.wal.clone()}
+pub fn final_image(p:LocalPlan)->Vec<u8>{p.image.clone()}
+pub fn artifact(p:LocalPlan)->Vec<u8>{p.artifact.clone()}
+pub fn review_replay(p:LocalPlan,base:[u8],wal:[u8],expected:[u8])->Result<Report,Error>{
+ if wal.len()>MAX_STAGE_WAL{return .Err(.Corrupt)}
+ let .Ok(b)=kaspa.persist.decode(base) else{return .Err(.Corrupt)}
+ let .Ok(r)=kaspa.journal.replay(b,wal) else{return .Err(.Corrupt)}
+ if r.incomplete_tail||r.valid_bytes!=wal.len(){return .Err(.Incomplete)}
+ let g=gen(p.report.manifest,r.snapshot,wal)
+ if expected!=g||g!=p.report.generation||base!=p.checkpoint||wal!=p.wal||kaspa.persist.encode(r.snapshot)!=p.image||
+    r.frames!=p.report.chunks+1{return .Err(.Generation)}
+ .Ok(p.report.clone())
+}
+// Explicit terminal authority barrier, even after full exact replay.
+pub fn current_adoption_allowed(_p:LocalPlan)->bool{false}

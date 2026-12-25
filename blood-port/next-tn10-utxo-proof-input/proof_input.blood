@@ -1,0 +1,142 @@
+// Streaming bounded selected-UTXO *content* evidence; no current authority.
+namespace kaspa.tn10_utxo_inputs
+
+pub const MAX_TARGETS:u64=128
+pub const MAX_RETAINED:u64=1048576
+@derive(Copy,Eq)
+pub enum Error{Target,Bounds,Wire,Canonical,Order,Observer(kaspa.pruningwire.Error),NotReady,Fixture}
+pub struct Target{id:Vec<u8>,index:u32}
+pub struct Match{key:Target,record:Option<kaspa.utxostate.Record>,canonical_entry:Option<Vec<u8>>}
+pub struct Session{
+ priv observe:kaspa.pruningwire.UtxoSession,priv targets:Vec<Target>,
+ priv index:std.BTreeMap<Vec<u8>,u64>,priv found:Vec<Match>,priv retained:u64,priv failed:bool
+}
+pub struct Start{state:Session,request:kaspa.peerstream.Envelope}
+pub struct ChunkReview{
+    count:u64,selected:Vec<Match>,retained_bytes:u64
+}
+pub struct Receipt {
+    point:Vec<u8>,root:Vec<u8>,rows:u64,chunks:u64,acks:u64,
+    results:Vec<Match>,fixed_archive_fixture_content:bool,
+    current_utxo_authenticated:bool,spend_allowed:bool,import_allowed:bool
+}
+priv fn less(a:[u8],b:[u8])->bool{
+ let n=if a.len()<b.len(){a.len()}else{b.len()}
+ for i in 0..n{if a[i]<b[i]{return true};if a[i]>b[i]{return false}}
+ a.len()<b.len()
+}
+priv fn targets_index(a:[Target])->Result<std.BTreeMap<Vec<u8>,u64>,Error>{
+ if a.len()==0||a.len()>MAX_TARGETS{return .Err(.Target)}
+ let look:std.BTreeMap<Vec<u8>,u64>=std.BTreeMap.new()
+ for j in 0..a.len(){
+   let .Some(k)=kaspa.utxokey.encode_key(a[j].id,a[j].index) else{return .Err(.Target)}
+   if look.contains(k){return .Err(.Target)}
+   look.insert(move k,j)
+ }
+ .Ok(move look)
+}
+priv fn lookup_rows(payload:[u8],targets:[Target],index:std.BTreeMap<Vec<u8>,u64>)->Result<ChunkReview,Error>{
+ let .Some(rows)=kaspa.pruningimport.decode_chunk(payload) else{return .Err(.Wire)}
+ let .Some(canonical)=kaspa.pruningimport.encode_chunk(rows) else{return .Err(.Canonical)}
+ // Strict lab canonical subset, not a claim that Prost refuses all other
+ // representations. It preserves exact original protobuf fixture bytes.
+ if canonical!=payload{return .Err(.Canonical)}
+ let selected:Vec<Match>=[]
+ let previous:Vec<u8>=[]
+ let retained:u64=0
+ for row in rows{
+   let .Some(k)=kaspa.utxokey.encode_key(row.tx_id,row.index) else{return .Err(.Canonical)}
+   if previous.len()!=0&&!less(previous,k){return .Err(.Order)}
+   let .Some(pre)=kaspa.utxocommitment.utxo_bytes(row) else{return .Err(.Canonical)}
+   if index.get_cloned(k) is .Some(j){
+      if pre.len()>MAX_RETAINED-retained{return .Err(.Bounds)}
+      retained+=pre.len()
+      selected.push(Match{key:targets[j].clone(),record:.Some(row.clone()),canonical_entry:.Some(move pre)})
+   }
+   previous=move k
+ }
+ .Ok(ChunkReview{count:rows.len(),selected:move selected,retained_bytes:retained})
+}
+// Local per-chunk content diagnostic only; does not use a consensus root,
+// claim completeness or assert membership/absence.
+pub fn inspect_chunk(payload:[u8],targets:[Target])->Result<ChunkReview,Error>{
+ let i=targets_index(targets)?
+ lookup_rows(payload,targets,i)
+}
+pub fn start(point:[u8],declared_root:[u8],targets:[Target],now:u64)->Result<Start,Error>{
+ let i=targets_index(targets)?
+ let .Ok(s)=kaspa.pruningwire.start_utxo(point,declared_root,now) else{return .Err(.Wire)}
+ let t:Vec<Target>=[];let match_rows:Vec<Match>=[]
+ for a in targets{t.push(a.clone());match_rows.push(Match{key:a.clone(),record:.None,canonical_entry:.None})}
+ .Ok(Start{state:Session{observe:move s.state,targets:move t,index:move i,found:move match_rows,retained:0,failed:false},request:s.request.clone()})
+}
+priv fn clear(mut s:Session){s.failed=true;s.found=[];s.retained=0;kaspa.pruningwire.interrupt_utxo(mut s.observe)}
+pub fn interrupt(mut s:Session){clear(mut s)}
+// Use the same exact envelope for local selection and the actual existing
+// 99-message pacing, ordering and MuHash observer. No side channel can
+// inject records. Any error poisons all selected results.
+pub fn receive_wire(mut s:Session,raw:[u8],now:u64)->Result<kaspa.pruningwire.Event,Error>{
+ if s.failed{return .Err(.NotReady)}
+ let .Some(m)=kaspa.peerstream.decode_envelope(raw,2097152) else{clear(mut s);return .Err(.Wire)}
+ let .Some(roundtrip)=kaspa.peerstream.encode_envelope(m,2097152) else{clear(mut s);return .Err(.Wire)}
+ if roundtrip!=raw{clear(mut s);return .Err(.Canonical)}
+ let staged:Option<ChunkReview>=.None
+ if m.payload_field==25{
+    let x=lookup_rows(m.payload,s.targets,s.index)
+    if x is .Err(e){clear(mut s);return .Err(e)}
+    let .Ok(r)=x else{clear(mut s);return .Err(.Wire)}
+    if r.retained_bytes>MAX_RETAINED-s.retained{clear(mut s);return .Err(.Bounds)}
+    staged=.Some(move r)
+ }
+ let result=kaspa.pruningwire.receive_utxo(mut s.observe,m,now)
+ if result is .Err(e){clear(mut s);return .Err(.Observer(e))}
+ let .Ok(ev)=result else{clear(mut s);return .Err(.Wire)}
+ if staged is .Some(x){
+    for row in x.selected{
+       let .Some(k)=kaspa.utxokey.encode_key(row.key.id,row.key.index) else{clear(mut s);return .Err(.Canonical)}
+       let .Some(j)=s.index.get_cloned(k) else{clear(mut s);return .Err(.Target)}
+       if s.found[j].record.is_some(){clear(mut s);return .Err(.Order)}
+       s.found[j]=row.clone()
+    }
+    s.retained+=x.retained_bytes
+ }
+ .Ok(ev)
+}
+pub fn request_next(mut s:Session,now:u64)->Result<kaspa.peerstream.Envelope,Error>{
+ if s.failed{return .Err(.NotReady)}
+ let r=kaspa.pruningwire.next_utxo(mut s.observe,now)
+ if r is .Err(e){clear(mut s);return .Err(.Observer(e))}
+ let .Ok(m)=r else{clear(mut s);return .Err(.Wire)}
+ .Ok(move m)
+}
+// Only a complete stream matching the caller's declared root may return
+// conditional membership/absence at that root. No current acceptance.
+pub fn complete(s:Session)->Option<Receipt>{
+ if s.failed{return .None}
+ let r=kaspa.pruningwire.utxo_review(s.observe)?
+ if kaspa.pruningwire.utxo_import_allowed(r)||s.found.len()!=s.targets.len(){return .None}
+ .Some(Receipt{point:kaspa.pruningwire.utxo_point(r),root:kaspa.pruningwire.utxo_root(r),
+ rows:kaspa.pruningwire.utxo_rows(r),chunks:kaspa.pruningwire.utxo_chunks(r),acks:kaspa.pruningwire.utxo_acks(r),
+ results:s.found.clone(),fixed_archive_fixture_content:false,current_utxo_authenticated:false,spend_allowed:false,import_allowed:false})
+}
+priv fn point602()->Vec<u8>{[125,218,175,54,74,251,88,21,66,94,207,22,63,214,13,37,188,111,120,87,14,56,107,102,17,12,114,86,7,213,128,140]}
+priv fn root602()->Vec<u8>{[249,117,179,191,16,179,118,133,87,183,230,111,197,168,227,236,4,210,117,52,102,114,205,211,228,93,82,71,128,109,48,133]}
+priv fn snapshot602_pin()->Vec<u8>{[20,107,176,31,103,1,67,253,166,154,215,161,185,241,65,72,214,199,93,83,90,55,118,217,30,127,179,39,193,69,228,126]}
+// Distinct historical *fixture* provenance: match the immutable prior
+// verified archived point602 reconstructed bytes. This does not establish
+// current TN10 authority or MLS/non-skip-PoW history.
+pub fn fixed_point602(frames:[Vec<u8>],targets:[Target])->Result<Receipt,Error>{
+ if frames.len()!=2{return .Err(.Fixture)}
+ let p=point602();let root=root602()
+ let raw:Vec<u8>=[];raw.push_bytes(b"KBAUTW01");raw.push_bytes(p);raw.push_bytes(root);raw.push_u64_le(frames.len())
+ for f in frames{if f.len()>2097152{return .Err(.Bounds)};raw.push_u64_le(f.len());raw.push_bytes(f)}
+ if std.crypto.sha256(raw)!=snapshot602_pin(){return .Err(.Fixture)}
+ let z=start(p,root,targets,0)?
+ let s=z.state
+ receive_wire(mut s,frames[0],1)?
+ receive_wire(mut s,frames[1],2)?
+ let .Some(r)=complete(s) else{return .Err(.NotReady)}
+ if r.rows!=987||r.chunks!=1||r.acks!=0{return .Err(.Fixture)}
+ r.fixed_archive_fixture_content=true
+ .Ok(move r)
+}

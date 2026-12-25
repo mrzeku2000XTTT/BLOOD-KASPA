@@ -1,0 +1,116 @@
+// Actual canonical, non-genesis pruning level PREFIX diagnostics.
+// No caller-supplied color, work, proof digest, ancestry or authority witness.
+// Network constants remain TN10; cropped incomplete levels cannot import.
+namespace kaspa.pruningproofstructure
+
+pub const TN10_PROOF_M:u64=1000
+pub const TN10_LEVEL_MAX:u64=250
+pub const TN10_K:u64=124
+fn tn10_genesis_id()->Vec<u8>{
+ [248,150,163,3,72,115,190,23,57,252,67,89,35,104,153,253,61,101,210,188,148,249,120,13,240,208,218,62,177,204,67,112]
+}
+pub struct SliceContext {priv checked:CheckedHeaders}
+pub struct SliceInput {level:u64,rows:Vec<u64>}
+@derive(Copy)
+pub enum SliceError {
+    Canonical(DeriveError),Shape(Error),Layout,Derivation(DeriveError),ReplayMismatch,MissingCrossAnchor
+}
+pub struct LevelReview {
+    level:u64,
+    derived:DerivedLevel,
+    priv reach:kaspa.dagstate.ReachIndex,
+    depth_m_anchor:u64,
+    structural:Option<Error>
+}
+pub struct SliceReview {
+    levels:Vec<LevelReview>,
+    required_levels:u64,
+    full_proof_authorized:bool, current_import_allowed:bool
+}
+pub fn open_slice(input:[ClaimedHeader])->Result<SliceContext,SliceError>{
+    let r=check_canonical_headers(input,tn10_genesis_id(),TN10_LEVEL_MAX,16)
+    if r is .Err(e){return .Err(.Canonical(e))}
+    let .Ok(c)=move r else{return .Err(.Layout)}
+    .Ok(SliceContext{checked:move c})
+}
+pub fn slice_pow(c:SliceContext,row:u64)->Option<Vec<u8>>{
+    if row>=c.checked.headers.len(){return .None}
+    .Some(c.checked.pow_digests_le[row].bytes.clone())
+}
+pub fn slice_measured_level(c:SliceContext,row:u64)->Option<u64>{
+    if row>=c.checked.headers.len(){return .None}
+    .Some(c.checked.headers[row].level)
+}
+fn local_review(c:SliceContext,base:[u8],view:SliceInput,pp:u64)->Result<LevelReview,SliceError>{
+    let ch=c.checked
+    let rs=view.rows
+    let raw=ProofRows{headers:rs.clone()}
+    let result=derive_level(ch.pool,ch.headers,base,raw,ch.genesis_id,view.level,TN10_LEVEL_MAX,TN10_K)
+    if result is .Err(e){return .Err(.Derivation(e))}
+    let .Ok(d)=move result else{return .Err(.Layout)}
+    // Reconstruct the exact derived level-local proof graph, with only
+    // earlier visible retained parents. The cropped root is NOT a locally
+    // admitted network block. It is a virtual origin's first proof child.
+    let floor=kaspa.blockwork.level_work_be(view.level.to_u8(),TN10_LEVEL_MAX.to_u8())
+    let root=rs[0]
+    let .Some(state)=kaspa.dagstate.initialize(TN10_K,row_hash(ch.pool,ch.headers[root]),
+        reverse(work_floor(base[root*24..root*24+24],floor))) else{return .Err(.ReplayMismatch)}
+    for i in 1..rs.len(){
+        let n=rs[i]
+        let parents:Vec<u8>=[]
+        for pid in parent_ids(ch.headers[n],view.level,ch.genesis_id){
+            for j in 0..i{
+                if ch.headers[rs[j]].hash_id==pid{
+                    for v in row_hash(ch.pool,ch.headers[rs[j]]){parents.push(v)}
+                }
+            }
+        }
+        let result=kaspa.dagstate.admit(mut state,row_hash(ch.pool,ch.headers[n]),reverse(work_floor(base[n*24..n*24+24],floor)),parents)
+        if result is .Accepted(pos){if pos!=i{return .Err(.ReplayMismatch)}}else{return .Err(.ReplayMismatch)}
+    }
+    for i in 0..rs.len(){
+        let .Some(x)=kaspa.dagstate.result(state,i) else{return .Err(.ReplayMismatch)}
+        let dr=d.rows[i]
+        let selected=if i==0{ORIGIN_PARENT}else{rs[x.selected_parent]}
+        if dr.header!=rs[i]||selected!=dr.selected_parent||dr.blue_score!=x.blue_score||
+          dr.blue_work_be!=reverse(x.blue_work_le)||dr.blues!=mapped(rs,x.blues)||dr.reds!=mapped(rs,x.reds){return .Err(.ReplayMismatch)}
+    }
+    let .Some(idx)=kaspa.dagstate.restore_reach(kaspa.dagstate.snapshot(state)) else{return .Err(.ReplayMismatch)}
+    let witness=make_witness(d)
+    let .Some(depth)=block_at_depth(witness,TN10_PROOF_M) else{return .Err(.ReplayMismatch)}
+    let check=check_level(ch.pool,ch.headers,witness,view.level,ch.genesis_id,pp,TN10_PROOF_M)
+    let structural:Option<Error>=.None
+    if check is .Err(e){structural=.Some(e)}
+    .Ok(LevelReview{level:view.level,derived:move d,reach:move idx,depth_m_anchor:depth,structural:structural})
+}
+pub fn review_slice(c:SliceContext,inputs:[SliceInput],pp:u64)->Result<SliceReview,SliceError>{
+    let ch=c.checked
+    if pp>=ch.headers.len()||inputs.len()==0||inputs.len()>4{return .Err(.Layout)}
+    let base:Vec<u8>=[]
+    for bits in ch.bits{
+        let .Some(w)=kaspa.blockwork.calc_work_be(bits) else{return .Err(.Layout)}
+        for x in w{base.push(x)}
+    }
+    let out:Vec<LevelReview>=[]
+    for i in 0..inputs.len(){
+        let v=inputs[i]
+        if v.level>TN10_LEVEL_MAX||v.rows.len()==0||v.rows.len()>16{return .Err(.Layout)}
+        // Review order is descending, exactly like upstream level admission.
+        if i>0&&inputs[i-1].level!=v.level+1{return .Err(.Layout)}
+        let result=local_review(c,base,v,pp)
+        if result is .Err(e){return .Err(e)}
+        let .Ok(r)=move result else{return .Err(.Layout)}
+        if i>0&&!v.rows.contains(out[i-1].depth_m_anchor){return .Err(.MissingCrossAnchor)}
+        out.push(move r)
+    }
+    .Ok(SliceReview{levels:move out,required_levels:TN10_LEVEL_MAX+1,full_proof_authorized:false,current_import_allowed:false})
+}
+pub fn observed_slice_relation(c:SliceContext,r:LevelReview,x:u64,y:u64)->Option<bool>{
+    let ch=c.checked
+    if x>=ch.headers.len()||y>=ch.headers.len(){return .None}
+    kaspa.dagstate.is_ancestor_by_hash(r.reach,row_hash(ch.pool,ch.headers[x]),row_hash(ch.pool,ch.headers[y]))
+}
+pub fn observed_slice_depth(r:LevelReview,steps:u64)->Option<u64>{
+    if steps>SCORE_LIMIT{return .None}
+    block_at_depth(make_witness(r.derived),steps)
+}

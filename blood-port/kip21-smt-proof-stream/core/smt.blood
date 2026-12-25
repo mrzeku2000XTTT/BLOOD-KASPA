@@ -1,0 +1,255 @@
+// Root-only native SLO sparse Merkle tree, cryptographic proof/metadata
+// validation, and sealed read-only KIP21 wire review. No import, no sockets.
+namespace kaspa.kip21_smt
+pub const DEPTH:u64=256
+pub const MAX_ROWS:u64=2097152
+pub const MAX_CONTEXT_HEADER:u64=262144
+pub const MAX_FINALITY:u64=10000000
+@derive(Copy,Eq)
+pub enum Error {Bounds,Malformed,Order,Duplicate,Terminal,Incomplete,ProofShape,ProofMismatch,Anchor,Parent,Shortcut,Metadata,Score,RootMismatch,Wire,Arithmetic}
+@derive(Copy,Eq)
+pub enum Phase {Metadata,Lanes,Ack,Complete,Failed}
+@derive(Copy,Eq)
+pub enum Event {Metadata,Lanes,NeedNext,Complete}
+priv fn cp(a:[u8])->Vec<u8>{let v:Vec<u8>=[];for b in a{v.push(b)};move v}
+priv fn push(mut v:Vec<u8>,a:[u8]){for b in a{v.push(b)}}
+priv fn z()->Vec<u8>{Vec.filled(32,0u8)}
+priv fn b3(tag:[u8],a:[u8])->Vec<u8>{
+    let k:[u8;32]=[0u8;32];for i in 0..tag.len(){k[i]=tag[i]}
+    cp(std.hash.blake3_keyed(k,a))
+}
+priv fn pair(tag:[u8],a:[u8],b:[u8])->Option<Vec<u8>>{
+    if a.len()!=32 || b.len()!=32{return .None};let v=cp(a);push(mut v,b);.Some(b3(tag,v))
+}
+priv fn node(a:[u8],b:[u8])->Option<Vec<u8>>{pair(b"SeqCommitActiveNode",a,b)}
+priv fn collapsed(a:[u8],b:[u8])->Option<Vec<u8>>{pair(b"SeqCommitActiveCollapsedNode",a,b)}
+pub fn lane_leaf(tip:[u8],score:u64)->Option<Vec<u8>>{
+    if tip.len()!=32{return .None};let v=cp(tip);for i in 0..8{v.push(((score>>(8*i))&255).to_u8())}
+    .Some(b3(b"SeqCommitActiveLeaf",v))
+}
+pub struct Engine{priv empty:Vec<Vec<u8>>}
+pub fn engine()->Engine{
+    let hs:Vec<Vec<u8>>=[z()];for i in 1..257 {let h=b3(b"SeqCommitActiveNode",joined(hs[i-1],hs[i-1]));hs.push(h)}
+    Engine{empty:move hs}
+}
+priv fn joined(a:[u8],b:[u8])->Vec<u8>{let v=cp(a);push(mut v,b);move v}
+pub fn empty_root(e:Engine)->Vec<u8>{e.empty[256].clone()}
+pub fn empty_at(e:Engine,height:u64)->Option<Vec<u8>>{if height>256{return .None};.Some(e.empty[height].clone())}
+priv fn bit(k:[u8],d:u64)->bool{ k[d/8]&(128u8>>(d%8).to_u8())!=0 }
+priv fn divergence(a:[u8],b:[u8])->u64{for d in 0..256{if bit(a,d)!=bit(b,d){return d}};256}
+priv fn less(a:[u8],b:[u8])->bool{for i in 0..32{if a[i]<b[i]{return true};if a[i]>b[i]{return false}};false}
+
+// Compute the exact upstream compressed proof root. Bitmap bits are little
+// endian by depth; key bits are big endian by depth. Non-inclusion is distinct.
+pub fn proof_root(e:Engine,key:[u8],leaf:Option<Vec<u8>>,proof:[u8])->Result<Vec<u8>,Error>{
+    if key.len()!=32{return .Err(.Malformed)}
+    let .Some(shape)=kaspa.pruningwire.smt_proof_shape(proof) else{return .Err(.ProofShape)}
+    let off:u64=if shape.terminal==0{33}else if shape.terminal==1{34}else{98}
+    let current:Vec<u8>=z()
+    if leaf is .Some(l){
+        // Import requires an inclusion witness, never a foreign-leaf terminal.
+        if l.len()!=32 || l==z() || shape.terminal==2{return .Err(.ProofShape)}
+        let .Some(h)=collapsed(key,l) else{return .Err(.Arithmetic)};current=move h
+    }else if shape.terminal==2{
+        let fk=cp(proof[34..66]);let fl=cp(proof[66..98])
+        // Exact key prefix must agree through the nearest collapsed node;
+        // foreign leaf must actually be different and nonempty.
+        if fk==key || fl==z() || divergence(fk,key)<shape.depth{return .Err(.ProofShape)}
+        let .Some(h)=collapsed(fk,fl) else{return .Err(.Arithmetic)};current=move h
+    }else if shape.terminal==1{
+        // A Collapsed terminal without its queried leaf is not an inclusion
+        // witness; only Full/foreign-leaf non-inclusion is exposed here.
+        return .Err(.ProofShape)
+    }
+    let i=shape.siblings
+    let d=shape.depth
+    while d>0{
+        d-=1
+        let sibling:Vec<u8>=[]
+        if proof[d/8]&(1u8<<(d%8).to_u8())!=0{sibling=e.empty[255-d].clone()}else{
+            if i==0{return .Err(.ProofShape)};i-=1;sibling=cp(proof[off+i*32..off+(i+1)*32])
+        }
+        let next=if bit(key,d){node(sibling,current)}else{node(current,sibling)}
+        let .Some(h)=next else{return .Err(.Arithmetic)};current=move h
+    }
+    if i!=0{return .Err(.ProofShape)};.Ok(move current)
+}
+pub fn verify_lane(e:Engine,key:[u8],tip:[u8],score:u64,proof:[u8],root:[u8])->Result<bool,Error>{
+    if root.len()!=32{return .Err(.Malformed)};let .Some(l)=lane_leaf(tip,score) else{return .Err(.Malformed)}
+    let r=proof_root(e,key,.Some(move l),proof)
+    if r is .Err(x){return .Err(x)};let .Ok(h)=r else{return .Err(.Arithmetic)};.Ok(h==root)
+}
+
+// Root-only streaming Patricia-style fold, mathematically equivalent to the
+// official StreamingSmtBuilder/SLO tree. Explicit actual hash depth avoids
+// overloading stack boundary depth. Singleton collapsed hashes are unchanged
+// when moved up a shared prefix. Internal subtrees fold depth-specific empties.
+priv struct Subtree{key:Vec<u8>,hash:Vec<u8>,depth:u64,singleton:bool}
+priv struct Pending{split:u64,tree:Subtree}
+pub struct Builder{priv engine:Engine,priv total:u64,priv count:u64,priv stack:Vec<Pending>,priv current:Option<Subtree>,priv root:Option<Vec<u8>>,priv high:u64,priv failure:Option<Error>}
+pub fn begin_root(e:Engine,count:u64)->Result<Builder,Error>{
+    if count>MAX_ROWS{return .Err(.Bounds)}
+    .Ok(Builder{engine:e.clone(),total:count,count:0,stack:[],current:.None,root:if count==0{.Some(empty_root(e))}else{.None},high:0,failure:.None})
+}
+pub fn builder_count(b:Builder)->u64{b.count}
+pub fn max_stack(b:Builder)->u64{b.high}
+pub fn builder_root(b:Builder)->Option<Vec<u8>>{if b.failure.is_some() || b.count!=b.total{return .None};b.root.clone()}
+pub fn builder_error(b:Builder)->Option<Error>{b.failure}
+priv fn poison_builder(mut b:Builder,why:Error){b.failure=.Some(why);b.stack=[];b.current=.None;b.root=.None}
+priv fn align(e:Engine,t:Subtree,to:u64)->Option<Subtree>{
+    if to>t.depth || t.depth>256{return .None}
+    let out=t.clone()
+    if !out.singleton{
+        let d=out.depth
+        while d>to{
+            d-=1;let s=e.empty[255-d]
+            let h=if bit(out.key,d){node(s,out.hash)?}else{node(out.hash,s)?};out.hash=move h
+        }
+    }
+    out.depth=to;.Some(move out)
+}
+priv fn merge(e:Engine,left:Subtree,right:Subtree,d:u64)->Option<Subtree>{
+    if d>=256 || !less(left.key,right.key) || divergence(left.key,right.key)!=d{return .None}
+    let l=align(e,left,d+1)?;let r=align(e,right,d+1)?
+    let h=node(l.hash,r.hash)?;.Some(Subtree{key:l.key.clone(),hash:move h,depth:d,singleton:false})
+}
+priv fn seal(mut b:Builder,t:Subtree,target:u64)->Option<Subtree>{
+    let cur=t.clone()
+    while b.stack.len()>0{
+        let i=b.stack.len()-1
+        if b.stack[i].split<target{break}
+        let p=try{b.stack.pop()?}catch{std.NotFound{..}=>{return .None}}
+        cur=merge(b.engine,p.tree,cur,p.split)?
+    }
+    .Some(move cur)
+}
+priv fn finish_root(mut b:Builder)->bool{
+    let .Some(cur)=b.current else{return false}
+    let .Some(t)=seal(mut b,cur,0) else{return false}
+    if b.stack.len()!=0{return false}
+    let .Some(r)=align(b.engine,t,0) else{return false}
+    b.root=.Some(r.hash.clone());b.current=.None;true
+}
+pub fn feed_root(mut b:Builder,key:[u8],leaf:[u8])->Result<bool,Error>{
+    if b.failure.is_some() || b.root.is_some(){return .Err(.Terminal)}
+    if key.len()!=32 || leaf.len()!=32 || leaf==z(){poison_builder(mut b,.Malformed);return .Err(.Malformed)}
+    if b.count>=b.total{poison_builder(mut b,.Bounds);return .Err(.Bounds)}
+    if b.current is .Some(prev){
+        if prev.key==key{poison_builder(mut b,.Duplicate);return .Err(.Duplicate)}
+        if !less(prev.key,key){poison_builder(mut b,.Order);return .Err(.Order)}
+        let d=divergence(prev.key,key)
+        let .Some(cur)=seal(mut b,prev,d) else{poison_builder(mut b,.Arithmetic);return .Err(.Arithmetic)}
+        let .Some(child)=align(b.engine,cur,d+1) else{poison_builder(mut b,.Arithmetic);return .Err(.Arithmetic)}
+        if b.stack.len()>=256{poison_builder(mut b,.Bounds);return .Err(.Bounds)}
+        b.stack.push(Pending{split:d,tree:move child});if b.stack.len()>b.high{b.high=b.stack.len()}
+    }
+    let .Some(h)=collapsed(key,leaf) else{poison_builder(mut b,.Arithmetic);return .Err(.Arithmetic)}
+    b.current=.Some(Subtree{key:cp(key),hash:move h,depth:256,singleton:true});b.count+=1
+    if b.count==b.total{if !finish_root(mut b){poison_builder(mut b,.Arithmetic);return .Err(.Arithmetic)};return .Ok(true)}
+    .Ok(false)
+}
+
+// The local independent anchor pins the claimed point/first direct parent/
+// shortcut by complete canonical header identity. That is not proof of
+// accepted chain membership or correct inactivity-shortcut selection.
+pub struct ContextPins{pub point:Vec<u8>,pub parent:Vec<u8>,pub shortcut:Vec<u8>,pub genesis:Vec<u8>,pub finality:u64}
+pub struct Anchor{priv point:Vec<u8>,priv expected_seq:Vec<u8>,priv parent_seq:Vec<u8>,priv shortcut_seq:Vec<u8>,priv max_score:u64,priv min_score:u64}
+pub fn bind_context(pins:ContextPins,point_wire:[u8],parent_wire:[u8],shortcut_wire:[u8])->Result<Anchor,Error>{
+    if pins.point.len()!=32 || pins.parent.len()!=32 || pins.shortcut.len()!=32 || pins.genesis.len()!=32 || pins.finality==0 || pins.finality>MAX_FINALITY || pins.point==pins.genesis || pins.point==pins.parent{return .Err(.Anchor)}
+    if point_wire.len()>MAX_CONTEXT_HEADER || parent_wire.len()>MAX_CONTEXT_HEADER || shortcut_wire.len()>MAX_CONTEXT_HEADER{return .Err(.Bounds)}
+    let .Some(h)=kaspa.peerheader.decode_header(point_wire) else{return .Err(.Malformed)}
+    let .Some(p)=kaspa.peerheader.decode_header(parent_wire) else{return .Err(.Malformed)}
+    let .Some(q)=kaspa.peerheader.decode_header(shortcut_wire) else{return .Err(.Malformed)}
+    if h.hash!=pins.point || p.hash!=pins.parent || q.hash!=pins.shortcut{return .Err(.Anchor)}
+    if h.header.level_counts.len()==0 || h.header.level_counts[0]==0 || h.header.parents.len()<32 || cp(h.header.parents[0..32])!=p.hash || p.header.blue_score>=h.header.blue_score{return .Err(.Parent)}
+    let max=h.header.blue_score
+    let min=if max>pins.finality{max-pins.finality}else{0}
+    // Upstream selects latest ancestor <= blue-finality-1 or configured
+    // genesis fallback. We check score/identity boundary, but independently
+    // chosen shortcut/header ancestry remains caller's context, not proved.
+    if min==0{if q.hash!=pins.genesis || q.header.blue_score!=0{return .Err(.Shortcut)}}else if q.header.blue_score>=min || (q.header.blue_score==0 && q.hash!=pins.genesis){return .Err(.Shortcut)}
+    .Ok(Anchor{point:h.hash.clone(),expected_seq:h.header.accepted_id_merkle_root.clone(),parent_seq:p.header.accepted_id_merkle_root.clone(),shortcut_seq:q.header.accepted_id_merkle_root.clone(),max_score:max,min_score:min})
+}
+pub fn anchor_point(a:Anchor)->Vec<u8>{a.point.clone()}
+pub fn anchor_expected_seq(a:Anchor)->Vec<u8>{a.expected_seq.clone()}
+pub fn anchor_authority(a:Anchor)->bool{false}
+pub fn verify_metadata(md:kaspa.pruningwire.SmtMeta,shortcut:[u8],expected_seq:[u8],expected_parent:[u8])->Result<Vec<u8>,Error>{
+    if md.lanes_root.len()!=32 || md.payload_and_context.len()!=32 || md.parent_seq.len()!=32 || shortcut.len()!=32 || expected_seq.len()!=32 || expected_parent.len()!=32 || md.count>MAX_ROWS{return .Err(.Malformed)}
+    if md.parent_seq!=expected_parent{return .Err(.Parent)}
+    let .Some(activity)=kaspa.seqcommit.activity_root_hash(shortcut,md.lanes_root) else{return .Err(.Arithmetic)}
+    let .Some(state)=kaspa.seqcommit.seq_state_root(activity,md.payload_and_context) else{return .Err(.Arithmetic)}
+    let .Some(seq)=kaspa.seqcommit.seq_commit(md.parent_seq,state) else{return .Err(.Arithmetic)}
+    if seq!=expected_seq{return .Err(.Metadata)};.Ok(move seq)
+}
+
+pub struct Session{priv phase:Phase,priv anchor:Anchor,priv wire:kaspa.pruningwire.SmtSession,priv builder:Option<Builder>,priv md:Option<kaspa.pruningwire.SmtMeta>,priv samples:u64,priv error:Option<Error>}
+pub struct Started{pub state:Session,pub request:kaspa.peerstream.Envelope}
+pub struct Review{priv point:Vec<u8>,priv seq:Vec<u8>,priv root:Vec<u8>,priv lanes:u64,priv samples:u64,priv chunks:u64,priv acks:u64,priv stack:u64}
+pub fn start(a:Anchor,now:u64)->Result<Started,Error>{
+    let .Ok(w)=kaspa.pruningwire.start_smt(a.point,now) else{return .Err(.Wire)}
+    .Ok(Started{state:Session{phase:.Metadata,anchor:a.clone(),wire:w.state.clone(),builder:.None,md:.None,samples:0,error:.None},request:w.request.clone()})
+}
+pub fn phase(s:Session)->Phase{s.phase}
+pub fn error(s:Session)->Option<Error>{s.error}
+priv fn poison(mut s:Session,e:Error){s.phase=.Failed;s.builder=.None;s.md=.None;s.error=.Some(e);let w=s.wire.clone();kaspa.pruningwire.interrupt_smt(mut w);s.wire=move w}
+pub fn interrupt(mut s:Session){if s.phase!=.Complete{poison(mut s,.Incomplete)}}
+priv fn validate_lanes(mut s:Session,rows:[kaspa.pruningwire.SmtLane])->Option<Error>{
+    let .Some(b)=s.builder.clone() else{return .Some(.Incomplete)}
+    let .Some(md)=s.md else{return .Some(.Incomplete)}
+    for row in rows{
+        if row.score<s.anchor.min_score || row.score>s.anchor.max_score{return .Some(.Score)}
+        if builder_count(b)%kaspa.pruningwire.SMT_PROOF_INTERVAL==0{
+            if !(verify_lane(b.engine,row.key,row.tip,row.score,row.proof,md.lanes_root) is .Ok(true)){return .Some(.ProofMismatch)}
+            s.samples+=1
+        }else if row.proof.len()!=0{return .Some(.ProofShape)}
+        let .Some(leaf)=lane_leaf(row.tip,row.score) else{return .Some(.Malformed)}
+        let f=feed_root(mut b,row.key,leaf)
+        if f is .Err(e){return .Some(e)}
+    }
+    s.builder=.Some(move b);.None
+}
+priv fn complete(mut s:Session)->Option<Error>{
+    let .Some(b)=s.builder else{return .Some(.Incomplete)};let .Some(md)=s.md else{return .Some(.Incomplete)}
+    let .Some(w)=kaspa.pruningwire.smt_review(s.wire) else{return .Some(.Incomplete)}
+    let .Some(root)=builder_root(b) else{return .Some(.Incomplete)}
+    if root!=md.lanes_root || builder_count(b)!=md.count || kaspa.pruningwire.smt_review_metadata(w).count!=md.count || kaspa.pruningwire.smt_review_samples(w)!=s.samples{return .Some(.RootMismatch)}
+    s.phase=.Complete;.None
+}
+pub fn receive(mut s:Session,m:kaspa.peerstream.Envelope,now:u64)->Result<Event,Error>{
+    if s.phase==.Complete || s.phase==.Failed{return .Err(.Terminal)}
+    if s.phase==.Ack{poison(mut s,.Order);return .Err(.Order)}
+    let w=s.wire.clone();let r=kaspa.pruningwire.receive_smt(mut w,m,now);s.wire=move w
+    let .Ok(v)=r else{poison(mut s,.Wire);return .Err(.Wire)}
+    if s.phase==.Metadata{
+        let .Some(md)=kaspa.pruningwire.smt_metadata(s.wire) else{poison(mut s,.Metadata);return .Err(.Metadata)}
+        let a=verify_metadata(md,s.anchor.shortcut_seq,s.anchor.expected_seq,s.anchor.parent_seq)
+        if a is .Err(e){poison(mut s,e);return .Err(e)}
+        let .Ok(b)=begin_root(engine(),md.count) else{poison(mut s,.Bounds);return .Err(.Bounds)}
+        s.builder=.Some(move b);s.md=.Some(move md);s.phase=.Lanes
+        if v.event==.Done{if complete(mut s) is .Some(e){poison(mut s,e);return .Err(e)};return .Ok(.Complete)}
+        return .Ok(.Metadata)
+    }
+    if validate_lanes(mut s,v.lanes) is .Some(e){poison(mut s,e);return .Err(e)}
+    if v.event==.NeedNext{s.phase=.Ack;return .Ok(.NeedNext)}
+    if v.event==.Done{if complete(mut s) is .Some(e){poison(mut s,e);return .Err(e)};return .Ok(.Complete)}
+    .Ok(.Lanes)
+}
+pub fn next(mut s:Session,now:u64)->Result<kaspa.peerstream.Envelope,Error>{
+    if s.phase!=.Ack{return .Err(.Order)}
+    let w=s.wire.clone();let r=kaspa.pruningwire.next_smt(mut w,now);s.wire=move w
+    let .Ok(q)=r else{poison(mut s,.Wire);return .Err(.Wire)};s.phase=.Lanes;.Ok(move q)
+}
+pub fn review(s:Session)->Option<Review>{
+    if s.phase!=.Complete{return .None};let .Some(b)=s.builder else{return .None};let .Some(md)=s.md else{return .None}
+    let .Some(w)=kaspa.pruningwire.smt_review(s.wire) else{return .None};let .Some(root)=builder_root(b) else{return .None}
+    .Some(Review{point:s.anchor.point.clone(),seq:s.anchor.expected_seq.clone(),root:move root,lanes:md.count,samples:s.samples,chunks:kaspa.pruningwire.smt_review_chunks(w),acks:kaspa.pruningwire.smt_review_acks(w),stack:max_stack(b)})
+}
+pub fn review_point(r:Review)->Vec<u8>{r.point.clone()}
+pub fn review_seq(r:Review)->Vec<u8>{r.seq.clone()}
+pub fn review_root(r:Review)->Vec<u8>{r.root.clone()}
+pub fn review_lanes(r:Review)->u64{r.lanes}
+pub fn review_samples(r:Review)->u64{r.samples}
+pub fn review_chunks(r:Review)->u64{r.chunks}
+pub fn review_acks(r:Review)->u64{r.acks}
+pub fn review_max_stack(r:Review)->u64{r.stack}
+pub fn import_allowed(r:Review)->bool{false}

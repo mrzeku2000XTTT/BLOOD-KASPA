@@ -1,0 +1,128 @@
+namespace kaspa.kip21_smt
+priv fn message(f:u32,b:[u8])->kaspa.peerstream.Envelope{kaspa.peerstream.Envelope{payload_field:f,request_id:0,response_id:0,payload:cp(b)}}
+priv fn anchor(c:FFull)->Result<Anchor,Error>{bind_context(c.pins,c.point_wire,c.parent_wire,c.shortcut_wire)}
+priv fn full(c:FFull)->bool{
+    let .Ok(a)=anchor(c) else{return false}
+    if anchor_authority(a) || anchor_point(a)!=c.pins.point || anchor_expected_seq(a)!=c.seq{return false}
+    let .Ok(st)=start(a,0) else{return false};let s=st.state
+    if st.request.payload_field!=59 || st.request.request_id!=0 || st.request.response_id!=0{return false}
+    let .Ok(first)=receive(mut s,message(60,c.metadata),1) else{return false}
+    if first!=(if c.count==0{.Complete}else{.Metadata}){return false}
+    let clock:u64=2
+    for i in 0..c.chunks.len(){
+        let .Ok(v)=receive(mut s,message(61,c.chunks[i]),clock) else{return false};clock+=1
+        if i+1==c.chunks.len(){if v!=.Complete{return false}}else if (i+1)%10==0{
+            if v!=.NeedNext{return false};let .Ok(q)=next(mut s,clock) else{return false};clock+=1
+            if q.payload_field!=63 || q.payload.len()!=0 || q.request_id!=0 || q.response_id!=0{return false}
+        }else if v!=.Lanes{return false}
+    }
+    let .Some(r)=review(s) else{return false}
+    review_root(r)==c.root && review_seq(r)==c.seq && review_point(r)==c.pins.point && review_lanes(r)==c.count && review_chunks(r)==c.chunks.len() && review_samples(r)==(if c.count==0{0}else{1}) && review_acks(r)==(if c.chunks.len()==11{1}else{0}) && !import_allowed(r)
+}
+test "pure 10 exact upstream cumulative leaf and node hash golden constants"{assert golden_vectors()}
+test "pure empty and singleton plus independent raw SLO roots"{
+    let e=engine();assert empty_root(e)==fx_empty_root()
+    let .Ok(a)=begin_root(e,0) else{assert false;return};assert builder_root(a)==.Some(fx_empty_root())
+    let .Ok(b)=begin_root(e,1) else{assert false;return};let t=b
+    assert feed_root(mut t,fx_single_key(),fx_single_leaf()) is .Ok(true)
+    assert builder_root(t)==.Some(fx_single_root())
+    assert feed_root(mut t,fx_full_key(),fx_full_leaf()) is .Err(.Terminal)
+}
+test "pure compressed inclusion full depth and collapsed and wrong leaf"{
+    let e=engine()
+    assert proof_root(e,fx_single_key(),.Some(fx_single_leaf()),fx_single_proof())==.Ok(fx_single_root())
+    assert proof_root(e,fx_full_key(),.Some(fx_full_leaf()),fx_full_proof())==.Ok(fx_full_root())
+    assert proof_root(e,fx_full_key(),.Some(fx_single_leaf()),fx_full_proof())!=.Ok(fx_full_root())
+    let corrupt=fx_full_proof();corrupt.push(1)
+    assert proof_root(e,fx_full_key(),.Some(fx_full_leaf()),corrupt) is .Err(.ProofShape)
+}
+test "pure nonmembership empty full path and collapsed foreign distinction"{
+    let e=engine()
+    assert proof_root(e,fx_foreign_query(),.None,fx_foreign_proof())==.Ok(fx_foreign_root())
+    assert proof_root(e,fx_foreign_query(),.Some(fx_single_leaf()),fx_foreign_proof()) is .Err(.ProofShape)
+    assert proof_root(e,fx_foreign_query(),.None,fx_empty_proof())==.Ok(fx_empty_root())
+}
+test "pure bounded root order, duplicate, incomplete and invalid leaf fails closed"{
+    let e=engine();assert begin_root(e,MAX_ROWS+1) is .Err(.Bounds)
+    let .Ok(x)=begin_root(e,2) else{assert false;return};let a=x
+    assert feed_root(mut a,fx_single_key(),fx_single_leaf()) is .Ok(false)
+    assert builder_root(a).is_none();assert feed_root(mut a,fx_single_key(),fx_full_leaf()) is .Err(.Duplicate)
+    assert builder_error(a)==.Some(.Duplicate) && builder_root(a).is_none()
+    let .Ok(y)=begin_root(e,2) else{assert false;return};let b=y
+    assert feed_root(mut b,fx_single_key(),fx_single_leaf()) is .Ok(false)
+    assert feed_root(mut b,fx_full_key(),fx_full_leaf()) is .Err(.Order)
+    assert builder_root(b).is_none()
+    let .Ok(q)=begin_root(e,1) else{assert false;return};let c=q
+    assert feed_root(mut c,fx_full_key(),z()) is .Err(.Malformed)
+    assert builder_root(c).is_none()
+}
+test "native reference raw tree and official source test shapes"{
+    let e=engine()
+    for v in raws(){
+        let .Ok(b)=begin_root(e,v.rows.len()) else{assert false;return};let s=b
+        for i in 0..v.rows.len(){let x=v.rows[i];assert feed_root(mut s,x.key,x.leaf)==.Ok(i+1==v.rows.len())}
+        assert builder_root(s)==.Some(v.root.clone())
+        assert max_stack(s)<=256
+    }
+}
+test "native 320 original Custom450 active roots and independently declared sequence commitments"{
+    let e=engine();let rows=archives();assert rows.len()==320
+    for c in rows{
+        let .Ok(b)=begin_root(e,c.lanes.len()) else{assert false;return};let s=b
+        for l in c.lanes{
+            let .Some(h)=lane_leaf(l.tip,l.score) else{assert false;return}
+            assert feed_root(mut s,l.key,h) is .Ok(_)
+        }
+        assert builder_root(s)==.Some(c.root.clone()) && builder_count(s)==c.lanes.len()
+        let md=kaspa.pruningwire.SmtMeta{lanes_root:c.root.clone(),payload_and_context:c.payload.clone(),parent_seq:c.parent.clone(),count:c.lanes.len()}
+        assert verify_metadata(md,c.shortcut,c.seq,c.parent)==.Ok(c.seq.clone())
+    }
+}
+priv fn stress_leaf(i:u64)->Vec<u8>{let b:Vec<u8>=[];for j in 0..32{b.push(((j*13+i*17+1)%256).to_u8())};move b}
+priv fn stress_key(i:u64)->Vec<u8>{let b:Vec<u8>=[(i>>8).to_u8(),(i&255).to_u8()];for j in 2..32{b.push(((j*31+i*7)%256).to_u8())};move b}
+priv fn deeps(i:u64)->Vec<u8>{let b:Vec<u8>=[];for j in 0..32{let q=if i>=8*(j+1){255}else if i<=8*j{0}else{(255u64<<(8-(i-8*j)))&255};b.push(q.to_u8())};move b}
+test "native 1024 sorted leaves root exceeds old 64-lane materialized cap"{
+    let e=engine();let .Ok(b)=begin_root(e,1024) else{assert false;return};let s=b
+    for i in 0..1024{assert feed_root(mut s,stress_key(i),stress_leaf(i))==.Ok(i==1023)}
+    assert builder_root(s)==.Some(fx_sorted_1024()) && max_stack(s)<=256 && builder_count(s)==1024
+}
+test "native adversarial 256-depth stack maximum 257 leaves exact root"{
+    let e=engine();let .Ok(b)=begin_root(e,257) else{assert false;return};let s=b
+    for i in 0..257{assert feed_root(mut s,deeps(i),stress_leaf(i))==.Ok(i==256)}
+    assert builder_root(s)==.Some(fx_max_stack257()) && max_stack(s)==256 && builder_count(s)==257
+}
+test "native original six archive canonical header bindings and reconstructed observed proof stream"{
+    for c in [actual_1(),actual_206(),actual_214(),actual_233(),actual_234(),actual_320()]{assert full(c)}
+}
+test "native actual archive sample proof tamper versus unsampled whole-tree root tamper"{
+    let c=actual_214();assert c.count==2
+    let .Ok(a)=anchor(c) else{assert false;return};let .Ok(t)=start(a,0) else{assert false;return};let s=t.state
+    assert receive(mut s,message(60,c.metadata),1)==.Ok(.Metadata)
+    assert receive(mut s,message(61,c.bad_proof),2)==.Err(.ProofMismatch)
+    assert phase(s)==.Failed && review(s).is_none()
+    let .Ok(u)=start(a,0) else{assert false;return};let b=u.state
+    assert receive(mut b,message(60,c.metadata),1)==.Ok(.Metadata)
+    assert receive(mut b,message(61,c.bad_value),2)==.Err(.RootMismatch)
+    assert phase(b)==.Failed && review(b).is_none()
+    let .Ok(v)=start(a,0) else{assert false;return};let d=v.state
+    assert receive(mut d,message(60,c.metadata),1)==.Ok(.Metadata)
+    assert receive(mut d,message(61,c.bad_score),2)==.Err(.Score)
+    assert review(d).is_none()
+}
+test "pure wrong metadata parent and canonical hash pins reject before lane verification"{
+    let c=actual_1();let .Ok(a)=anchor(c) else{assert false;return}
+    let .Ok(t)=start(a,0) else{assert false;return};let s=t.state
+    assert receive(mut s,message(60,c.bad_metadata),1)==.Err(.Metadata)
+    assert review(s).is_none()
+    let .Ok(q)=start(a,0) else{assert false;return};let b=q.state
+    assert receive(mut b,message(60,c.bad_parent),1)==.Err(.Parent)
+    let pins=c.pins.clone();pins.point=fx_full_key();assert bind_context(pins,c.point_wire,c.parent_wire,c.shortcut_wire) is .Err(.Anchor)
+    let f=c.pins.clone();f.finality=0;assert bind_context(f,c.point_wire,c.parent_wire,c.shortcut_wire) is .Err(.Anchor)
+}
+test "native cryptographic wire wrapper synthetic 11 chunks ACK and zero-lane completion"{assert full(synthetic_0()) && full(synthetic_11())}
+test "native interrupted verified metadata cannot create final review"{
+    let c=actual_214();let .Ok(a)=anchor(c) else{assert false;return};let .Ok(x)=start(a,0) else{assert false;return};let s=x.state
+    assert receive(mut s,message(60,c.metadata),1)==.Ok(.Metadata)
+    interrupt(mut s);assert phase(s)==.Failed && review(s).is_none()
+    assert receive(mut s,message(61,c.chunks[0]),2)==.Err(.Terminal)
+}

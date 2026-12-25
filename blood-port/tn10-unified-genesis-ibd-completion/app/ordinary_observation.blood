@@ -1,0 +1,89 @@
+// Same verified live transport. Keep exact actual ordinary IBD Session
+// privately, as well as the raw proof/UTXO and refusal frames. No public
+// Session -> Observation constructor or boolean consensus gate.
+namespace kaspa.reference
+struct Collected{priv frames:Vec<Vec<u8>>,priv ordinary:Option<kaspa.ibd.Session>}
+pub struct GenesisObservation{priv wire:kaspa.genesis_wire_pruning.Capture,priv ordinary:kaspa.ibd.Session}
+@derive(Copy,Eq)
+pub enum CompletionError{Capture,LocalScope,WireScope,SessionShape,HeaderGate,BodyGate,Finish}
+pub struct CompletionReport{
+ pub completion_pin:Vec<u8>,pub genesis:Vec<u8>,pub root:Vec<u8>,pub capture_pin:Vec<u8>,pub proof_pin:Vec<u8>,
+ pub transitions:Vec<kaspa.ibd.Phase>,pub new_header_count:u64,pub header_chunks:u64,pub body_batches:u64,pub body_responses:u64,
+ pub missing_bodies:u64,pub local_body_already_known:bool,pub reference_evidence_complete:bool,
+ pub current_admission_allowed:bool,pub state_write_allowed:bool,pub current_synced:bool
+}
+pub struct Completion{priv receipt:CompletionReport}
+priv fn frame_field(w:[u8],field:u64)->bool{
+ let .Some(m)=kaspa.peerstream.decode_envelope(w,1024) else{return false}
+ m.payload_field==field
+}
+pub fn collect_genesis_observation(port:u16)->Option<GenesisObservation> needs {std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Random,http.HostLookup,std.sys.Stdio}{
+ if port==0{return .None}
+ let .Some(n)=run_pruning(port,11,"normal") else{return .None}
+ let .Some(s)=n.ordinary else{return .None}
+ let normal=n.frames
+ if normal.len()!=258||!frame_field(normal[0],54)||!frame_field(normal[1],43)||
+  !frame_field(normal[253],65)||!frame_field(normal[254],25)||!frame_field(normal[255],34)||
+  !frame_field(normal[256],27)||!frame_field(normal[257],27){return .None}
+ let proof:Vec<Vec<u8>>=[];for i in 2..254{proof.push(normal[i].clone())}
+ let utxo:Vec<Vec<u8>>=[normal[254].clone(),normal[255].clone()]
+ std.sys.Clock.sleep(std.time.nanos(500000000))
+ let .Some(t)=run_pruning(port,11,"trusted-genesis") else{return .None}
+ if t.ordinary.is_some(){return .None};let trusted=t.frames
+ if trusted.len()!=2||!frame_field(trusted[0],47)||!frame_field(trusted[1],22){return .None}
+ std.sys.Clock.sleep(std.time.nanos(500000000))
+ let .Some(m)=run_pruning(port,11,"smt-genesis") else{return .None}
+ if m.ordinary.is_some(){return .None};let smt=m.frames
+ if smt.len()!=1||!frame_field(smt[0],22){return .None}
+ std.sys.Clock.sleep(std.time.nanos(500000000))
+ let .Some(p)=run_pruning(port,10,"v10-proof") else{return .None}
+ if p.ordinary.is_some(){return .None};let v10=p.frames
+ if v10.len()!=1||!frame_field(v10[0],22){return .None}
+ .Some(GenesisObservation{ordinary:move s,wire:kaspa.genesis_wire_pruning.Capture{protocol:11,proof_route:71,proof_frames:move proof,utxo_frames:move utxo,
+     trusted_probe_frames:move trusted,smt_probe_frames:move smt,v10_proof_probe_frames:move v10}})
+}
+pub fn observed_capture(o:GenesisObservation)->kaspa.genesis_wire_pruning.Capture{o.wire.clone()}
+pub fn collect_genesis_wire(port:u16)->Option<kaspa.genesis_wire_pruning.Capture> needs {std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Random,http.HostLookup,std.sys.Stdio}{
+ let .Some(o)=collect_genesis_observation(port) else{return .None};.Some(observed_capture(o))
+}
+priv fn genesis_session_shape(s:kaspa.ibd.Session,g:[u8])->bool{
+ s.phase==.HeaderGate&&s.protocol==11&&s.route==71&&s.initial_locator_len==1&&s.zooms==0&&s.restarts==0&&
+ s.sink==g&&s.prune==g&&s.known==g&&s.relay==g&&s.headers.len()==0&&s.headers_chunks==0&&
+ s.batch.len()==0&&s.batch_index==0&&s.batches==0&&s.total_bodies==0
+}
+priv fn completion_pin(g:[u8],r:[u8],c:[u8],p:[u8],l:[u8])->Vec<u8>{
+ let b:Vec<u8>=[];b.push_bytes(b"KBIIBD01");b.push_bytes(g);b.push_bytes(r);b.push_bytes(c);b.push_bytes(p);b.push_bytes(l)
+ let h:Vec<u8>=[];h.push_bytes(std.crypto.sha256(b));move h
+}
+// Genuine local persisted genesis has its only header/body already
+// authenticated. Actual remote locator and sink/pruning/relay all equal
+// that genesis, and DoneHeaders contained zero descendants. Consume the
+// exact retained state machine; no artificial missing-body request.
+pub fn complete_known_genesis(o:GenesisObservation,wire:kaspa.genesis_wire_pruning.Root,local:kaspa.tn10_local_authority.LocalAuthority,clock:u64)->Result<Completion,CompletionError>{
+ let r=kaspa.genesis_wire_pruning.report(wire);let l=kaspa.tn10_local_authority.local_summary(local)
+ let .Some(c)=kaspa.genesis_wire_pruning.capture_pin(o.wire) else{return .Err(.Capture)}
+ if c!=r.capture_pin{return .Err(.Capture)}
+ let .Ok(g)=kaspa.genesis_wire_pruning.local_state_at(wire,r.genesis) else{return .Err(.WireScope)}
+ let .Ok(x)=kaspa.pruning_history.genesis_report(g) else{return .Err(.WireScope)}
+ if x.point!=r.genesis||x.root!=r.empty_utxo_root||x.pin!=r.genesis_pin||x.ordinary_import_allowed||
+  !r.genesis_body_root_verified||!r.genesis_proof_validated||!r.genesis_empty_snapshot_matches||!r.isolated_configured_genesis_only||
+  r.complete_trusted_data_stream||r.ordinary_snapshot_smt_verified||r.complete_current_history_authenticated||r.ordinary_pruning_import_allowed{return .Err(.WireScope)}
+ if l.genesis_id!=r.genesis||l.local_pruning_point!=r.genesis||l.empty_utxo_root!=r.empty_utxo_root||
+  l.known_status_rows!=1||!l.local_genesis_body_known||!l.genesis_pruning_comparison_verified||l.genesis_proof_pin!=r.proof_seal||
+  l.proof_adoption_allowed||l.current_history_authenticated||kaspa.tn10_local_authority.local_status(local,r.genesis)!=.AuthenticatedLocalGenesisBody{return .Err(.LocalScope)}
+ let session=o.ordinary.clone()
+ if !genesis_session_shape(session,r.genesis)||clock<session.last_ms{return .Err(.SessionShape)}
+ let phases:Vec<kaspa.ibd.Phase>=[session.phase]
+ // Both booleans derived from the preceding exact opaque authority and
+ // actual sink/relay identity checks; not inputs to this public API.
+ let .Some(h)=kaspa.ibd.after_headers(mut session,kaspa.ibd.HeaderGate{validated:true,relay_known:true},clock) else{return .Err(.HeaderGate)}
+ if h.next.is_some()||session.phase!=.ConsensusGate{return .Err(.HeaderGate)};phases.push(session.phase)
+ if !kaspa.ibd.allow_body_fetch(mut session,true)||session.phase!=.BodyReady{return .Err(.BodyGate)};phases.push(session.phase)
+ if !kaspa.ibd.finish(mut session,true)||session.phase!=.CompleteEvidence{return .Err(.Finish)};phases.push(session.phase)
+ if session.headers.len()!=0||session.headers_chunks!=0||session.batches!=0||session.total_bodies!=0{return .Err(.Finish)}
+ .Ok(Completion{receipt:CompletionReport{completion_pin:completion_pin(r.genesis,r.empty_utxo_root,r.capture_pin,r.proof_seal,l.checkpoint_image_sha256),
+  genesis:r.genesis.clone(),root:r.empty_utxo_root.clone(),capture_pin:r.capture_pin.clone(),proof_pin:r.proof_seal.clone(),transitions:move phases,
+  new_header_count:session.headers.len(),header_chunks:session.headers_chunks,body_batches:session.batches,body_responses:session.total_bodies,missing_bodies:0,
+  local_body_already_known:true,reference_evidence_complete:true,current_admission_allowed:false,state_write_allowed:false,current_synced:false}})
+}
+pub fn completion_report(c:Completion)->CompletionReport{c.receipt.clone()}

@@ -80,6 +80,7 @@ On every relevant assignment: map exact source feature and network-specific acti
 - Prepared, not scored: the nofollow reader replays all fifty-seven staged revision-0 shards. Each replay stays at revision 0 and has the child descriptor's row count. Native 81/81. The VM still refuses that host test. This is not the append commit. See `../next-tn10-nonzero-append-image/README.md`.
 - Prepared, not scored: the same read-back gives the forward image 236 rows, the reverse image 235 rows, and each changed shard the child descriptor's row count. Native 81/81. The VM still refuses that host test. This is not the append commit. See `../next-tn10-nonzero-append-image/README.md`.
 - Prepared, not scored: the staged forward map, reverse map, and seven changed shards each open one frame, and that frame's removes and adds account for the replayed row count. Native 81/81. The VM still refuses that host test. This is not the append commit. See `../next-tn10-nonzero-append-image/README.md`.
+- Prepared, not scored: parsing the staged forward replay finds 236 rows and exactly one highest key, byte 22, holding 234. The reverse replay parses to 235 rows. Native 81/81. The VM still refuses that host test. This is not the append commit. See `../next-tn10-nonzero-append-image/README.md`.
 - Main remains owner-controlled. No real funds or mainnet testing without separate scope.
 
 This register does not change the protocol or assign completion to Rust-backed wrappers. Read it alongside `../NORTH_STAR.md`.

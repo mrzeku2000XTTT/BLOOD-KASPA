@@ -1,0 +1,65 @@
+// Combined real persisted candidate input/commit preparation. Read only.
+namespace kaspa.tn10_native_acquisition
+pub struct TxCommitReceipt{
+ pub tx:TxContextReceipt,pub commit:kaspa.tn10_commit_gate.Report,
+ pub blocker:kaspa.tn10_commit_gate.Error,pub unresolved_pin:Vec<u8>
+}
+@derive(Copy,Eq)
+pub enum TxCommitError{Context,Binding,GenesisProjection,Commit,UnexpectedPlan}
+priv fn unresolved_pin(r:TxContextReceipt,q:kaspa.tn10_commit_gate.Report,body_digest:[u8])->Vec<u8>{
+ let data:Vec<u8>=[];data.push_bytes(b"KBTN10TXCOMMIT1");data.push_bytes(r.candidate);data.push_bytes(r.source)
+ data.push_bytes(r.generation);data.push_bytes(r.catalog);data.push_bytes(q.lifecycle)
+ data.push_bytes(r.required_root);data.push_bytes(body_digest);data.push_u64_le(r.roster.needs.len())
+ for x in r.roster.needs{
+   data.push_u64_le(x.ordinal);data.push_u64_le(x.input);data.push_bytes(x.txid);data.push_bytes(x.full_hash)
+   data.push_bytes(x.previous_id);data.push_u32_le(x.previous_index)
+ }
+ sha(data)
+}
+// The exact sealed View is reused, not two independently typed report claims.
+// The deterministic local genesis journal projection is computed in memory;
+// never mistaken for a current accepted-past witness or written to disk.
+pub fn tx_commit_review(v:kaspa.tn10_node_startup.View,id:[u8])->Result<TxCommitReceipt,TxCommitError>{
+ let .Ok(t)=read_tx_context(v,id) else{return .Err(.Context)}
+ if t.accepted_past_authenticated||t.signature_context_authenticated||t.contextual_rules_complete||
+    t.write_allowed||t.candidate!=id{return .Err(.Binding)}
+ let .Ok(pair)=kaspa.tn10_commit_gate.genesis_pair(v) else{return .Err(.GenesisProjection)}
+ let life=kaspa.tn10_node_startup.startup_digest(v)
+ let pins=kaspa.tn10_commit_gate.Pins{lifecycle:life.clone(),generation:t.generation.clone(),catalog:t.catalog.clone()}
+ let .Ok(b)=kaspa.tn10_commit_gate.bind(v,id,pins,pair.image,pair.wal) else{return .Err(.Commit)}
+ let q=kaspa.tn10_commit_gate.report(b)
+ let .Some(d)=q.body_digest else{return .Err(.Binding)}
+ let .Ok(c)=kaspa.tn10_node_startup.candidate(v,id) else{return .Err(.Binding)}
+ let .Some(e)=c.row.body else{return .Err(.Binding)}
+ if q.id!=id||q.source!=t.source||q.generation!=t.generation||q.catalog!=t.catalog||q.lifecycle!=life||
+    q.genesis_root!=t.local_genesis_root||q.declared_root!=t.required_root||q.body_root!=t.roster.body_root||
+    !q.body_isolated||d!=e.body_digest||e.tx_ids!=t.roster.txids||e.full_hashes!=t.roster.full_hashes||
+    e.references.len()!=t.roster.needs.len()||q.revision!=0||q.barriers!=c.write_blocked.barriers||
+    !q.barriers.contains(.RootAuthenticatedAcceptedPastUtxos)||!q.barriers.contains(.ContextualTransactionRules)||
+    !q.barriers.contains(.DurableCurrentTn10Authority){return .Err(.Binding)}
+ let .Err(blocker)=kaspa.tn10_commit_gate.prepare_current(b,.None) else{return .Err(.UnexpectedPlan)}
+ if blocker!=.MissingSelected&&blocker!=.MissingParent&&blocker!=.CurrentAuthority{return .Err(.Binding)}
+ let pin=unresolved_pin(t,q,d)
+ .Ok(TxCommitReceipt{tx:move t,commit:move q,blocker:blocker,unresolved_pin:move pin})
+}
+pub fn tx_commit_command()->u8 needs {std.sys.Fs,std.sys.Env,std.sys.Stdio}{
+ let .Some(prefix)=std.sys.Env.arg(1) else{return err("Missing prefix")}
+ let .Some(roster)=std.sys.Env.arg(2) else{return err("Missing roster")}
+ let .Some(pin)=std.sys.Env.arg(3) else{return err("Missing roster pin")}
+ let .Some(text)=std.sys.Env.arg(5) else{return err("Expected tx-commit-review BLOCK_ID")}
+ if std.sys.Env.arg(6).is_some(){return err("Unexpected tx-commit-review arguments")}
+ let .Some(id)=parse_hex(text) else{return err("Invalid candidate ID")}
+ let .Ok(x)=runtime_source(prefix,roster,pin) else{return err("Runtime source refused")}
+ let .Ok(v)=kaspa.tn10_node_startup.read_only(x.p,x.config,x.roster.sources) else{return err("Local view refused")}
+ let .Ok(r)=tx_commit_review(v,id) else{return err("Bound tx/commit review refused")}
+ let t=r.tx;let q=r.commit
+ let list="["
+ for i in 0..t.roster.needs.len(){
+    let n=t.roster.needs[i];if i!=0{list="${list},"}
+    list="${list}{\"ordinal\":${n.ordinal},\"input\":${n.input},\"transactionId\":${quote(n.txid)},\"fullHash\":${quote(n.full_hash)},\"previousId\":${quote(n.previous_id)},\"previousIndex\":${n.previous_index}}"
+ }
+ list="${list}]"
+ let blocker=commit_error(r.blocker)
+ let .Some(body)=q.body_digest else{return err("Missing digest")}
+ emit("{\"event\":\"offline-tx-commit-review\",\"candidate\":${quote(t.candidate)},\"source\":${quote(t.source)},\"generation\":${quote(t.generation)},\"catalogue\":${quote(t.catalog)},\"lifecycle\":${quote(q.lifecycle)},\"bodyDigest\":${quote(body)},\"requiredRoot\":${quote(t.required_root)},\"localGenesisRoot\":${quote(q.genesis_root)},\"projectionImagePin\":${quote(q.image_sha)},\"projectionWalPin\":${quote(q.wal_sha)},\"projectionRevision\":${q.revision},\"unresolvedPin\":${quote(r.unresolved_pin)},\"requiredOccurrences\":${t.roster.needs.len()},\"uniqueRequired\":${t.roster.unique_inputs},\"unresolvedAuthenticatedOutpoints\":${list},\"observedProducerSignatures\":${t.verified_producer_signatures},\"producerScopeAvailable\":${jb(t.producer_scope_available)},\"blocker\":\"${blocker}\",\"authenticatedAcceptedPast\":false,\"contextualRulesComplete\":false,\"planIssued\":false,\"stateWritten\":false,\"synced\":false}")
+}

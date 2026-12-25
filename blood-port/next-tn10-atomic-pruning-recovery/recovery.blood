@@ -1,0 +1,145 @@
+// Create-only disposable archival DIAGNOSTIC store. Actual stable writes
+// and existing journal create/append/recover; never a node-data directory.
+// A private, stable ancestor, serialized single-writer contract is required
+// just as in the existing persist/journal disk implementation.
+namespace kaspa.tn10_atomic_recovery
+@derive(Copy,Eq)
+pub enum Error{Path,Existing,Read,Pair,Generation,Incomplete,Corrupt,CommitUnknown}
+pub struct Paths{
+ priv hbase:str,priv hwal:str,priv ubase:str,priv uwal:str,
+ priv witness_base:str,priv witness_wal:str,priv checkpoint:str,priv wal:str
+}
+pub struct Pending{priv paths:Paths,priv spec:kaspa.tn10_atomic_pruning.PairSpec,priv pair:kaspa.tn10_atomic_pruning.LocalPair}
+pub struct Recovered{priv pair:kaspa.tn10_atomic_pruning.LocalPair,priv anchor_revision:u64,priv journal_frames:u64}
+pub struct Receipt{pub pair:kaspa.tn10_atomic_pruning.Report,pub checkpoint_revision:u64,pub frames:u64,pub diagnostic_only:bool,pub current_adoption_allowed:bool}
+priv fn cp(a:[u8])->Vec<u8>{let v:Vec<u8>=[];v.push_bytes(a);move v}
+priv fn sha(a:[u8])->Vec<u8>{cp(std.crypto.sha256(a))}
+pub fn paths(root:str)->Option<Paths>{
+ // Explicit Linux disposable-directory convention, no arbitrary paths,
+ // relative components or user node databases. Caller makes a new
+ // private mode-0700 root and keeps its ancestors private/stable.
+ let prefix="/tmp/blood-archive-pair-"
+ if !root.starts_with(prefix)||root.len()<prefix.len()+8||root.len()>prefix.len()+64{return .None}
+ for i in prefix.len()..root.len(){
+  let x=root.byte(i)
+  if !((x>=48&&x<=57)||(x>=65&&x<=90)||(x>=97&&x<=122)||x==45||x==95){return .None}
+ }
+ .Some(Paths{hbase:"${root}/archive-history.base",hwal:"${root}/archive-history.wal",
+ ubase:"${root}/archive-utxo.base",uwal:"${root}/archive-utxo.wal",
+ witness_base:"${root}/archive-pair-expected.base",witness_wal:"${root}/archive-pair-expected.wal",
+ checkpoint:"${root}/archive-pair-checkpoint.snap",wal:"${root}/archive-pair-active.wal"})
+}
+priv fn missing(path:str)->bool needs {std.sys.Fs}{
+ let z=try std.sys.Fs.lstat(path)
+ if z is .Err(e){return e.kind is .NotFound};false
+}
+priv fn read(path:str,limit:u64)->Result<Vec<u8>,Error> needs {std.sys.Fs}{
+ let .Ok(b)=try std.sys.Fs.read_regular_bounded_nofollow(path,limit) else{return .Err(.Read)}
+ .Ok(cp(b.view_of()))
+}
+priv fn write_new(path:str,data:[u8])->Result<bool,Error> needs {std.sys.Fs}{
+ if !missing(path){return .Err(.Existing)}
+ if (try std.sys.Fs.write_durable(path,data,std.os.SyncMode.Stable)) is .Err{return .Err(.CommitUnknown)}
+ let .Ok(raw)=read(path,data.len()) else{return .Err(.CommitUnknown)}
+ if raw!=data{return .Err(.CommitUnknown)}
+ .Ok(true)
+}
+priv fn row(v:[u8])->kaspa.persist.Row{kaspa.persist.Row{key:[28,1],value:cp(v)}}
+priv fn mark(im:[u8])->Option<kaspa.persist.Row>{
+ let .Ok(s)=kaspa.persist.decode(im) else{return .None}
+ if kaspa.persist.count(s)!=1{return .None}
+ let x=kaspa.persist.get(s,[28,1])?
+ if x.len()!=297||x[0..8]!=b"KBAPJR01"{return .None}
+ .Some(row(x))
+}
+// Exact source manifests and child pins were verified by the existing
+// private LocalPair constructor. Recheck the supplied private child
+// plans' actual byte digest bindings before publishing anything.
+pub fn begin(p:Paths,c:kaspa.tn10_atomic_pruning.Historical,s:kaspa.tn10_atomic_pruning.PairSpec,expected:[u8],
+ h:kaspa.tn10_trusted_journal.LocalPlan,u:kaspa.tn10_pruning_stage.LocalPlan,j:kaspa.tn10_atomic_pruning.LocalPair)->Result<Pending,Error> needs {std.sys.Fs}{
+ let r=kaspa.tn10_atomic_pruning.report(j)
+ if s.generation!=kaspa.tn10_atomic_pruning.generation(c)||r.generation!=s.generation{return .Err(.Generation)}
+ if r.point!=kaspa.tn10_atomic_pruning.point(c)||r.pair_pin!=expected||kaspa.tn10_atomic_pruning.pair_pin(s)!=.Some(cp(expected))||
+    r.current_adoption_allowed||kaspa.tn10_atomic_pruning.adoption_allowed(j){return .Err(.Pair)}
+ let hb=kaspa.tn10_trusted_journal.base(h);let hw=kaspa.tn10_trusted_journal.wal(h)
+ let ub=kaspa.tn10_pruning_stage.checkpoint(u);let uw=kaspa.tn10_pruning_stage.journal(u)
+ let jb=kaspa.tn10_atomic_pruning.base(j);let jw=kaspa.tn10_atomic_pruning.wal(j);let ji=kaspa.tn10_atomic_pruning.image(j)
+ if sha(hb)!=s.history_base||sha(hw)!=s.history_wal||sha(kaspa.tn10_trusted_journal.image(h))!=s.history_image||
+    sha(ub)!=s.utxo_base||sha(uw)!=s.utxo_wal||sha(kaspa.tn10_pruning_stage.final_image(u))!=s.utxo_image||
+    sha(kaspa.tn10_pruning_stage.artifact(u))!=s.utxo_artifact||sha(jw)!=r.combined_wal_pin||sha(ji)!=r.combined_image_pin{return .Err(.Pair)}
+ let .Some(start)=mark(jb) else{return .Err(.Corrupt)}
+ if start.value[72]!=0{return .Err(.Corrupt)}
+ for f in [p.hbase.clone(),p.hwal.clone(),p.ubase.clone(),p.uwal.clone(),p.witness_base.clone(),p.witness_wal.clone(),p.checkpoint.clone(),p.wal.clone()]{
+  if !missing(f){return .Err(.Existing)}
+ }
+ // Immutable expected witness pair is deliberately separate from the
+ // ACTIVE local diagnostic journal. A completed expected witness alone
+ // is never a successful actual durable commit.
+ let _=write_new(p.hbase,hb)?;let _=write_new(p.hwal,hw)?
+ let _=write_new(p.ubase,ub)?;let _=write_new(p.uwal,uw)?
+ let _=write_new(p.witness_base,jb)?;let _=write_new(p.witness_wal,jw)?
+ let .Ok(b)=kaspa.journal.create_pair(p.checkpoint,p.wal,[start]) else{return .Err(.CommitUnknown)}
+ if kaspa.persist.encode(b)!=jb{return .Err(.CommitUnknown)}
+ let .Ok(w)=read(p.wal,kaspa.journal.HEADER_BYTES) else{return .Err(.CommitUnknown)}
+ if w!=kaspa.journal.wal_header(b){return .Err(.CommitUnknown)}
+ .Ok(Pending{paths:p.clone(),spec:s.clone(),pair:j.clone()})
+}
+priv fn disk_children(p:Paths,s:kaspa.tn10_atomic_pruning.PairSpec)->Result<bool,Error> needs {std.sys.Fs}{
+ let hb=read(p.hbase,kaspa.persist.MAX_IMAGE_BYTES)?;let hw=read(p.hwal,kaspa.tn10_trusted_journal.MAX_WAL)?
+ let ub=read(p.ubase,kaspa.persist.MAX_IMAGE_BYTES)?;let uw=read(p.uwal,kaspa.tn10_pruning_stage.MAX_STAGE_WAL)?
+ if sha(hb)!=s.history_base||sha(hw)!=s.history_wal||sha(ub)!=s.utxo_base||sha(uw)!=s.utxo_wal{return .Err(.Pair)}
+ let .Ok(h)=kaspa.journal.recover(p.hbase,p.hwal) else{return .Err(.Corrupt)}
+ let .Ok(u)=kaspa.journal.recover(p.ubase,p.uwal) else{return .Err(.Corrupt)}
+ if h.incomplete_tail||u.incomplete_tail||h.valid_bytes!=hw.len()||u.valid_bytes!=uw.len()||
+    sha(kaspa.persist.encode(h.snapshot))!=s.history_image||sha(kaspa.persist.encode(u.snapshot))!=s.utxo_image{return .Err(.Pair)}
+ .Ok(true)
+}
+pub fn commit(p:Pending)->Result<Receipt,Error> needs {std.sys.Fs}{
+ let q=p.paths;let j=p.pair;let jb=kaspa.tn10_atomic_pruning.base(j);let jw=kaspa.tn10_atomic_pruning.wal(j);let im=kaspa.tn10_atomic_pruning.image(j)
+ let _=disk_children(q,p.spec)?
+ if read(q.witness_base,4096)!=.Ok(jb.clone())||read(q.witness_wal,16384)!=.Ok(jw.clone()){return .Err(.Pair)}
+ let .Some(old)=mark(jb) else{return .Err(.Corrupt)};let .Some(next)=mark(im) else{return .Err(.Corrupt)}
+ let .Ok(base)=kaspa.persist.decode(jb) else{return .Err(.Corrupt)}
+ if read(q.checkpoint,4096)!=.Ok(jb.clone())||read(q.wal,16384)!=.Ok(kaspa.journal.wal_header(base)){return .Err(.Incomplete)}
+ let .Ok(n)=kaspa.journal.append_commit(q.checkpoint,q.wal,0,kaspa.persist.Batch{remove:[old],add:[next]}) else{return .Err(.CommitUnknown)}
+ if kaspa.persist.encode(n)!=im||read(q.checkpoint,4096)!=.Ok(jb.clone())||read(q.wal,16384)!=.Ok(jw.clone()){return .Err(.CommitUnknown)}
+ let .Ok(z)=kaspa.journal.recover(q.checkpoint,q.wal) else{return .Err(.CommitUnknown)}
+ if z.incomplete_tail||z.frames!=1||kaspa.persist.encode(z.snapshot)!=im{return .Err(.CommitUnknown)}
+ .Ok(Receipt{pair:kaspa.tn10_atomic_pruning.report(j),checkpoint_revision:0,frames:1,diagnostic_only:true,current_adoption_allowed:false})
+}
+// Verify actual active disk pair against independently stored witness.
+// Exact allowed states: WAL committed before checkpoint, checkpoint
+// published but old WAL retained, checkpoint and WAL rotated. All
+// incomplete, unexpected or foreign states fail without writes.
+priv fn disk_boundary(p:Paths,basebytes:[u8],walbytes:[u8])->Result<(u64,u64,Vec<u8>),Error> needs {std.sys.Fs}{
+ let .Ok(b)=kaspa.persist.decode(basebytes) else{return .Err(.Corrupt)}
+ let .Ok(target)=kaspa.journal.replay(b,walbytes) else{return .Err(.Corrupt)}
+ let im=kaspa.persist.encode(target.snapshot)
+ if target.incomplete_tail||target.frames!=1||kaspa.persist.revision(target.snapshot)!=1{return .Err(.Corrupt)}
+ let actual_base=read(p.checkpoint,4096)?;let actual_wal=read(p.wal,16384)?
+ let .Ok(actual)=kaspa.journal.recover(p.checkpoint,p.wal) else{return .Err(.Corrupt)}
+ if actual.incomplete_tail||kaspa.persist.revision(actual.snapshot)==0{return .Err(.Incomplete)}
+ let .Ok(anchor)=kaspa.persist.decode(actual_base) else{return .Err(.Corrupt)}
+ let rev=kaspa.persist.revision(anchor)
+ let matching=(actual_base==basebytes&&actual_wal==walbytes)||
+   (actual_base==im&&(actual_wal==walbytes||actual_wal==kaspa.journal.wal_header(target.snapshot)))
+ if !matching||kaspa.persist.encode(actual.snapshot)!=im{return .Err(.Pair)}
+ .Ok((rev,actual.frames,move im))
+}
+pub fn reopen(p:Paths,c:kaspa.tn10_atomic_pruning.Historical,s:kaspa.tn10_atomic_pruning.PairSpec,expected:[u8],
+ hm:kaspa.tn10_trusted_journal.Manifest,um:kaspa.tn10_pruning_stage.Manifest,chunks:[Vec<u8>])->Result<Recovered,Error> needs {std.sys.Fs}{
+ if kaspa.tn10_atomic_pruning.generation(c)!=s.generation{return .Err(.Generation)}
+ if kaspa.tn10_atomic_pruning.pair_pin(s)!=.Some(cp(expected)){return .Err(.Pair)}
+ let _=disk_children(p,s)?
+ let jb=read(p.witness_base,4096)?;let jw=read(p.witness_wal,16384)?
+ let (rev,frames,im)=disk_boundary(p,jb,jw)?
+ let hb=read(p.hbase,kaspa.persist.MAX_IMAGE_BYTES)?;let hw=read(p.hwal,kaspa.tn10_trusted_journal.MAX_WAL)?
+ let ub=read(p.ubase,kaspa.persist.MAX_IMAGE_BYTES)?;let uw=read(p.uwal,kaspa.tn10_pruning_stage.MAX_STAGE_WAL)?
+ let .Ok(q)=kaspa.tn10_atomic_pruning.reopen(c,s,expected,hm,hb,hw,um,chunks,ub,uw,jb,jw) else{return .Err(.Pair)}
+ if kaspa.tn10_atomic_pruning.image(q)!=im||kaspa.tn10_atomic_pruning.adoption_allowed(q){return .Err(.Pair)}
+ .Ok(Recovered{pair:move q,anchor_revision:rev,journal_frames:frames})
+}
+pub fn report(q:Recovered)->Receipt{
+ Receipt{pair:kaspa.tn10_atomic_pruning.report(q.pair),checkpoint_revision:q.anchor_revision,frames:q.journal_frames,diagnostic_only:true,current_adoption_allowed:false}
+}
+pub fn adoption_allowed(_q:Recovered)->bool{false}

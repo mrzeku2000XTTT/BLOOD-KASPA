@@ -1,0 +1,54 @@
+# BLOOD-KASPA — full Rusty Kaspa parity register
+
+User requirement: everything the selected Rusty Kaspa release supports must be supported by the finished independent Blood implementation. Same protocol and network, different implementation. Native runtime cannot substitute Rust reference code or SDK adapters.
+
+Pinned baseline: official Rusty Kaspa v2.3.0 `2607c4629fe3eddad4e957247c6955358fc96e04`. Additional separate target: TN14 prerelease `e14645cb9ff99d0d01ad10f3ac5833a7791ee2ff`. Maintain separate activation and network profiles. Do not silently promote draft proposals or experimental rules.
+
+## Definition of 100/100
+
+Every user-visible functional capability of the pinned release works in the independently running Blood implementation: consensus and all applicable activation paths, synchronization, pruning and reorgs, P2P, mempool, RPC, indexes, notifications, wallet, signing and transaction tooling, mining interface/template generation, SDK-facing and platform interfaces, diagnostics, operational resilience, and security. Equivalent behavior is required; implementation structure and dependencies can differ. Mainnet production readiness must be independently audited. Testnet-first development does not authorize mainnet operations. Examples, fuzzers, benchmarks and testing utilities must have equivalent verification or documented replacement.
+
+## Engineering estimate (not translated-file percentage)
+
+Score each category for delivered, independently tested **integrated capability**, not file count, test count, or worker activity. Partial points are conservative judgment. No category is complete until end-to-end acceptance criteria pass. Report a new integer only after meaningful evidence, along with the checkpoint and limitation. The current estimate is 16/100, not a measured statistic.
+
+| Area | Weight | Current estimate | Required acceptance evidence |
+|---|---:|---:|---|
+| Fundamental codecs, math, crypto and network profiles | 15 | 5 | complete canonical encodings/crypto and activation parity, invalid cases, native independent execution |
+| Consensus, DAG, transaction/rule/commitment validation | 25 | 4 | independent full consensus across active rules, reorgs and real blocks |
+| Durable state, pruning and recovery | 15 | 3 | current authenticated states, restart/reorg integrity, proven pruning and resource bounds |
+| P2P, IBD, peer management and relay | 15 | 3 | real peer sync, full flows, unsolicited/adversarial handling and recovery |
+| RPC, notifications, indexing and client interfaces | 10 | 1 | full compatible method and event coverage against reference behavior |
+| Wallet, mining interfaces, CLI and additional services | 10 | 0 | compatible end-to-end user features with audited signing and production safety |
+| Release parity, performance, security and operations | 10 | 0 | reproducible native releases, interoperability/soak/fuzz/security audits and supported platform behavior |
+| **Total** | **100** | **16** | **all acceptance criteria required** |
+
+The present 16 includes previously verified independent native components and actual isolated official-reference proof transport. It does not establish public sync or a full consensus implementation. The next candidate checkpoint focuses on integrated trusted history receipt and validation; the final score must remain calibrated against all categories, even if many small tests pass.
+
+## Source inventory
+
+`rusty-kaspa-v2.3.0-inventory.json` is mechanically derived from the pinned Git tree: 67 explicit workspace members; 71 tracked Cargo manifests (including root and three extra packages). Every entry stays open until full equivalent behavior is certified; scoped partial verification is recorded in its relevant implementation receipt. Feature names are input to acceptance coverage, not evidence they are active on any network.
+
+## KIP coverage
+
+KIPs are supplementary specifications and help find omissions. The pinned actual Rust code and per-network activation configuration determine what is implemented; KIP-1 guides the staged migration approach. The following source mentions are a starting index, not a complete list of KIPs or a statement of their activation/status:
+
+| Explicit KIP reference | Source paths |
+|---|---|
+| KIP-4 | `consensus/src/processes/difficulty.rs`, `consensus/src/processes/past_median_time.rs`, `consensus/src/processes/window.rs` |
+| KIP-9 | `consensus/core/src/config/params.rs`, `consensus/core/src/constants.rs`, `consensus/core/src/mass/mod.rs`, `consensus/core/src/tx.rs` |
+| KIP-10 | `crypto/txscript/src/data_stack.rs`, `crypto/txscript/src/lib.rs`, `crypto/txscript/src/opcodes/mod.rs`, `testing/integration/src/consensus_integration_tests.rs` |
+| KIP-13 | `consensus/core/src/constants.rs` |
+| KIP-14 | `consensus/core/src/config/constants.rs` |
+| KIP-21 | `consensus/core/src/api/mod.rs`, `consensus/core/src/constants.rs`, `consensus/core/src/subnets.rs`, `consensus/smt-store/src/processor.rs`, `consensus/smt-store/tests/integration.rs`, `consensus/src/consensus/mod.rs` (+13 more) |
+
+On every relevant assignment: map exact source feature and network-specific activation to canonical input, accepted/rejected outputs, reference tests and native Blood tests. Review applicable published KIP text when needed. Do not infer implementation from a KIP number, comments, or a proposal alone.
+
+## Current acceptance boundary
+
+- 16/100 verified on branch `ivy/node-integration-tn14`, commit `0c2d25787e522d5cbc91ead7e1ac84a8f5b11b94`.
+- Actual native bounded proof transport exchanged a real official reference genesis proof in an isolated environment; independent 27-case transport safety regression passed.
+- Historical archives and fixtures have precise labels; public current authenticated Testnet 10 history is still missing.
+- Main remains owner-controlled. No real funds or mainnet testing without separate scope.
+
+This register does not change the protocol or assign completion to Rust-backed wrappers. Read it alongside `../NORTH_STAR.md`.

@@ -1,0 +1,116 @@
+// Offline candidate planning only. Neither resolver nor dialer exists here.
+namespace kaspa.tn10_discovery
+pub fn tn10_port()->u16{16211}
+pub fn seed_names()->Vec<str>{["seeder1-tn.kaspad.net","dnsseeder-kaspa-testnet.x-con.at","n-testnet-10.kaspa.ws"]}
+priv fn all_zero(x:[u8])->bool{for b in x{if b!=0{return false}};true}
+priv fn mask_cmp(x:[u8],prefix:[u8],bits:u64)->bool{
+ if bits>x.len()*8||bits>prefix.len()*8{return false}
+ for i in 0..bits{let a=7-(i%8);if ((x[i/8].to_u64()>>a)&1)!=((prefix[i/8].to_u64()>>a)&1){return false}}
+ true
+}
+// Faithful pinned utils::networking::IpAddress::is_publicly_routable
+// for canonical 4- or 16-byte IPs; this is NOT our egress allowlist.
+pub fn reference_public_route(ip:[u8])->bool{
+ if ip.len()==4{
+  let a=ip[0];let b=ip[1];let c=ip[2]
+  if a==127||all_zero(ip)||ip==[255u8,255,255,255]||
+   a==10||a==172&&b>=16&&b<=31||a==192&&b==168||
+   a==192&&b==0&&c==2||a==198&&b==51&&c==100||a==203&&b==0&&c==113||
+   a==169&&b==254{return false}
+  return !(a==198&&(b==18||b==19)||a==100&&b>=64&&b<=127||a==0)
+ }
+ if ip.len()!=16{return false}
+ if all_zero(ip)||all_zero(ip[0..15])&&ip[15]==1{return false}
+ !(mask_cmp(ip,[32u8,1,13,184],32)||mask_cmp(ip,[32u8,2],16)||
+  mask_cmp(ip,[252u8],7)||mask_cmp(ip,[32u8,1,0,0],32)||
+  mask_cmp(ip,[32u8,1,0,16],28)||mask_cmp(ip,[254u8,128,0,0,0,0,0,0],64)||
+  mask_cmp(ip,[0u8,100,255,155,0,0,0,0,0,0,0,0],96)||
+  mask_cmp(ip,[0u8,0,0,0,0,0,0,0,255,255,0,0],96)||
+  mask_cmp(ip,[32u8,1,4,112],32))
+}
+// Exact reference prefix bucket: IPv4 high 16 bits; IPv6 high 64 bits
+// unless Rust IpV6Addr::to_ipv4 would return a compatible/mapped address.
+pub fn prefix_bucket(ip:[u8])->Option<u64>{
+ if ip.len()==4{return .Some((ip[0].to_u64()<<8)|ip[1].to_u64())}
+ if ip.len()!=16{return .None}
+ if all_zero(ip[0..12])||all_zero(ip[0..10])&&ip[10]==255&&ip[11]==255{
+  return .Some((ip[12].to_u64()<<8)|ip[13].to_u64())
+ }
+ let v:u64=0;for i in 0..8{v=(v<<8)|ip[i].to_u64()};.Some(v)
+}
+// Restrict initial proof retrieval to literal IPv4 only. Even some ranges
+// permitted by the upstream general routability heuristic are reserved;
+// explicitly deny all multicast, reserved high space, additional special use.
+pub fn safe_address(ip:[u8])->bool{
+ if ip.len()!=4||!reference_public_route(ip){return false}
+ let a=ip[0];let b=ip[1];let c=ip[2]
+ !(a>=224||a==192&&b==0&&c==0||a==192&&b==88&&c==99)
+}
+pub fn parse_public_ipv4(host:str)->Option<Vec<u8>>{
+ if host.len()<7||host.len()>15{return .None}
+ let a:Vec<u8>=[];let n:u64=0;let digits:u64=0;let leading=false
+ for i in 0..host.len(){
+  let b=host.byte(i)
+  if b==46{
+   if digits==0||a.len()>=3{return .None}
+   a.push(n.to_u8());n=0;digits=0;leading=false
+  }else{
+   if b<48||b>57||digits>=3||digits>0&&leading{return .None}
+   if digits==0{leading=b==48};digits+=1;n=n*10+(b-48).to_u64()
+   if n>255{return .None}
+  }
+ }
+ if a.len()!=3||digits==0{return .None}
+ a.push(n.to_u8());if !safe_address(a){return .None};.Some(move a)
+}
+pub struct ReferenceConfig{pub automatic_outbound:u64,pub inbound_limit:u64,pub seeders_enabled:bool}
+pub fn reference_config(has_connect_peers:bool,no_dns:bool,outbound:u64,inbound:u64)->ReferenceConfig{
+ ReferenceConfig{automatic_outbound:if has_connect_peers{0}else{outbound},inbound_limit:if has_connect_peers{0}else{inbound},seeders_enabled:!has_connect_peers&&!no_dns}
+}
+pub struct DnsAnswer{pub seed:str,pub observed_ms:u64,pub ttl_secs:u64,pub addresses:Vec<Vec<u8>>}
+pub struct Candidate{pub ip:Vec<u8>,pub seed:str,pub expires_ms:u64,pub bucket:u64}
+pub struct Roster{priv candidates:Vec<Candidate>,priv rejected:u64,priv duplicates:u64,priv bucket_repeats:u64,priv review_clock:u64}
+pub struct Selection{pub ip:Vec<u8>,pub seed:str,pub port:u16,pub expires_ms:u64,pub transmission_allowed:bool}
+@derive(Copy,Eq)
+pub enum Error{Network,Bounds,UnknownSeed,DuplicateSeed,Clock}
+pub fn review_candidates(network:str,answers:[DnsAnswer],clock:u64)->Result<Roster,Error>{
+ if network!="kaspa-testnet-10"{return .Err(.Network)}
+ if answers.len()==0||answers.len()>3{return .Err(.Bounds)}
+ let seeders=seed_names();let seen_seed:Vec<str>=[];let chosen:Vec<Candidate>=[];let seen:Vec<Vec<u8>>=[];let buckets:Vec<u64>=[]
+ let total:u64=0;let duplicates:u64=0;let rejected:u64=0;let repeated:u64=0
+ for answer in answers{
+  if !seeders.contains(answer.seed){return .Err(.UnknownSeed)}
+  if seen_seed.contains(answer.seed){return .Err(.DuplicateSeed)}
+  seen_seed.push(answer.seed.clone())
+  if answer.ttl_secs==0||answer.ttl_secs>3600||answer.observed_ms>clock||answer.observed_ms>std.u64.MAX-3600000{return .Err(.Clock)}
+  let expiry=answer.observed_ms+answer.ttl_secs*1000
+  if clock>=expiry{return .Err(.Clock)}
+  if answer.addresses.len()>64||answer.addresses.len()>128-total{return .Err(.Bounds)}
+  total+=answer.addresses.len()
+  for addr in answer.addresses{
+   if !safe_address(addr){rejected+=1;continue}
+   if seen.contains(addr){duplicates+=1;continue}
+   seen.push(addr.clone())
+   let .Some(bucket)=prefix_bucket(addr) else{return .Err(.Bounds)}
+   if buckets.contains(bucket){repeated+=1;continue}
+   if chosen.len()>=8{rejected+=1;continue}
+   buckets.push(bucket)
+   chosen.push(Candidate{ip:addr.clone(),seed:answer.seed.clone(),expires_ms:expiry,bucket:bucket})
+  }
+ }
+ .Ok(Roster{candidates:move chosen,rejected:rejected,duplicates:duplicates,bucket_repeats:repeated,review_clock:clock})
+}
+pub fn candidates(r:Roster)->Vec<Candidate>{r.candidates.clone()}
+pub fn rejected(r:Roster)->u64{r.rejected}
+pub fn duplicates(r:Roster)->u64{r.duplicates}
+pub fn bucket_repeats(r:Roster)->u64{r.bucket_repeats}
+// One explicit candidate binds numerical bytes and untrusted seed provenance,
+// never a hostname or authorization; caller must independently approve an
+// exact IP and later enforce no DNS, reconnect or peer advertisements.
+pub fn select(r:Roster,host:str,clock:u64)->Option<Selection>{
+ if clock<r.review_clock{return .None}
+ let .Some(ip)=parse_public_ipv4(host) else{return .None}
+ for c in r.candidates{
+  if c.ip==ip&&clock<c.expires_ms{return .Some(Selection{ip:ip.clone(),seed:c.seed.clone(),port:tn10_port(),expires_ms:c.expires_ms,transmission_allowed:false})}
+ };.None
+}

@@ -1,0 +1,173 @@
+// Exact ordered source-manifest archival/review-only staging. Existing
+// durable journal codec is used with a distinct opaque isolated marker.
+// Does NOT call the externally asserted trustedwire authorization API.
+namespace kaspa.tn10_trusted_journal
+pub const MAX_RECORDS:u64=96 // below the protocol's 99-entry pacing boundary
+pub const MAX_MARKER:u64=60000
+pub const MAX_WAL:u64=2097152
+pub const MAX_BATCHES:u64=16
+@derive(Copy,Eq)
+pub enum Error{Manifest,Generation,Order,Binding,Decode,History,Metadata,Body,Incomplete,Journal,Corrupt,Bounds}
+@derive(Copy,Eq)
+pub enum Phase{History,Metadata,Entries,Tail,Done}
+pub struct Manifest{
+ pub source:Vec<u8>,pub generation:Vec<u8>,pub genesis:Vec<u8>,pub point:Vec<u8>,pub root:Vec<u8>,pub sequence:Vec<u8>,
+ pub frame_pins:Vec<Vec<u8>>,pub batches:Vec<u64>
+}
+priv struct Typed{
+ phase:Phase,meta:Vec<kaspa.trustedwire.Daa>,entries:Vec<Vec<u8>>,history_point_preimage:Vec<u8>,bodies:u64,tails:u64
+}
+pub struct Stage{
+ priv spec:Manifest,priv manifest:Vec<u8>,priv typed:Typed,priv frames:Vec<Vec<u8>>,priv transcript:Vec<u8>,
+ priv current:Vec<u8>,priv base:Vec<u8>,priv snapshot:kaspa.persist.Snapshot,priv wal:Vec<u8>,priv marker:Vec<u8>,priv batch:u64
+}
+pub struct Report{
+ pub source:Vec<u8>,pub generation:Vec<u8>,pub manifest:Vec<u8>,pub point:Vec<u8>,pub root:Vec<u8>,pub sequence:Vec<u8>,
+ pub transcript:Vec<u8>,pub metadata:u64,pub bodies:u64,pub tails:u64,pub frames:u64,pub revisions:u64,
+ pub image:Vec<u8>,pub journal:Vec<u8>,pub content_only:bool,pub current_adoption_allowed:bool
+}
+pub struct LocalPlan{priv report:Report,priv base:Vec<u8>,priv wal:Vec<u8>,priv image:Vec<u8>}
+priv fn cp(a:[u8])->Vec<u8>{let v:Vec<u8>=[];v.push_bytes(a);move v}
+priv fn sha(a:[u8])->Vec<u8>{cp(std.crypto.sha256(a))}
+priv fn put(mut v:Vec<u8>,a:[u8]){v.push_bytes(a)}
+priv fn le(mut v:Vec<u8>,n:u64){v.push_u64_le(n)}
+priv fn get(a:[u8],off:u64)->u64{let n:u64=0;for i in 0..8{n|=a[off+i].to_u64()<<(8*i)};n}
+priv fn phase_tag(p:Phase)->u8{match p{.History=>0,.Metadata=>1,.Entries=>2,.Tail=>3,.Done=>4}}
+pub fn manifest_pin(m:Manifest)->Option<Vec<u8>>{
+ let b=cp(b"KBTHMNF1")
+ for v in [m.source.clone(),m.generation.clone(),m.genesis.clone(),m.point.clone(),m.root.clone(),m.sequence.clone()]{
+   if v.len()!=32{return .None};put(mut b,v)
+ }
+ if m.genesis==m.point||m.frame_pins.len()<5||m.frame_pins.len()>MAX_RECORDS||m.batches.len()==0||m.batches.len()>MAX_BATCHES{return .None}
+ le(mut b,m.frame_pins.len());for p in m.frame_pins{if p.len()!=32{return .None};put(mut b,p)}
+ le(mut b,m.batches.len());let count:u64=0
+ for n in m.batches{if n==0||n>16||n>m.frame_pins.len()-count{return .None};count+=n;le(mut b,n)}
+ if count!=m.frame_pins.len(){return .None}
+ .Some(sha(b))
+}
+priv fn marker(pin:[u8],state:Typed,frames:[Vec<u8>],tr:[u8])->Option<Vec<u8>>{
+ let b=cp(b"KBTHJ001");put(mut b,pin);b.push(phase_tag(state.phase));put(mut b,tr);le(mut b,frames.len())
+ for f in frames{if b.len()>MAX_MARKER-8||f.len()>MAX_MARKER-b.len()-8{return .None};le(mut b,f.len());put(mut b,f)}
+ .Some(move b)
+}
+priv fn seeded(pin:[u8])->Vec<u8>{let b=cp(b"KBTHT001");put(mut b,pin);sha(b)}
+priv fn chain(t:[u8],frame:[u8])->Vec<u8>{let b=cp(b"KBTHTF01");put(mut b,t);put(mut b,sha(frame));sha(b)}
+priv fn gen(pin:[u8],s:kaspa.persist.Snapshot,w:[u8])->Vec<u8>{
+ let b=cp(b"KBTHGEN1");put(mut b,pin);le(mut b,kaspa.persist.revision(s));put(mut b,sha(kaspa.persist.encode(s)));put(mut b,sha(w));sha(b)
+}
+priv fn row(m:[u8])->kaspa.persist.Row{kaspa.persist.Row{key:[28,1],value:cp(m)}}
+priv fn initial()->Typed{Typed{phase:.History,meta:[],entries:[],history_point_preimage:[],bodies:0,tails:0}}
+priv fn apply(m:Manifest,t:Typed,raw:[u8])->Result<Typed,Error>{
+ if raw.len()==0||raw.len()>MAX_MARKER{return .Err(.Bounds)}
+ let .Some(e)=kaspa.peerstream.decode_envelope(raw,MAX_MARKER) else{return .Err(.Decode)}
+ if e.request_id!=0||e.response_id!=0{return .Err(.Order)}
+ let r=t.clone()
+ if t.phase==.History&&e.payload_field==47{
+   let .Some(h)=kaspa.trustedwire.decode_points(e.payload) else{return .Err(.Decode)}
+   if h.len()<2||h[0].witness.hash!=m.genesis{return .Err(.History)}
+   let p=h[h.len()-1].witness
+   if p.hash!=m.point||p.header.utxo_commitment!=m.root||p.header.accepted_id_merkle_root!=m.sequence{return .Err(.Binding)}
+   r.history_point_preimage=p.canonical.clone();r.phase=.Metadata;return .Ok(move r)
+ }
+ if t.phase==.Metadata{
+   if e.payload_field==66{
+     let .Some(d)=kaspa.trustedwire.decode_metadata(e.payload,true) else{return .Err(.Decode)}
+     for v in d.daa{
+       if r.meta.len()>=kaspa.trustedwire.MAX_ITEMS{return .Err(.Bounds)}
+       for old in r.meta{if old.header.witness.hash==v.header.witness.hash{return .Err(.Metadata)}}
+       r.meta.push(v.clone())
+     };return .Ok(move r)
+   }
+   if e.payload_field==67&&e.payload.len()==0&&r.meta.len()!=0{r.phase=.Entries;return .Ok(move r)}
+   return .Err(.Order)
+ }
+ if t.phase==.Entries||t.phase==.Tail{
+   if e.payload_field==37&&e.payload.len()==0&&r.bodies!=0{r.phase=.Done;return .Ok(move r)}
+   if e.payload_field!=51{return .Err(.Order)}
+   let .Some(x)=kaspa.trustedwire.decode_entry(e.payload) else{return .Err(.Decode)}
+   let id=x.header.witness.hash
+   if r.entries.contains(id){return .Err(.Body)}
+   if r.entries.len()==0&&(!x.full||id!=m.point||x.header.witness.canonical!=r.history_point_preimage){return .Err(.Body)}
+   if x.full{
+     if r.phase==.Tail{return .Err(.Order)}
+     let matched=for d in r.meta{if d.header.witness.hash==id&&d.header.witness.canonical==x.header.witness.canonical{break true}}else{false}
+     if !matched{return .Err(.Metadata)}
+     r.bodies+=1
+   }else{r.phase=.Tail;r.tails+=1}
+   r.entries.push(id.clone());return .Ok(move r)
+ }
+ .Err(.Order)
+}
+pub fn begin(m:Manifest,expected:[u8])->Result<Stage,Error>{
+ let .Some(pin)=manifest_pin(m) else{return .Err(.Manifest)}
+ if pin!=expected{return .Err(.Manifest)}
+ let t=initial();let tr=seeded(pin)
+ let .Some(mark)=marker(pin,t,[],tr) else{return .Err(.Bounds)}
+ let .Ok(s)=kaspa.persist.initial([row(mark)]) else{return .Err(.Journal)}
+ let w=kaspa.journal.wal_header(s)
+ .Ok(Stage{spec:m.clone(),manifest:pin.clone(),typed:move t,frames:[],transcript:move tr,current:gen(pin,s,w),
+ base:kaspa.persist.encode(s),snapshot:move s,wal:move w,marker:move mark,batch:0})
+}
+pub fn generation(s:Stage)->Vec<u8>{s.current.clone()}
+pub fn phase(s:Stage)->Phase{s.typed.phase}
+pub fn count(s:Stage)->u64{s.frames.len()}
+pub fn append(s:Stage,expected:[u8],batch:u64,input:[Vec<u8>])->Result<Stage,Error>{
+ if expected!=s.current||s.current!=gen(s.manifest,s.snapshot,s.wal){return .Err(.Generation)}
+ if batch!=s.batch||batch>=s.spec.batches.len()||input.len()!=s.spec.batches[batch]{return .Err(.Order)}
+ let t=s.typed.clone();let frames=s.frames.clone();let tr=s.transcript.clone()
+ for f in input{
+   if frames.len()>=s.spec.frame_pins.len()||sha(f)!=s.spec.frame_pins[frames.len()]{return .Err(.Binding)}
+   t=apply(s.spec,t,f)?;tr=chain(tr,f);frames.push(f.clone())
+   if t.phase==.Done&&frames.len()!=s.spec.frame_pins.len(){return .Err(.Incomplete)}
+ }
+ let .Some(mark)=marker(s.manifest,t,frames,tr) else{return .Err(.Bounds)}
+ let .Ok(f)=kaspa.journal.encode_frame(s.snapshot,kaspa.persist.revision(s.snapshot),kaspa.persist.Batch{remove:[row(s.marker)],add:[row(mark)]}) else{return .Err(.Journal)}
+ if f.frame.len()>MAX_WAL-s.wal.len(){return .Err(.Bounds)}
+ let w=s.wal.clone();put(mut w,f.frame)
+ .Ok(Stage{spec:s.spec.clone(),manifest:s.manifest.clone(),typed:move t,frames:move frames,transcript:move tr,
+ current:gen(s.manifest,f.snapshot,w),base:s.base.clone(),snapshot:f.snapshot.clone(),wal:move w,marker:move mark,batch:batch+1})
+}
+pub fn finish(s:Stage,expected:[u8])->Result<LocalPlan,Error>{
+ if expected!=s.current||expected!=gen(s.manifest,s.snapshot,s.wal){return .Err(.Generation)}
+ if s.typed.phase!=.Done||s.batch!=s.spec.batches.len()||s.frames.len()!=s.spec.frame_pins.len(){return .Err(.Incomplete)}
+ let .Ok(base)=kaspa.persist.decode(s.base) else{return .Err(.Corrupt)}
+ let .Ok(r)=kaspa.journal.replay(base,s.wal) else{return .Err(.Corrupt)}
+ let image=kaspa.persist.encode(s.snapshot)
+ if r.incomplete_tail||r.frames!=s.batch||r.valid_bytes!=s.wal.len()||kaspa.persist.encode(r.snapshot)!=image{return .Err(.Corrupt)}
+ .Ok(LocalPlan{report:Report{source:s.spec.source.clone(),generation:s.spec.generation.clone(),manifest:s.manifest.clone(),point:s.spec.point.clone(),
+ root:s.spec.root.clone(),sequence:s.spec.sequence.clone(),transcript:s.transcript.clone(),metadata:s.typed.meta.len(),bodies:s.typed.bodies,tails:s.typed.tails,
+ frames:s.frames.len(),revisions:r.frames,image:sha(image),journal:sha(s.wal),content_only:true,current_adoption_allowed:false},
+ base:s.base.clone(),wal:s.wal.clone(),image:move image})
+}
+pub fn report(p:LocalPlan)->Report{p.report.clone()}
+pub fn base(p:LocalPlan)->Vec<u8>{p.base.clone()}
+pub fn wal(p:LocalPlan)->Vec<u8>{p.wal.clone()}
+pub fn image(p:LocalPlan)->Vec<u8>{p.image.clone()}
+pub fn adoption_allowed(_p:LocalPlan)->bool{false}
+// Restart from independent manifest + immutable base/WAL bytes; reconstruct
+// all exact frame batches from completed marker and verify entire canonical
+// journal again. A torn/stale/partial sequence yields no LocalPlan.
+pub fn reopen(m:Manifest,pin:[u8],base:[u8],journal:[u8])->Result<LocalPlan,Error>{
+ if journal.len()>MAX_WAL{return .Err(.Bounds)}
+ let .Ok(b)=kaspa.persist.decode(base) else{return .Err(.Corrupt)}
+ let .Ok(r)=kaspa.journal.replay(b,journal) else{return .Err(.Corrupt)}
+ if r.incomplete_tail||r.frames!=m.batches.len()||r.valid_bytes!=journal.len(){return .Err(.Incomplete)}
+ let .Some(mark)=kaspa.persist.get(r.snapshot,[28,1]) else{return .Err(.Corrupt)}
+ if mark.len()<81||mark.len()>MAX_MARKER||mark[0..8]!=b"KBTHJ001"||mark[8..40]!=pin||mark[40]!=4{return .Err(.Corrupt)}
+ if get(mark,73)!=m.frame_pins.len(){return .Err(.Incomplete)}
+ let s=begin(m,pin)?
+ if s.base!=base{return .Err(.Corrupt)}
+ let off:u64=81
+ for i in 0..m.batches.len(){
+   let batch:Vec<Vec<u8>>=[]
+   for _ in 0..m.batches[i]{
+     if off>mark.len()||mark.len()-off<8{return .Err(.Corrupt)}
+     let n=get(mark,off);off+=8
+     if n>mark.len()-off{return .Err(.Corrupt)}
+     batch.push(cp(mark[off..off+n]));off+=n
+   }
+   s=append(s,generation(s),i,batch)?
+ }
+ if off!=mark.len()||s.marker!=mark||s.wal!=journal||kaspa.persist.encode(s.snapshot)!=kaspa.persist.encode(r.snapshot){return .Err(.Corrupt)}
+ finish(s,generation(s))
+}

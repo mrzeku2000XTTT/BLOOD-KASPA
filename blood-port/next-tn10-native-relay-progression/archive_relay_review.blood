@@ -1,0 +1,68 @@
+// Reconstructed current-source relay/orphan-locator transcript. Exact
+// persisted target/header/body and actual local status binding ONLY;
+// claimed locator membership never establishes ancestry or MissingParents.
+namespace kaspa.tn10_native_acquisition
+priv fn relay_replay_records(raw:[u8])->Option<Vec<kaspa.relayorphan.Record>>{
+ if raw.len()<10||raw.len()>2097152||raw[0..8]!=b"KBNRLY01"||get(raw,8,2)!=5{return .None}
+ let frames:Vec<kaspa.relayorphan.Record>=[];let pos:u64=10
+ for i in 0..5{
+  if raw.len()-pos<5{return .None}
+  let d=raw[pos];let len=get(raw,pos+1,4);pos+=5
+  if len==0||len>raw.len()-pos||d!=if i%2==0{1}else{0}{return .None}
+  frames.push(kaspa.relayorphan.Record{bytes:cp(raw[pos..pos+len]),incoming:d==1,monotonic_ms:i})
+  pos+=len
+ }
+ if pos!=raw.len(){return .None};.Some(move frames)
+}
+pub fn offline_relay_replay_review_command()->u8 needs{std.sys.Fs,std.sys.Env,std.sys.Stdio}{
+ let args:Vec<str>=[];for i in 0..9{let .Some(a)=std.sys.Env.arg(i) else{break};args.push(a)}
+ if args.len()!=8{return err("Expected offline-relay-replay-review LOOKAHEAD_PIN FRAME_BUNDLE SHA")}
+ let .Some(pin)=parse_hex(args[5]) else{return err("Invalid lookahead pin")}
+ let .Some(wp)=parse_hex(args[7]) else{return err("Invalid independent wire fixture pin")}
+ let .Ok(raw)=read_pinned(args[6],2097152,wp) else{return err("Pinned reconstructed relay bundle refused")}
+ let .Some(f)=relay_replay_records(raw) else{return err("Malformed reconstructed relay bundle")}
+ let before=match read_postbody_guard(args[1],args[2],args[3],pin){.Ok(q)=>move q,.Err(e)=>return err(e)}
+ let id=before.terminal.target
+ let .Ok(inv)=kaspa.relayorphan.observe_inv(before.authority,f[0].bytes,0) else{return err("Reconstructed INV refused")}
+ if kaspa.relayorphan.inv_hash(inv)!=id||kaspa.relayorphan.inv_status(inv)!=.MissingAuthenticatedStatus||kaspa.relayorphan.inv_request_allowed(inv){return err("Reconstructed current INV does not bind local unknown candidate")}
+ let .Ok(c)=kaspa.relayorphan.start(before.authority,.ArchiveCandidateDiagnostic,.Some(inv),id,f[1].bytes,1) else{return err("Reconstructed relay request refused")}
+ if !(kaspa.relayorphan.receive_block(mut c,before.authority,f[2].bytes,2) is .Ok){return err("Reconstructed relay block refused")}
+ if !(kaspa.relayorphan.begin_locator(mut c,before.authority,f[3].bytes,3) is .Ok){return err("Reconstructed orphan locator request refused")}
+ if !(kaspa.relayorphan.receive_locator(mut c,before.authority,f[4].bytes,4) is .Ok){return err("Reconstructed orphan locator response refused")}
+ let .Ok(obs)=kaspa.relayorphan.finish(mut c,before.authority,5) else{return err("Incomplete reconstructed relay observation")}
+ let rr=kaspa.relayorphan.report(obs);let block=kaspa.relayorphan.observation_block(obs);let loc=kaspa.relayorphan.observation_locator(obs)
+ if rr.target!=id||rr.mode!=.ArchiveCandidateDiagnostic||rr.local_known_status_rows!=1||rr.would_skip_the_known_genesis_body||
+  rr.initial_local_status!=.MissingAuthenticatedStatus||rr.relay_request_allowed||rr.orphan_insert_allowed||rr.trigger_ibd_allowed||
+  rr.current_admission_allowed||rr.peer_ancestry_authenticated||rr.independent_missing_parents_authenticated||rr.synced||
+  rr.locator==.NotProbed||loc.len()!=rr.locator_rows||loc.len()==0||loc[0]!=id{return err("Reconstructed relay observation authority disagrees")}
+ let .Some(old)=kaspa.tn10_node_startup.query(before.view) else{return err("No persisted relay candidate")}
+ let p=kaspa.tn10_sync_progress.progress(old);let co=kaspa.tn10_sync_progress.coordinator(p)
+ let rows=kaspa.tn10_sync_progress.current_inputs(p);let bundle=kaspa.tn10_sync_progress.current_bundle(p)
+ if before.row>=rows.len()||rows[before.row].id!=id||rows[before.row].preimage!=block.header.canonical||block.header.hash!=id{return err("Relay block canonical header absent from exact current source")}
+ let .Ok(ctx)=kaspa.tn10_bundle.context_for(bundle,rows[before.row]) else{return err("Relay candidate fixed target proof refused")}
+ if ctx.proof.hash!=id||!ctx.proof.passed_declared_target||ctx.live_admission_allowed{return err("Relay fixed proof disagrees")}
+ let .Some(e)=kaspa.tn10_node_evidence.report(co,before.row) else{return err("Relay candidate absent from durable source")}
+ let .Some(body)=e.body else{return err("No durable isolated body for reconstructed relay")}
+ if !(body.outcome is .Accepted(_))||e.write_allowed||e.live_admission_allowed||body.block_id!=id||
+  body.root!=block.body.hash_merkle_root||body.transaction_count!=block.body.transactions.len(){return err("Relay isolated body mismatch")}
+ let ids:Vec<Vec<u8>>=[];let full:Vec<Vec<u8>>=[]
+ for tx in block.body.transactions{ids.push(tx.id.clone());full.push(tx.full_hash.clone())}
+ let digest=replayed_body_digest(id,block.body)
+ if ids!=body.tx_ids||full!=body.full_hashes||digest!=body.body_digest||before.body_digest!=.Some(digest.clone())||!before.isolated{return err("Relay body differs from exact durable isolated transactions")}
+ // Review only actual source-visible IDs and configured genesis. Even an
+ // allowed genesis claim proves no chain path or orphan eligibility.
+ for claimed in loc{
+  if claimed!=before.genesis{
+   let present=false
+   for row in rows{if row.id==claimed{present=true}}
+   if !present{return err("Locator diagnostic hash absent from captured source")}
+  }
+ }
+ if rr.locator==.AuthenticatedGenesisWitness{
+  if rr.matched_authenticated_body!=.Some(before.genesis.clone()){return err("Known locator body not local genesis")}
+ }else if rr.matched_authenticated_body.is_some(){return err("Unmatched locator claimed known body")}
+ let after=match read_postbody_guard(args[1],args[2],args[3],pin){.Ok(q)=>move q,.Err(_)=>return err("Stale or changed authority after reconstructed relay review")}
+ if !same_postbody_guard(before,after){return err("Stale or changed authority after reconstructed relay review")}
+ let label=if rr.locator==.AuthenticatedGenesisWitness{"AuthenticatedGenesisWitness"}else{"NoAuthenticatedBody"}
+ emit("{\"event\":\"offline-reconstructed-relay-replay-review\",\"network\":\"kaspa-testnet-10\",\"protocol\":11,${postbody_current_json(after)},\"wireBundlePin\":${quote(wp)},\"relayRoute\":${rr.route},\"frameCount\":5,\"invSha256\":${quote(sha(f[0].bytes))},\"relayRequestSha256\":${quote(sha(f[1].bytes))},\"relayResponseSha256\":${quote(sha(f[2].bytes))},\"orphanLocatorRequestSha256\":${quote(sha(f[3].bytes))},\"orphanLocatorResponseSha256\":${quote(sha(f[4].bytes))},\"bodyMerkleRoot\":${quote(body.root)},\"bodyDigest\":${quote(digest)},\"txIds\":${hashes(ids)},\"fullHashes\":${hashes(full)},\"transactionCount\":${body.transaction_count},\"locatorHashes\":${hashes(loc)},\"locatorResult\":\"${label}\",\"matchedAuthenticatedBody\":${optional_id(rr.matched_authenticated_body)},\"actualObservedNetworkTranscript\":false,\"currentRelayRequestAllowed\":false,\"currentRelayBodyAccepted\":false,\"peerAncestryAuthenticated\":false,\"independentMissingParentsAuthenticated\":false,\"orphanInsertAllowed\":false,\"triggerIbdAllowed\":false,\"ibdCompletionAllowed\":false,\"postTransferAuthorityRechecked\":true}")
+}

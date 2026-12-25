@@ -1,0 +1,61 @@
+// Actual one isolated known-genesis relay response. Explicit diagnostic
+// only, never a current INV, orphan insertion, locator request or IBD.
+namespace kaspa.reference
+@derive(Copy,Eq)
+pub enum RelayReadError{Config,Transport,Handshake,Body,Identity,Bounds,Incomplete}
+pub struct GenesisRelayRead{
+ priv body:GenesisBodyRead,priv relay:kaspa.relayorphan.Observation,
+ priv known_inv_skip:bool,priv locator_refused:bool
+}
+pub fn genesis_relay_body(r:GenesisRelayRead)->GenesisBodyRead{r.body.clone()}
+pub fn genesis_relay_observation(r:GenesisRelayRead)->kaspa.relayorphan.Observation{r.relay.clone()}
+pub fn genesis_relay_inv_skip(r:GenesisRelayRead)->bool{r.known_inv_skip}
+pub fn genesis_relay_locator_refused(r:GenesisRelayRead)->bool{r.locator_refused}
+priv fn known_genesis_relay_on_call(mut ch:grpc.Channel,tx:grpc.CallSender,rx:grpc.CallReceiver,a:kaspa.tn10_local_authority.LocalAuthority)->Result<GenesisRelayRead,RelayReadError> needs{std.sys.Net,std.sys.Poll,std.sys.Clock}{
+ let .Some(seed)=kaspa.genesis_bootstrap.bootstrap(.Testnet10) else{return .Err(.Config)}
+ let m=kaspa.genesis_bootstrap.metadata(seed);let g=m.genesis_hash
+ let s=kaspa.tn10_local_authority.local_summary(a)
+ if g!=genesis_hash()||s.genesis_id!=g||s.known_status_rows!=1||!s.local_genesis_body_known||
+  kaspa.tn10_local_authority.local_status(a,g)!=.AuthenticatedLocalGenesisBody{return .Err(.Identity)}
+ let .Ok(body)=body_genesis_on_call(mut ch,tx,rx) else{return .Err(.Body)}
+ let .Some(payload)=kaspa.peersync.encode_payload(.RequestRelayBlocks([cp_body(g)])) else{return .Err(.Config)}
+ let route:u32=400
+ let .Some(req)=kaspa.peerstream.encode_envelope(kaspa.peerstream.Envelope{payload_field:10,request_id:route,response_id:0,payload:payload.clone()},128) else{return .Err(.Config)}
+ let start=now()
+ let .Ok(c)=kaspa.relayorphan.start(a,.KnownGenesisDiagnostic,.None,g,req,start) else{return .Err(.Config)}
+ try{
+  grpc.Channel.send(mut ch,tx,req)?
+  let .Some(raw)=data(mut ch,tx,rx)? else{return .Err(.Incomplete)}
+  let receipt_ms=now()
+  if !(kaspa.relayorphan.receive_block(mut c,a,raw,receipt_ms) is .Ok){return .Err(.Identity)}
+  let .Ok(o)=kaspa.relayorphan.finish(mut c,a,now()) else{return .Err(.Incomplete)}
+  let b=kaspa.relayorphan.observation_block(o);let rr=kaspa.relayorphan.report(o)
+  let .Some(expected)=kaspa.peerblockbody.decode_body(kaspa.genesis_bootstrap.body_fixture(seed)) else{return .Err(.Identity)}
+  if b.header.hash!=g||b.header.canonical!=kaspa.genesis_bootstrap.header_preimage(seed)||
+   b.body.transactions.len()!=1||expected.transactions.len()!=1||
+   b.body.hash_merkle_root!=m.genesis_tx_full_hash||expected.hash_merkle_root!=b.body.hash_merkle_root||
+   b.body.transactions[0].canonical!=expected.transactions[0].canonical||b.body.transactions[0].id!=m.genesis_tx_id||
+   b.body.transactions[0].full_hash!=m.genesis_tx_full_hash||rr.route!=route||
+   !rr.would_skip_the_known_genesis_body||rr.locator!=.NotProbed||rr.locator_rows!=0||
+   rr.relay_request_allowed||rr.orphan_insert_allowed||rr.trigger_ibd_allowed||rr.current_admission_allowed||rr.synced{return .Err(.Identity)}
+  // Local hypothetical known-genesis INV and locator attempts, never sent.
+  let .Some(inv)=kaspa.peerstream.encode_envelope(kaspa.peerstream.Envelope{payload_field:14,request_id:0,response_id:0,payload:payload.clone()},128) else{return .Err(.Config)}
+  let .Ok(i)=kaspa.relayorphan.observe_inv(a,inv,now()) else{return .Err(.Identity)}
+  if kaspa.relayorphan.inv_hash(i)!=g||kaspa.relayorphan.inv_status(i)!=.AuthenticatedLocalGenesisBody||kaspa.relayorphan.inv_request_allowed(i){return .Err(.Identity)}
+  let .Some(lpayload)=kaspa.peersync.encode_payload(.RequestBlockLocator(kaspa.peersync.LocatorRequest{high:g.clone(),limit:kaspa.relayorphan.ORPHAN_LIMIT})) else{return .Err(.Config)}
+  let .Some(lreq)=kaspa.peerstream.encode_envelope(kaspa.peerstream.Envelope{payload_field:46,request_id:route,response_id:0,payload:move lpayload},128) else{return .Err(.Config)}
+  let .Ok(probe)=kaspa.relayorphan.start(a,.KnownGenesisDiagnostic,.None,g,req,start) else{return .Err(.Config)}
+  if !(kaspa.relayorphan.receive_block(mut probe,a,raw,receipt_ms) is .Ok)||
+   !(kaspa.relayorphan.begin_locator(mut probe,a,lreq,now()) is .Err(.KnownLocal)){return .Err(.Identity)}
+  .Ok(GenesisRelayRead{body:move body,relay:move o,known_inv_skip:true,locator_refused:true})
+ }catch{e=>if e.code==.ResourceExhausted{.Err(.Bounds)}else{.Err(.Transport)}}
+}
+pub fn retrieve_genesis_relay_diagnostic(port:u16,max_ms:u64,a:kaspa.tn10_local_authority.LocalAuthority)->Result<GenesisRelayRead,RelayReadError> needs{std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Random,http.HostLookup}{
+ let c=trusted_local_channel(port,max_ms)
+ let ch=match c{.Ok(v)=>move v,.Err(_)=>return .Err(.Transport)}
+ let opened=trusted_open(mut ch,max_ms,false)
+ let .Ok(call)=opened else{grpc.Channel.close(move ch);return .Err(.Handshake)}
+ let result=known_genesis_relay_on_call(mut ch,call.0,call.1,a)
+ grpc.Channel.cancel(mut ch,call.1);grpc.Channel.release(mut ch,call.1)
+ grpc.Channel.close(move ch);move result
+}

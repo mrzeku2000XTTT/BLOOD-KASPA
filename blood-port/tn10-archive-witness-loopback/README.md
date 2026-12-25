@@ -1,0 +1,38 @@
+# Native local archive witness transport into durable TN10 evidence acquisition
+
+This is a deliberately separate **isolated archive-witness laboratory**, not the ordinary genesis-only P2P/RPC service, a public discovery peer, a full Kaspa node, or current block admission. It uses the original archived public TN10 capture from the pinned Rusty Kaspa v2.3.0 reference source. The exact archived headers and complete transaction bodies were previously independently validated as original public data; their field2 protobuf messages are reconstructed from the pinned official schema, not claimed as original network packet captures. This test sends those known archive witness messages over actual native Blood loopback h2c gRPC between independently linked, separate processes; they remain evidence only, with no current accepted history or UTXO state.
+
+## Exact source and data split
+
+The known capture covers original rows 0–8, target row8, independently verified reference source pin `ba6e3b3b5fd6a05dbc47dd19ed47302c7b833e0b94af97ef1167a039721cb371`. Six expanding source pools and 16 independent durable generation/catalogue commitments come from the verified storage extension and native multi-route acquisition driver. The source-only verifier copies the reviewed prior multiroute staging prefix, keeps only its production driver source, verifies official Blood v0.0.22 gRPC runtime source and existing two handler-only accessors, and excludes all prior test response fixture sources from the client dependency tree. The actual reply bytes are generated into the **server package only**. The independent client source includes canonical header pools/pins, expected response SHA and size, independent exact generated request metadata, and only its explicitly provided original local seed body8; no archived remote response payload functions are linked into it. `FIXTURES.json` stores independent request hex, response digest/size, source pools and prior expected generation evidence, not complete remote reply bytes. The actual verification builds the two entry binaries independently and verifies the client binary contains neither any exact complete original response bytes nor their hex fixtures. Generated files are produced in scratch and pinned by `STAGED-SHA256.txt`.
+
+## Runtime behavior
+
+The dedicated producer first verifies the original opaque header pool through the existing native proof bundle, then independently decodes each complete original archived `BlockMessage`, checks exact route, ID, canonical header, full body root, original transaction count, proof-of-work result and independent wire SHA. None is an accepted-state authority. The server binds only literal loopback `127.0.0.1` ephemeral TCP, one accepted peer, one h2c stream, `16KiB` decoded message limit and fixed bounded body/buffer/absolute timeout. Test-agent Version IDs, protocol 10/11 and TN10 handshake, Verack/Ready and challenge Pong nonce271 must match. Only the next exact original field10 request is allowed; it returns the known original field2 response, no inventory, unknown data, discovery, general ledger requests, transaction submission or state changes.
+
+The client explicitly targets only numeric loopback port; no caller remote hostname/address, connector or live route. Its historical acquisition action `transmission_allowed` must remain **false** for every request. Only the private compile-pinned fixture experiment permits sending that exact request to the dedicated local witness server. Actual bytes returned from `grpc.Channel.recv` are the sole positive routed-body input. The client checks exact independent SHA, route metadata, then calls the real existing `kaspa.tn10_multiroute.stage` (canonical header, body root, PoW/route and opaque context checks), existing `expand`/`retire` and `prepare_persistence`, existing `kaspa.tn10_sync_progress.commit` and reopens actual durable generations. No local response fallback, no fabricated history, no accepted-past or active-state claim.
+
+Before any routed transfer, the client binds the genuine configured genesis root/full-window proof and existing historical seed row8 with its original local complete body. Then the actual local wire requests are:
+
+| Order | exact route | original public row |
+|---|---:|---:|
+|1|400|7|
+|2|402|6|
+|3|403|4|
+|4|404|5|
+|5|405|3|
+|6|406|1|
+|7|407|2|
+|8|411|0|
+
+Route411 is the actual independently available dependency after other uncaptured distinct routes; the existing multiroute code validates it without violating per-route order. The final source contains nine visible real headers, nine isolated complete bodies, 37 immutable candidate evidence objects and 16 durable generations, **not an admitted DAG**. Four unavailable direct ancestors remain unresolved, high-water 416 and no nonlinear context/active UTXOs. No transmitted claim of accepted current history.
+
+## Reproduction and limits
+
+Run `python verify_witness.py --blood /path/to/verified/blood --native --receipt /private/result.json` with a fresh private `TMPDIR`, verified Blood 0.0.22 and compatible LLVM/Clang19 native toolchain, independent pinned `protoc` for source data projection, and Linux `unshare --user --map-root-user --net --pid --fork --kill-child=KILL`. The actual runtime is confined to a fresh namespace with only `lo` and no external route; both native processes and the private temporary state are cleaned. Source pins in `SOURCE-SHA256.txt`, exact staged inputs in `STAGED-SHA256.txt`; source-only delivery includes no binaries, native caches, raw archived reply files, temporary data, or source mutations to predecessor packages. The server's full nine-header/body verification exceeds the tested compiler VM byte budget (initial refusal recorded); use its small exact route VM exercise and native full original body/proof unit. This is a bounded laboratory fixture, not a real external peer, general-purpose RPC/IBD, production timeout/discovery, blockchain state synchronization, accepted consensus migration or implementation of all Rust node behaviors.
+
+## Verified native result
+
+The included `VERIFICATION.json` records the completed strict source-pinned run with Blood 0.0.22. Both package checks and lints passed with zero findings. The small VM route exercise and client unit passed 1/1 each. Release-native server units passed 2/2 (including the complete original header/body proof) and the client unit passed 1/1. Two separately compiled native executables then ran in a newly isolated network/PID namespace with only loopback and no external route; isolation was checked again after they exited.
+
+In the actual v11 full case, the separate producer accepted all eight exact ordered wire requests and the consumer received all eight complete original reconstructed field2 response messages over the h2c connection. The independent request/response digests match and the client executable contains none of those complete response bytes or their hexadecimal forms. The persisted evidence was reopened and all 16 independently expected generation and catalog hashes match; the final store has 37 immutable candidate files, active generation `a245cef7201c26bf9fd100f066ab2bd4d5557a50f234f6f4d3795e521fcf8ceb` and catalog `d55e1b3770e6203555fbb231e7ee435df5945365e06bc2a2b618f59319affd6f`. The separate v10 negative case completed the correct handshake and Pong, refused an incorrect route, sent no archived block and wrote no storage. Both process pairs exited successfully. All authority flags stay false: no public connection, no current admission, no active UTXO, no general historical route transmission authority. Receipts retain the actual original public wire bytes observed and verification outputs, not executables or private state.

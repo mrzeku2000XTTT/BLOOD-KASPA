@@ -1,0 +1,159 @@
+// Independent actual local archive-witness requester and durable evidence
+// acquisition consumer. NO archived response body fixture functions linked.
+namespace kaspa.archive_witness_client
+priv fn root()->Option<kaspa.dependency_context.Root> {
+    let .Some(g)=kaspa.genesis_bootstrap.bootstrap(.Testnet10) else{return .None}
+    let .Ok(p)=kaspa.full_window_authority.seal_genesis(g) else{return .None}
+    let .Ok(r)=kaspa.dependency_context.open_root(g,p,configured_genesis_proof_pin(),kaspa.archive_witness.CLOCK) else{return .None}
+    .Some(move r)
+}
+struct Setup{root:kaspa.dependency_context.Root,reference:kaspa.tn10_multiroute.Reference,sources:Vec<kaspa.tn10_sync_progress.Source>}
+priv fn setup()->Option<Setup> {
+    let .Some(r)=root() else{return .None}
+    let .Some(b)=kaspa.archive_witness.proof(5) else{return .None}
+    let .Ok(ref)=kaspa.tn10_multiroute.open_reference(b,kaspa.archive_witness.rows(5),kaspa.archive_witness.pin(5)) else{return .None}
+    let sources:Vec<kaspa.tn10_sync_progress.Source>=[]
+    for i in 0..6 {
+        let .Some(bu)=kaspa.archive_witness.proof(i) else{return .None}
+        let .Ok(s)=kaspa.tn10_sync_progress.source(bu,kaspa.archive_witness.rows(i),kaspa.archive_witness.pin(i)) else{return .None}
+        sources.push(move s)
+    }
+    .Some(Setup {root:move r,reference:move ref,sources:move sources})
+}
+priv fn marker(s:str) needs {std.sys.Stdio} fails {std.sys.IoError}{std.sys.Stdio.write_out(s)?}
+priv fn hex(a:[u8])->str {
+    let b=std.text.Builder.new();for x in a{b.push_hex(x.to_u64(),2,.Lower)};b.finish()
+}
+priv fn recv(mut ch:grpc.Channel,rx:grpc.CallReceiver)->Vec<u8> needs {std.sys.Net,std.sys.Poll,std.sys.Clock} fails {grpc.Status} {
+    let .Some(r)=grpc.Channel.recv(mut ch,rx)? else{fail grpc.Status.internal("archive stream ended early")};move r
+}
+priv fn handshake(mut ch:grpc.Channel,tx:grpc.CallSender,rx:grpc.CallReceiver,p:u32)->bool needs {std.sys.Net,std.sys.Poll,std.sys.Clock} fails {grpc.Status} {
+    let .Some(v)=kaspa.archive_witness.version(p,false,std.sys.Clock.wall().ns/1000000) else{return false}
+    grpc.Channel.send(mut ch,tx,v)?
+    let got_version=false;let got_ack=false
+    for _ in 0..2 {
+        let .Some(x)=kaspa.peerhandshake.decode_message(recv(mut ch,rx)?) else{return false}
+        if x is .Version(other) {
+            if got_version || other.peer_id!=kaspa.archive_witness.server_id() || other.user_agent!=kaspa.archive_witness.agent(true) || !other.disable_relay_tx || other.protocol_version!=p{return false}
+            let .Accepted(neg)=kaspa.peerhandshake.gate(other,kaspa.archive_witness.client_id(p),[127,0,0,1],[]) else{return false}
+            if neg!=p{return false}
+            got_version=true;grpc.Channel.send(mut ch,tx,kaspa.peerhandshake.encode_verack())?
+        } else if x is .Verack{if got_ack{return false};got_ack=true}else{return false}
+    }
+    if !got_version || !got_ack || !(kaspa.peerhandshake.decode_message(recv(mut ch,rx)?) is .Some(.Ready)){return false}
+    grpc.Channel.send(mut ch,tx,kaspa.peerhandshake.encode_ready())?
+    if recv(mut ch,rx)?!=kaspa.archive_witness.ping(false,kaspa.archive_witness.CHALLENGE){return false}
+    grpc.Channel.send(mut ch,tx,kaspa.archive_witness.ping(true,kaspa.archive_witness.CHALLENGE))?
+    true
+}
+priv fn check(s:kaspa.tn10_multiroute.Session,r:kaspa.tn10_sync_progress.Recovered,e:Expected,j:u64)->bool {
+    let v=kaspa.tn10_multiroute.inspect(s)
+    if v.reference_pin!=kaspa.archive_witness.pin(5) || v.reference_count!=9 || v.source_pin!=e.source || v.checkpoint_pin!=e.checkpoint ||
+        v.visible_count!=e.source_count || v.staged_count!=e.staged || v.high_water!=e.high || v.events!=j+1 || v.nonlinear_context_count!=0 || v.actual_history_authorized || v.current_admission || v.active_utxo || v.action.transmission_allowed{return false}
+    let .Ok(p)=kaspa.tn10_sync_progress.inspect(kaspa.tn10_multiroute.progress(s)) else{return false}
+    if p.current_admission_allowed || !p.historical_routes_replay_only || p.coordinator.active_current_utxo || p.coordinator.pipeline.isolated_bodies!=e.bodies{return false}
+    kaspa.tn10_sync_progress.generation_revision(r)==j && kaspa.tn10_sync_progress.generation_digest(r)==e.generation && kaspa.tn10_sync_progress.catalog_digest(r)==e.catalog
+}
+priv fn emit_generation(r:kaspa.tn10_sync_progress.Recovered,j:u64) needs {std.sys.Stdio} fails {std.sys.IoError} {
+    marker("GENERATION ${j} ${hex(kaspa.tn10_sync_progress.generation_digest(r))} ${hex(kaspa.tn10_sync_progress.catalog_digest(r))}\n")?
+}
+// Historical Action transmission_allowed is ALWAYS false: do not interpret
+// it as general network authority. This private helper permits the explicit
+// fixture-only localhost test on a compile-verified original witness roster.
+// No caller address other than fixed loopback, no arbitrary IDs, no sends
+// from the normal coordinator or any live route authorization.
+priv fn fixture_request(s:kaspa.tn10_multiroute.Session,index:u64)->Option<Vec<u8>> {
+    let all=kaspa.archive_witness.metadata();if index>=all.len(){return .None}
+    let m=all[index];let v=kaspa.tn10_multiroute.inspect(s)
+    if v.action.transmission_allowed || v.current_admission || v.active_utxo || v.actual_history_authorized ||
+        v.action.route!=.Some(m.route) || v.action.id!=m.id{return .None}
+    kaspa.archive_witness.request(m.route,m.id)
+}
+priv fn acquisition(mut ch:grpc.Channel,tx:grpc.CallSender,rx:grpc.CallReceiver,prefix:str)->bool needs {std.sys.Fs,std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Stdio} fails {grpc.Status,std.sys.IoError} {
+    let .Some(a)=setup() else{return false};let ss=a.sources;let ex=expected();let meta=kaspa.archive_witness.metadata()
+    let path="${prefix}-sync";let cat="${prefix}-catalog"
+    let .Ok(p)=kaspa.tn10_sync_progress.start(ss[0],kaspa.archive_witness.rows(0)[0].id,1,400) else{return false}
+    let .Ok(r)=kaspa.tn10_sync_progress.initialize(path,cat,p) else{return false}
+    let .Ok(s)=kaspa.tn10_multiroute.bind_recovered(a.root,a.reference,r,ex[0].generation,ex[0].catalog,ex[0].source,ex[0].checkpoint) else{return false}
+    if !check(s,r,ex[0],0){return false};emit_generation(r,0)?
+    let index:u64=0
+    for j in 1..16 {
+        if j==1 {
+            let p0=kaspa.tn10_multiroute.progress(s)
+            if !(kaspa.tn10_sync_progress.offer(mut p0,0,seed_body()) is .Ok){return false}
+            let .Ok(n)=kaspa.tn10_multiroute.bind_progress(a.root,a.reference,p0,ex[j].source,ex[j].checkpoint) else{return false};s=move n
+        } else if j==3 || j==6 || j==9 || j==13 || j==15 {
+            let k:u64=if j==3{1}else if j==6{2}else if j==9{3}else if j==13{4}else{5}
+            let route:u32=if j==3{401}else if j==6{403}else if j==9{405}else if j==13{408}else{413}
+            if !(kaspa.tn10_multiroute.expand(mut s,ss[k],ex[j].source,route) is .Ok){return false}
+        } else if j==4 {
+            if !(kaspa.tn10_multiroute.retire(mut s,402) is .Ok){return false}
+        } else {
+            let .Some(req)=fixture_request(s,index) else{return false}
+            if j==14 && kaspa.tn10_multiroute.inspect(s).action.awaiting_uncaptured!=4{return false}
+            grpc.Channel.send(mut ch,tx,req)?
+            // This is the ONLY source of routed bytes for positive intake.
+            let wire=recv(mut ch,rx)?;let digest:Vec<u8>=[];digest.push_bytes(std.crypto.sha256(wire))
+            if index>=meta.len() || wire.len()!=meta[index].response_bytes || digest!=meta[index].response_sha{return false}
+            if !(kaspa.tn10_multiroute.stage(mut s,wire) is .Ok){return false}
+            marker("ACTUAL REPLY ${index} ${meta[index].route} ${hex(wire)}\n")?
+            index+=1
+        }
+        let .Ok(plan)=kaspa.tn10_multiroute.prepare_persistence(s,r,ex[j-1].generation,ex[j-1].catalog) else{return false}
+        if kaspa.tn10_sync_progress.plan_digest(plan)!=ex[j].generation{return false}
+        let .Ok(done)=kaspa.tn10_sync_progress.commit(path,cat,plan) else{return false};r=move done
+        if !check(s,r,ex[j],j){return false};emit_generation(r,j)?
+        // Fresh authenticated restart after every receive/expand, not only final.
+        if j==2 || j>=5 {
+            let .Ok(reopened)=kaspa.tn10_sync_progress.reopen(path,cat,ss) else{return false}
+            let .Ok(rebound)=kaspa.tn10_multiroute.bind_recovered(a.root,a.reference,reopened,ex[j].generation,ex[j].catalog,ex[j].source,ex[j].checkpoint) else{return false}
+            if !check(rebound,reopened,ex[j],j){return false};s=move rebound;r=move reopened
+        }
+    }
+    let v=kaspa.tn10_multiroute.inspect(s)
+    if index!=8 || v.visible_count!=9 || v.targets.len()!=9 || v.external_direct.len()!=4 || v.external_higher.len()!=39 || v.action.awaiting_uncaptured!=4 ||
+        v.high_water!=416 || v.staged_count!=0 || v.nonlinear_context_count!=0 || v.current_admission || v.active_utxo || v.actual_history_authorized || v.action.route.is_some() || v.action.transmission_allowed{return false}
+    marker("ARCHIVE ACQUISITION COMPLETE visible=9 generations=16 unresolved=4 live_admission=false active_utxo=false\n")?
+    true
+}
+priv fn reject_wrong_route(mut ch:grpc.Channel,tx:grpc.CallSender,rx:grpc.CallReceiver)->bool needs {std.sys.Net,std.sys.Poll,std.sys.Clock} fails {grpc.Status} {
+    let m=kaspa.archive_witness.metadata()[0]
+    let .Some(p)=kaspa.peersync.encode_payload(.RequestRelayBlocks([m.id.clone()])) else{return false}
+    let .Some(w)=kaspa.peerstream.encode_envelope(kaspa.peerstream.Envelope {payload_field:10,request_id:m.route+1,response_id:0,payload:move p},kaspa.archive_witness.LIMIT) else{return false}
+    grpc.Channel.send(mut ch,tx,w)?
+    let e:Option<grpc.Status>=try {let _=grpc.Channel.recv(mut ch,rx)?;.None}catch{err=>.Some(err)}
+    grpc.Channel.release(mut ch,rx)
+    let .Some(x)=e else{return false};x.code==.InvalidArgument
+}
+priv fn exchange(mut ch:grpc.Channel,p:u32,prefix:str,reject:bool)->bool needs {std.sys.Fs,std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Stdio} fails {grpc.Status,std.sys.IoError} {
+    let pair=grpc.Channel.bidi_stream(mut ch,kaspa.archive_witness.PATH,grpc.CallOptions.default().with_timeout_ms(300000))?
+    let tx=pair.0;let rx=pair.1
+    if !handshake(mut ch,tx,rx,p)?{return false}
+    if reject{return reject_wrong_route(mut ch,tx,rx)?}
+    if !acquisition(mut ch,tx,rx,prefix)?{return false}
+    grpc.Channel.half_close(mut ch,tx)?
+    let done=grpc.Channel.recv(mut ch,rx)?;grpc.Channel.release(mut ch,rx)
+    done.is_none()
+}
+priv fn port_arg(s:str)->Option<u16> {
+    if s.len()==0 || s.len()>5{return .None};let v:u64=0
+    for i in 0..s.len(){let b=s.byte(i);if b<48 || b>57{return .None};v=v*10+(b-48).to_u64()}
+    if v<1024 || v>65535{return .None};.Some(v.to_u16())
+}
+priv fn run(port:u16,p:u32,prefix:str,reject:bool)->u8 needs {std.sys.Fs,std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Random,http.HostLookup,std.sys.Stdio,std.sys.Process} fails {std.sys.IoError} {
+    let c:grpc.Channel=try {
+        let cfg=grpc.ChannelConfig.cleartext("127.0.0.1",port)?.with_private_ips().with_connect_timeout_ms(2000).with_default_timeout_ms(300000)
+            .with_envelope_limits(grpc.EnvelopeLimits {max_recv_message_bytes:kaspa.archive_witness.LIMIT,max_send_message_bytes:kaspa.archive_witness.LIMIT}).with_queue_limits(16,131072)
+        grpc.Channel.open(move cfg)?
+    }catch{e=>{std.sys.Stdio.eprintln("local witness connect: $e");return 1}}
+    let ok=try {exchange(mut c,p,prefix,reject)?}catch{_=>{std.sys.Stdio.eprintln("actual archive transfer/evidence failed");false}}
+    grpc.Channel.close(move c)
+    if !ok{return 1}
+    marker("ARCHIVE CLIENT CLOSED protocol=${p} rejected_mode=${reject} PID ${std.sys.Process.pid()}\n")?;0
+}
+pub fn main()->u8 needs {std.sys.Env} {
+    let .Some(s)=std.sys.Env.arg(0) else{return 3};let .Some(v)=std.sys.Env.arg(1) else{return 3};let .Some(prefix)=std.sys.Env.arg(2) else{return 3};let .Some(m)=std.sys.Env.arg(3) else{return 3}
+    if std.sys.Env.arg(4).is_some() || prefix.len()==0 || prefix.len()>2048 || (m!="full" && m!="reject"){return 3}
+    let .Some(port)=port_arg(s) else{return 3};let p:u32=if v=="10"{10}else if v=="11"{11}else{return 3}
+    provide {http.LiteralLookup,std.sys.Host}{try {run(port,p,prefix,m=="reject")?}catch{e=>{std.sys.Stdio.eprintln("local archive client: $e");1}}}
+}

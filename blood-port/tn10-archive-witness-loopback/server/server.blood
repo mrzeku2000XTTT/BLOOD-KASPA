@@ -1,0 +1,117 @@
+// Actual native isolated read-only archive witness service, distinct from
+// production/accepted node or ordinary genesis service. No data advertised.
+namespace kaspa.archive_witness_server
+struct Witness {priv meta:kaspa.archive_witness.Meta,priv wire:Vec<u8>}
+priv fn verified()->Option<Vec<Witness>> {
+    let .Some(pool)=kaspa.archive_witness.proof(5) else{return .None}
+    let rows=kaspa.archive_witness.rows(5);let meta=kaspa.archive_witness.metadata()
+    if rows.len()!=9 || meta.len()!=kaspa.archive_witness.COUNT{return .None}
+    let out:Vec<Witness>=[]
+    for i in 0..meta.len(){
+        let m=meta[i];if m.row>=rows.len() || m.id!=rows[m.row].id{return .None}
+        let raw=response(i)
+        let digest:Vec<u8>=[];digest.push_bytes(std.crypto.sha256(raw))
+        if raw.len()!=m.response_bytes || digest!=m.response_sha{return .None}
+        let .Some(w)=kaspa.peerstream.decode_envelope(raw,kaspa.archive_witness.LIMIT) else{return .None}
+        if w.payload_field!=2 || w.response_id!=m.route || w.request_id!=0{return .None}
+        let .Some(block)=kaspa.peerblockbody.decode_block(w.payload) else{return .None}
+        if block.header.hash!=m.id || block.header.canonical!=rows[m.row].preimage || block.body.transactions.len()!=m.transactions ||
+            block.body.hash_merkle_root!=block.header.header.hash_merkle_root{return .None}
+        let .Ok(q)=kaspa.tn10_bundle.context_for(pool,rows[m.row]) else{return .None}
+        if q.proof.hash!=m.id || !q.proof.passed_declared_target || q.predecessor_status_authenticated || q.live_admission_allowed{return .None}
+        if kaspa.archive_witness.request(m.route,m.id)!=.Some(m.request.clone()){return .None}
+        out.push(Witness {meta:m.clone(),wire:move raw})
+    }
+    .Some(move out)
+}
+priv fn exact_reply(rows:[Witness],at:u64,req:[u8])->Option<Vec<u8>> {
+    if at>=rows.len() || req!=rows[at].meta.request{return .None}
+    .Some(rows[at].wire.clone())
+}
+priv fn limits()->grpc.EnvelopeLimits {grpc.EnvelopeLimits {max_recv_message_bytes:kaspa.archive_witness.LIMIT,max_send_message_bytes:kaspa.archive_witness.LIMIT}}
+struct Handler {
+    pool:Vec<Witness>,local_version:u32,wall:i64,
+    started:bool=false,got_version:bool=false,got_ack:bool=false,sent_ready:bool=false,
+    ready:bool=false,pong_seen:bool=false,rejected:bool=false,negotiated:u32=0,
+    received:Vec<Vec<u8>>=[]
+}
+impl grpc.ServerHandler for Handler {
+    fn start(mut h:Self,mut call:grpc.ServerCall) fails {grpc.Status} {
+        if h.started || !call.path_eq(kaspa.archive_witness.PATH){fail grpc.Status.unimplemented("local archive witness path only")}
+        call.negotiate_response_encoding(.IdentityOnly)
+        let .Some(v)=kaspa.archive_witness.version(h.local_version,true,h.wall) else{fail grpc.Status.internal("Version")}
+        call.send_message(v)?;h.started=true
+    }
+    fn message(mut h:Self,mut call:grpc.ServerCall,raw:Vec<u8>) fails {grpc.Status} {
+        try {handle(mut h,mut call,raw)?}catch{e=>{h.rejected=true;fail e}}
+    }
+    fn half_close(mut h:Self,mut call:grpc.ServerCall) fails {grpc.Status} {
+        if !h.pong_seen || h.received.len()!=kaspa.archive_witness.COUNT{h.rejected=true;fail grpc.Status.failed_precondition("incomplete explicit witness transfer")}
+        call.finish(grpc.Status.ok())
+    }
+    fn cancel(mut h:Self,mut call:grpc.ServerCall,cause:grpc.CancelCause) {h.started=true}
+}
+priv fn handle(mut h:Handler,mut call:grpc.ServerCall,raw:Vec<u8>) fails {grpc.Status} {
+    if !h.sent_ready {
+        let .Some(m)=kaspa.peerhandshake.decode_message(raw) else{fail grpc.Status.invalid_argument("expected fixture handshake")}
+        if m is .Version(v) {
+            if h.got_version || v.user_agent!=kaspa.archive_witness.agent(false) || !v.disable_relay_tx ||
+                (v.protocol_version!=10 && v.protocol_version!=11) || v.peer_id!=kaspa.archive_witness.client_id(v.protocol_version){fail grpc.Status.invalid_argument("explicit local archive fixture peer required")}
+            let .Accepted(p)=kaspa.peerhandshake.gate(v,kaspa.archive_witness.server_id(),[127,0,0,1],[]) else{fail grpc.Status.invalid_argument("peer gate")}
+            h.negotiated=if p<h.local_version{p}else{h.local_version};h.got_version=true
+            call.send_message(kaspa.peerhandshake.encode_verack())?
+        } else if m is .Verack {if h.got_ack{fail grpc.Status.invalid_argument("duplicate Verack")};h.got_ack=true}
+        else{fail grpc.Status.invalid_argument("early Ready")}
+        if h.got_version && h.got_ack {h.sent_ready=true;call.send_message(kaspa.peerhandshake.encode_ready())?};return
+    }
+    if !h.ready {
+        if !(kaspa.peerhandshake.decode_message(raw) is .Some(.Ready)){fail grpc.Status.invalid_argument("expected Ready")}
+        h.ready=true;call.send_message(kaspa.archive_witness.ping(false,kaspa.archive_witness.CHALLENGE))?;return
+    }
+    if !h.pong_seen {
+        if raw!=kaspa.archive_witness.ping(true,kaspa.archive_witness.CHALLENGE){fail grpc.Status.failed_precondition("first challenge Pong required")};h.pong_seen=true;return
+    }
+    let .Some(w)=exact_reply(h.pool,h.received.len(),raw) else{fail grpc.Status.invalid_argument("only exact next pinned archive request")}
+    call.send_message(w)?;h.received.push(raw.clone())
+}
+priv fn marker(s:str) needs {std.sys.Stdio} fails {std.sys.IoError}{std.sys.Stdio.write_out(s)?}
+priv fn line(hex_label:str,data:[u8]) needs {std.sys.Stdio} fails {std.sys.IoError} {
+    let b=std.text.Builder.new();b.push_str(hex_label);for x in data{b.push_hex(x.to_u64(),2,.Lower)};b.push_str("\n");marker(b.finish())?
+}
+priv fn wait(listener:std.os.Fd)->bool needs {std.sys.Poll} fails {std.sys.IoError} {
+    let p=std.sys.Poll.open()?
+    let outcome=try {std.sys.Poll.register_fd(mut p,listener.borrow(),std.sys.Token {raw:1},std.sys.Interest.of(.Readable))?;let ev:Vec<std.sys.PollEvent>=[];let n=std.sys.Poll.wait(mut p,mut ev,.Some(10000000000))?;n>0 && ev.len()>0 && ev[0].readable}
+    std.sys.Poll.close(mut p)?;match outcome {.Ok(x)=>x,.Err(e)=>fail e}
+}
+struct Report {neg:u32,pong:bool,rejected:bool,requests:Vec<Vec<u8>>}
+priv fn serve(p:u32,negative:bool)->u8 needs {std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Process,std.sys.Stdio} fails {std.sys.IoError} {
+    let .Some(pool)=verified() else{std.sys.Stdio.eprintln("pinned original archive evidence refused");return 1}
+    let l=std.sys.Net.listen(std.sys.SocketAddr.localhost(0),std.sys.ListenOptions {backlog:1,reuse_addr:false})?
+    defer std.sys.Net.close_quiet(move l)
+    let port=std.sys.Net.local_port(l)?;let pid=std.sys.Process.pid()
+    marker("READY ARCHIVE 127.0.0.1 ${port} PID ${pid} evidence_only=true\n")?
+    if !wait(l)?{return 2}
+    let fd=std.sys.Net.accept_nonblocking(l)?
+    let cfg=http.H2Config {mode:.Streaming,max_streams:1,max_body:131072,max_send_body:131072,max_buffered:262144,max_send_buffered:262144}
+    let sock:http.H2Socket=try {http.H2Socket.accept(move fd,cfg)?}catch{_=>{std.sys.Stdio.eprintln("local witness HTTP2 accept refused");return 1}}
+    let c=grpc.ServerConnection.new_with_limits(move sock,Handler {pool:move pool,local_version:p,wall:std.sys.Clock.wall().ns/1000000},limits())
+    let start=std.sys.Clock.now()
+    while !c.is_closed() && std.sys.Clock.now()-start<300000000000{c.poll(std.sys.Clock.now()+2000000)}
+    let closed=c.is_closed()
+    let r=c.dual_read<Handler,Report>(|h:Handler| {Report {neg:h.negotiated,pong:h.pong_seen,rejected:h.rejected,requests:h.received.clone()}})
+    c.close()
+    if !closed || !r.pong || r.neg!=p{return 2}
+    if negative {if !r.rejected || r.requests.len()!=0{return 1}}
+    else {if r.rejected || r.requests.len()!=kaspa.archive_witness.COUNT{return 1}}
+    for i in 0..r.requests.len(){line("ACTUAL REQUEST ${i} ",r.requests[i])?}
+    marker("ARCHIVE SERVER CLOSED protocol=${r.neg} matched_pong=true accepted_requests=${r.requests.len()} rejected=${r.rejected} PID ${pid}\n")?
+    0
+}
+pub fn main()->u8 needs {std.sys.Env} {
+    let .Some(v)=std.sys.Env.arg(0) else{return 3};let .Some(m)=std.sys.Env.arg(1) else{return 3}
+    if std.sys.Env.arg(2).is_some() || (m!="full" && m!="reject"){return 3}
+    let p:u32=if v=="11"{11}else if v=="10"{10}else{return 3}
+    provide {std.sys.SystemStdio,std.sys.SystemProcess,std.sys.Net.Live,std.sys.Poll.Live,std.sys.Clock.Live}{
+        try {serve(p,m=="reject")?}catch{e=>{std.sys.Stdio.eprintln("local archive witness: $e");1}}
+    }
+}

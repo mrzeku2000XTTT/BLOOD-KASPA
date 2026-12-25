@@ -1,0 +1,234 @@
+namespace kaspa.block_queue
+
+struct Fixture {pre:Vec<u8>,id:[u8;32],body:Vec<Vec<u8>>,root:[u8;32],now_ms:u64}
+fn be(x:u64)->Vec<u8>{
+    let w:Vec<u8>=Vec.filled(24,0u8)
+    for i in 0..8 {w[23-i]=((x>>(8*i))&255).to_u8()}
+    move w
+}
+fn ident(x:u64)->[u8;32] {
+    let w:[u8;32]=[0u8;32]
+    for i in 0..8 {w[i]=((x>>(8*i))&255).to_u8()}
+    w
+}
+fn as_vec(x:[u8;32])->Vec<u8>{
+    let v:Vec<u8>=[]
+    for b in x {v.push(b)}
+    move v
+}
+fn genesis()->[u8;32] {
+    [0xf8,0x96,0xa3,0x03,0x48,0x73,0xbe,0x17,0x39,0xfc,0x43,0x59,0x23,0x68,0x99,0xfd,0x3d,0x65,0xd2,0xbc,0x94,0xf9,0x78,0x0d,0xf0,0xd0,0xda,0x3e,0xb1,0xcc,0x43,0x70]
+}
+fn anchor()->kaspa.header_pipeline.Anchor {
+    kaspa.header_pipeline.Anchor {record:kaspa.daa_consensus.TrustedRecord {block_id:as_vec(genesis()),
+        blue_work_be:be(0),blue_score:0,daa_score:0,timestamp_ms:0x17c5f62fbb6,bits:0x1e7fffff},
+        difficulty_cache:[],median_cache:[],complete:true}
+}
+fn with_genesis()->Queue {
+    let q=new_queue()
+    assert note_trusted(mut q,genesis(),.Body)==.Inserted
+    move q
+}
+fn parents(f:Fixture)->Vec<[u8;32]> {
+    let out:Vec<[u8;32]>=[]
+    let .Some(h)=kaspa.header.parse_preimage(f.pre) else {return move out}
+    for i in 0..h.level_counts[0] {out.push(bytes32(h.parents[i*32..(i+1)*32]))}
+    move out
+}
+fn total(v:[Vec<u8>])->u64 {
+    let n:u64=0
+    for row in v {n+=row.len()}
+    n
+}
+test "actual public block waits for missing headers and duplicate input is idempotent" {
+    let f=public_2()
+    let q=with_genesis()
+    assert submit_header(mut q,f.pre,f.id)==.Inserted
+    assert submit_header(mut q,f.pre,f.id)==.Duplicate
+    assert count(q)==1 && used_bytes(q)==f.pre.len()
+    assert submit_body(mut q,f.id,f.body)==.Inserted
+    assert submit_body(mut q,f.id,f.body)==.Duplicate
+    assert count(q)==1 && used_bytes(q)==f.pre.len()+total(f.body)
+    assert ready(q)==[f.id]
+    assert attempt(mut q,f.id,f.now_ms,anchor(),[],genesis())==.Some(.WaitingHeaders)
+    let .Some(s)=status(q,f.id) else {assert false;return}
+    assert s.attempts==1 && s.dependencies.missing_headers==parents(f)
+    assert s.header is .Some(.ContextFailure(.Unavailable(.MissingParent)))
+    assert s.body is .Some(.Accepted(_))
+    assert ready(q).len()==0
+    // Newly supplied trusted status of all direct parents schedules retry.
+    for p in parents(f) {assert note_trusted(mut q,p,.Header)==.Inserted}
+    assert ready(q)==[f.id]
+}
+test "actual public retry after known-parent statuses still requires complete trusted context" {
+    let f=public_2()
+    let q=with_genesis()
+    assert submit_header(mut q,f.pre,f.id)==.Inserted
+    assert submit_body(mut q,f.id,f.body)==.Inserted
+    assert attempt(mut q,f.id,f.now_ms,anchor(),[],genesis())==.Some(.WaitingHeaders)
+    for p in parents(f) {assert note_trusted(mut q,p,.Header)==.Inserted}
+    assert ready(q)==[f.id]
+    assert attempt(mut q,f.id,f.now_ms,anchor(),[],genesis())==.Some(.WaitingTrustedContext)
+    let .Some(s)=status(q,f.id) else {assert false;return}
+    assert s.attempts==2 && s.dependencies.missing_headers.len()==0
+    assert s.dependencies.missing_bodies==parents(f)
+    assert s.header is .Some(.ContextFailure(.Unavailable(.MissingParent)))
+    assert s.body is .Some(.Accepted(_))
+    assert known(q,f.id).is_none()
+    assert ready(q).len()==0
+    // Newly learned invalid status requeues even a context-blocked child.
+    let ps=parents(f)
+    assert note_trusted(mut q,ps[0],.Invalid)==.Advanced
+    assert ready(q)==[f.id]
+}
+test "actual public invalid ancestor status overrides missing parent after isolation" {
+    let f=public_2()
+    let q=with_genesis()
+    assert submit_header(mut q,f.pre,f.id)==.Inserted
+    assert submit_body(mut q,f.id,f.body)==.Inserted
+    let p=parents(f)
+    assert note_trusted(mut q,p[p.len()-1],.Invalid)==.Inserted
+    assert ready(q)==[f.id]
+    assert attempt(mut q,f.id,f.now_ms,anchor(),[],genesis())==.Some(.InvalidAncestor)
+    let .Some(s)=status(q,f.id) else {assert false;return}
+    assert s.dependencies.invalid_parent==.Some(p[p.len()-1])
+    assert s.dependencies.missing_headers.len()==0
+    assert s.header is .Some(.ContextFailure(.Unavailable(.MissingParent)))
+    assert s.body is .Some(.Accepted(_))
+    assert s.attempts==1 && ready(q).len()==0
+    assert note_trusted(mut q,p[p.len()-1],.Body)==.Conflict
+}
+test "wrong public body is retryable, exact replacement corrects root and cannot be overwritten" {
+    let a=public_0();let b=public_1()
+    let q=with_genesis()
+    assert submit_body(mut q,a.id,a.body)==.UnknownHeader
+    assert submit_header(mut q,a.pre,a.id)==.Inserted
+    assert submit_body(mut q,a.id,b.body)==.Inserted
+    assert submit_body(mut q,a.id,b.body)==.Duplicate
+    let .Some(s)=status(q,a.id) else {assert false;return}
+    assert s.body==.Some(.Rejected(.BadMerkleRoot(a.root,b.root)))
+    assert used_bytes(q)==a.pre.len()+total(b.body)
+    assert submit_body(mut q,a.id,a.body)==.Replaced
+    assert used_bytes(q)==a.pre.len()+total(a.body)
+    assert submit_body(mut q,a.id,b.body)==.AlreadyBound
+    assert submit_body(mut q,a.id,a.body)==.Duplicate
+    assert attempt(mut q,a.id,a.now_ms,anchor(),[],genesis())==.Some(.WaitingHeaders)
+    let .Some(s2)=status(q,a.id) else {assert false;return}
+    assert s2.body is .Some(.Accepted(_))
+    assert s2.header is .Some(.ContextFailure(.Unavailable(.MissingParent)))
+}
+test "header-only attempt really checks isolation; untrusted scope cannot synthesize context" {
+    let f=public_1()
+    let q=new_queue()
+    assert submit_header(mut q,f.pre,f.id)==.Inserted
+    assert attempt(mut q,f.id,f.now_ms,anchor(),[],genesis())==.Some(.WaitingHeaders)
+    let .Some(s)=status(q,f.id) else {assert false;return}
+    assert s.body.is_none() && s.header is .Some(.ContextFailure(.Unavailable(.UntrustedAnchor)))
+    for p in parents(f) {assert note_trusted(mut q,p,.Body)==.Inserted}
+    assert attempt(mut q,f.id,f.now_ms,anchor(),[],genesis())==.Some(.WaitingTrustedContext)
+    let .Some(t)=status(q,f.id) else {assert false;return}
+    assert t.header is .Some(.ContextFailure(.Unavailable(.UntrustedAnchor)))
+    assert t.dependencies.missing_headers.len()==0 && t.dependencies.missing_bodies.len()==0
+    assert note_trusted(mut q,f.id,.Invalid)==.Inserted
+    assert ready(q)==[f.id]
+    assert attempt(mut q,f.id,f.now_ms,anchor(),[],genesis())==.Some(.KnownInvalid)
+    let .Some(u)=status(q,f.id) else {assert false;return}
+    assert u.header.is_none()
+    assert ready(q).len()==0
+}
+test "committed invalid body not reinterpreted as a retryable wrong Merkle root" {
+    let f=committed_invalid_body()
+    let q=new_queue()
+    assert submit_header(mut q,f.pre,f.id)==.Inserted
+    assert submit_body(mut q,f.id,f.body)==.Inserted
+    let .Some(s)=status(q,f.id) else {assert false;return}
+    assert s.body==.Some(.Rejected(.FirstTxNotCoinbase))
+    assert submit_body(mut q,f.id,public_0().body)==.AlreadyBound
+    assert known(q,f.id).is_none()
+}
+
+fn synthetic_header(parents:[[u8;32]],stamp:u64,nonce:u64) -> kaspa.header.Header {
+    let flat:Vec<u8>=[]
+    for p in parents {for b in p {flat.push(b)}}
+    kaspa.header.Header {version:2,level_counts:[parents.len()],parents:move flat,
+        hash_merkle_root:Vec.filled(32,0u8),accepted_id_merkle_root:Vec.filled(32,0u8),utxo_commitment:Vec.filled(32,0u8),
+        timestamp:stamp,bits:0,nonce:nonce,daa_score:0,blue_score:0,blue_work_be:be(0),pruning_point:Vec.filled(32,0u8)}
+}
+test "pending parent tasks defer earlier-arriving child and release after parent group attempt" {
+    // Deliberately zero-target unproved synthetic headers; no mining or
+    // fabricated prior accepted status. Actual isolation will be unsupported.
+    let child_a=synthetic_header([ident(99)],100,1)
+    let child_b=synthetic_header([ident(99)],100,2)
+    let .Some(pa)=kaspa.hash.header_hash(child_a) else {assert false;return}
+    let .Some(pb)=kaspa.hash.header_hash(child_b) else {assert false;return}
+    let child=synthetic_header([bytes32(pa),bytes32(pb)],101,3)
+    let .Some(pc)=kaspa.hash.header_hash(child) else {assert false;return}
+    let .Some(a)=kaspa.header.preimage(child_a) else {assert false;return}
+    let .Some(b)=kaspa.header.preimage(child_b) else {assert false;return}
+    let .Some(c)=kaspa.header.preimage(child) else {assert false;return}
+    let q=new_queue()
+    // Child arrives first; then second parent; then first parent.
+    assert submit_header(mut q,c,pc)==.Inserted
+    assert submit_header(mut q,b,pb)==.Inserted
+    assert submit_header(mut q,a,pa)==.Inserted
+    assert ready(q)==[bytes32(pb),bytes32(pa)]
+    assert attempt(mut q,bytes32(pc),101,anchor(),[],genesis()).is_none()
+    assert attempt(mut q,bytes32(pb),101,anchor(),[],genesis())==.Some(.HeaderUnavailable)
+    assert ready(q)==[bytes32(pa)]
+    assert attempt(mut q,bytes32(pa),101,anchor(),[],genesis())==.Some(.HeaderUnavailable)
+    assert ready(q)==[bytes32(pc)]
+    assert attempt(mut q,bytes32(pc),101,anchor(),[],genesis())==.Some(.HeaderUnavailable)
+    assert known(q,bytes32(pa)).is_none() && known(q,bytes32(pb)).is_none()
+    // Failure of a local attempt never turns into an authenticated invalid
+    // status or invents permanent invalid ancestry.
+    let .Some(s)=status(q,bytes32(pc)) else {assert false;return}
+    assert s.dependencies.invalid_parent.is_none() && s.dependencies.missing_headers==[bytes32(pa),bytes32(pb)]
+    assert s.attempts==1
+}
+
+fn synthetic_pass()->kaspa.header_pipeline.PipelineResult {
+    // Pure scheduler classification witness; not an actual block proof.
+    .PartialPass(0,kaspa.header_pipeline.Report {selected_parent:ident(9),blue_score:1,
+        blue_work_be:[0u8;24],daa_score:0,bits:1,median_time:0,mergeset_size:1,difficulty_window_size:0,median_window_size:0})
+}
+test "stage reducer separates header, body dependencies, retry and future-validation gates" {
+    let q=new_queue();let p=ident(5)
+    let h=synthetic_pass()
+    let good:Option<kaspa.block_body_validation.Outcome>=.Some(.Accepted(kaspa.block_body_validation.Totals {compute:0,transient:0,storage_commitment:0}))
+    assert classify(h,good,dependencies(q,[p]))==.WaitingHeaders
+    assert note_trusted(mut q,p,.Header)==.Inserted
+    let d=dependencies(q,[p])
+    assert classify(h,.None,d)==.AwaitingBody
+    assert classify(h,.Some(.Rejected(.BadMerkleRoot(ident(1),ident(2)))),d)==.RetryBody
+    assert classify(h,.Some(.MalformedOrUnsupported),d)==.RetryBody
+    assert classify(h,.Some(.Rejected(.FirstTxNotCoinbase)),d)==.BodyRejected
+    assert classify(h,good,d)==.WaitingBodies
+    assert note_trusted(mut q,p,.Body)==.Advanced
+    assert classify(h,good,dependencies(q,[p]))==.AwaitingFurtherValidation
+    assert note_trusted(mut q,p,.Invalid)==.Advanced
+    assert classify(h,good,dependencies(q,[p]))==.InvalidAncestor
+    assert classify(.IsolationFailure(.Rejected(.InvalidPoW)),good,dependencies(q,[p]))==.HeaderRejected
+    assert classify(.ContextFailure(.Unavailable(.MissingParent)),good,dependencies(q,[]))==.WaitingTrustedContext
+    assert classify(.ContextFailure(.Reject(.TimeTooOld(1,1))),good,dependencies(q,[]))==.HeaderContextRejected
+}
+
+test "identity and bounds fail atomically; trusted state transitions monotone" {
+    let q=new_queue();let f=public_0()
+    assert submit_header(mut q,f.pre,ident(10))==.IdentityMismatch
+    assert submit_header(mut q,[1,2],f.id)==.MalformedHeader
+    assert submit_header(mut q,f.pre,[1])==.MalformedHeader
+    assert submit_header(mut q,Vec.filled(MAX_HEADER_BYTES+1,0u8),f.id)==.Capacity
+    assert count(q)==0 && used_bytes(q)==0
+    assert submit_header(mut q,f.pre,f.id)==.Inserted
+    let prior=used_bytes(q)
+    assert submit_body(mut q,f.id,[])==.MalformedBody
+    assert submit_body(mut q,f.id,[Vec.filled(65537,0u8)])==.Capacity
+    assert used_bytes(q)==prior
+    assert note_trusted(mut q,ident(0),.Header)==.InvalidId
+    assert note_trusted(mut q,[254u8;32],.Header)==.InvalidId
+    assert note_trusted(mut q,ident(1),.Body)==.Inserted
+    assert note_trusted(mut q,ident(1),.Body)==.AlreadyKnown
+    assert note_trusted(mut q,ident(1),.Header)==.Conflict
+    for i in 2..MAX_KNOWN+1 {assert note_trusted(mut q,ident(i),.Header)==.Inserted}
+    assert note_trusted(mut q,ident(MAX_KNOWN+1),.Header)==.Capacity
+}

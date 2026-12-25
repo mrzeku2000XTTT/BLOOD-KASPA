@@ -1,0 +1,328 @@
+// Deterministic bounded offline processing queue. No consensus status writes.
+// Actual subset validators are called; successful subset never means UTXOValid.
+namespace kaspa.block_queue
+
+pub const MAX_ROWS:u64=128
+pub const MAX_KNOWN:u64=256
+pub const MAX_HEADER_BYTES:u64=65536
+pub const MAX_BODY_BYTES:u64=1048576
+pub const MAX_QUEUE_BYTES:u64=16777216
+
+// External *trusted* status witnesses, not a way to authenticate a peer.
+@derive(Copy,Eq)
+pub enum Known { Header, Body, Invalid }
+@derive(Copy,Eq)
+pub enum KnownUpdate { Inserted, Advanced, AlreadyKnown, Conflict, Capacity, InvalidId }
+@derive(Copy,Eq)
+pub enum Submission { Inserted, Replaced, Duplicate, AlreadyBound, UnknownHeader,
+    MalformedHeader, IdentityMismatch, ConflictingHeader, Capacity, MalformedBody }
+
+@derive(Copy,Eq)
+pub enum Phase {
+    Queued,
+    KnownInvalid,
+    HeaderRejected,
+    HeaderUnavailable,
+    InvalidAncestor,
+    WaitingHeaders,
+    WaitingTrustedContext,
+    HeaderContextRejected,
+    AwaitingBody,
+    RetryBody,
+    BodyRejected,
+    WaitingBodies,
+    AwaitingFurtherValidation
+}
+pub struct Dependencies {
+    invalid_parent:Option<[u8;32]>,
+    missing_headers:Vec<[u8;32]>,
+    missing_bodies:Vec<[u8;32]>
+}
+pub struct Status {
+    phase:Phase,
+    attempts:u64,
+    dependencies:Dependencies,
+    header:Option<kaspa.header_pipeline.PipelineResult>,
+    body:Option<kaspa.block_body_validation.Outcome>
+}
+@derive(Copy)
+struct KnownRow { id:[u8;32], state:Known }
+struct Entry {
+    id:[u8;32],
+    raw:Vec<u8>,
+    parents:Vec<[u8;32]>,
+    body:Vec<Vec<u8>>,
+    body_bytes:u64,
+    phase:Phase,
+    attempts:u64,
+    header_result:Option<kaspa.header_pipeline.PipelineResult>,
+    body_result:Option<kaspa.block_body_validation.Outcome>
+}
+pub struct Queue {
+    priv entries:Vec<Entry>,
+    priv known:Vec<KnownRow>,
+    priv used_bytes:u64
+}
+pub fn new_queue() -> Queue { Queue {entries:[],known:[],used_bytes:0} }
+pub fn count(q:Queue) -> u64 { q.entries.len() }
+pub fn used_bytes(q:Queue) -> u64 {q.used_bytes}
+
+fn bytes32(v:[u8]) -> [u8;32] {
+    let out:[u8;32]=[0u8;32]
+    for i in 0..32 {out[i]=v[i]}
+    out
+}
+fn find(q:Queue,id:[u8;32]) -> Option<u64> {
+    for i in 0..q.entries.len() {if q.entries[i].id==id {return .Some(i)}}
+    .None
+}
+fn known_index(q:Queue,id:[u8;32]) -> Option<u64> {
+    for i in 0..q.known.len() {if q.known[i].id==id {return .Some(i)}}
+    .None
+}
+pub fn known(q:Queue,id:[u8;32]) -> Option<Known> {
+    let .Some(i)=known_index(q,id) else {return .None}
+    .Some(q.known[i].state)
+}
+
+// No automatic promotion from a local subset outcome to external trust.
+// Known invalid is terminal; pruning/downgrade and status-store authentication
+// belong to a future state service. Explicit invalid can supersede prior known.
+pub fn note_trusted(mut q:Queue,id:[u8;32],state:Known) -> KnownUpdate {
+    if id==[0u8;32] || id==[254u8;32] {return .InvalidId}
+    if known_index(q,id) is .Some(i) {
+        let old=q.known[i].state
+        if old==state {return .AlreadyKnown}
+        if old==.Invalid || (old==.Body && state==.Header) {return .Conflict}
+        q.known[i].state=state
+        return .Advanced
+    }
+    if q.known.len()>=MAX_KNOWN {return .Capacity}
+    q.known.push(KnownRow {id:id,state:state})
+    .Inserted
+}
+
+// Header dependency status precedence from pinned check_parents_exist. Invalid
+// overrides earlier missing; preserve original order of absent IDs.
+pub fn dependencies(q:Queue,parents:[[u8;32]]) -> Dependencies {
+    let missing_headers:Vec<[u8;32]>=[]
+    let missing_bodies:Vec<[u8;32]>=[]
+    for p in parents {
+        let state=known(q,p)
+        if state==.Some(.Invalid) {
+            return Dependencies {invalid_parent:.Some(p),missing_headers:[],missing_bodies:[]}
+        }
+        if state.is_none() {missing_headers.push(p)}
+        if state!=.Some(.Body) {missing_bodies.push(p)}
+    }
+    Dependencies {invalid_parent:.None,missing_headers:move missing_headers,missing_bodies:move missing_bodies}
+}
+
+pub fn submit_header(mut q:Queue,raw:[u8],claimed:[u8]) -> Submission {
+    if raw.len()>MAX_HEADER_BYTES {return .Capacity}
+    if claimed.len()!=32 {return .MalformedHeader}
+    let .Some(h)=kaspa.header.parse_preimage(raw) else {return .MalformedHeader}
+    let .Some(hash)=kaspa.hash.header_hash(h) else {return .MalformedHeader}
+    let id=bytes32(hash)
+    if id!=bytes32(claimed) {return .IdentityMismatch}
+    if find(q,id) is .Some(i) {
+        if q.entries[i].raw.len()!=raw.len() {return .ConflictingHeader}
+        for j in 0..raw.len() {if q.entries[i].raw[j]!=raw[j] {return .ConflictingHeader}}
+        return .Duplicate
+    }
+    if q.entries.len()>=MAX_ROWS || raw.len()>MAX_QUEUE_BYTES-q.used_bytes {return .Capacity}
+    // Store exactly the declared direct parent hashes; metadata validation
+    // remains a real isolation gate; only limit local scheduling fanout here.
+    let parents:Vec<[u8;32]>=[]
+    if h.level_counts.len()>0 {
+        if h.level_counts[0]>16 {return .MalformedHeader}
+        for i in 0..h.level_counts[0] {parents.push(bytes32(h.parents[i*32..(i+1)*32]))}
+    }
+    let bytes:Vec<u8>=[]
+    for b in raw {bytes.push(b)}
+    q.entries.push(Entry {id:id,raw:move bytes,parents:move parents,body:[],body_bytes:0,
+        phase:.Queued,attempts:0,header_result:.None,body_result:.None})
+    q.used_bytes+=raw.len()
+    .Inserted
+}
+
+fn same_body(a:[Vec<u8>],b:[Vec<u8>]) -> bool {
+    if a.len()!=b.len() {return false}
+    for i in 0..a.len() {if a[i]!=b[i] {return false}}
+    true
+}
+fn copy_body(v:[Vec<u8>]) -> Vec<Vec<u8>> {
+    let rows:Vec<Vec<u8>>=[]
+    for r in v {rows.push(r.clone())}
+    move rows
+}
+
+// Store one candidate body per immutable header, run real bound-body
+// isolation immediately. Wrong root or unsupported bytes may be replaced;
+// a previously root-bound accepted body is never overwritten by a retry.
+pub fn submit_body(mut q:Queue,id:[u8;32],body:[Vec<u8>]) -> Submission {
+    let .Some(i)=find(q,id) else {return .UnknownHeader}
+    if body.len()==0 {return .MalformedBody}
+    if same_body(q.entries[i].body,body) {return .Duplicate}
+    if q.entries[i].body_result is .Some(prior) {
+        if prior is .Accepted(_) ||
+            (prior is .Rejected(_) && !(prior is .Rejected(.BadMerkleRoot(_,_))) && !(prior is .Rejected(.NoTransactions))) {
+            // Supported body rules after the Merkle gate bind this committed
+            // body too, even when a body rule rejected it.
+            return .AlreadyBound
+        }
+    }
+    if body.len()>128 {return .Capacity}
+    let total:u64=0
+    for tx in body {
+        if tx.len()>65536 || tx.len()>MAX_BODY_BYTES-total {return .Capacity}
+        total+=tx.len()
+    }
+    let retained=q.used_bytes-q.entries[i].body_bytes
+    if total>MAX_QUEUE_BYTES-retained {return .Capacity}
+    let .Some(h)=kaspa.header.parse_preimage(q.entries[i].raw) else {return .MalformedHeader}
+    let .Ok(b)=kaspa.block_admission.check_bound_body(h,id,body) else {return .IdentityMismatch}
+    let replace=q.entries[i].body.len()>0
+    q.entries[i].body=copy_body(body)
+    q.entries[i].body_bytes=total
+    q.entries[i].body_result=.Some(b.body)
+    // A changed candidate body needs a fresh actual integrated review.
+    q.entries[i].phase=.Queued
+    q.used_bytes=retained+total
+    if replace {.Replaced} else {.Inserted}
+}
+
+fn scope_known(q:Queue,a:kaspa.header_pipeline.Anchor,previous:[kaspa.header.Header]) -> bool {
+    if !a.complete || a.record.block_id.len()!=32 || a.record.blue_work_be.len()!=24 ||
+        previous.len()+2>128 || a.difficulty_cache.len()>661 || a.median_cache.len()>27 {return false}
+    // Keep untrusted/out-of-scope material out of temporary cloned snapshots.
+    for r in a.difficulty_cache {
+        if r.block_id.len()!=32 || r.blue_work_be.len()!=24 {return false}
+    }
+    for r in a.median_cache {
+        if r.block_id.len()!=32 || r.blue_work_be.len()!=24 {return false}
+    }
+    let a_status=known(q,bytes32(a.record.block_id))
+    if a_status!=.Some(.Header) && a_status!=.Some(.Body) {return false}
+    for h in previous {
+        if h.parents.len()>MAX_HEADER_BYTES || h.level_counts.len()>255 {return false}
+        let .Some(raw)=kaspa.header.preimage(h) else {return false}
+        if raw.len()>MAX_HEADER_BYTES {return false}
+        let .Some(hash)=kaspa.hash.header_hash(h) else {return false}
+        let s=known(q,bytes32(hash))
+        if s!=.Some(.Header) && s!=.Some(.Body) {return false}
+    }
+    true
+}
+
+// This reduction only creates local scheduler phases. It cannot write
+// StatusInvalid or StatusUTXOPendingVerification to any external store.
+fn classify(header:kaspa.header_pipeline.PipelineResult,body:Option<kaspa.block_body_validation.Outcome>,d:Dependencies) -> Phase {
+    if header is .IsolationFailure(failure) {
+        if failure is .UnsupportedProof || failure is .UnsupportedParameters {return .HeaderUnavailable}
+        return .HeaderRejected
+    }
+    if d.invalid_parent.is_some() {return .InvalidAncestor}
+    if d.missing_headers.len()>0 {return .WaitingHeaders}
+    if header is .ContextFailure(failure) {
+        if failure is .Reject(_) {return .HeaderContextRejected}
+        return .WaitingTrustedContext
+    }
+    if !(header is .PartialPass(_,_)) {return .WaitingTrustedContext}
+    let .Some(result)=body else {return .AwaitingBody}
+    if result is .Accepted(_) {
+        if d.missing_bodies.len()>0 {return .WaitingBodies}
+        return .AwaitingFurtherValidation
+    }
+    if result is .Rejected(.BadMerkleRoot(_,_)) || result is .Rejected(.NoTransactions) ||
+        result is .MalformedOrUnsupported {return .RetryBody}
+    .BodyRejected
+}
+
+fn pending_parent(q:Queue,parents:[[u8;32]]) -> bool {
+    for p in parents {
+        if find(q,p) is .Some(i) {
+            if q.entries[i].phase==.Queued {return true}
+        }
+    }
+    false
+}
+
+// One explicitly requested reevaluation. Missing dependencies are discovered
+// locally, but actual isolation/subset result is obtained each time. If
+// authoritative scope is absent, force a genuine unavailable-context result
+// rather than interpreting untrusted supplied predecessor headers as known.
+pub fn attempt(mut q:Queue,id:[u8;32],now_ms:u64,a:kaspa.header_pipeline.Anchor,
+        previous:[kaspa.header.Header],pruning:[u8;32]) -> Option<Phase> {
+    let .Some(i)=find(q,id) else {return .None}
+    if pending_parent(q,q.entries[i].parents) || q.entries[i].attempts==std.u64.MAX {return .None}
+    q.entries[i].attempts+=1
+    if known(q,id)==.Some(.Invalid) {
+        q.entries[i].header_result=.None
+        q.entries[i].phase=.KnownInvalid
+        return .Some(.KnownInvalid)
+    }
+    let .Some(h)=kaspa.header.parse_preimage(q.entries[i].raw) else {
+        q.entries[i].header_result=.None
+        q.entries[i].phase=.HeaderRejected
+        return .Some(.HeaderRejected)
+    }
+    let deps=dependencies(q,q.entries[i].parents)
+    let scope=scope_known(q,a,previous)
+    let anchor=if scope {a.clone()} else {
+        kaspa.header_pipeline.Anchor {record:kaspa.daa_consensus.TrustedRecord {
+            block_id:[],blue_work_be:[],blue_score:0,daa_score:0,timestamp_ms:0,bits:0},
+            difficulty_cache:[],median_cache:[],complete:false}
+    }
+    let prev:Vec<kaspa.header.Header>=[]
+    if scope {for p in previous {prev.push(p.clone())}}
+    let header_result:Option<kaspa.header_pipeline.PipelineResult>=.None
+    let body_result:Option<kaspa.block_body_validation.Outcome>=.None
+    if q.entries[i].body.len()==0 {
+        header_result=.Some(kaspa.header_pipeline.check_tn10(h,id,now_ms,anchor,prev,pruning))
+    } else {
+        let r=kaspa.block_admission.review_tn10(h,id,q.entries[i].body,now_ms,anchor,prev,pruning)
+        if r is .PartialPass(v) {
+            header_result=.Some(v.header.clone())
+            body_result=.Some(v.body)
+        } else if r is .Incomplete(v) {
+            header_result=.Some(v.header.clone())
+            body_result=.Some(v.body)
+        }
+    }
+    let .Some(result)=header_result else {
+        q.entries[i].phase=.HeaderRejected
+        return .Some(.HeaderRejected)
+    }
+    let phase=classify(result,body_result,deps)
+    q.entries[i].phase=phase
+    q.entries[i].header_result=.Some(move result)
+    q.entries[i].body_result=body_result
+    .Some(phase)
+}
+pub fn status(q:Queue,id:[u8;32]) -> Option<Status> {
+    let .Some(i)=find(q,id) else {return .None}
+    let e=q.entries[i]
+    .Some(Status {phase:e.phase,attempts:e.attempts,dependencies:dependencies(q,e.parents),
+        header:e.header_result.clone(),body:e.body_result})
+}
+
+// Deterministic arrival-order readiness, no background workers or busy loop.
+// Caller supplies updated authoritative state/context and explicitly retries.
+// Context-blocked and time/unsupported-proof failures need explicit retry.
+pub fn ready(q:Queue) -> Vec<[u8;32]> {
+    let out:Vec<[u8;32]>=[]
+    for e in q.entries {
+        if pending_parent(q,e.parents) {continue}
+        let d=dependencies(q,e.parents)
+        let invalid=known(q,e.id)==.Some(.Invalid) && e.phase!=.KnownInvalid
+        let new_invalid_parent=d.invalid_parent.is_some() && e.phase!=.InvalidAncestor &&
+            e.phase!=.KnownInvalid && e.phase!=.HeaderRejected && e.phase!=.HeaderUnavailable
+        if e.phase==.Queued || invalid || new_invalid_parent ||
+            (e.phase==.WaitingHeaders && (d.invalid_parent.is_some() || d.missing_headers.len()==0)) ||
+            (e.phase==.WaitingBodies && (d.invalid_parent.is_some() || d.missing_bodies.len()==0)) {
+            out.push(e.id)
+        }
+    }
+    move out
+}

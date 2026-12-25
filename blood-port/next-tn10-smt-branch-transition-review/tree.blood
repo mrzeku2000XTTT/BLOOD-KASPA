@@ -1,0 +1,140 @@
+// Read-only SLO SMT physical branch transition (bounded complete leaf set).
+// Exact pinned compute_root_update order, including forced promotion tombstones.
+// Complete independent leaf rebuild is required before authorizing a plan.
+namespace kaspa.smtbranch
+@derive(Copy,Eq)
+pub enum Error{Bounds,Malformed,Duplicate,Root,Transition,Marker,Scope,Binding,Authority}
+pub struct Key{pub depth:u8,pub prefix:Vec<u8>}
+pub struct Leaf{pub key:Vec<u8>,pub hash:Vec<u8>}
+pub struct Node{pub key:Key,pub value:Vec<u8>} // 0=tombstone,32=internal,64=collapsed
+pub struct Tree{priv leaves:Vec<Leaf>,priv nodes:Vec<Node>,priv root:Vec<u8>}
+pub struct Transition{priv before:Tree,priv after:Tree,priv updates:Vec<Leaf>,priv changes:Vec<Node>}
+priv struct Engine{empty:Vec<Vec<u8>>}
+fn hx(s:[u8])->Vec<u8>{let o:Vec<u8>=[];for i in 0..s.len()/2{let a=s[2*i];let b=s[2*i+1];o.push(((if a<=57{a-48}else{a-87})<<4)|(if b<=57{b-48}else{b-87}))};move o}
+fn sha(v:[u8])->Vec<u8>{let o:Vec<u8>=[];for x in std.crypto.sha256(v){o.push(x)};move o}
+fn n(mut b:Vec<u8>,v:u64){for j in 0..8{b.push(((v>>(8*j))&255).to_u8())}}
+fn blob(mut b:Vec<u8>,v:[u8]){n(mut b,v.len());for x in v{b.push(x)}}
+fn hashes(mut b:Vec<u8>,v:[Vec<u8>]){n(mut b,v.len());for x in v{blob(mut b,x)}}
+fn bytes(x:[u8])->Vec<u8>{let b:Vec<u8>=[];for y in x{b.push(y)};move b}
+fn zero()->Vec<u8>{Vec.filled(32,0u8)}
+fn cmp(a:[u8],b:[u8])->std.Ordering{for i in 0..32{if a[i]<b[i]{return .Less};if a[i]>b[i]{return .Greater}};.Equal}
+fn kc(a:Key,b:Key)->std.Ordering{if a.depth<b.depth{.Less}else{if a.depth>b.depth{.Greater}else{cmp(a.prefix,b.prefix)}}}
+fn same(a:Key,b:Key)->bool{a.depth==b.depth&&a.prefix==b.prefix}
+fn bit(k:[u8],d:u64)->bool{(k[d/8]&(128u8>>(d%8).to_u8()))!=0}
+pub fn branch_key(depth:u8,k:[u8])->Result<Key,Error>{
+ if k.len()!=32{return .Err(.Malformed)}
+ let b=Vec.filled(32,0u8);let d=depth.to_u64()
+ for i in 0..d/8{b[i]=k[i]};if d%8!=0{b[d/8]=k[d/8]&((255u64<<(8-d%8))&255).to_u8()}
+ .Ok(Key{depth:depth,prefix:move b})
+}
+fn child(k:Key,right:bool)->Key{
+ let p=k.prefix.clone();let d=k.depth.to_u64()
+ if right{p[d/8]|=128u8>>(d%8).to_u8()}
+ Key{depth:k.depth+1,prefix:move p}
+}
+fn b3(tag:[u8],input:[u8])->Vec<u8>{
+ let k:[u8;32]=[0u8;32];for i in 0..tag.len(){k[i]=tag[i]}
+ let o:Vec<u8>=[];for x in std.hash.blake3_keyed(k,input){o.push(x)};move o
+}
+fn pair(tag:[u8],a:[u8],b:[u8])->Vec<u8>{let d=bytes(a);for x in b{d.push(x)};b3(tag,d)}
+pub fn leaf_hash(tip:[u8],score:u64)->Result<Vec<u8>,Error>{if tip.len()!=32{return .Err(.Malformed)};let d=bytes(tip);n(mut d,score);.Ok(b3(b"SeqCommitActiveLeaf",d))}
+fn engine()->Engine{
+ let e:Vec<Vec<u8>>=[zero()];for i in 1..257{e.push(pair(b"SeqCommitActiveNode",e[i-1],e[i-1]))};Engine{empty:move e}
+}
+fn value(e:Engine,v:[u8],height:u64)->Vec<u8>{
+ if v.len()==0{return e.empty[height].clone()};if v.len()==32{return bytes(v)}
+ pair(b"SeqCommitActiveCollapsedNode",v[0..32],v[32..64])
+}
+fn collapsed(u:Leaf)->Vec<u8>{if u.hash==zero(){return []};let r=u.key.clone();for b in u.hash{r.push(b)};move r}
+fn find(a:[Node],k:Key)->Option<u64>{for i in 0..a.len(){if same(a[i].key,k){return .Some(i)}};.None}
+fn read(base:[Node],delta:[Node],k:Key)->Vec<u8>{if find(delta,k)is .Some(i){return delta[i].value.clone()};if find(base,k)is .Some(i){return base[i].value.clone()};[]}
+fn record(mut d:Vec<Node>,k:Key,v:[u8]){
+ let x=Node{key:k.clone(),value:bytes(v)}
+ if find(d,k)is .Some(i){d[i]=move x}else{d.push(move x)}
+}
+fn merged(e:Engine,l:[u8],r:[u8],depth:u64)->Vec<u8>{
+ if l.len()==0&&r.len()==0{return []}
+ if l.len()==64&&r.len()==0{return bytes(l)}
+ if l.len()==0&&r.len()==64{return bytes(r)}
+ pair(b"SeqCommitActiveNode",value(e,l,255-depth),value(e,r,255-depth))
+}
+fn partition(u:[Leaf],depth:u64,right:bool)->Vec<Leaf>{let s:Vec<Leaf>=[];for x in u{if bit(x.key,depth)==right{s.push(x.clone())}};move s}
+fn subtree(e:Engine,base:[Node],mut delta:Vec<Node>,u:[Leaf],depth:u64)->Result<Vec<u8>,Error>{
+ if u.len()==0||depth>255||u.len()>65||delta.len()>4096{return .Err(.Bounds)}
+ let k=branch_key(depth.to_u8(),u[0].key)?;let old=read(base,delta,k)
+ if u.len()==1&&old.len()==0{
+  let v=collapsed(u[0]);if v.len()!=0{record(mut delta,k,v)};return .Ok(move v)
+ }
+ if u.len()==1&&old.len()==64&&old[0..32]==u[0].key{
+  let v=collapsed(u[0]);if old!=v{record(mut delta,k,v)};return .Ok(move v)
+ }
+ let extended:Vec<Leaf>=[];for x in u{extended.push(x.clone())}
+ let old_for_write=old.clone()
+ // expand_singleton normalizes the prior collapsed node to absent,
+ // inserts its untouched leaf exactly once; prior collapsed parent write
+ // then unconditional if nonempty.
+ if old.len()==64{
+  old_for_write=[];let key=bytes(old[0..32]);let found=false
+  for x in u{if x.key==key{found=true}}
+  if !found{extended.push(Leaf{key:move key,hash:bytes(old[32..64])});extended.sort_by{a,b=>cmp(a.key,b.key)}}
+ }
+ let l=partition(extended,depth,false);let r=partition(extended,depth,true)
+ let lv:Vec<u8>=[];let rv:Vec<u8>=[]
+ if depth==255{
+  if l.len()>1||r.len()>1{return .Err(.Transition)}
+  if l.len()==1{lv=collapsed(l[0])};if r.len()==1{rv=collapsed(r[0])}
+ }else{
+  if l.len()==0{lv=read(base,delta,child(k,false))}else{lv=subtree(e,base,mut delta,l,depth+1)?}
+  if r.len()==0{rv=read(base,delta,child(k,true))}else{rv=subtree(e,base,mut delta,r,depth+1)?}
+ }
+ let v=merged(e,lv,rv,depth)
+ // Source-exact forced tombstone even when unchanged below newly promoted
+ // collapsed node; otherwise a later re-split could resurrect a zombie.
+ if depth<255&&v.len()==64{record(mut delta,child(k,bit(v[0..32],depth)),[])}
+ if old_for_write!=v{record(mut delta,k,v)}
+ .Ok(move v)
+}
+fn sorted_leaves(src:[Leaf],updates:bool)->Result<Vec<Leaf>,Error>{
+ if src.len()>64{return .Err(.Bounds)}
+ let a:Vec<Leaf>=[];for x in src{
+  if x.key.len()!=32||x.hash.len()!=32||(!updates&&x.hash==zero()){return .Err(.Malformed)}
+  a.push(x.clone())
+ };a.sort_by{a,b=>cmp(a.key,b.key)}
+ for i in 1..a.len(){if a[i-1].key==a[i].key{return .Err(.Duplicate)}}
+ .Ok(move a)
+}
+fn from_full(e:Engine,l:[Leaf])->Result<Tree,Error>{
+ let a=sorted_leaves(l,false)?;let d:Vec<Node>=[]
+ let root=if a.len()==0{e.empty[256].clone()}else{let x=subtree(e,[],mut d,a,0)?;value(e,x,256)}
+ let t:Vec<Node>=[];for x in d{if x.value.len()!=0{t.push(x.clone())}}
+ t.sort_by{a,b=>kc(a.key,b.key)}
+ .Ok(Tree{leaves:move a,nodes:move t,root:move root})
+}
+pub fn open(leaves:[Leaf],expected:[u8])->Result<Tree,Error>{
+ let t=from_full(engine(),leaves)?;if t.root!=expected{return .Err(.Root)};.Ok(move t)
+}
+pub fn empty_root()->Vec<u8>{engine().empty[256].clone()}
+pub fn tree_root(t:Tree)->Vec<u8>{t.root.clone()}
+pub fn tree_nodes(t:Tree)->Vec<Node>{t.nodes.clone()}
+pub fn tree_leaves(t:Tree)->Vec<Leaf>{t.leaves.clone()}
+pub fn before(t:Transition)->Tree{t.before.clone()}
+pub fn after(t:Transition)->Tree{t.after.clone()}
+pub fn transition_nodes(t:Transition)->Vec<Node>{t.changes.clone()}
+pub fn updates(t:Transition)->Vec<Leaf>{t.updates.clone()}
+pub fn transition(t:Tree,u:[Leaf])->Result<Transition,Error>{
+ let e=engine();let us=sorted_leaves(u,true)?;let d:Vec<Node>=[]
+ let root=if us.len()==0{t.root.clone()}else{let x=subtree(e,t.nodes,mut d,us,0)?;value(e,x,256)}
+ d.sort_by{a,b=>kc(a.key,b.key)}
+ let a:Vec<Leaf>=[];for x in t.leaves{let replaced=false;for y in us{if x.key==y.key{replaced=true}};if !replaced{a.push(x.clone())}}
+ for x in us{if x.hash!=zero(){a.push(x.clone())}}
+ let full=from_full(e,a)?
+ // Extra fail-closed full-set check, not a consensus acceptance shortcut.
+ // Apply exact changes, then compare every surviving branch, not root only.
+ if root!=full.root{return .Err(.Root)}
+ let changed:Vec<Node>=[];for x in t.nodes{if find(d,x.key).is_none(){changed.push(x.clone())}}
+ for x in d{if x.value.len()!=0{changed.push(x.clone())}}
+ changed.sort_by{a,b=>kc(a.key,b.key)}
+ if changed.len()!=full.nodes.len(){return .Err(.Transition)}
+ for i in 0..changed.len(){if !same(changed[i].key,full.nodes[i].key)||changed[i].value!=full.nodes[i].value{return .Err(.Transition)}}
+ .Ok(Transition{before:t.clone(),after:move full,updates:move us,changes:move d})
+}

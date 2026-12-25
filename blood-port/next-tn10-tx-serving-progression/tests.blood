@@ -1,0 +1,127 @@
+namespace kaspa.txserving
+priv fn auth()->Option<kaspa.tn10_local_authority.LocalAuthority>{
+ let .Ok(a)=kaspa.tn10_local_authority.open_local(kaspa.checkpoint.Capture{locator:v_cap_locator(),done:v_cap_done(),block:v_cap_block(),body:v_cap_body()},v_cap_pin())else{return .None}
+ .Some(move a)
+}
+priv fn test_scope(owner:u64)->kaspa.txrelaycapture.Scope{kaspa.txrelaycapture.Scope{owner:owner,protocol:11,generation:Vec.filled(32,1u8),source:Vec.filled(32,2u8),lifecycle:Vec.filled(32,3u8)}}
+priv fn filters()->kaspa.txrelaycapture.Filters{kaspa.txrelaycapture.Filters{ready:[],orphan:[],accepted:[],in_flight:[]}}
+priv fn policy()->kaspa.txrelaycapture.Policy{kaspa.txrelaycapture.Policy{reported_nearly_synced:true,reported_throttle:false,reported_tps:0}}
+priv fn init(a:kaspa.tn10_local_authority.LocalAuthority)->Option<kaspa.txrequestlife.Registry>{
+ let .Ok(r)=kaspa.txrequestlife.open(a,test_scope(1),0)else{return .None}
+ .Some(move r)
+}
+priv fn complete(mut r:kaspa.txrequestlife.Registry,a:kaspa.tn10_local_authority.LocalAuthority,s:kaspa.txrelaycapture.Scope,inv:[u8],req:[u8],responses:[Vec<u8>],f:kaspa.txrelaycapture.Filters,at:u64)->Option<kaspa.txrequestlife.Completed>{
+ let .Ok(j)=kaspa.txrequestlife.claim(mut r,a,s,inv,policy(),f,req,at,at+1,at+2)else{return .None}
+ for i in 0..responses.len(){
+  if !(kaspa.txrequestlife.receive(mut r,mut j,a,s,responses[i],at+3+i)is .Ok(())){return .None}
+ }
+ let .Ok(c)=kaspa.txrequestlife.finish(mut r,mut j,a,s,at+3+responses.len())else{return .None}
+ .Some(move c)
+}
+priv fn pools()->kaspa.txpeerselection.ReportedPools{
+ kaspa.txpeerselection.ReportedPools{ready:[v_a()],orphan:[v_b()],accepted:[v_c()]}
+}
+priv fn empty_pools()->kaspa.txpeerselection.ReportedPools{
+ kaspa.txpeerselection.ReportedPools{ready:[],orphan:[],accepted:[]}
+}
+priv fn noauth(p:Plan)->bool{
+ let s=summary(p)
+ s.structurally_complete&&!s.actual_ready_pool_authenticated&&!s.actual_absence_authenticated&&!s.may_send_responses&&!s.admission_allowed&&!s.broadcast_allowed&&!s.synced
+}
+priv fn one(a:kaspa.tn10_local_authority.LocalAuthority)->Option<kaspa.txrequestlife.Completed>{
+ let .Some(r)=init(a)else{return .None}
+ complete(mut r,a,test_scope(1),v_inv_a(),v_req_a(),[v_tx_a()],filters(),10)
+}
+priv fn repeated_request(n:u64)->Option<Vec<u8>>{
+ let p:Vec<u8>=Vec.with_capacity(n*36);let id=v_a()
+ for i in 0..n{p.push(10);p.push(34);p.push(10);p.push(32);for x in id{p.push(x)}}
+ kaspa.peerstream.encode_envelope(kaspa.peerstream.Envelope{payload_field:12,request_id:0,response_id:0,payload:move p},MAX_REQUEST_WIRE)
+}
+test "pure exact raw request from original protoc permits duplicate and empty preserved"{
+ assert request_count(v_req_duplicate())==.Ok(5)
+ assert request_count(v_req_empty())==.Ok(0)
+ assert request_count(v_req_repeat_a3())==.Ok(3)
+ assert request_count(v_req_route())is .Err(.Route)
+ assert request_count(v_inv_main())is .Err(.Route)
+ assert request_count(v_req_malformed())is .Err(.Malformed)
+ assert request_count(v_req_noncanonical())is .Err(.Malformed)
+}
+test "pure original canonical direct serving output ready orphan accepted unknown duplicate in exact order"{
+ let .Some(a)=auth()else{assert false;return};let .Some(c)=one(a)else{assert false;return}
+ let .Ok(p)=plan(a,test_scope(99),v_req_duplicate(),pools(),[c],100)else{assert false;return}
+ let rows=reviewed_rows(p);let exp=[v_tx_a(),v_nf_b(),v_nf_c(),v_nf_m(),v_tx_a()];let ids=[v_a(),v_b(),v_c(),v_m(),v_a()]
+ assert rows.len()==5&&reviewed_request(p)==v_req_duplicate()&&reviewed_ms(p)==100&&reviewed_scope(p).owner==99
+ for i in 0..5{assert rows[i].raw==exp[i]&&rows[i].id==ids[i]}
+ assert rows[0].kind==.ReportedReady&&rows[0].full==.Some(v_full_a())&&rows[4].full==.Some(v_full_a())
+ assert rows[1].kind==.ReportedNotFound&&rows[1].reported_orphan&&rows[1].full.is_none()
+ assert rows[2].kind==.ReportedNotFound&&rows[2].reported_accepted
+ assert rows[3].kind==.ReportedNotFound&&!rows[3].reported_orphan&&!rows[3].reported_accepted
+ let s=summary(p);assert s.requests==5&&s.ready_content==2&&s.not_found==3&&s.response_bytes==v_tx_a().len()*2+v_nf_b().len()+v_nf_c().len()+v_nf_m().len()&&noauth(p)
+}
+test "pure ready wins reported orphan overlap in original TransactionsOnly query"{
+ let .Some(a)=auth()else{assert false;return};let .Some(c)=one(a)else{assert false;return}
+ let x=pools();x.orphan=[v_a(),v_b()];x.accepted=[v_a(),v_c()]
+ let .Ok(p)=plan(a,test_scope(99),v_req_ab(),x,[c],100)else{assert false;return}
+ let r=reviewed_rows(p)
+ assert r[0].raw==v_tx_a()&&r[0].reported_orphan&&r[0].reported_accepted&&r[1].raw==v_nf_b()&&noauth(p)
+}
+test "pure genuine two earlier peer ordinary witnesses constructed in reverse incoming request order"{
+ let .Some(a)=auth()else{assert false;return};let .Some(reg)=init(a)else{assert false;return}
+ let .Some(x)=complete(mut reg,a,test_scope(1),v_inv_a(),v_req_a(),[v_tx_a()],filters(),10)else{assert false;return}
+ let .Some(y)=complete(mut reg,a,test_scope(2),v_inv_b(),v_req_b(),[v_tx_b()],filters(),20)else{assert false;return}
+ let t=empty_pools();t.ready=[v_a(),v_b()]
+ let .Ok(p)=plan(a,test_scope(99),v_req_ba(),t,[x,y],100)else{assert false;return}
+ let r=reviewed_rows(p);assert r.len()==2&&r[0].id==v_b()&&r[0].raw==v_tx_b()&&r[0].full==.Some(v_full_b())&&r[1].id==v_a()&&r[1].raw==v_tx_a()&&noauth(p)
+}
+test "pure empty valid request yields zero output while all unknown duplicate returns distinct NotFound rows"{
+ let .Some(a)=auth()else{assert false;return}
+ let .Ok(p)=plan(a,test_scope(99),v_req_empty(),empty_pools(),[],1)else{assert false;return}
+ assert reviewed_rows(p).len()==0&&summary(p).response_bytes==0&&noauth(p)
+ let .Ok(q)=plan(a,test_scope(99),v_req_repeat_a3(),empty_pools(),[],1)else{assert false;return}
+ assert reviewed_rows(q).len()==3&&summary(q).not_found==3&&noauth(q)
+ for r in reviewed_rows(q){assert r.id==v_a()&&r.raw==v_nf_a()&&r.full.is_none()}
+}
+test "pure ready content requires same sealed prior canonical witness and earlier clock"{
+ let .Some(a)=auth()else{assert false;return};let .Some(c)=one(a)else{assert false;return}
+ assert plan(a,test_scope(99),v_req_a(),pools(),[],100)is .Err(.Content)
+ let s=test_scope(99);s.source=Vec.filled(32,9u8)
+ assert plan(a,s,v_req_a(),pools(),[c.clone()],100)is .Err(.Scope)
+ assert plan(a,test_scope(99),v_req_a(),pools(),[c.clone()],11)is .Err(.Clock)
+ let x=pools();x.ready=[v_a(),v_a()]
+ assert plan(a,test_scope(99),v_req_a(),x,[c],100)is .Err(.Budget)
+}
+test "pure canonical legacy v1 structural coinbase encoding matches protoc but cannot serve as ordinary ready"{
+ let .Some(e)=kaspa.peerstream.decode_envelope(v_tx_c(),MAX_BYTES)else{assert false;return}
+ let .Some(w)=kaspa.peerblockbody.decode_transaction(e.payload)else{assert false;return}
+ assert w.id==v_c()&&w.full_hash==v_full_c()&&w.tx.version==1
+ assert encode_witness(w)==.Ok(v_tx_c())
+ let .Some(a)=auth()else{assert false;return};let .Some(reg)=init(a)else{assert false;return}
+ let .Some(c)=complete(mut reg,a,test_scope(3),v_inv_c(),v_req_c(),[v_tx_c()],filters(),10)else{assert false;return}
+ let pp=empty_pools();pp.ready=[v_c()]
+ assert plan(a,test_scope(99),v_req_c(),pp,[c.clone()],100)is .Err(.Unsupported)
+ let .Ok(p)=plan(a,test_scope(99),v_req_c(),empty_pools(),[c],100)else{assert false;return}
+ assert reviewed_rows(p)[0].raw==v_nf_c()&&noauth(p)
+}
+test "pure distinct official cap vs bounded local planning cap"{
+ let .Some(r)=repeated_request(1025)else{assert false;return}
+ assert cp(std.crypto.sha256(r))==v_req_sha_1025()&&request_count(r)==.Ok(1025)
+ let .Some(a)=auth()else{assert false;return}
+ assert plan(a,test_scope(99),r,empty_pools(),[],100)is .Err(.Budget)
+ let .Some(s)=repeated_request(1024)else{assert false;return}
+ assert cp(std.crypto.sha256(s))==v_req_sha_1024()&&request_count(s)==.Ok(1024)
+}
+test "native official 131072 and 131073 raw canonical request bytes and hashes exact cap"{
+ let .Some(a)=repeated_request(131072)else{assert false;return}
+ assert cp(std.crypto.sha256(a))==v_req_sha_131072()&&request_count(a)==.Ok(131072)
+ let .Some(b)=repeated_request(131073)else{assert false;return}
+ assert cp(std.crypto.sha256(b))==v_req_sha_131073()&&request_count(b)is .Err(.RequestCap)
+}
+test "native real 88-input historical ready witness repeated 300 times exceeds output byte cap atomically"{
+ let .Some(a)=auth()else{assert false;return};let .Some(reg)=init(a)else{assert false;return}
+ let .Some(c)=complete(mut reg,a,test_scope(4),v_inv_x(),v_req_x(),[v_tx_x()],filters(),10)else{assert false;return}
+ let p=empty_pools();p.ready=[v_x()]
+ let .Ok(one)=plan(a,test_scope(99),v_req_x(),p,[c.clone()],100)else{assert false;return}
+ assert reviewed_rows(one)[0].raw==v_tx_x()&&reviewed_rows(one)[0].full==.Some(v_full_x())&&noauth(one)
+ assert request_count(v_req_repeat_x300())==.Ok(300)&&v_tx_x().len()*300>MAX_BYTES
+ assert plan(a,test_scope(99),v_req_repeat_x300(),p,[c],100)is .Err(.Budget)
+}

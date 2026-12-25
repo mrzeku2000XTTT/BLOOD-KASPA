@@ -1,0 +1,189 @@
+// Pinned RequestTransactionsFlow offline response builder, not a peer service.
+// No actual pool or status authority; no Net/Fs capabilities.
+namespace kaspa.txserving
+pub const REFERENCE_CAP:u64=131072
+pub const MAX_REQUEST_WIRE:u64=4718640 // bounded includes cap+1 for precise refusal
+pub const MAX_ROWS:u64=1024
+pub const MAX_CATALOGUE:u64=16
+pub const MAX_BYTES:u64=2097152
+@derive(Copy,Eq)
+pub enum Error{Authority,Scope,Clock,Route,Malformed,RequestCap,Budget,Content,Ambiguous,Unsupported}
+@derive(Copy,Eq)
+pub enum ResultKind{ReportedReady,ReportedNotFound}
+pub struct Row{pub id:Vec<u8>,pub kind:ResultKind,pub full:Option<Vec<u8>>,pub raw:Vec<u8>,pub reported_orphan:bool,pub reported_accepted:bool}
+pub struct Plan{
+ priv local:kaspa.tn10_local_authority.LocalSummary,priv scope:kaspa.txrelaycapture.Scope,
+ priv request:Vec<u8>,priv rows:Vec<Row>,priv observed_ms:u64,priv response_bytes:u64
+}
+@derive(Copy)
+pub struct Summary{
+ pub requests:u64,pub ready_content:u64,pub not_found:u64,pub response_bytes:u64,
+ pub structurally_complete:bool,pub actual_ready_pool_authenticated:bool,pub actual_absence_authenticated:bool,
+ pub may_send_responses:bool,pub admission_allowed:bool,pub broadcast_allowed:bool,pub synced:bool
+}
+pub fn reviewed_rows(p:Plan)->Vec<Row>{p.rows.clone()}
+pub fn reviewed_scope(p:Plan)->kaspa.txrelaycapture.Scope{p.scope.clone()}
+pub fn reviewed_local(p:Plan)->kaspa.tn10_local_authority.LocalSummary{p.local.clone()}
+pub fn reviewed_request(p:Plan)->Vec<u8>{p.request.clone()}
+pub fn reviewed_ms(p:Plan)->u64{p.observed_ms}
+pub fn summary(p:Plan)->Summary{
+ let ready:u64=0
+ for r in p.rows{if r.kind==.ReportedReady{ready+=1}}
+ Summary{requests:p.rows.len(),ready_content:ready,not_found:p.rows.len()-ready,response_bytes:p.response_bytes,structurally_complete:true,
+ actual_ready_pool_authenticated:false,actual_absence_authenticated:false,may_send_responses:false,admission_allowed:false,broadcast_allowed:false,synced:false}
+}
+priv fn cp(a:[u8])->Vec<u8>{let r:Vec<u8>=[];for b in a{r.push(b)};move r}
+priv fn contains(xs:[Vec<u8>],id:[u8])->bool{for x in xs{if x==id{return true}};false}
+priv fn unique(xs:[Vec<u8>])->bool{
+ if xs.len()>MAX_ROWS{return false};let seen:Vec<Vec<u8>>=[]
+ for x in xs{if x.len()!=32||contains(seen,x){return false};seen.push(x.clone())}
+ true
+}
+priv fn local(a:kaspa.tn10_local_authority.LocalAuthority)->Option<kaspa.tn10_local_authority.LocalSummary>{
+ let l=kaspa.tn10_local_authority.local_summary(a)
+ if l.genesis_id.len()!=32||l.capture_pin.len()!=32||l.checkpoint_image_sha256.len()!=32||l.empty_utxo_root.len()!=32||
+    l.local_pruning_point!=l.genesis_id||l.known_status_rows!=1||!l.local_genesis_body_known||l.current_history_authenticated||
+    l.proof_adoption_allowed||kaspa.tn10_local_authority.local_status(a,l.genesis_id)!=.AuthenticatedLocalGenesisBody{return .None}
+ .Some(move l)
+}
+priv fn same_local(a:kaspa.tn10_local_authority.LocalSummary,b:kaspa.tn10_local_authority.LocalSummary)->bool{
+ a.genesis_id==b.genesis_id&&a.capture_pin==b.capture_pin&&a.checkpoint_image_sha256==b.checkpoint_image_sha256&&
+ a.empty_utxo_root==b.empty_utxo_root&&a.local_pruning_point==b.local_pruning_point&&a.known_status_rows==b.known_status_rows&&
+ a.genesis_pruning_comparison_verified==b.genesis_pruning_comparison_verified&&a.genesis_proof_pin==b.genesis_proof_pin
+}
+priv fn same_base(a:kaspa.txrelaycapture.Scope,b:kaspa.txrelaycapture.Scope)->bool{
+ a.protocol==b.protocol&&a.source==b.source&&a.generation==b.generation&&a.lifecycle==b.lifecycle
+}
+priv fn valid(s:kaspa.txrelaycapture.Scope)->bool{s.owner!=0&&(s.protocol==10||s.protocol==11)&&s.source.len()==32&&s.generation.len()==32&&s.lifecycle.len()==32}
+// Original raw RequestTransactions field12 route-zero, repeated nested
+// IDs in exact canonical wire order. The actual reference cap permits
+// empty and duplicate rows. Our separate diagnostic bounded allocator
+// intentionally refuses large output plans before materializing them.
+pub fn request_count(raw:[u8])->Result<u64,Error>{
+ if raw.len()>MAX_REQUEST_WIRE{return .Err(.Budget)}
+ let .Some(m)=kaspa.peerstream.decode_envelope(raw,MAX_REQUEST_WIRE)else{return .Err(.Malformed)}
+ if m.payload_field!=12||m.request_id!=0||m.response_id!=0{return .Err(.Route)}
+ if m.payload.len()%36!=0{return .Err(.Malformed)}
+ let n=m.payload.len()/36
+ if n>REFERENCE_CAP{return .Err(.RequestCap)}
+ let .Some(count)=kaspa.txrelaycapture.inventory_count(m.payload)else{return .Err(.Malformed)}
+ let .Some(encoded)=kaspa.peerstream.encode_envelope(m,MAX_REQUEST_WIRE)else{return .Err(.Malformed)}
+ if encoded!=raw{return .Err(.Malformed)}
+ .Ok(count)
+}
+priv fn requests(raw:[u8])->Result<Vec<Vec<u8>>,Error>{
+ let n=match request_count(raw){.Ok(v)=>v,.Err(e)=>return .Err(e)}
+ if n>MAX_ROWS{return .Err(.Budget)}
+ let .Some(m)=kaspa.peerstream.decode_envelope(raw,MAX_REQUEST_WIRE)else{return .Err(.Malformed)}
+ let list:Vec<Vec<u8>>=[]
+ for i in 0..n{list.push(cp(m.payload[i*36+4..(i+1)*36]))}
+ .Ok(move list)
+}
+priv fn push_varint(mut o:Vec<u8>,v:u64){
+ let n=v
+ while n>=128{o.push(((n&127)|128).to_u8());n=n>>7}
+ o.push(n.to_u8())
+}
+priv fn put_scalar(mut o:Vec<u8>,f:u64,v:u64){
+ if v!=0{push_varint(mut o,f*8);push_varint(mut o,v)}
+}
+priv fn put_bytes(mut o:Vec<u8>,f:u64,b:[u8],present:bool){
+ if present||b.len()!=0{
+  push_varint(mut o,f*8+2);push_varint(mut o,b.len())
+  for x in b{o.push(x)}
+ }
+}
+priv fn nested_bytes(x:[u8])->Vec<u8>{
+ let o:Vec<u8>=[];put_bytes(mut o,1,x,false);move o
+}
+priv fn envelope(f:u32,payload:Vec<u8>)->Option<Vec<u8>>{
+ kaspa.peerstream.encode_envelope(kaspa.peerstream.Envelope{payload_field:f,request_id:0,response_id:0,payload:payload.clone()},MAX_BYTES)
+}
+// Pinned consensus->protowire TransactionMessage + canonical proto3
+// serialization, with required nested message presence. Legacy
+// no-covenant subset only; round-trip through existing witness decoder.
+priv fn encode_witness(w:kaspa.peerblockbody.TxWitness)->Result<Vec<u8>,Error>{
+ let t=w.tx
+ if t.version>1||t.subnet.len()!=20||w.id.len()!=32||w.full_hash.len()!=32||w.canonical.len()>MAX_BYTES{return .Err(.Unsupported)}
+ let o:Vec<u8>=[]
+ put_scalar(mut o,1,t.version.to_u64())
+ for i in t.inputs{
+  if i.transaction_id.len()!=32{return .Err(.Content)}
+  let p:Vec<u8>=[];put_bytes(mut p,1,nested_bytes(i.transaction_id),true);put_scalar(mut p,2,i.index.to_u64())
+  let inp:Vec<u8>=[];put_bytes(mut inp,1,p,true);put_bytes(mut inp,2,i.signature_script,false);put_scalar(mut inp,3,i.sequence)
+  let commit=if t.version==0{i.sigops.to_u64()}else{i.budget.to_u64()}
+  put_scalar(mut inp,4,commit);put_bytes(mut o,2,inp,true)
+ }
+ for x in t.outputs{
+  if x.has_covenant{return .Err(.Unsupported)}
+  let spk:Vec<u8>=[];put_bytes(mut spk,1,x.script,false);put_scalar(mut spk,2,x.script_version.to_u64())
+  let out:Vec<u8>=[];put_scalar(mut out,1,x.value);put_bytes(mut out,2,spk,true);put_bytes(mut o,3,out,true)
+ }
+ put_scalar(mut o,4,t.lock_time);put_bytes(mut o,5,nested_bytes(t.subnet),true)
+ put_scalar(mut o,6,t.gas);put_bytes(mut o,8,t.payload,false);put_scalar(mut o,9,t.storage_mass)
+ if o.len()>MAX_BYTES{return .Err(.Budget)}
+ let .Some(q)=kaspa.peerblockbody.decode_transaction(o)else{return .Err(.Content)}
+ if q.id!=w.id||q.full_hash!=w.full_hash||q.canonical!=w.canonical{return .Err(.Content)}
+ let .Some(raw)=envelope(3,o)else{return .Err(.Budget)}
+ .Ok(move raw)
+}
+priv fn notfound(id:[u8])->Option<Vec<u8>>{
+ if id.len()!=32{return .None}
+ let o:Vec<u8>=[];put_bytes(mut o,1,nested_bytes(id),true);envelope(21,o)
+}
+priv fn catalogue(l:kaspa.tn10_local_authority.LocalSummary,s:kaspa.txrelaycapture.Scope,receipts:[kaspa.txrequestlife.Completed],now:u64)->Result<Vec<kaspa.peerblockbody.TxWitness>,Error>{
+ if receipts.len()>MAX_CATALOGUE{return .Err(.Budget)}
+ let out:Vec<kaspa.peerblockbody.TxWitness>=[];let bytes:u64=0
+ for c in receipts{
+  let d=kaspa.txrequestlife.completed_summary(c);let r=kaspa.txrequestlife.completed_review(c);let q=kaspa.txrelaycapture.summary(r)
+  if !same_local(l,kaspa.txrelaycapture.reviewed_local(r))||!same_base(s,kaspa.txrelaycapture.reviewed_scope(r)){return .Err(.Scope)}
+  let win=kaspa.txrelaycapture.reviewed_window(r)
+  if win.len()!=2||win[0]>win[1]||win[1]>now{return .Err(.Clock)}
+  if d.phase!=.Finished||d.released!=d.requested||d.actual_requests_allowed||!q.transcript_structurally_complete||q.mempool_admission_allowed{return .Err(.Content)}
+  for res in kaspa.txrelaycapture.reviewed_responses(r){
+   if res.kind==.Transaction{
+    let .Some(t)=res.transaction else{return .Err(.Content)}
+    if t.id!=res.id{return .Err(.Content)}
+    if out.len()>=MAX_ROWS||t.canonical.len()>MAX_BYTES-bytes{return .Err(.Budget)}
+    bytes+=t.canonical.len();out.push(t.clone())
+   }
+  }
+ }
+ .Ok(move out)
+}
+priv fn witness(c:[kaspa.peerblockbody.TxWitness],id:[u8])->Result<kaspa.peerblockbody.TxWitness,Error>{
+ let w:Option<kaspa.peerblockbody.TxWitness>=.None
+ for t in c{if t.id==id{
+  if w is .Some(p){if p.canonical!=t.canonical||p.full_hash!=t.full_hash{return .Err(.Ambiguous)}}
+  w=.Some(t.clone())
+ }}
+ let .Some(t)=w else{return .Err(.Content)}
+ .Ok(move t)
+}
+// Snapshot of reported table only; ready wins when table overlaps
+// (upstream TransactionsOnly looks at ordinary pool, not orphan pool).
+// No actual peer receipt or pool inventory is created. Entire response
+// batch stays private until all rows pass bounded evidence checks.
+pub fn plan(a:kaspa.tn10_local_authority.LocalAuthority,s:kaspa.txrelaycapture.Scope,raw:[u8],p:kaspa.txpeerselection.ReportedPools,receipts:[kaspa.txrequestlife.Completed],now:u64)->Result<Plan,Error>{
+ let .Some(l)=local(a)else{return .Err(.Authority)}
+ if !valid(s){return .Err(.Scope)}
+ if !unique(p.ready)||!unique(p.orphan)||!unique(p.accepted){return .Err(.Budget)}
+ let ids=match requests(raw){.Ok(v)=>v,.Err(e)=>return .Err(e)}
+ let c=match catalogue(l,s,receipts,now){.Ok(v)=>v,.Err(e)=>return .Err(e)}
+ let rows:Vec<Row>=[];let used:u64=0
+ for id in ids{
+  let reported_orphan=contains(p.orphan,id);let reported_accepted=contains(p.accepted,id)
+  let r=if contains(p.ready,id){
+   let t=match witness(c,id){.Ok(v)=>v,.Err(e)=>return .Err(e)}
+   if t.tx.inputs.len()==0{return .Err(.Unsupported)} // Known coinbase cannot be reported as ordinary ready in this diagnostic.
+   let response=match encode_witness(t){.Ok(v)=>v,.Err(e)=>return .Err(e)}
+   Row{id:id.clone(),kind:.ReportedReady,full:.Some(t.full_hash.clone()),raw:move response,reported_orphan:reported_orphan,reported_accepted:reported_accepted}
+  }else{
+   let .Some(response)=notfound(id)else{return .Err(.Content)}
+   Row{id:id.clone(),kind:.ReportedNotFound,full:.None,raw:move response,reported_orphan:reported_orphan,reported_accepted:reported_accepted}
+  }
+  if r.raw.len()>MAX_BYTES-used{return .Err(.Budget)}
+  used+=r.raw.len();rows.push(move r)
+ }
+ .Ok(Plan{local:move l,scope:s.clone(),request:cp(raw),rows:move rows,observed_ms:now,response_bytes:used})
+}

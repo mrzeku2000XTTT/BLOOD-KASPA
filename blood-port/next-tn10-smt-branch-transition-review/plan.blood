@@ -1,0 +1,111 @@
+// Logical physical-version put/delete planning only.
+// Reuse source-exact tree changes; no actual RocksDB key writes, cache or prune.
+namespace kaspa.smtbranch
+pub struct Touch{pub key:Vec<u8>,pub tip:Option<Vec<u8>>}
+pub struct FlushSummary{
+ pub digest:Vec<u8>,pub block:Vec<u8>,pub score:u64,pub root:Vec<u8>,pub max_depth:u8,
+ pub branch_puts:Vec<Node>,pub lane_puts:Vec<Touch>,pub leaf_markers:Vec<Vec<u8>>,pub structural_markers:Vec<Vec<u8>>,pub promoted_extra:Vec<Vec<u8>>
+}
+pub struct Flush{priv s:FlushSummary,priv next:Tree}
+pub fn flush_summary(f:Flush)->FlushSummary{f.s.clone()}
+pub fn flush_tree(f:Flush)->Tree{f.next.clone()}
+pub struct LaneDelete{pub lane:Vec<u8>,pub score:u64,pub block:Vec<u8>}
+pub struct BranchDelete{pub key:Key,pub score:u64,pub block:Vec<u8>}
+pub struct PruneSummary{pub digest:Vec<u8>,pub cutoff:u64,pub lane_deletes:Vec<LaneDelete>,pub branch_deletes:Vec<BranchDelete>,pub score_range_intent:bool,pub cache_intent:bool,pub actual_delete_allowed:bool}
+pub struct Prune{priv s:PruneSummary}
+pub fn prune_summary(p:Prune)->PruneSummary{p.s.clone()}
+fn touch_contains(s:[Touch],k:[u8])->bool{for x in s{if x.key==k{return true}};false}
+fn contains(s:[Vec<u8>],k:[u8])->bool{for x in s{if x==k{return true}};false}
+fn has_branch(s:[BranchDelete],k:Key,score:u64,block:[u8])->bool{for x in s{if same(x.key,k)&&x.score==score&&x.block==block{return true}};false}
+fn version_cmp(a:BranchDelete,b:BranchDelete)->std.Ordering{
+ let c=kc(a.key,b.key);if c!=.Equal{return c}
+ if a.score<b.score{return .Less};if a.score>b.score{return .Greater};cmp(a.block,b.block)
+}
+pub fn plan_flush(t:Transition,block:[u8],score:u64,touches:[Touch])->Result<Flush,Error>{
+ if block.len()!=32||touches.len()!=t.updates.len()||touches.len()>64{return .Err(.Bounds)}
+ let a:Vec<Touch>=[];for x in touches{
+  if x.key.len()!=32||touch_contains(a,x.key){return .Err(.Duplicate)};a.push(x.clone())
+ };a.sort_by{a,b=>cmp(a.key,b.key)}
+ let leaf:Vec<Vec<u8>>=[];let st:Vec<Vec<u8>>=[];let lp:Vec<Touch>=[];let extra:Vec<Vec<u8>>=[]
+ for i in 0..a.len(){
+  let x=a[i];if x.key!=t.updates[i].key{return .Err(.Marker)}
+  if x.tip is .Some(tip){
+   if leaf_hash(tip,score)?!=t.updates[i].hash{return .Err(.Marker)}
+   leaf.push(x.key.clone());lp.push(x.clone())
+  }else{if t.updates[i].hash!=zero(){return .Err(.Marker)};st.push(x.key.clone())}
+ }
+ let md:u8=0
+ // Physical branch writes (put of empty value is a version tombstone).
+ // Exact Rust SmtBuild::flush collects untouched collapsed survivor lane keys
+ // so pruning can enumerate forced tombstones on their old child path.
+ for x in t.changes{
+  if x.key.depth>md{md=x.key.depth}
+  if x.value.len()==64&&!touch_contains(a,x.value[0..32])&&!contains(extra,x.value[0..32]){extra.push(bytes(x.value[0..32]))}
+ }
+ extra.sort_by{a,b=>cmp(a,b)};for x in extra{st.push(x.clone())}
+ for x in t.changes{
+  let found=false;for k in leaf{if same(branch_key(x.key.depth,k)?,x.key){found=true}};for k in st{if same(branch_key(x.key.depth,k)?,x.key){found=true}}
+  if !found{return .Err(.Marker)}
+ }
+ let d:Vec<u8>=[75,66,83,77,70,76,48,49];blob(mut d,block);n(mut d,score);blob(mut d,t.after.root);d.push(md)
+ n(mut d,t.changes.len());for x in t.changes{d.push(x.key.depth);blob(mut d,x.key.prefix);blob(mut d,x.value)}
+ hashes(mut d,leaf);hashes(mut d,st);hashes(mut d,extra)
+ n(mut d,lp.len());for x in lp{blob(mut d,x.key);let .Some(tip)=x.tip else{return .Err(.Marker)};blob(mut d,tip)}
+ .Ok(Flush{s:FlushSummary{digest:sha(d),block:bytes(block),score:score,root:t.after.root.clone(),max_depth:md,branch_puts:t.changes.clone(),lane_puts:move lp,leaf_markers:move leaf,structural_markers:move st,promoted_extra:move extra},next:t.after.clone()})
+}
+priv struct Mark{score:u64,block:Vec<u8>,kind:u8,keys:Vec<Vec<u8>>,max_depth:u8}
+fn mark_cmp(a:Mark,b:Mark)->std.Ordering{if a.score>b.score{return .Less};if a.score<b.score{return .Greater};if a.kind<b.kind{return .Less};if a.kind>b.kind{return .Greater};cmp(a.block,b.block)}
+// Exact prune_chunk enumeration for one bounded chunk (<1024 markers).
+// Lane delete intent includes Structural lane keys (some may be absent).
+// Every actual old branch write, including forced tombstone, must be covered.
+pub fn plan_prune(fs:[Flush],cutoff:u64)->Result<Prune,Error>{
+ if fs.len()>64{return .Err(.Bounds)}
+ let m:Vec<Mark>=[];let seen:Vec<Vec<u8>>=[]
+ for x in fs{
+  if seen.contains(x.s.block){return .Err(.Duplicate)};seen.push(x.s.block.clone())
+  if x.s.score>cutoff{continue}
+  if x.s.leaf_markers.len()>0{m.push(Mark{score:x.s.score,block:x.s.block.clone(),kind:0,keys:x.s.leaf_markers.clone(),max_depth:x.s.max_depth})}
+  if x.s.structural_markers.len()>0{m.push(Mark{score:x.s.score,block:x.s.block.clone(),kind:1,keys:x.s.structural_markers.clone(),max_depth:x.s.max_depth})}
+ }
+ m.sort_by{a,b=>mark_cmp(a,b)}
+ let lane:Vec<LaneDelete>=[];let branch:Vec<BranchDelete>=[]
+ for x in m{for k in x.keys{
+  lane.push(LaneDelete{lane:k.clone(),score:x.score,block:x.block.clone()})
+  for depth in 0..x.max_depth.to_u64()+1{
+   let bk=branch_key(depth.to_u8(),k)?
+   if !has_branch(branch,bk,x.score,x.block){if branch.len()>=8192{return .Err(.Bounds)};branch.push(BranchDelete{key:move bk,score:x.score,block:x.block.clone()})}
+  }
+ }}
+ branch.sort_by{a,b=>version_cmp(a,b)}
+ for f in fs{for x in f.s.branch_puts{
+  let covered=has_branch(branch,x.key,f.s.score,f.s.block)
+  if covered!=(f.s.score<=cutoff){return .Err(.Marker)}
+ }}
+ let d:Vec<u8>=[75,66,83,77,80,82,48,49];n(mut d,cutoff);n(mut d,lane.len())
+ for x in lane{blob(mut d,x.lane);n(mut d,x.score);blob(mut d,x.block)}
+ n(mut d,branch.len());for x in branch{d.push(x.key.depth);blob(mut d,x.key.prefix);n(mut d,x.score);blob(mut d,x.block)}
+ .Ok(Prune{s:PruneSummary{digest:sha(d),cutoff:cutoff,lane_deletes:move lane,branch_deletes:move branch,score_range_intent:true,cache_intent:true,actual_delete_allowed:false}})
+}
+// Reconstruct exact surviving physical branch positions for a bounded,
+// explicitly supplied selected chain. Tombstones shadow previous versions.
+// Fail if any required surviving branch would rely on pruned/absent nodes.
+pub struct Surviving{pub node:Node,pub score:u64,pub block:Vec<u8>}
+pub fn surviving(fs:[Flush],selected:[Vec<u8>],min:u64,target:u64,expected:Tree)->Result<Vec<Surviving>,Error>{
+ if fs.len()>64||selected.len()>1024||min>target{return .Err(.Bounds)}
+ let result:Vec<Surviving>=[];let keys:Vec<Key>=[]
+ for f in fs{for x in f.s.branch_puts{let found=false;for k in keys{if same(k,x.key){found=true}};if !found{keys.push(x.key.clone())}}}
+ keys.sort_by{a,b=>kc(a,b)}
+ for k in keys{
+  let best:Option<Node>=.None;let bs:u64=0;let block:Vec<u8>=[]
+  for f in fs{
+   if f.s.score<min||f.s.score>target||!contains(selected,f.s.block){continue}
+   for x in f.s.branch_puts{if same(k,x.key){
+    if best.is_none()||f.s.score>bs||(f.s.score==bs&&cmp(f.s.block,block)==.Less){best=.Some(x.clone());bs=f.s.score;block=f.s.block.clone()}
+   }}
+  }
+  if best is .Some(x){if x.value.len()!=0{result.push(Surviving{node:x.clone(),score:bs,block:move block})}}
+ }
+ if result.len()!=expected.nodes.len(){return .Err(.Root)}
+ for i in 0..result.len(){if !same(result[i].node.key,expected.nodes[i].key)||result[i].node.value!=expected.nodes[i].value{return .Err(.Root)}}
+ .Ok(move result)
+}

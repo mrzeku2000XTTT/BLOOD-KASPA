@@ -1,0 +1,150 @@
+// Existing private journal lifecycle for archived point206 evidence ONLY.
+// Generic checkpoint codec unchanged: prefix27 mirror is not virtual state,
+// exact actual prefix11 physical plan is preserved as archive-only marker.
+namespace kaspa.archive_pruning_lifecycle
+@derive(Copy)
+pub enum Error{Scope,Pin,Codec,Root,Import(kaspa.pruningimport.Error),Journal(kaspa.journal.Error),Startup(kaspa.archive_pruning_startup.Error),Existing,Incomplete,Read,Corrupt}
+pub struct Paths{pub checkpoint:str,pub wal:str}
+pub struct Prepared{priv plan:kaspa.archive_pruning_startup.Plan,priv importer:kaspa.pruningimport.Verified,priv rows:Vec<kaspa.persist.Row>,priv image:kaspa.persist.Snapshot,priv marker:Vec<u8>}
+pub struct Archived{priv prepared:Prepared,priv reopened:kaspa.persist.Snapshot}
+pub struct Report{pub point:u64,pub root:Vec<u8>,pub startup_pin:Vec<u8>,pub snapshot_sha256:Vec<u8>,pub wal_header_sha256:Vec<u8>,pub importer_sha256:Vec<u8>,
+    pub revision:u64,pub mirrored_utxos:u64,pub checkpoint_records:u64,pub archival_only:bool,pub network_proof_authenticated:bool,pub active_virtual_state:bool,pub current_admission_allowed:bool}
+pub struct LiveStartup{priv pin:Vec<u8>}
+fn bytes(v:[u8])->Vec<u8>{let o:Vec<u8>=[];for x in v{o.push(x)};o}
+fn append(mut o:Vec<u8>,v:[u8]){for x in v{o.push(x)}}
+fn le(mut o:Vec<u8>,v:u64){for i in 0..8{o.push(((v>>(i*8))&255).to_u8())}}
+fn read64(v:[u8],p:u64)->u64{let n:u64=0;for j in 0..8{n=n|(v[p+j].to_u64()<<(j*8))};n}
+fn sha(v:[u8])->Vec<u8>{bytes(std.crypto.sha256(v))}
+fn unhex(v:[u8])->Vec<u8>{let o:Vec<u8>=[];for j in 0..v.len()/2{let a=v[2*j];let b=v[2*j+1];let x=if a<=57{a-48}else{a-87};let y=if b<=57{b-48}else{b-87};o.push((x<<4)|y)};o}
+priv fn marker(pin:[u8],artifact:[u8],wire:[u8])->Option<Vec<u8>>{
+    if pin.len()!=32||artifact.len()!=32||wire.len()>kaspa.persist.MAX_VALUE_BYTES-80{return .None}
+    let b:Vec<u8>=[75,66,80,65,82,67,48,49] // KBPARC01
+    append(mut b,pin);append(mut b,artifact);le(mut b,wire.len());append(mut b,wire)
+    .Some(move b)
+}
+// Raw archive marker is a retrieval hint only, not independently authentic.
+// The startup restore function must rederive entire source-bound wire.
+priv fn marker_wire(m:[u8],expected:[u8])->Option<Vec<u8>>{
+    if m.len()<80||m.len()>kaspa.persist.MAX_VALUE_BYTES||m[0..8]!=[75,66,80,65,82,67,48,49]||expected.len()!=32||m[8..40]!=expected{return .None}
+    let n=read64(m,72);if n!=m.len()-80{return .None}
+    let raw=bytes(m[80..m.len()]);let .Some(p)=kaspa.archive_pruning_startup.frame_pin(raw) else{return .None}
+    if p!=expected{return .None};.Some(move raw)
+}
+priv fn records(p:kaspa.archive_pruning_startup.Plan)->Option<Vec<kaspa.utxostate.Record>>{
+    let phys=kaspa.archive_pruning_startup.physical_rows(p);let out:Vec<kaspa.utxostate.Record>=[]
+    for row in phys{
+        if row.key.len()<34||row.key[0]!=11{return .None}
+        let k=kaspa.utxokey.decode_key(row.key[1..row.key.len()])?
+        let e=kaspa.utxovalue.decode_entry(row.value,false)?
+        let r=kaspa.archive_pruning_startup.lookup(p,k.tx_id,k.index)?
+        if e.legacy||r.amount!=e.entry.amount||r.daa_score!=e.entry.block_daa_score||r.script!=e.entry.script||r.script_version!=e.entry.version||r.coinbase!=e.entry.is_coinbase||r.covenant_id!=e.entry.covenant_id{return .None}
+        let kk=kaspa.utxokey.encode_key(r.tx_id,r.index)?
+        if kk!=row.key[1..row.key.len()]{return .None};out.push(r)
+    }
+    .Some(move out)
+}
+// Existing pruning importer runs as a LOCAL archived chunk inspection.
+// False external authentication required: this source fails actual no-skip
+// PoW; invoking pruningimport.publish on this verified evidence must refuse.
+pub fn prepare(p:kaspa.archive_pruning_startup.Plan,expected:[u8],header_wire:[u8])->Result<Prepared,Error>{
+    let s=kaspa.archive_pruning_startup.report(p);let wire=kaspa.archive_pruning_startup.wire(p)
+    if s.point!=206||s.utxo_count!=198||!s.fixed_pow_rejected||s.live_import_allowed||!s.archive_checkpoint_restored_only{return .Err(.Scope)}
+    if expected.len()!=32||s.checkpoint_pin!=expected||kaspa.archive_pruning_startup.frame_pin(wire)!=.Some(bytes(expected)){return .Err(.Pin)}
+    let .Some(rr)=records(p) else{return .Err(.Codec)}
+    let req=kaspa.pruningimport.Pin{header_wire:bytes(header_wire),expected_hash:s.id.clone(),expected_commitment:s.root.clone(),externally_authenticated:false}
+    let first=kaspa.pruningimport.begin(req)
+    if first is .Err(e){return .Err(.Import(e))};let .Ok(stage)=move first else{return .Err(.Root)}
+    // Two actual local chunks of this original 198-row witness, not captured
+    // network traffic. Existing importer validates chunk syntax and root.
+    let .Some(c0)=kaspa.pruningimport.encode_chunk(rr[0..99]) else{return .Err(.Codec)}
+    let .Some(c1)=kaspa.pruningimport.encode_chunk(rr[99..rr.len()]) else{return .Err(.Codec)}
+    let .Ok(a)=kaspa.pruningimport.append(stage,s.id,0,c0) else{return .Err(.Root)}
+    let .Ok(b)=kaspa.pruningimport.append(a,s.id,1,c1) else{return .Err(.Root)}
+    let ended=kaspa.pruningimport.finish(b,s.id,2,[])
+    if ended is .Err(e){return .Err(.Import(e))};let .Ok(v)=move ended else{return .Err(.Root)}
+    if kaspa.pruningimport.externally_authenticated(v)||kaspa.pruningimport.verified_count(v)!=198||kaspa.pruningimport.root(v)!=s.root||kaspa.pruningimport.pinned_hash(v)!=s.id{return .Err(.Root)}
+    let a0=kaspa.pruningimport.artifact(v)
+    let .Ok(inspected)=kaspa.pruningimport.inspect_artifact(a0,req) else{return .Err(.Root)}
+    if kaspa.pruningimport.externally_authenticated(inspected)||kaspa.pruningimport.artifact(inspected)!=a0{return .Err(.Root)}
+    // Existing checkpoint codec intentionally accepts only the virtual
+    // prefix27 shape. Use it here as an explicit isolated mirror of exact
+    // prefix11 PruningUtxoset keys, never claim it is the real virtual state.
+    let import_image=kaspa.pruningimport.snapshot(v)
+    let rows:Vec<kaspa.persist.Row>=[]
+    for x in kaspa.archive_pruning_startup.physical_rows(p){
+        let key=x.key.clone();key[0]=27
+        if kaspa.persist.get(import_image,key)!=.Some(x.value.clone()){return .Err(.Codec)}
+        rows.push(kaspa.persist.Row{key:move key,value:x.value.clone()})
+    }
+    if kaspa.persist.count(import_image)!=rows.len(){return .Err(.Codec)}
+    let .Some(m)=marker(expected,sha(a0),wire) else{return .Err(.Codec)}
+    // Opaque local marker in the existing codec's accepted metadata slot;
+    // exact KBPARC01 magic+plan pin and no selected-chain index means it is
+    // not a valid live virtual marker or current consensus-state snapshot.
+    rows.push(kaspa.persist.Row{key:[28,1],value:m.clone()})
+    let .Ok(image)=kaspa.persist.initial(rows) else{return .Err(.Codec)}
+    .Ok(Prepared{plan:p.clone(),importer:move v,rows:move rows,image:move image,marker:move m})
+}
+pub fn expected_image(p:Prepared)->Vec<u8>{kaspa.persist.encode(p.image)}
+pub fn expected_wal(p:Prepared)->Vec<u8>{kaspa.journal.wal_header(p.image)}
+pub fn import_evidence(p:Prepared)->kaspa.pruningimport.Verified{p.importer.clone()}
+priv fn check(p:Prepared,r:kaspa.journal.Replay)->Result<Archived,Error>{
+    if r.incomplete_tail||r.frames!=0||kaspa.persist.revision(r.snapshot)!=0{return .Err(.Incomplete)}
+    if kaspa.persist.encode(r.snapshot)!=kaspa.persist.encode(p.image)||kaspa.persist.get(r.snapshot,[28,1])!=.Some(p.marker.clone()){return .Err(.Corrupt)}
+    .Ok(Archived{prepared:p.clone(),reopened:r.snapshot.clone()})
+}
+priv fn valid_path(p:Paths)->bool{p.checkpoint.len()!=0&&p.wal.len()!=0&&p.checkpoint!=p.wal}
+// Existing KBP10DB! + KBPWAL01 pair, no alternate transaction protocol.
+// Both files exact present is idempotent; incomplete pair refuses startup.
+pub fn initialize(paths:Paths,p:Prepared)->Result<Archived,Error> needs {std.sys.Fs}{
+    if !valid_path(paths){return .Err(.Scope)}
+    let a=try std.sys.Fs.lstat(paths.checkpoint);let b=try std.sys.Fs.lstat(paths.wal)
+    if a is .Ok&&b is .Ok{return reopen(paths,p)}
+    if a is .Ok||b is .Ok{return .Err(.Incomplete)}
+    if a is .Err(e){if !(e.kind is .NotFound){return .Err(.Read)}}
+    if b is .Err(e){if !(e.kind is .NotFound){return .Err(.Read)}}
+    let z=kaspa.journal.create_pair(paths.checkpoint,paths.wal,p.rows)
+    if z is .Err(e){return .Err(.Journal(e))};let .Ok(q)=z else{return .Err(.Existing)}
+    if kaspa.persist.encode(q)!=kaspa.persist.encode(p.image){return .Err(.Corrupt)}
+    reopen(paths,p)
+}
+pub fn reopen(paths:Paths,p:Prepared)->Result<Archived,Error> needs {std.sys.Fs}{
+    if !valid_path(paths){return .Err(.Scope)}
+    let z=kaspa.journal.recover(paths.checkpoint,paths.wal)
+    if z is .Err(e){return .Err(.Journal(e))};let .Ok(r)=z else{return .Err(.Read)}
+    check(p,r)
+}
+// Cold start: read only an untrusted wire hint from existing checkpoint
+// lifecycle, reissue genuine source-bound startup Plan via prior restore,
+// independently rebuild importer + mirror and compare entire durable image.
+pub fn restore_from_source(paths:Paths,expected:[u8],snapshot:kaspa.archive_pruning_body.Snapshot,headers:kaspa.archive_pruning.Authority,
+ archive:kaspa.archive_context.Archive,tip:kaspa.full_window_authority.FullWindowProof,point_raw:[u8],header_wire:[u8])->Result<Archived,Error> needs {std.sys.Fs}{
+    if !valid_path(paths){return .Err(.Scope)}
+    let .Ok(r)=kaspa.journal.recover(paths.checkpoint,paths.wal) else{return .Err(.Read)}
+    if r.incomplete_tail||r.frames!=0||kaspa.persist.revision(r.snapshot)!=0{return .Err(.Incomplete)}
+    let .Some(m)=kaspa.persist.get(r.snapshot,[28,1]) else{return .Err(.Corrupt)}
+    let .Some(raw)=marker_wire(m,expected) else{return .Err(.Pin)}
+    let b=kaspa.archive_pruning_startup.restore(raw,expected,snapshot,headers,archive,tip,point_raw)
+    if b is .Err(e){return .Err(.Startup(e))};let .Ok(plan)=move b else{return .Err(.Corrupt)}
+    let p=prepare(plan,expected,header_wire)
+    if p is .Err(e){return .Err(e)};let .Ok(p)=move p else{return .Err(.Corrupt)}
+    check(p,r)
+}
+// Existing checkpoint rotation, only after independently exact old view.
+// Never auto-discard a partial WAL or repair a mismatching other file.
+pub fn rotate(paths:Paths,p:Prepared)->Result<Archived,Error> needs {std.sys.Fs}{
+    let q=reopen(paths,p);if q is .Err(e){return .Err(e)}
+    let z=kaspa.journal.checkpoint(paths.checkpoint,paths.wal,0)
+    if z is .Err(e){return .Err(.Journal(e))};let .Ok(n)=z else{return .Err(.Corrupt)}
+    if kaspa.persist.encode(n)!=kaspa.persist.encode(p.image){return .Err(.Corrupt)}
+    reopen(paths,p)
+}
+pub fn report(a:Archived)->Report{
+    let p=a.prepared;let r=kaspa.archive_pruning_startup.report(p.plan)
+    Report{point:r.point,root:r.root.clone(),startup_pin:r.checkpoint_pin.clone(),snapshot_sha256:sha(kaspa.persist.encode(a.reopened)),
+        wal_header_sha256:sha(kaspa.journal.wal_header(a.reopened)),importer_sha256:sha(kaspa.pruningimport.artifact(p.importer)),revision:kaspa.persist.revision(a.reopened),
+        mirrored_utxos:r.utxo_count,checkpoint_records:kaspa.persist.count(a.reopened),archival_only:true,network_proof_authenticated:false,active_virtual_state:false,current_admission_allowed:false}
+}
+pub fn source_plan(a:Archived)->kaspa.archive_pruning_startup.Plan{a.prepared.plan.clone()}
+pub fn lookup(a:Archived,id:[u8],index:u32)->Option<kaspa.utxostate.Record>{kaspa.archive_pruning_startup.lookup(a.prepared.plan,id,index)}
+pub fn request_live_startup(_a:Archived)->Result<LiveStartup,Error>{.Err(.Scope)}

@@ -8,7 +8,7 @@ BASE="https://raw.githubusercontent.com/kaspanet/rusty-kaspa/2607c4629fe3eddad4e
 manifest=json.loads((Path(__file__).with_name("public-corpus-sha256.json")).read_text())
 for name,want in manifest.items():
     p=ROOT/name
-    if not any(p.resolve().is_relative_to(ROOT/sub) for sub in ("testing/integration/testdata", "crypto/txscript", "crypto/muhash", "protocol/p2p/proto", "consensus/core/src", "consensus/pow/src", "consensus/src/processes/transaction_validator")):
+    if not any(p.resolve().is_relative_to(ROOT/sub) for sub in ("testing/integration/testdata", "crypto/txscript", "crypto/muhash", "protocol/p2p/proto", "consensus/core/src", "consensus/pow/src", "consensus/src/processes", "consensus/src/pipeline/body_processor")):
         raise RuntimeError("unsafe manifest path")
     if p.is_file() and hashlib.sha256(p.read_bytes()).hexdigest()==want:
         print("verified",name); continue

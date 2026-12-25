@@ -1,0 +1,72 @@
+// Test-only executable staged in same compact package to exercise real
+// immutable publication boundary. Never included in production library.
+namespace kaspa.compact_evidence
+priv fn hx(a:[u8])->str{
+ let b=std.bytes.Bytes.new();let d="0123456789abcdef";for v in a{b.push_byte(d.byte((v>>4).to_u64()));b.push_byte(d.byte((v&15).to_u64()))}
+ try{b.to_str()?}catch{std.Malformed{..}=>"invalid"}
+}
+priv fn unhex(s:str)->Option<Vec<u8>>{
+ if s.len()!=64{return .None};let a:Vec<u8>=[]
+ for i in 0..32{let x=s.byte(2*i);let y=s.byte(2*i+1);if !((x>=48&&x<=57)||(x>=97&&x<=102))||!((y>=48&&y<=57)||(y>=97&&y<=102)){return .None};let h=if x<=57{x-48}else{x-87};let l=if y<=57{y-48}else{y-87};a.push((h<<4)|l)};.Some(move a)
+}
+priv fn num(s:str)->Option<u32>{if s.len()==0||s.len()>10{return .None};let n:u64=0;for i in 0..s.len(){let a=s.byte(i);if a<48||a>57{return .None};n=n*10+(a-48).to_u64();if n>std.u32.MAX.to_u64(){return .None}};.Some(n.to_u32())}
+priv fn emit(a:str)->u8 needs {std.sys.Stdio}{try{std.sys.Stdio.write_out(std.bytes.of_str(a))?;0}catch{std.sys.IoError{..}=>4}}
+priv fn err(a:str)->u8 needs {std.sys.Stdio}{std.sys.Stdio.eprintln(a);2}
+priv fn estr(e:Error)->str{match e{.Bounds=>"Bounds",.Corrupt=>"Corrupt",.Binding=>"Binding",.Authority=>"Authority",.Existing=>"Existing",.Missing=>"Missing",.Stale=>"Stale",.CommitUnknown=>"CommitUnknown",.Path=>"Path",.Replay=>"Replay"}}
+priv fn print_view(v:Result<View,Error>,ctx:kaspa.tn10_native_acquisition.CompactFixtureContext)->u8 needs {std.sys.Stdio}{
+ if v is .Err(e){return err(estr(e))};let .Ok(a)=v else{return err("view")}
+ let .Ok(r)=report(a) else{return err("report")}
+ if !r.historical_replay_only||r.current_admission_allowed||r.active_utxo{return err("unsafe scope")}
+ let .Ok(m)=bind_multiroute(a,ctx.root,ctx.reference) else{return err("actual multiroute rebind")}
+ let q=kaspa.tn10_multiroute.inspect(m)
+ if q.actual_history_authorized||q.current_admission||q.active_utxo||q.action.transmission_allowed{return err("multiroute unsafe scope")}
+ emit("{\"compact_revision\":${r.compact_revision},\"compact_digest\":\"${hx(r.compact_digest)}\",\"original_revision\":${r.original_revision},\"generation\":\"${hx(r.generation)}\",\"catalogue\":\"${hx(r.catalogue)}\",\"source\":\"${hx(r.source)}\",\"target\":\"${hx(r.target)}\",\"checkpoint\":\"${hx(r.checkpoint)}\",\"visible\":${r.visible},\"events\":${r.events},\"evidence\":${r.evidence},\"source_windows\":${r.source_windows},\"objects\":${r.objects},\"headers\":${r.headers},\"bodies\":${r.bodies},\"relay_wires\":${r.relay_wires},\"isolated\":${r.isolated},\"staged\":${r.staged},\"input_refs\":${r.input_refs},\"high_water\":${r.high_water},\"raw_equivalent_bytes\":${r.raw_equivalent_bytes},\"compact_bytes\":${r.compact_bytes},\"object_bytes\":${r.object_bytes},\"closure_pin\":\"${hx(q.closure_pin)}\",\"phase_pin\":\"${hx(q.phase_pin)}\",\"uncaptured\":${q.action.awaiting_uncaptured},\"historical_replay_only\":true,\"current_admission_allowed\":false,\"active_utxo\":false}\n")
+}
+priv fn run()->u8 needs {std.sys.Fs,std.sys.Env,std.sys.Stdio}{
+ let args:Vec<str>=[];for i in 0..11{let .Some(a)=std.sys.Env.arg(i) else{break};args.push(a)}
+ if args.len()<4||std.sys.Env.arg(11).is_some(){return 2}
+ let mode=args[0];let prefix=args[1];let roster=args[2];let pin=args[3]
+ let .Ok(x)=kaspa.tn10_native_acquisition.runtime_source(prefix,roster,pin) else{return err("Source roster refused")}
+ let ss=kaspa.tn10_native_acquisition.source_sets(x)
+ let .Some(ref)=unhex("cd2ae5a93e7bf1f3b4e23f98367bac60cc5d1115ce88538c6294150275b6b99f") else{return 2}
+ let .Some(ctx)=kaspa.tn10_native_acquisition.compact_fixture_context(x,ref) else{return err("independent root/reference refused")}
+ if mode=="seed"&&args.len()==8{
+  let .Some(p)=kaspa.tn10_node_startup.paths_for_prefix(args[4]) else{return err("old prefix")}
+  let .Some(d)=unhex(args[5]) else{return err("old generation pin")}
+  let .Ok(r)=kaspa.tn10_sync_progress.reopen_generation(p.sync,p.catalog,d,ss) else{return err("sealed old immutable generation refused")}
+  let .Ok(g)=read(args[6],9000000) else{return err("old generation raw")};let .Ok(c)=read(args[7],16384) else{return err("old catalogue raw")}
+  let plan=prepare_initial(r,g,c);if plan is .Err(e){return err(estr(e))};let .Ok(a)=plan else{return err("initial plan")}
+  return print_view(initialize(prefix,a,ss),ctx)
+ }
+ if mode=="status"&&args.len()==4{return print_view(reopen(prefix,ss),ctx)}
+ if mode=="history"&&args.len()==5{let .Some(d)=unhex(args[4]) else{return 2};return print_view(reopen_generation(prefix,d,ss),ctx)}
+ let z=reopen(prefix,ss);if z is .Err(e){return err(estr(e))};let .Ok(old)=z else{return err("old compact")}
+ let p=progress(old)
+ let .Ok(ms)=bind_multiroute(old,ctx.root,ctx.reference) else{return err("source-bound multiroute refused")}
+ if mode=="receive"&&args.len()==6{
+  let .Some(pin)=unhex(args[5]) else{return 2};let .Ok(w)=kaspa.tn10_native_acquisition.read_pinned(args[4],4194304,pin) else{return err("wire pin")}
+  if !(kaspa.tn10_multiroute.stage(mut ms,w) is .Ok){return err("actual route refused")};p=kaspa.tn10_multiroute.progress(ms)
+ }else if (mode=="expand"||mode=="crash-expand")&&args.len()==5{
+  if ss.len()!=2{return err("exact source roster")};let .Some(route)=num(args[4]) else{return 2}
+  if !(kaspa.tn10_multiroute.expand(mut ms,ss[1],ref,route) is .Ok){return err("actual expansion refused")};p=kaspa.tn10_multiroute.progress(ms)
+ }else if mode=="body"&&args.len()==7{
+  let .Some(id)=unhex(args[4]) else{return 2};let .Some(pin)=unhex(args[6]) else{return 2}
+  let .Ok(raw)=kaspa.tn10_native_acquisition.read_pinned(args[5],4194304,pin) else{return err("body pin")}
+  let .Ok(body)=kaspa.tn10_native_acquisition.decode_body(raw) else{return err("body decode")}
+  let .Some(row)=kaspa.tn10_node_evidence.row_for_id(kaspa.tn10_sync_progress.coordinator(p),id) else{return err("body row")}
+  let y=kaspa.tn10_sync_progress.offer_unique(mut p,row,body)
+  if y is .Err(e){if e==.Existing{return err("duplicate evidence refused")};return err("old body isolation refused")}
+ }else{return err("unsupported action")}
+ let q=prepare_next(old,p);if q is .Err(e){return err(estr(e))};let .Ok(plan)=q else{return err("next compact plan")}
+ if mode=="crash-expand"{
+  // Test-only pause after exact immutable objects/manifest fsynced but
+  // before single active pointer. Fresh process resumes from old proof.
+  if !(stage_plan(prefix,plan) is .Ok){return err("stage refused")}
+  let .Ok(check)=reopen(prefix,ss) else{return err("old pointer not reopenable")}
+  if digest(check)!=digest(old){return err("old pointer moved")}
+  let rc=emit("STAGED:${hx(plan_digest(plan))}\n");if rc!=0{return rc}
+  let b=std.bytes.Bytes.new();return try{std.sys.Stdio.read_in(mut b)?;77}catch{std.sys.IoError{..}=>6}
+ }
+ print_view(commit(prefix,plan,ss),ctx)
+}
+pub fn main()->u8{provide {std.sys.Host}{run()}}

@@ -1,0 +1,133 @@
+namespace kaspa.compact_evidence
+priv struct Manifest{
+ revision:u64,previous:Vec<u8>,generation:Vec<u8>,gen_header:Vec<u8>,cat_header:Vec<u8>,source:Vec<u8>,target:Vec<u8>,checkpoint:Vec<u8>,evidence:Vec<u8>,
+ sources:Vec<SourceRef>,events:Vec<Event>,edges:Vec<Edge>,refs:Vec<BlobRef>
+}
+pub struct Plan{priv manifest:Manifest,priv bytes:Vec<u8>,priv state:State,priv progress:kaspa.tn10_sync_progress.Progress}
+pub struct View{priv manifest:Manifest,priv bytes:Vec<u8>,priv state:State,priv progress:kaspa.tn10_sync_progress.Progress}
+pub struct Report{
+ pub compact_revision:u64,pub compact_digest:Vec<u8>,pub original_revision:u64,pub generation:Vec<u8>,pub catalogue:Vec<u8>,pub source:Vec<u8>,pub target:Vec<u8>,pub checkpoint:Vec<u8>,
+ pub visible:u64,pub events:u64,pub evidence:u64,pub source_windows:u64,pub objects:u64,pub headers:u64,pub bodies:u64,pub relay_wires:u64,pub isolated:u64,pub staged:u64,pub input_refs:u64,
+ pub high_water:u32,pub raw_equivalent_bytes:u64,pub compact_bytes:u64,pub object_bytes:u64,pub historical_replay_only:bool,pub current_admission_allowed:bool,pub active_utxo:bool
+}
+priv fn refs(st:State)->Vec<BlobRef>{let v:Vec<BlobRef>=[];for b in st.blobs{v.push(BlobRef{kind:b.kind,id:b.id.clone(),length:b.payload.len()})};move v}
+priv fn catalog_bytes(header:[u8],st:State)->Option<Vec<u8>>{
+ if header.len()!=203||header[0..8]!=b"KBCAT001"||header[48..201]!=Vec.filled(153,0u8)||get(header,201,2)!=st.edges.len()||st.edges.len()==0||st.edges.len()>MAX_EDGES{return .None}
+ if (get(header,8,8)==0)!=(header[16..48]==zero()){return .None}
+ let b=cp(header);let prev:Vec<u8>=[];let total:u64=0
+ for e in st.edges{if original_candidate(st,e).is_none(){return .None};let k=edge_key(e);if prev.len()>0&&!(cmp(prev,k) is .Less){return .None};prev=move k
+  if e.length>16777216-total{return .None};total+=e.length;let a=edge_bytes(e);put(mut b,a[0..113])}
+ let d=sha(b);put(mut b,d);.Some(move b)
+}
+priv fn generation_bytes(h:[u8],tape:[u8],ev:[u8],cat:[u8],count:u64)->Option<Vec<u8>>{
+ if h.len()!=90||h[0..8]!=b"KBSYNC01"||h[48..80]!=cat||get(h,80,2)!=count||get(h,82,4)!=tape.len()||get(h,86,4)!=ev.len()||cat.len()!=32{return .None}
+ if (get(h,8,8)==0)!=(h[16..48]==zero()){return .None}
+ let b=cp(h);put(mut b,tape);put(mut b,ev);let d=sha(b);put(mut b,d);.Some(move b)
+}
+priv fn manifest_bytes(m:Manifest)->Vec<u8>{
+ let b=cp(b"KBCMP001");le(mut b,m.revision,8);put(mut b,m.previous);put(mut b,m.generation);put(mut b,m.gen_header);put(mut b,m.cat_header)
+ put(mut b,m.source);put(mut b,m.target);put(mut b,m.checkpoint);le(mut b,m.evidence.len(),4);le(mut b,m.sources.len(),2);le(mut b,m.events.len(),2);le(mut b,m.edges.len(),2);le(mut b,m.refs.len(),2)
+ put(mut b,m.evidence)
+ for s in m.sources{put(mut b,s.pin);le(mut b,s.clock,8);le(mut b,s.headers.len(),2);for h in s.headers{put(mut b,h.id);put(mut b,h.blob)}}
+ for e in m.events{b.push(e.tag);le(mut b,e.data.len(),2);put(mut b,e.data)}
+ for e in m.edges{put(mut b,edge_bytes(e))}
+ for r in m.refs{b.push(r.kind);put(mut b,r.id);le(mut b,r.length,4)}
+ let d=sha(b);put(mut b,d);move b
+}
+priv fn parse_manifest(a:[u8])->Option<Manifest>{
+ if a.len()<513||a.len()>MAX_MANIFEST||a[0..8]!=b"KBCMP001"{return .None};let end=a.len()-32;if sha(a[0..end])!=a[end..a.len()]{return .None}
+ let rev=get(a,8,8);let prev=cp(a[16..48]);let generation=cp(a[48..80]);let gh=cp(a[80..170]);let ch=cp(a[170..373]);let source=cp(a[373..405]);let target=cp(a[405..437]);let checkpoint=cp(a[437..469]);let e=get(a,469,4)
+ let ns=get(a,473,2);let ne=get(a,475,2);let nc=get(a,477,2);let nb=get(a,479,2)
+ if (rev==0)!=(prev==zero())||generation==zero()||source==zero()||target==zero()||checkpoint==zero()||e==0||e>262144||e>end-481||ns==0||ns>MAX_SOURCES||ne==0||ne>MAX_EVENTS||nc==0||nc>MAX_EDGES||nb==0||nb>MAX_OBJECTS{return .None}
+ // Existing generation creation can group old events, but every
+ // committed generation must fit within its actual bounded event count.
+ // Reject malformed revision arithmetic before any disk or source work.
+ if gh[0..8]!=b"KBSYNC01"||ch[0..8]!=b"KBCAT001"||rev>=MAX_EVENTS||get(gh,8,8)>=ne||get(ch,8,8)>get(gh,8,8)||rev>get(gh,8,8)||get(gh,80,2)!=nc||get(ch,201,2)!=nc||ns>ne{return .None}
+ let ev=cp(a[481..481+e]);let at:u64=481+e;let sources:Vec<SourceRef>=[];let events:Vec<Event>=[];let edges:Vec<Edge>=[];let refs:Vec<BlobRef>=[]
+ for _ in 0..ns{
+  if end-at<42{return .None};let pin=cp(a[at..at+32]);let clock=get(a,at+32,8);let n=get(a,at+40,2);at+=42
+  if n==0||n>MAX_SOURCE_ROWS||n*64>end-at||pin==zero(){return .None};for q in sources{if q.pin==pin{return .None}}
+  let hs:Vec<HeaderRef>=[];for _ in 0..n{hs.push(HeaderRef{id:cp(a[at..at+32]),blob:cp(a[at+32..at+64])});at+=64}
+  sources.push(SourceRef{pin:move pin,clock:clock,headers:move hs})
+ }
+ for i in 0..ne{if end-at<3{return .None};let tag=a[at];let n=get(a,at+1,2);at+=3
+  let ok=match tag{1=>n==46,2=>n==40,3=>n==32,4=>n==6,5=>n==4,_=>false}
+  if !ok||n>end-at||(i==0)!=(tag==1){return .None};events.push(Event{tag:tag,data:cp(a[at..at+n])});at+=n
+ }
+ if nc*EDGE_BYTES+nb*37!=end-at{return .None}
+ let prevkey:Vec<u8>=[]
+ for _ in 0..nc{
+  let q=at;let k=a[q+32];if k<1||k>3{return .None};let len=get(a,q+109,4);if len<127||len>3210000{return .None}
+  let x=Edge{id:cp(a[q..q+32]),kind:k,pin:cp(a[q+33..q+65]),row:get(a,q+65,8),route:get(a,q+73,4).to_u32(),digest:cp(a[q+77..q+109]),length:len,header:cp(a[q+113..q+145]),body:cp(a[q+145..q+177]),wire:cp(a[q+177..q+209])}
+  let key=edge_key(x);if prevkey.len()>0&&!(cmp(prevkey,key) is .Less){return .None};prevkey=move key;edges.push(move x);at+=EDGE_BYTES
+ }
+ let previd:Vec<u8>=[];let total:u64=0
+ for _ in 0..nb{let k=a[at];let id=cp(a[at+1..at+33]);let n=get(a,at+33,4);at+=37
+  if (previd.len()>0&&!(cmp(previd,id) is .Less))||id==zero()||n>MAX_PAYLOAD-total{return .None}
+  if (k==1&&!(n>0&&n<=16384))||(k==2&&!(n>=2&&n<=1049090))||(k==3&&n>2114560)||k<1||k>3{return .None}
+  total+=n;previd=id.clone();refs.push(BlobRef{kind:k,id:move id,length:n})
+ }
+ if at!=end{return .None}
+ .Some(Manifest{revision:rev,previous:move prev,generation:move generation,gen_header:move gh,cat_header:move ch,source:move source,target:move target,checkpoint:move checkpoint,evidence:move ev,sources:move sources,events:move events,edges:move edges,refs:move refs})
+}
+priv fn build(p:kaspa.tn10_sync_progress.Progress,rev:u64,previous:[u8],gh:[u8],ch:[u8],expected_generation:Option<Vec<u8>>)->Result<Plan,Error>{
+ let .Ok(s)=kaspa.tn10_sync_progress.inspect(p) else{return .Err(.Replay)}
+ let st=projection(p)?;let .Some(tape)=rebuild_tape(st) else{return .Err(.Binding)}
+ let .Some(ev)=kaspa.tn10_sync_progress.frozen_evidence(p) else{return .Err(.Binding)}
+ let .Some(c)=catalog_bytes(ch,st) else{return .Err(.Binding)};let cat=sha(c)
+ let .Some(g)=generation_bytes(gh,tape,ev,cat,st.edges.len()) else{return .Err(.Binding)};let gen=sha(g)
+ if expected_generation.is_some()&&expected_generation!=.Some(gen.clone()){return .Err(.Binding)}
+ let m=Manifest{revision:rev,previous:cp(previous),generation:move gen,gen_header:cp(gh),cat_header:cp(ch),source:s.source_pin.clone(),target:s.target.clone(),checkpoint:s.checkpoint_pin.clone(),evidence:move ev,sources:st.sources.clone(),events:st.events.clone(),edges:st.edges.clone(),refs:refs(st)}
+ let b=manifest_bytes(m);if parse_manifest(b).is_none(){return .Err(.Bounds)}
+ .Ok(Plan{manifest:move m,bytes:move b,state:move st,progress:p.clone()})
+}
+// Actual sealed Recovered plus independently exact original immutable file
+// bytes. New store does not retain or require these full original files.
+pub fn prepare_initial(r:kaspa.tn10_sync_progress.Recovered,g:[u8],cat:[u8])->Result<Plan,Error>{
+ if g.len()<122||cat.len()<235||sha(g)!=kaspa.tn10_sync_progress.generation_digest(r)||sha(cat)!=kaspa.tn10_sync_progress.catalog_digest(r)||get(g,8,8)!=kaspa.tn10_sync_progress.generation_revision(r){return .Err(.Authority)}
+ let p=kaspa.tn10_sync_progress.progress(r);let q=build(p,0,zero(),g[0..90],cat[0..203],.Some(sha(g)))?
+ let .Some(c)=catalog_bytes(q.manifest.cat_header,q.state) else{return .Err(.Binding)};let .Some(t)=rebuild_tape(q.state) else{return .Err(.Binding)}
+ if c!=cat||generation_bytes(q.manifest.gen_header,t,q.manifest.evidence,sha(c),q.state.edges.len())!=.Some(cp(g)){return .Err(.Binding)}
+ .Ok(move q)
+}
+priv fn extends(old:View,next:kaspa.tn10_sync_progress.Progress)->Result<State,Error>{
+ let a=kaspa.tn10_sync_progress.frozen_tape(old.progress);let b=kaspa.tn10_sync_progress.frozen_tape(next)
+ if b.len()<=a.len()||get(b,8,2)!=get(a,8,2)+1||b[10..a.len()]!=a[10..a.len()]{return .Err(.Stale)}
+ let st=projection(next)?;if st.edges.len()<old.state.edges.len(){return .Err(.Binding)}
+ for e in old.state.edges{let k=edge_key(e);let found=false;for n in st.edges{if edge_key(n)==k{if edge_bytes(n)!=edge_bytes(e){return .Err(.Binding)};found=true}};if !found{return .Err(.Binding)}}
+ .Ok(move st)
+}
+// Recompute the genuine old-format generation/digest from an actual next
+// opaque Progress with exactly one additional validated event. No private
+// Recovered constructor, no database/admission token.
+pub fn prepare_next(old:View,next:kaspa.tn10_sync_progress.Progress)->Result<Plan,Error>{
+ if old.manifest.revision==std.u64.MAX||get(old.manifest.gen_header,8,8)==std.u64.MAX{return .Err(.Bounds)}
+ let st=extends(old,next)?;let cat=old.manifest.cat_header.clone()
+ if st.edges.len()>old.state.edges.len(){let rev=get(cat,8,8);if rev==std.u64.MAX{return .Err(.Bounds)};cat=cp(b"KBCAT001");le(mut cat,rev+1,8);put(mut cat,old.manifest.gen_header[48..80]);put(mut cat,Vec.filled(153,0u8));le(mut cat,st.edges.len(),2)}
+ let .Some(c)=catalog_bytes(cat,st) else{return .Err(.Binding)};let .Some(t)=rebuild_tape(st) else{return .Err(.Binding)}
+ let .Some(ev)=kaspa.tn10_sync_progress.frozen_evidence(next) else{return .Err(.Binding)}
+ let g=cp(b"KBSYNC01");le(mut g,get(old.manifest.gen_header,8,8)+1,8);put(mut g,old.manifest.generation);put(mut g,sha(c));le(mut g,st.edges.len(),2);le(mut g,t.len(),4);le(mut g,ev.len(),4)
+ build(next,old.manifest.revision+1,sha(old.bytes),g,cat,.None)
+}
+priv fn bind(m:Manifest,bytes:[u8],objects:Vec<Blob>,source:[kaspa.tn10_sync_progress.Source])->Result<View,Error>{
+ let st=State{blobs:objects.clone(),sources:m.sources.clone(),events:m.events.clone(),edges:m.edges.clone()}
+ let .Some(tape)=rebuild_tape(st) else{return .Err(.Corrupt)}
+ let .Ok(p)=kaspa.tn10_sync_progress.replay(tape,source) else{return .Err(.Replay)}
+ let q=build(p,m.revision,m.previous,m.gen_header,m.cat_header,.Some(m.generation.clone()))?
+ // Complete fresh source-bound canonical rederive verifies all blobs,
+ // sources, provenance edges, event history and original envelope bytes.
+ if q.bytes!=bytes{return .Err(.Binding)}
+ .Ok(View{manifest:q.manifest.clone(),bytes:q.bytes.clone(),state:q.state.clone(),progress:q.progress.clone()})
+}
+pub fn progress(v:View)->kaspa.tn10_sync_progress.Progress{v.progress.clone()}
+pub fn digest(v:View)->Vec<u8>{sha(v.bytes)}
+pub fn plan_digest(p:Plan)->Vec<u8>{sha(p.bytes)}
+pub fn report(v:View)->Result<Report,Error>{
+ let .Ok(s)=kaspa.tn10_sync_progress.inspect(v.progress) else{return .Err(.Replay)}
+ let .Some(t)=rebuild_tape(v.state) else{return .Err(.Corrupt)};let .Some(c)=catalog_bytes(v.manifest.cat_header,v.state) else{return .Err(.Corrupt)}
+ let n:u64=0;for e in v.state.edges{n+=e.length};let total:u64=0;let h:u64=0;let b:u64=0;let w:u64=0
+ for x in v.state.blobs{total+=45+x.payload.len();match x.kind{1=>h+=1,2=>b+=1,3=>w+=1,_=>return .Err(.Corrupt)}}
+ .Ok(Report{compact_revision:v.manifest.revision,compact_digest:sha(v.bytes),original_revision:get(v.manifest.gen_header,8,8),generation:v.manifest.generation.clone(),catalogue:sha(c),source:s.source_pin.clone(),target:s.target.clone(),checkpoint:s.checkpoint_pin.clone(),
+ visible:s.partial.source_count,events:s.events,evidence:s.evidence_count,source_windows:v.state.sources.len(),objects:v.state.blobs.len(),headers:h,bodies:b,relay_wires:w,isolated:s.coordinator.pipeline.isolated_bodies,staged:s.partial.staged_count,input_refs:s.coordinator.pipeline.input_references,high_water:s.high_water,
+ raw_equivalent_bytes:n+c.len()+122+t.len()+v.manifest.evidence.len(),compact_bytes:total+v.bytes.len(),object_bytes:total,historical_replay_only:true,current_admission_allowed:false,active_utxo:false})
+}

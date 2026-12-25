@@ -1,0 +1,78 @@
+namespace kaspa.compact_evidence
+// Separate immutable content-addressed window backend, same trusted private
+// directory/serialized single writer as prior native evidence store. Original
+// sync/catalog paths are neither read nor written by restore/advance.
+priv fn path(prefix:str,tag:str,id:[u8])->Option<str>{
+ if prefix.len()==0||prefix.len()>1800||(id.len()!=0&&id.len()!=32){return .None}
+ let b=std.bytes.Bytes.new();for i in 0..prefix.len(){let c=prefix.byte(i);if c==0{return .None};b.push_byte(c)}
+ b.push_byte(45);for i in 0..tag.len(){b.push_byte(tag.byte(i))}
+ let digits="0123456789abcdef";for x in id{b.push_byte(digits.byte((x>>4).to_u64()));b.push_byte(digits.byte((x&15).to_u64()))}
+ try{.Some(b.to_str()?)}catch{std.Malformed{..}=>.None}
+}
+priv fn read(p:str,n:u64)->Result<Vec<u8>,Error> needs {std.sys.Fs}{
+ let .Ok(v)=try std.sys.Fs.read_regular_bounded_nofollow(p,n) else{return .Err(.Missing)};.Ok(cp(v.view_of()))
+}
+priv fn exists(p:str)->Result<bool,Error> needs {std.sys.Fs}{let s=try std.sys.Fs.lstat(p);if s is .Ok{return .Ok(true)};if s is .Err(e){if e.kind is .NotFound{return .Ok(false)}};.Err(.Path)}
+priv fn stable(p:str,b:[u8])->Result<(),Error> needs {std.sys.Fs}{
+ if (try std.sys.Fs.write_durable(p,cp(b),std.os.SyncMode.Stable)) is .Err{return .Err(.CommitUnknown)}
+ let .Ok(x)=read(p,b.len()) else{return .Err(.CommitUnknown)};if x!=b{return .Err(.CommitUnknown)};.Ok(())
+}
+priv fn immutable(p:str,b:[u8])->Result<(),Error> needs {std.sys.Fs}{
+ if exists(p)?{let .Ok(x)=read(p,b.len()) else{return .Err(.Existing)};if x!=b{return .Err(.Existing)};return .Ok(())}
+ stable(p,b)
+}
+priv fn pointer(d:[u8])->Vec<u8>{let a=cp(b"KBCPACT1");put(mut a,d);let h=sha(a);put(mut a,h);move a}
+priv fn active(prefix:str)->Result<Option<Vec<u8>>,Error> needs {std.sys.Fs}{
+ let .Some(p)=path(prefix,"compact-active",[]) else{return .Err(.Path)}
+ if !exists(p)?{return .Ok(.None)};let b=read(p,72)?
+ if b.len()!=72||b[0..8]!=b"KBCPACT1"||sha(b[0..40])!=b[40..72]||b[8..40]==zero(){return .Err(.Corrupt)};.Ok(.Some(cp(b[8..40])))
+}
+priv fn load(prefix:str,d:[u8],source:[kaspa.tn10_sync_progress.Source])->Result<View,Error> needs {std.sys.Fs}{
+ if d.len()!=32||d==zero(){return .Err(.Authority)}
+ let .Some(f)=path(prefix,"compact-manifest-",d) else{return .Err(.Path)};let b=read(f,MAX_MANIFEST)?
+ if sha(b)!=d{return .Err(.Corrupt)};let .Some(m)=parse_manifest(b) else{return .Err(.Corrupt)}
+ // Each immutable previous compact manifest is itself exact. Historical
+ // full tree is reopenable by hash; one-step link here is an integrity
+ // link, not a consensus ancestry assertion. The event replay rederives
+ // the whole current bounded historical tape from independent source pins.
+ if m.revision>0{
+  let .Some(p)=path(prefix,"compact-manifest-",m.previous) else{return .Err(.Path)};let old=read(p,MAX_MANIFEST)?
+  let .Some(om)=parse_manifest(old) else{return .Err(.Corrupt)}
+  if sha(old)!=m.previous||om.revision!=m.revision-1||om.generation!=m.gen_header[16..48]||get(m.gen_header,8,8)!=get(om.gen_header,8,8)+1{return .Err(.Binding)}
+ }
+ let objects:Vec<Blob>=[]
+ for r in m.refs{let .Some(p)=path(prefix,"compact-object-",r.id) else{return .Err(.Path)};let a=read(p,45+r.length)?;let .Some(x)=decode_blob(a,r) else{return .Err(.Corrupt)};objects.push(move x)}
+ bind(m,b,objects,source)
+}
+pub fn reopen(prefix:str,source:[kaspa.tn10_sync_progress.Source])->Result<View,Error> needs {std.sys.Fs}{
+ let .Some(d)=active(prefix)? else{return .Err(.Missing)};load(prefix,d,source)
+}
+pub fn reopen_generation(prefix:str,d:[u8],source:[kaspa.tn10_sync_progress.Source])->Result<View,Error> needs {std.sys.Fs}{load(prefix,d,source)}
+// Private staging of immutable content + next manifest. A crash here leaves
+// the old active checkpoint. No partial object graph can activate without
+// independent actual Progress replay and exact canonical manifest binding.
+priv fn stage_plan(prefix:str,p:Plan)->Result<(),Error> needs {std.sys.Fs}{
+ for b in p.state.blobs{let .Some(f)=path(prefix,"compact-object-",b.id) else{return .Err(.Path)};let raw=blob_bytes(b.kind,b.payload);if sha(raw)!=b.id{return .Err(.Binding)};immutable(f,raw)?}
+ let d=sha(p.bytes);let .Some(f)=path(prefix,"compact-manifest-",d) else{return .Err(.Path)};immutable(f,p.bytes)
+}
+priv fn publish(prefix:str,p:Plan,source:[kaspa.tn10_sync_progress.Source])->Result<View,Error> needs {std.sys.Fs}{
+ stage_plan(prefix,p)?;let d=sha(p.bytes);let v=load(prefix,d,source)?
+ // The single mutable active pointer is written only after a fresh native
+ // rebind from just-staged persisted object graph.
+ let .Some(a)=path(prefix,"compact-active",[]) else{return .Err(.Path)};stable(a,pointer(d))?
+ let y=reopen(prefix,source)?;if y.bytes!=v.bytes{return .Err(.CommitUnknown)};.Ok(move y)
+}
+pub fn initialize(prefix:str,p:Plan,source:[kaspa.tn10_sync_progress.Source])->Result<View,Error> needs {std.sys.Fs}{
+ if p.manifest.revision!=0||p.manifest.previous!=zero(){return .Err(.Authority)}
+ if active(prefix)? is .Some(d){if d!=sha(p.bytes){return .Err(.Existing)};return reopen(prefix,source)}
+ publish(prefix,p,source)
+}
+pub fn commit(prefix:str,p:Plan,source:[kaspa.tn10_sync_progress.Source])->Result<View,Error> needs {std.sys.Fs}{
+ if p.manifest.revision==0{return .Err(.Authority)}
+ let .Some(d)=active(prefix)? else{return .Err(.Missing)}
+ if d==sha(p.bytes){return reopen(prefix,source)}
+ if d!=p.manifest.previous{return .Err(.Stale)}
+ let old=reopen(prefix,source)?;let check=prepare_next(old,p.progress)?
+ if check.bytes!=p.bytes{return .Err(.Binding)}
+ publish(prefix,p,source)
+}

@@ -1,0 +1,150 @@
+// Content-addressed, source-bound offline evidence, not consensus state.
+// Domain-separated immutable header/body/relay blobs preserve every
+// original candidate identity and event byte without repeated payloads.
+namespace kaspa.compact_evidence
+pub const MAX_OBJECTS:u64=384
+pub const MAX_EDGES:u64=128
+pub const MAX_EVENTS:u64=128
+pub const MAX_SOURCES:u64=16
+pub const MAX_SOURCE_ROWS:u64=32
+pub const MAX_OBJECT_BYTES:u64=2114620
+pub const MAX_PAYLOAD:u64=16777216
+pub const MAX_MANIFEST:u64=524288
+pub const EDGE_BYTES:u64=209
+@derive(Copy,Eq)
+pub enum Error{Bounds,Corrupt,Binding,Authority,Existing,Missing,Stale,CommitUnknown,Path,Replay}
+priv struct Blob{kind:u8,payload:Vec<u8>,id:Vec<u8>}
+priv struct BlobRef{kind:u8,id:Vec<u8>,length:u64}
+priv struct HeaderRef{id:Vec<u8>,blob:Vec<u8>}
+priv struct SourceRef{pin:Vec<u8>,clock:u64,headers:Vec<HeaderRef>}
+priv struct Edge{kind:u8,id:Vec<u8>,pin:Vec<u8>,row:u64,route:u32,digest:Vec<u8>,length:u64,header:Vec<u8>,body:Vec<u8>,wire:Vec<u8>}
+priv struct Event{tag:u8,data:Vec<u8>}
+priv struct State{blobs:Vec<Blob>,sources:Vec<SourceRef>,events:Vec<Event>,edges:Vec<Edge>}
+priv fn cp(b:[u8])->Vec<u8>{let o:Vec<u8>=[];o.push_bytes(b);move o}
+priv fn put(mut b:Vec<u8>,a:[u8]){b.push_bytes(a)}
+priv fn le(mut b:Vec<u8>,n:u64,w:u64){for i in 0..w{b.push(((n>>(8*i))&255).to_u8())}}
+priv fn get(b:[u8],i:u64,w:u64)->u64{let n:u64=0;for j in 0..w{n|=b[i+j].to_u64()<<(8*j)};n}
+priv fn sha(b:[u8])->Vec<u8>{cp(std.crypto.sha256(b))}
+priv fn zero()->Vec<u8>{Vec.filled(32,0u8)}
+priv fn cmp(a:[u8],b:[u8])->std.Ordering{let n=if a.len()<b.len(){a.len()}else{b.len()};for i in 0..n{if a[i]<b[i]{return .Less};if a[i]>b[i]{return .Greater}};if a.len()<b.len(){.Less}else if a.len()>b.len(){.Greater}else{.Equal}}
+priv fn blob_bytes(kind:u8,a:[u8])->Vec<u8>{let b=cp(b"KBCOB001");b.push(kind);le(mut b,a.len(),4);put(mut b,a);let d=sha(b);put(mut b,d);move b}
+priv fn body_count(a:[u8])->Option<u64>{
+ if a.len()<2||a.len()>1049090{return .None};let n=get(a,0,2);if n>128{return .None}
+ let p:u64=2;let total:u64=0
+ for _ in 0..n{if a.len()-p<4{return .None};let m=get(a,p,4);p+=4;if m==0||m>65536||m>a.len()-p||m>1048576-total{return .None};p+=m;total+=m}
+ if p!=a.len(){return .None};.Some(n)
+}
+priv fn valid_blob(k:u8,a:[u8])->bool{
+ if k==1{return a.len()>0&&a.len()<=16384}
+ if k==2{return body_count(a).is_some()}
+ if k==3{return a.len()<=2114560}
+ false
+}
+priv fn bfind(bs:[Blob],id:[u8])->Option<u64>{for i in 0..bs.len(){if bs[i].id==id{return .Some(i)}};.None}
+priv fn add_blob(mut bs:Vec<Blob>,k:u8,a:[u8])->Result<Vec<u8>,Error>{
+ if !valid_blob(k,a){return .Err(.Bounds)}
+ let id=sha(blob_bytes(k,a));let found=bfind(bs,id);if found is .Some(i){if bs[i].kind!=k||bs[i].payload!=a{return .Err(.Binding)};return .Ok(move id)}
+ if bs.len()>=MAX_OBJECTS{return .Err(.Bounds)}
+ let total:u64=0;for b in bs{total+=b.payload.len()};if a.len()>MAX_PAYLOAD-total{return .Err(.Bounds)}
+ bs.push(Blob{kind:k,payload:cp(a),id:id.clone()});.Ok(move id)
+}
+priv fn payload(bs:[Blob],id:[u8],k:u8)->Option<Vec<u8>>{let i=bfind(bs,id)?;if bs[i].kind!=k{return .None};.Some(bs[i].payload.clone())}
+priv fn decode_blob(b:[u8],d:BlobRef)->Option<Blob>{
+ if b.len()<45||b.len()>MAX_OBJECT_BYTES||b[0..8]!=b"KBCOB001"||b[8]!=d.kind||sha(b)!=d.id||b.len()!=45+d.length||get(b,9,4)!=d.length{return .None}
+ let end=b.len()-32;if sha(b[0..end])!=b[end..b.len()]||!valid_blob(d.kind,b[13..end]){return .None}
+ .Some(Blob{kind:d.kind,payload:cp(b[13..end]),id:d.id.clone()})
+}
+priv fn body(a:[Vec<u8>])->Option<Vec<u8>>{
+ if a.len()>128{return .None};let b:Vec<u8>=[];le(mut b,a.len(),2);for r in a{le(mut b,r.len(),4);put(mut b,r)};if body_count(b).is_none(){return .None};.Some(move b)
+}
+priv fn parse_source(mut st:State,a:[u8])->Result<u64,Error>{
+ if a.len()<50||a[0..8]!=b"KBSRC001"{return .Err(.Corrupt)}
+ let pin=cp(a[8..40]);let clock=get(a,40,8);let n=get(a,48,2)
+ if n==0||n>MAX_SOURCE_ROWS{return .Err(.Bounds)}
+ let at:u64=50;let refs:Vec<HeaderRef>=[]
+ for _ in 0..n{if a.len()-at<36{return .Err(.Corrupt)};let id=cp(a[at..at+32]);let m=get(a,at+32,4);at+=36
+  if m==0||m>16384||m>a.len()-at{return .Err(.Bounds)}
+  let h=add_blob(mut st.blobs,1,a[at..at+m])?;at+=m;refs.push(HeaderRef{id:move id,blob:move h})
+ }
+ if at!=a.len(){return .Err(.Corrupt)}
+ let q=SourceRef{pin:move pin,clock:clock,headers:move refs}
+ for i in 0..st.sources.len(){if st.sources[i].pin==q.pin{if source_bytes(st.blobs,st.sources[i])!=.Some(cp(a)){return .Err(.Binding)};return .Ok(i)}}
+ if st.sources.len()>=MAX_SOURCES{return .Err(.Bounds)}
+ st.sources.push(move q);.Ok(st.sources.len()-1)
+}
+priv fn source_bytes(bs:[Blob],s:SourceRef)->Option<Vec<u8>>{
+ if s.pin.len()!=32||s.headers.len()==0||s.headers.len()>MAX_SOURCE_ROWS{return .None}
+ let b=cp(b"KBSRC001");put(mut b,s.pin);le(mut b,s.clock,8);le(mut b,s.headers.len(),2)
+ for h in s.headers{if h.id.len()!=32{return .None};let raw=payload(bs,h.blob,1)?;put(mut b,h.id);le(mut b,raw.len(),4);put(mut b,raw)}
+ .Some(move b)
+}
+priv fn event_encode(mut st:State,tag:u8,a:[u8])->Result<Event,Error>{
+ let b:Vec<u8>=[]
+ match tag{
+  1=>{if a.len()<94{return .Err(.Corrupt)};put(mut b,a[0..44]);let ix=parse_source(mut st,a[44..a.len()])?;le(mut b,ix,2)},
+  2=>{if a.len()<10{return .Err(.Corrupt)};put(mut b,a[0..8]);let d=add_blob(mut st.blobs,2,a[8..a.len()])?;put(mut b,d)},
+  3=>{let d=add_blob(mut st.blobs,3,a)?;put(mut b,d)},
+  4=>{if a.len()<54{return .Err(.Corrupt)};put(mut b,a[0..4]);let ix=parse_source(mut st,a[4..a.len()])?;le(mut b,ix,2)},
+  5=>{if a.len()!=4{return .Err(.Corrupt)};put(mut b,a)},_=>return .Err(.Corrupt)
+ }
+ .Ok(Event{tag:tag,data:move b})
+}
+priv fn original_event(st:State,e:Event)->Option<Vec<u8>>{
+ let a=e.data;let b:Vec<u8>=[]
+ match e.tag{
+  1=>{if a.len()!=46{return .None};let i=get(a,44,2);if i>=st.sources.len(){return .None};put(mut b,a[0..44]);put(mut b,source_bytes(st.blobs,st.sources[i])?)},
+  2=>{if a.len()!=40{return .None};put(mut b,a[0..8]);put(mut b,payload(st.blobs,a[8..40],2)?)},
+  3=>{if a.len()!=32{return .None};put(mut b,payload(st.blobs,a,3)?)},
+  4=>{if a.len()!=6{return .None};let i=get(a,4,2);if i>=st.sources.len(){return .None};put(mut b,a[0..4]);put(mut b,source_bytes(st.blobs,st.sources[i])?)},
+  5=>{if a.len()!=4{return .None};put(mut b,a)},_=>return .None
+ }
+ .Some(move b)
+}
+priv fn rebuild_tape(st:State)->Option<Vec<u8>>{
+ if st.events.len()==0||st.events.len()>MAX_EVENTS{return .None}
+ let b=cp(b"KBSYNCT1");le(mut b,st.events.len(),2)
+ for i in 0..st.events.len(){let e=st.events[i];if (i==0)!=(e.tag==1){return .None};let a=original_event(st,e)?;b.push(e.tag);le(mut b,a.len(),4);put(mut b,a);if b.len()>8388608{return .None}}
+ .Some(move b)
+}
+priv fn parse_tape(mut st:State,a:[u8])->Result<(),Error>{
+ if a.len()<15||a.len()>8388608||a[0..8]!=b"KBSYNCT1"{return .Err(.Corrupt)};let n=get(a,8,2);if n==0||n>MAX_EVENTS{return .Err(.Bounds)}
+ let at:u64=10
+ for i in 0..n{if a.len()-at<5{return .Err(.Corrupt)};let tag=a[at];let m=get(a,at+1,4);at+=5;if m>a.len()-at||(i==0)!=(tag==1){return .Err(.Corrupt)};let e=event_encode(mut st,tag,a[at..at+m])?;st.events.push(move e);at+=m}
+ if at!=a.len()||rebuild_tape(st)!=.Some(cp(a)){return .Err(.Binding)};.Ok(())
+}
+priv fn kind(k:kaspa.node_candidates.Kind)->u8{match k{.HeaderProof=>1,.BodyIsolated=>2,.RoutedRootMatched=>3}}
+priv fn edge_key(e:Edge)->Vec<u8>{let b=e.id.clone();b.push(e.kind);put(mut b,e.pin);le(mut b,e.route.to_u64(),4);move b}
+priv fn edge_order(a:Edge,b:Edge)->std.Ordering{cmp(edge_key(a),edge_key(b))}
+priv fn blob_order(a:Blob,b:Blob)->std.Ordering{cmp(a.id,b.id)}
+priv fn edge_bytes(e:Edge)->Vec<u8>{
+ let b=e.id.clone();b.push(e.kind);put(mut b,e.pin);le(mut b,e.row,8);le(mut b,e.route.to_u64(),4);put(mut b,e.digest);le(mut b,e.length,4)
+ put(mut b,e.header);put(mut b,e.body);put(mut b,e.wire);move b
+}
+priv fn original_candidate(st:State,e:Edge)->Option<Vec<u8>>{
+ let h=payload(st.blobs,e.header,1)?;let bo=payload(st.blobs,e.body,2)?;let w=payload(st.blobs,e.wire,3)?;let n=body_count(bo)?
+ if e.kind<1||e.kind>3||e.id.len()!=32||e.pin.len()!=32||e.digest.len()!=32{return .None}
+ let b=cp(b"KBCAND01");b.push(e.kind);le(mut b,e.row,8);le(mut b,e.route.to_u64(),4);put(mut b,e.pin);put(mut b,e.id)
+ le(mut b,h.len(),4);le(mut b,n,2);le(mut b,w.len(),4);put(mut b,h);put(mut b,bo[2..bo.len()]);put(mut b,w);let d=sha(b);put(mut b,d)
+ if b.len()!=e.length||sha(b)!=e.digest{return .None};.Some(move b)
+}
+priv fn add_edge(mut st:State,c:kaspa.node_candidates.Candidate)->Result<(),Error>{
+ if st.edges.len()>=MAX_EDGES{return .Err(.Bounds)}
+ let .Some(a)=kaspa.node_candidates.item(c) else{return .Err(.Binding)}
+ if a.current_admission_allowed{return .Err(.Authority)}
+ let .Some(bo)=body(a.body) else{return .Err(.Bounds)}
+ let h=add_blob(mut st.blobs,1,a.header)?;let b=add_blob(mut st.blobs,2,bo)?;let w=add_blob(mut st.blobs,3,a.wire)?
+ let n=127+a.header.len()+bo.len()-2+a.wire.len()
+ let e=Edge{kind:kind(a.kind),id:a.id.clone(),pin:a.source_pin.clone(),row:a.row,route:a.route,digest:a.digest.clone(),length:n,header:move h,body:move b,wire:move w}
+ if original_candidate(st,e).is_none(){return .Err(.Binding)};let key=edge_key(e)
+ for x in st.edges{if edge_key(x)==key{return .Err(.Binding)}}
+ st.edges.push(move e);.Ok(())
+}
+priv fn projection(p:kaspa.tn10_sync_progress.Progress)->Result<State,Error>{
+ let .Ok(s)=kaspa.tn10_sync_progress.inspect(p) else{return .Err(.Replay)}
+ if s.current_admission_allowed||s.coordinator.active_current_utxo||!s.historical_routes_replay_only||s.partial.actual_history_authenticated||s.partial.can_import_current_cache||s.partial.live_admission{return .Err(.Authority)}
+ let st=State{blobs:[],sources:[],events:[],edges:[]}
+ let tape=kaspa.tn10_sync_progress.frozen_tape(p);parse_tape(mut st,tape)?
+ for c in kaspa.tn10_sync_progress.current_candidates(p){add_edge(mut st,c)?}
+ if st.edges.len()!=s.evidence_count||st.events.len()!=s.events{return .Err(.Binding)}
+ st.edges.sort_by(edge_order);st.blobs.sort_by(blob_order);.Ok(move st)
+}

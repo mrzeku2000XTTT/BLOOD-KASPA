@@ -1,0 +1,188 @@
+// Read-only validation of current version-1 canonical coinbase hash preimages.
+// No transaction generation, script execution, network, signing, or payment.
+namespace kaspa.coinbase_context
+
+pub struct BlueWitness {
+    pub reward:kaspa.coinbase_reward.RewardRecord,
+    pub script_version:u16,
+    pub script_public_key:Vec<u8>
+}
+pub struct TrustedContext {
+    pub complete_reward_context:bool,
+    pub header_blue_score:u64,
+    pub ghostdag_blue_score:u64,
+    pub daa_score:u64,
+    pub expected_full_hash:Vec<u8>
+}
+@derive(Copy)
+pub enum Reject {
+    Malformed,
+    UnsupportedVersion,
+    NonzeroInputCount,
+    TooManyOutputs,
+    OutputScriptTooLong(u64),
+    OutputValueRange(u64),
+    TotalOutputValueRange,
+    OutputHasCovenant(u64),
+    NonzeroLockTime,
+    NotCoinbaseSubnetwork,
+    NonzeroGas,
+    NonzeroStorageMass,
+    PayloadInvalid(kaspa.coinbase_reward.PayloadError),
+    WrongBlueScore,
+    WrongSubsidy,
+    MissingTrustedContext,
+    HeaderGhostdagDisagree,
+    InvalidRewardContext,
+    WrongOutputCount,
+    WrongOutputValue(u64),
+    WrongOutputScriptVersion(u64),
+    WrongOutputScript(u64),
+    FullHashMismatch
+}
+pub struct Receipt {
+    pub full_hash:Vec<u8>,
+    pub blue_score:u64,
+    pub subsidy:u64,
+    pub output_count:u64,
+    pub combined_red_reward:u64,
+    pub has_red_reward:bool
+}
+pub enum Outcome { Accepted(Receipt), Rejected(Reject) }
+
+@derive(Copy)
+struct Cursor { at:u64 }
+struct Output {
+    value:u64,
+    version:u16,
+    script:Vec<u8>
+}
+struct Parsed {
+    outputs:Vec<Output>,
+    payload:kaspa.coinbase_reward.Payload
+}
+enum ParseResult { Parsed(Parsed), Rejected(Reject) }
+
+fn uint(data:Vec<u8>,mut c:Cursor,n:u64)->Option<u64> {
+    if n>8 || c.at>data.len() || n>data.len()-c.at {return .None}
+    let v:u64=0
+    for i in 0..n {v=v|(data[c.at+i].to_u64()<<(8*i))}
+    c.at+=n
+    .Some(v)
+}
+fn take(data:Vec<u8>,mut c:Cursor,n:u64)->Option<Vec<u8>> {
+    if c.at>data.len() || n>data.len()-c.at {return .None}
+    let v:Vec<u8>=[]
+    for i in c.at..c.at+n {v.push(data[i])}
+    c.at+=n
+    .Some(move v)
+}
+fn parse(network:kaspa.consensus_params.Network,data:Vec<u8>)->ParseResult {
+    // Max accepted shape is much smaller than this local transport bound.
+    if data.len()>65536 {return .Rejected(.Malformed)}
+    let p=kaspa.consensus_params.parameters(network)
+    let core=kaspa.consensus_params.core_constants()
+    let c=Cursor{at:0}
+    let .Some(version)=uint(data,mut c,2) else {return .Rejected(.Malformed)}
+    if version!=core.tx_version_toccata.to_u64() {return .Rejected(.UnsupportedVersion)}
+    let .Some(ni)=uint(data,mut c,8) else {return .Rejected(.Malformed)}
+    if ni!=0 {return .Rejected(.NonzeroInputCount)}
+    let .Some(no)=uint(data,mut c,8) else {return .Rejected(.Malformed)}
+    // Coinbase isolation uses GHOSTDAG K + 2, not mergeset total limit.
+    if no>p.blockrate.ghostdag_k+2 {return .Rejected(.TooManyOutputs)}
+    let outputs:Vec<Output>=[]
+    let total:u64=0
+    for i in 0..no {
+        let .Some(value)=uint(data,mut c,8) else {return .Rejected(.Malformed)}
+        let .Some(ver)=uint(data,mut c,2) else {return .Rejected(.Malformed)}
+        let .Some(n)=uint(data,mut c,8) else {return .Rejected(.Malformed)}
+        if n>p.coinbase_payload_script_public_key_max_len {return .Rejected(.OutputScriptTooLong(i))}
+        let .Some(bytes)=take(data,mut c,n) else {return .Rejected(.Malformed)}
+        let .Some(covenant)=uint(data,mut c,1) else {return .Rejected(.Malformed)}
+        if covenant!=0 {return .Rejected(.OutputHasCovenant(i))}
+        if value==0 || value>core.max_sompi {return .Rejected(.OutputValueRange(i))}
+        if value>core.max_sompi-total {return .Rejected(.TotalOutputValueRange)}
+        total+=value
+        outputs.push(Output{value:value,version:ver.to_u16(),script:move bytes})
+    }
+    let .Some(lock_time)=uint(data,mut c,8) else {return .Rejected(.Malformed)}
+    if lock_time!=0 {return .Rejected(.NonzeroLockTime)}
+    let .Some(subnet)=take(data,mut c,20) else {return .Rejected(.Malformed)}
+    if subnet[0]!=1 {return .Rejected(.NotCoinbaseSubnetwork)}
+    for i in 1..20 {if subnet[i]!=0 {return .Rejected(.NotCoinbaseSubnetwork)}}
+    let .Some(gas)=uint(data,mut c,8) else {return .Rejected(.Malformed)}
+    if gas!=0 {return .Rejected(.NonzeroGas)}
+    let .Some(n)=uint(data,mut c,8) else {return .Rejected(.Malformed)}
+    if n>p.max_coinbase_payload_len {return .Rejected(.PayloadInvalid(.AboveMaximum))}
+    let .Some(payload)=take(data,mut c,n) else {return .Rejected(.Malformed)}
+    let .Some(mass)=uint(data,mut c,8) else {return .Rejected(.Malformed)}
+    if mass!=0 {return .Rejected(.NonzeroStorageMass)}
+    if c.at!=data.len() {return .Rejected(.Malformed)}
+    let decoded=kaspa.coinbase_reward.deserialize_payload(network,payload)
+    match decoded {
+        .Invalid(e)=>.Rejected(.PayloadInvalid(e)),
+        .Valid(p)=>.Parsed(Parsed{outputs:move outputs,payload:move p})
+    }
+}
+fn full_hash(data:Vec<u8>)->Vec<u8> {
+    let domain:Vec<u8>=[84,114,97,110,115,97,99,116,105,111,110,72,97,115,104]
+    try {std.crypto.blake2b_keyed(domain,data,32)?} catch {
+        std.crypto.Blake2bError.InvalidKeyLength=>[],
+        std.crypto.Blake2bError.InvalidOutputLength=>[]
+    }
+}
+fn copy_bytes(data:Vec<u8>)->Vec<u8> {
+    let v:Vec<u8>=[]
+    for b in data {v.push(b)}
+    v
+}
+// Result binds accepted canonical bytes to the caller's explicit expected hash,
+// but the caller must authenticate the hash and all context from prior layers.
+pub fn validate(network:kaspa.consensus_params.Network,data:Vec<u8>,ctx:TrustedContext,
+    blues:Vec<BlueWitness>,reds:Vec<kaspa.coinbase_reward.RewardRecord>)->Outcome {
+    if !ctx.complete_reward_context {return .Rejected(.MissingTrustedContext)}
+    if ctx.header_blue_score!=ctx.ghostdag_blue_score {return .Rejected(.HeaderGhostdagDisagree)}
+    let decoded=parse(network,data)
+    let parsed=match decoded {
+        .Rejected(e)=>{return .Rejected(e)},
+        .Parsed(p)=>move p
+    }
+    let hash=full_hash(data)
+    if hash.len()!=32 || ctx.expected_full_hash.len()!=32 || hash!=ctx.expected_full_hash {return .Rejected(.FullHashMismatch)}
+    if parsed.payload.blue_score!=ctx.header_blue_score {return .Rejected(.WrongBlueScore)}
+    let subsidy=kaspa.coinbase_reward.block_subsidy(network,ctx.daa_score)
+    if parsed.payload.subsidy!=subsidy {return .Rejected(.WrongSubsidy)}
+    // Reuse the checked accounting module rather than duplicating its rules.
+    // Each script witness remains associated with the same original block ID.
+    let cap=kaspa.consensus_params.parameters(network).blockrate.mergeset_size_limit
+    if blues.len()>cap || reds.len()>cap-blues.len() {return .Rejected(.InvalidRewardContext)}
+    let b:Vec<kaspa.coinbase_reward.RewardRecord>=[]
+    for row in blues {
+        let r=row.reward
+        b.push(kaspa.coinbase_reward.RewardRecord{block_id:copy_bytes(r.block_id),subsidy:r.subsidy,total_fees:r.total_fees,non_daa:r.non_daa})
+    }
+    let .Some(account)=kaspa.coinbase_reward.account_rewards(network,ctx.daa_score,b,reds) else {return .Rejected(.InvalidRewardContext)}
+    let expected_count=account.ordered_nonzero_blues.len()+if account.has_red_reward {1} else {0}
+    if parsed.outputs.len()!=expected_count {return .Rejected(.WrongOutputCount)}
+    let witness_index:u64=0
+    for i in 0..account.ordered_nonzero_blues.len() {
+        let expect=account.ordered_nonzero_blues[i]
+        while witness_index<blues.len() && blues[witness_index].reward.block_id!=expect.block_id {witness_index+=1}
+        if witness_index>=blues.len() {return .Rejected(.InvalidRewardContext)}
+        let w=blues[witness_index]
+        witness_index+=1
+        if parsed.outputs[i].value!=expect.amount {return .Rejected(.WrongOutputValue(i))}
+        if parsed.outputs[i].version!=w.script_version {return .Rejected(.WrongOutputScriptVersion(i))}
+        if parsed.outputs[i].script!=w.script_public_key {return .Rejected(.WrongOutputScript(i))}
+    }
+    if account.has_red_reward {
+        // Combined red amount belongs to the miner script defined by the
+        // actual parsed payload, not by a separate caller-supplied script.
+        let i=expected_count-1
+        if parsed.outputs[i].value!=account.combined_red_reward {return .Rejected(.WrongOutputValue(i))}
+        if parsed.outputs[i].version!=parsed.payload.script_version {return .Rejected(.WrongOutputScriptVersion(i))}
+        if parsed.outputs[i].script!=parsed.payload.script_public_key {return .Rejected(.WrongOutputScript(i))}
+    }
+    .Accepted(Receipt{full_hash:move hash,blue_score:parsed.payload.blue_score,subsidy:subsidy,
+        output_count:expected_count,combined_red_reward:account.combined_red_reward,has_red_reward:account.has_red_reward})
+}

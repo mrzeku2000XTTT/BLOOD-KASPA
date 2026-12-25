@@ -1,0 +1,169 @@
+// Offline public consensus payload codec and reward accounting. No transactions.
+namespace kaspa.coinbase_reward
+
+pub struct Payload {
+    pub blue_score:u64,
+    pub subsidy:u64,
+    pub script_version:u16,
+    pub script_public_key:Vec<u8>,
+    pub extra_data:Vec<u8>
+}
+@derive(Copy)
+pub enum PayloadError { BelowMinimum, AboveMaximum, ScriptAboveMaximum, TruncatedScript }
+pub enum DecodeResult { Valid(Payload), Invalid(PayloadError) }
+@derive(Copy)
+pub enum ContextResult { Valid, PayloadInvalid(PayloadError), WrongBlueScore, WrongSubsidy }
+
+fn read_le(v:Vec<u8>,start:u64,n:u64)->u64 {
+    let x:u64=0
+    for i in 0..n {x=x|(v[start+i].to_u64()<<(8*i))}
+    x
+}
+fn append_le(mut out:Vec<u8>,x:u64,n:u64) {
+    for i in 0..n {out.push(((x>>(8*i))&255).to_u8())}
+}
+fn slice(v:Vec<u8>,start:u64,end:u64)->Vec<u8> {
+    let out:Vec<u8>=[]
+    for i in start..end {out.push(v[i])}
+    out
+}
+pub fn deserialize_payload(network:kaspa.consensus_params.Network,v:Vec<u8>)->DecodeResult {
+    let p=kaspa.consensus_params.parameters(network)
+    if v.len()<19 {return .Invalid(.BelowMinimum)}
+    if v.len()>p.max_coinbase_payload_len {return .Invalid(.AboveMaximum)}
+    let len=v[18].to_u64()
+    if len>p.coinbase_payload_script_public_key_max_len {return .Invalid(.ScriptAboveMaximum)}
+    if v.len()<19+len {return .Invalid(.TruncatedScript)}
+    .Valid(Payload{blue_score:read_le(v,0,8),subsidy:read_le(v,8,8),script_version:read_le(v,16,2).to_u16(),
+        script_public_key:slice(v,19,19+len),extra_data:slice(v,19+len,v.len())})
+}
+fn append_miner_data(mut out:Vec<u8>,script_version:u16,script:Vec<u8>,extra:Vec<u8>) {
+    append_le(mut out,script_version.to_u64(),2)
+    append_le(mut out,script.len(),1)
+    for b in script {out.push(b)}
+    for b in extra {out.push(b)}
+}
+// Upstream serializer checks script size but not total payload size.
+// Keep this asymmetry up to an explicit 65536-byte local resource bound.
+pub fn serialize_payload(network:kaspa.consensus_params.Network,data:Payload)->Option<Vec<u8>> {
+    let p=kaspa.consensus_params.parameters(network)
+    if data.script_public_key.len()>p.coinbase_payload_script_public_key_max_len {return .None}
+    if data.extra_data.len()>65536-19-data.script_public_key.len() {return .None}
+    let out:Vec<u8>=[]
+    append_le(mut out,data.blue_score,8)
+    append_le(mut out,data.subsidy,8)
+    append_miner_data(mut out,data.script_version,data.script_public_key,data.extra_data)
+    .Some(move out)
+}
+// Upstream truncates to at most 16 preserved bytes. This low-level operation
+// does not guarantee the input or resulting payload is valid; decode afterward.
+pub fn modify_payload(network:kaspa.consensus_params.Network,old:Vec<u8>,version:u16,script:Vec<u8>,extra:Vec<u8>)->Option<Vec<u8>> {
+    let p=kaspa.consensus_params.parameters(network)
+    if script.len()>p.coinbase_payload_script_public_key_max_len {return .None}
+    let prefix_len=if old.len()<16 {old.len()} else {16}
+    if extra.len()>65536-prefix_len-3-script.len() {return .None}
+    let out=slice(old,0,prefix_len)
+    append_miner_data(mut out,version,script,extra)
+    .Some(move out)
+}
+
+pub struct Schedule {
+    deflation:u64,
+    base_subsidy:u64,
+    activation:u64,
+    pre_rate:u64,
+    post_rate:u64,
+    monthly_rates:Vec<u64>
+}
+pub fn schedule(network:kaspa.consensus_params.Network)->Schedule {
+    let p=kaspa.consensus_params.parameters(network)
+    let h=kaspa.consensus_params.bps_history(p)
+    Schedule{deflation:p.deflationary_phase_daa_score,base_subsidy:p.pre_deflationary_phase_base_subsidy,
+        activation:h.activation.daa_score,pre_rate:kaspa.consensus_params.forked_before(h),
+        post_rate:kaspa.consensus_params.forked_after(h),monthly_rates:subsidy_table()}
+}
+pub fn subsidy_month(s:Schedule,daa:u64)->Option<u64> {
+    if daa<s.deflation {return .None}
+    let seconds=if s.activation<s.deflation {
+        (daa-s.deflation)/s.post_rate
+    } else if daa<s.activation {
+        (daa-s.deflation)/s.pre_rate
+    } else {
+        (s.activation-s.deflation)/s.pre_rate+(daa-s.activation)/s.post_rate
+    }
+    .Some(seconds/2629800)
+}
+pub fn subsidy_at(s:Schedule,daa:u64)->u64 {
+    let .Some(month)=subsidy_month(s,daa) else {return s.base_subsidy}
+    let index=if month>=s.monthly_rates.len() {s.monthly_rates.len()-1} else {month}
+    let raw=s.monthly_rates[index]
+    let bps=if daa<s.activation {s.pre_rate} else {s.post_rate}
+    raw/bps+if raw%bps==0 {0} else {1}
+}
+pub fn block_subsidy(network:kaspa.consensus_params.Network,daa:u64)->u64 {subsidy_at(schedule(network),daa)}
+
+// The exact two equality checks in check_coinbase_blue_score_and_subsidy,
+// given explicit header values. Caller establishes whether context applies.
+pub fn check_payload_context(network:kaspa.consensus_params.Network,v:Vec<u8>,header_blue_score:u64,header_daa_score:u64)->ContextResult {
+    let decoded=deserialize_payload(network,v)
+    match decoded {
+        .Invalid(e)=>.PayloadInvalid(e),
+        .Valid(d)=>{
+            if d.blue_score!=header_blue_score {return .WrongBlueScore}
+            if d.subsidy!=block_subsidy(network,header_daa_score) {return .WrongSubsidy}
+            .Valid
+        }
+    }
+}
+
+pub struct RewardRecord {
+    pub block_id:Vec<u8>,
+    pub subsidy:u64,
+    pub total_fees:u64,
+    pub non_daa:bool
+}
+pub struct BlueAmount {
+    pub block_id:Vec<u8>,
+    pub amount:u64
+}
+pub struct RewardAccounting {
+    pub ordered_nonzero_blues:Vec<BlueAmount>,
+    pub combined_red_reward:u64,
+    pub has_red_reward:bool,
+    pub current_block_subsidy:u64
+}
+fn safe_add(a:u64,b:u64)->Option<u64> {
+    if b>18446744073709551615-a {return .None}
+    .Some(a+b)
+}
+fn insert_id(mut found:Set<Vec<u8>>,id:Vec<u8>)->bool {
+    id.len()==32 && found.insert(slice(id,0,id.len()))
+}
+// Pure amount accounting for EXPLICIT complete trusted mergeset reward rows,
+// not a transaction, selection algorithm, issuance engine, or payment.
+pub fn account_rewards(network:kaspa.consensus_params.Network,daa:u64,blues:Vec<RewardRecord>,reds:Vec<RewardRecord>)->Option<RewardAccounting> {
+    let cap=kaspa.consensus_params.parameters(network).blockrate.mergeset_size_limit
+    if blues.len()>cap || reds.len()>cap-blues.len() {return .None}
+    let found:Set<Vec<u8>>=Set.new<Vec<u8>>()
+    let out:Vec<BlueAmount>=[]
+    for r in blues {
+        if !insert_id(mut found,r.block_id) {return .None}
+        if !r.non_daa {
+            let .Some(amount)=safe_add(r.subsidy,r.total_fees) else {return .None}
+            if amount>0 {out.push(BlueAmount{block_id:slice(r.block_id,0,32),amount:amount})}
+        }
+    }
+    let red_total:u64=0
+    for r in reds {
+        if !insert_id(mut found,r.block_id) {return .None}
+        // Red non-DAA fees survive even when subsidy does not.
+        let contribution=if r.non_daa {r.total_fees} else {
+            let .Some(v)=safe_add(r.subsidy,r.total_fees) else {return .None}
+            v
+        }
+        let .Some(total)=safe_add(red_total,contribution) else {return .None}
+        red_total=total
+    }
+    .Some(RewardAccounting{ordered_nonzero_blues:move out,combined_red_reward:red_total,
+        has_red_reward:red_total>0,current_block_subsidy:block_subsidy(network,daa)})
+}

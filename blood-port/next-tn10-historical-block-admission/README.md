@@ -1,0 +1,34 @@
+# Native archive transaction qualification boundary
+
+A read-only, bounded Blood integration of actual historical transaction-context validation, accepted/excluded source batches and expected coinbase reward checks. Pinned original Rusty Kaspa v2.3.0 at `2607c4629fe3eddad4e957247c6955358fc96e04`. **This is an original normalized Go-origin Custom450 archive**, with its custom Devnet configuration, K20, maturity200, storage parameter10000 and explicit skip-PoW, not current Testnet10 accepted state. This is transaction-stage qualification only; it does not imply full `verify_expected_utxo_state`, authenticated chain qualification, sequence/pruning/PoW authority, virtual reorg, network sync or state persistence. No public peers, signing, keys, transactions, mining or funds.
+
+## API
+
+`kaspa.tn10_archive_admission.review(parent, complete_prior_rows, merges, child)` returns an opaque `Admission` only after existing pinned `historical_indexed.bind_source` and `accept_child` verify the complete exact archive header-bound MuHash and body, source roster and actual native contextual legacy transactions (Schnorr, UTXO inputs, maturity, relative sequence, fee and storage/compute/transient mass). `extend(admission, exact_parent, merges, child)` continues from the previous private immutable bound state, never from caller-provided roots or report data. `report` returns immutable diagnostic fields; `archive_rows` returns the derived archive-only rows for an independent isolated archival persistence adapter. Neither report nor rows can mint an Admission.
+
+The adapter separately binds actual canonical source/child IDs, full body leaves, selected parent and ordered fixture merges to each sealed native outcome. The five exact pinned all-blue/DAA-eligible rosters agree with actual direct-parent membership, source work/hash ordering and blue/DAA deltas; these are not general GHOSTDAG calculations. Every ordinary source slot is accounted for exactly once, ordered by original index; the selected coinbase is accepted first, all other coinbases are omitted from the past UTXO diff (not invalid transactions). A sealed deterministic ordinary decline is separately represented with its exact full/ID and ordinal, contributing zero fee. No synthetic outcome creates authority. The selected coinbase diff must carry the child's POV DAA on every original output and exact script/value/index. Contextual input proof digests, script units, fee and storage mass are bound to each exact original signed transaction. Source fees are aggregated independently of the child's own transaction fees; exact source subsidy and original miner script/version are decoded from original coinbase payloads and ordered payout amounts/scripts are checked against the child's original canonical coinbase. Child own coinbase and ordinary transactions are checked, never added to its own past state. This separation is also not a virtual-chain change or transaction notification.
+
+`wait_current` only validates the body-bound input dependency roster on the actual captured current TN10 body. For the captured `8fd74661768b785833da64364a6091a2415d3c925c97a544f0c88ee9e0a33860`, seven transactions and 48 input references remain unresolved. Any archive report has `chain_qualified=false`, `virtual_transition_applied=false`, `current_authorized=false`. In particular the upstream full qualification order also requires KIP-21 sequence root and pruning point, separately enforced elsewhere; this package intentionally refrains from asserting those, even for exact archived bodies. No current admission API exists.
+
+## Actual independent evidence
+
+| Child row | Prior → derived UTXOs | Accepted ordinary | Excluded source coinbases | Source fee (sompi) | Own fee (sompi) | Actual payout total (sompi) |
+|---|---:|---:|---:|---:|---:|---:|
+| 691 | 1158 → 1164 | 4 | 3 | 5 | 1 | 176000000005 |
+| 1989 | 3748 → 3754 | 2 | 1 | 3 | 2 | 88000000003 |
+| 1990 | 3754 → 3759 | 5 | 4 | 8 | 1 | 220000000008 |
+| 4996 | 6814 → 6816 | 4 | 3 | 4 | 1 | 176000000004 |
+| 5000 | 6816 → 6820 | 2 | 1 | 2 | 1 | 88000000002 |
+
+Actual original archive has **17 accepted ordinary evaluations plus five selected-parent coinbases, 12 excluded nonselected coinbases**, five checked child own ordinary evaluations and five checked child own coinbases that are not yet applied. There were **zero genuine declined ordinary candidates in these exact five original histories**; actual compiled Rust and private Blood synthetic decline/gap/zero acceptance diagnostics are deliberately not evidence of a real archive decline. Exact per-source acceptance identities, full hashes, outpoint-linked fees, output commitments, source/POV DAA, own slots and result roots are in `evidence.json`.
+
+The reproducible oracle checks original compressed archive and previously frozen exact UTXO source-receipt bytes; independently derives actual canonical header and body hashes, transaction IDs/full hashes, UTXO-associated fees, source colors' score/count consistency and membership order. The exact pinned Rust `check_block_mass` and supporting methods are compiled for 20 actual original body identities. The complete pinned `expected_coinbase_transaction` and subsidy/payload functions are compiled for all five actual child transactions, verifying every ordered output/script, payload and version. The actual acceptance/fee accumulation excerpt in `calculate_utxo_state` is compiled for all 17 actual source batches with independently verified archive verdicts and original IDs and full hashes, comparing selected-coinbase prepend, ordinal order/accepted roster, fee and POV DAA diff inputs. This reduced typed harness does **not** run Rust full transaction validation or node services. The native Blood suite independently executes the genuine signed transaction validation/replay, exact result root construction and own-context proof through three archival state chains.
+
+Reproduce from the package under `blood-port`, with verified Blood v0.0.22 native toolchain and Rust 1.95.0, using the pinned upstream checkout:
+
+```
+BLOOD_OFFLINE=1 BLOOD_TOOLCHAIN_AUTO=0 BLOOD_NO_VERDICT_CACHE=1 \
+  python3 verify.py --upstream /path/to/pinned/kaspa-v2.3.0 --native --evidence /tmp/archive-admission-public-evidence.json
+```
+
+Measured: VM 27/27 and native 30/30, zero failures/skips/refusals, both compiler check and zero lint findings. Native includes the three full actual archived chains, exact row count and source/own/reward/commitment checks for all five historical windows. VM runs all smaller actual body/membership cases, synthetic private partition cases and genuine current refusal; does not claim large complete state replay in VM. Original pinned files and earlier verified Blood packages unchanged. Generated test files and binaries were disposable; only code, exact public evidence and receipts are durable here.

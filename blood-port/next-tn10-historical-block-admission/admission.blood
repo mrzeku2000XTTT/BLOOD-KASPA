@@ -1,0 +1,151 @@
+// Native read-only historical TRANSACTION qualification. No current chain,
+// sequence/pruning/PoW, virtual reorg, publication or persistence authority.
+namespace kaspa.tn10_archive_admission
+@derive(Copy,Eq)
+pub enum Error{Scope,Identity,Body,Parent,Order,Membership,PriorRoot,Context,Outcome,Fee,Mass,Reward,Bounds,Overflow}
+@derive(Copy,Eq)
+pub enum Outcome{AcceptedSelectedCoinbase,AcceptedOrdinary,ExcludedNonselectedCoinbase,DeclinedOrdinary,OwnCoinbaseCheckedNotApplied,OwnOrdinaryCheckedNotApplied}
+pub struct Slot{row:u64,ordinal:u64,id:Vec<u8>,full_hash:Vec<u8>,outcome:Outcome,fee:u64}
+pub struct Batch{row:u64,id:Vec<u8>,source_daa:u64,pov_daa:u64,slots:Vec<Slot>,fee:u64,subsidy:u64,reward:u64}
+pub struct Report{row:u64,id:Vec<u8>,parent_id:Vec<u8>,prior_root:Vec<u8>,prior_rows:u64,root:Vec<u8>,rows:u64,batches:Vec<Batch>,own:Vec<Slot>,fees:u64,own_fees:u64,accepted:u64,ordinary_declines:u64,excluded_coinbases:u64,payouts:Vec<u64>,payout_total:u64,own_subsidy:u64,coinbase_hash:Vec<u8>,archive_transaction_qualified:bool,chain_qualified:bool,virtual_transition_applied:bool,current_authorized:bool}
+pub struct Admission{priv next:kaspa.historical_indexed.Bound,priv report:Report}
+pub struct CurrentWait{block_id:Vec<u8>,declared_root:Vec<u8>,unresolved_input_count:u64,current_authorized:bool,archive_transaction_qualified:bool}
+priv struct Body{row:u64,id:Vec<u8>,header:kaspa.header.Header,txids:Vec<Vec<u8>>,hashes:Vec<Vec<u8>>,txs:Vec<kaspa.txlab.Tx>,mass:kaspa.block_body_validation.Totals}
+priv fn vec(a:[u8])->Vec<u8>{let r:Vec<u8>=[];r.push_bytes(a);move r}
+priv fn plus(a:u64,b:u64)->Result<u64,Error>{if b>std.u64.MAX-a{return .Err(.Overflow)};.Ok(a+b)}
+priv fn body(b:kaspa.historical_indexed.ArchiveBlock)->Result<Body,Error>{
+ if b.body.len()==0||b.body.len()>128{return .Err(.Bounds)}
+ let .Some(h)=kaspa.header.parse_preimage(b.header) else{return .Err(.Identity)}
+ let .Some(id)=kaspa.hash.header_hash(h) else{return .Err(.Identity)}
+ let limits=kaspa.block_body_validation.default_limits();limits.tx_limits.ghostdag_k=20
+ let .Accepted(m)=kaspa.block_body_validation.validate_body(b.body,h.hash_merkle_root,limits) else{return .Err(.Body)}
+ let ts:Vec<kaspa.txlab.Tx>=[];let ids:Vec<Vec<u8>>=[];let hs:Vec<Vec<u8>>=[]
+ for raw in b.body{
+  let .Some(t)=kaspa.body.parse_full(raw) else{return .Err(.Body)}
+  let tid=if t.version==0{kaspa.txhash.txid_v0(t)}else{kaspa.txhash3.txid_v1(t)}
+  let .Some(a)=tid else{return .Err(.Body)}
+  let .Some(f)=kaspa.txhash.full_hash(t) else{return .Err(.Body)}
+  ts.push(move t);ids.push(move a);hs.push(move f)
+ }
+ .Ok(Body{row:b.row,id:move id,header:move h,txids:move ids,hashes:move hs,txs:move ts,mass:m})
+}
+priv fn lex_lt(a:[u8],b:[u8])->bool{
+ let n=if a.len()<b.len(){a.len()}else{b.len()};for i in 0..n{if a[i]<b[i]{return true};if a[i]>b[i]{return false}}
+ a.len()<b.len()
+}
+priv fn work_lt(a:Body,b:Body)->bool{
+ let x=a.header.blue_work_be;let y=b.header.blue_work_be
+ if x.len()!=y.len(){return x.len()<y.len()};if x!=y{return lex_lt(x,y)};lex_lt(a.id,b.id)
+}
+// Exact pinned archive identity/ordered membership is independently enforced
+// by historical_indexed.accept_child. These cross-checks are deliberately
+// restricted to genuine all-blue/all-DAA archive rosters, not a GHOSTDAG
+// classifier or supplied-count proof of arbitrary membership.
+priv fn membership(parent:Body,merges:[Body],child:Body)->Result<(),Error>{
+ let n=merges.len()+1;let h=child.header;let p=parent.header
+ if n>21||h.level_counts.len()==0||h.level_counts[0]!=n||h.parents.len()<n*32||h.parents[0..32]!=parent.id{return .Err(.Parent)}
+ if h.blue_score!=plus(p.blue_score,n)?||h.daa_score!=plus(p.daa_score,n)?{return .Err(.Membership)}
+ for i in 0..merges.len(){
+  let m=merges[i];let found:u64=0
+  for j in 1..n{if h.parents[j*32..(j+1)*32]==m.id{found+=1}}
+  if found!=1||m.id==parent.id||m.header.blue_score>h.blue_score||m.header.daa_score>h.daa_score{return .Err(.Membership)}
+  if i>0&&!work_lt(merges[i-1],m){return .Err(.Order)}
+ }
+ .Ok(())
+}
+priv fn subsidy(daa:u64)->u64{
+ let s=kaspa.coinbase_reward.schedule(.Devnet);s.deflation=0;s.activation=0;s.base_subsidy=5000000000;s.pre_rate=10;s.post_rate=1
+ kaspa.coinbase_reward.subsidy_at(s,daa)
+}
+priv fn payload(b:Body)->Result<kaspa.coinbase_reward.Payload,Error>{
+ let t=b.txs[0];if t.version!=1||t.inputs.len()!=0||t.storage_mass!=0||t.lock_time!=0||t.gas!=0{return .Err(.Reward)}
+ let .Valid(p)=kaspa.coinbase_reward.deserialize_payload(.Devnet,t.payload) else{return .Err(.Reward)}
+ if p.blue_score!=b.header.blue_score||p.subsidy!=subsidy(b.header.daa_score){return .Err(.Reward)}
+ .Ok(move p)
+}
+priv fn slot(b:Body,i:u64,o:Outcome,f:u64)->Slot{Slot{row:b.row,ordinal:i,id:b.txids[i].clone(),full_hash:b.hashes[i].clone(),outcome:o,fee:f}}
+// Consume only actual Spend receipts from opaque historical ChildProof.
+// Public report/Slot values cannot provide acceptance authority.
+priv fn exact_spend(b:Body,i:u64,s:kaspa.historical_indexed.Spend)->Result<(),Error>{
+ if i==0||i>=b.txs.len()||s.row!=b.row||s.ordinal!=i||vec(s.id)!=b.txids[i]||vec(s.full_hash)!=b.hashes[i]{return .Err(.Outcome)}
+ let t=b.txs[i];if t.version!=0||t.inputs.len()!=s.inputs.len()||t.storage_mass!=s.storage{return .Err(.Context)}
+ let ins:u64=0;let outs:u64=0
+ for j in 0..t.inputs.len(){let x=s.inputs[j];let y=t.inputs[j]
+  if x.index!=j||x.spent.tx_id!=y.transaction_id||x.spent.index!=y.index||x.digest.len()!=32||y.sigops!=1||x.used_script_units!=100001||x.allowed_script_units!=109999{return .Err(.Context)}
+  ins=plus(ins,x.spent.amount)?
+ }
+ for o in t.outputs{outs=plus(outs,o.value)?}
+ if outs>ins||ins-outs!=s.fee{return .Err(.Fee)}
+ .Ok(())
+}
+// Ordered partition: selected coinbase applied first; other coinbases are
+// excluded, not invalid. Ordinary declines may be represented only if the
+// actual sealed replay returned their exact original ordinal and hashes.
+priv fn batch(b:Body,r:kaspa.historical_indexed.SourceReceipt,selected:bool,pov:u64)->Result<Batch,Error>{
+ if r.row!=b.row||vec(r.id)!=b.id||r.accepted.len()+r.declined.len()!=b.txs.len()-1||(selected&&r.declined.len()!=0){return .Err(.Outcome)}
+ if b.header.daa_score>pov{return .Err(.Context)}
+ let slots:Vec<Slot>=[slot(b,0,if selected{.AcceptedSelectedCoinbase}else{.ExcludedNonselectedCoinbase},0)]
+ let ai:u64=0;let di:u64=0;let fee:u64=0;let c:u64=0;let t:u64=0;let s:u64=0
+ for i in 1..b.txs.len(){
+  let a=ai<r.accepted.len()&&r.accepted[ai].ordinal==i;let d=di<r.declined.len()&&r.declined[di].ordinal==i
+  if a==d{return .Err(.Outcome)}
+  if a{let x=r.accepted[ai];exact_spend(b,i,x)?;fee=plus(fee,x.fee)?;c=plus(c,x.compute)?;t=plus(t,x.transient)?;s=plus(s,x.storage)?;slots.push(slot(b,i,.AcceptedOrdinary,x.fee));ai+=1}
+  else{let x=r.declined[di];if x.row!=b.row||vec(x.id)!=b.txids[i]||vec(x.full_hash)!=b.hashes[i]{return .Err(.Outcome)};slots.push(slot(b,i,.DeclinedOrdinary,0));di+=1}
+ }
+ if ai!=r.accepted.len()||di!=r.declined.len()||fee!=r.fees||[s,c,t]!=[r.storage,r.compute,r.transient]{return .Err(.Fee)}
+ if di==0&&[s,c,t]!=[b.mass.storage_commitment,b.mass.compute,b.mass.transient]{return .Err(.Mass)}
+ let p=payload(b)?
+ .Ok(Batch{row:b.row,id:b.id.clone(),source_daa:b.header.daa_score,pov_daa:pov,slots:move slots,fee:fee,subsidy:p.subsidy,reward:plus(p.subsidy,fee)?})
+}
+priv fn gate(base:kaspa.historical_indexed.Bound,parent:kaspa.historical_indexed.ArchiveBlock,merges:[kaspa.historical_indexed.ArchiveBlock],child:kaspa.historical_indexed.ArchiveBlock)->Result<Admission,Error>{
+ let p=body(parent)?;let h=body(child)?;let ms:Vec<Body>=[]
+ if p.row!=kaspa.historical_indexed.at(base)||p.id!=vec(kaspa.historical_indexed.block_id(base))||p.header.utxo_commitment!=kaspa.historical_indexed.root(base){return .Err(.Identity)}
+ for b in merges{ms.push(body(b)?)}
+ membership(p,ms,h)?
+ let .Ok(proof)=kaspa.historical_indexed.accept_child(base,merges,child) else{return .Err(.Context)}
+ let next=kaspa.historical_indexed.child_bound(proof)
+ if h.id!=vec(kaspa.historical_indexed.block_id(next))||h.header.utxo_commitment!=kaspa.historical_indexed.root(next)||kaspa.historical_indexed.source_count(proof)!=ms.len()+1{return .Err(.Context)}
+ let cp=payload(h)?;let batches:Vec<Batch>=[];let rewards:Vec<kaspa.coinbase_reward.RewardRecord>=[];let scripts:Vec<kaspa.coinbase_reward.Payload>=[]
+ let fee:u64=0;let accepts:u64=0;let declines:u64=0
+ for i in 0..ms.len()+1{
+  let b=if i==0{p}else{ms[i-1]}
+  let .Some(sr)=kaspa.historical_indexed.source_receipt(proof,i) else{return .Err(.Context)}
+  let r=batch(b,sr,i==0,h.header.daa_score)?
+  fee=plus(fee,r.fee)?;accepts+=sr.accepted.len();declines+=sr.declined.len()
+  rewards.push(kaspa.coinbase_reward.RewardRecord{block_id:b.id.clone(),subsidy:r.subsidy,total_fees:r.fee,non_daa:false});scripts.push(payload(b)?);batches.push(move r)
+ }
+ if fee!=kaspa.historical_indexed.fees(proof)||accepts!=kaspa.historical_indexed.accepted_count(proof)||declines!=kaspa.historical_indexed.declined_count(proof){return .Err(.Context)}
+ // Actual original archive profile: all blue eligible and all have nonzero
+ // subsidy. Account exact fees from each source receipt, never own fees.
+ let .Some(a)=kaspa.coinbase_reward.account_rewards(.Devnet,h.header.daa_score,rewards,[]) else{return .Err(.Reward)}
+ let cb=h.txs[0];if a.has_red_reward||a.ordered_nonzero_blues.len()!=batches.len()||cb.outputs.len()!=batches.len(){return .Err(.Reward)}
+ let payouts:Vec<u64>=[];let total:u64=0
+ for i in 0..batches.len(){let o=cb.outputs[i];let x=a.ordered_nonzero_blues[i]
+  if x.block_id!=batches[i].id||o.has_covenant||o.value!=x.amount||o.value!=batches[i].reward||o.script_version!=scripts[i].script_version||o.script!=scripts[i].script_public_key{return .Err(.Reward)}
+  payouts.push(o.value);total=plus(total,o.value)?
+ }
+ // Exactly selected-parent coinbase output count has been applied. Its
+ // output DAA is this child's POV, not its original source DAA.
+ let cd=kaspa.historical_indexed.coinbase_diff(proof);if cd.remove.len()!=0||cd.add.len()!=p.txs[0].outputs.len(){return .Err(.Context)}
+ for i in 0..cd.add.len(){let v=cd.add[i];let o=p.txs[0].outputs[i];if v.tx_id!=p.txids[0]||v.index!=i.to_u32()||v.amount!=o.value||v.script!=o.script||v.script_version!=o.script_version||v.daa_score!=h.header.daa_score||!v.coinbase{return .Err(.Context)}}
+ // Child own transactions are context-checked but not accepted into its past
+ // UTXO commitment. This is not a virtual change or wallet admission event.
+ let own=kaspa.historical_indexed.own_spends(proof);if own.len()!=h.txs.len()-1{return .Err(.Outcome)}
+ let self_slots:Vec<Slot>=[slot(h,0,.OwnCoinbaseCheckedNotApplied,0)];let own_fee:u64=0;let c:u64=0;let t:u64=0;let s:u64=0
+ for i in 0..own.len(){let x=own[i];exact_spend(h,i+1,x)?;own_fee=plus(own_fee,x.fee)?;c=plus(c,x.compute)?;t=plus(t,x.transient)?;s=plus(s,x.storage)?;self_slots.push(slot(h,i+1,.OwnOrdinaryCheckedNotApplied,x.fee))}
+ if [s,c,t]!=[h.mass.storage_commitment,h.mass.compute,h.mass.transient]{return .Err(.Mass)}
+ let r=Report{row:h.row,id:h.id.clone(),parent_id:p.id.clone(),prior_root:p.header.utxo_commitment.clone(),prior_rows:kaspa.historical_indexed.count(base),root:h.header.utxo_commitment.clone(),rows:kaspa.historical_indexed.count(next),batches:move batches,own:move self_slots,fees:fee,own_fees:own_fee,accepted:accepts+1,ordinary_declines:declines,excluded_coinbases:ms.len(),payouts:move payouts,payout_total:total,own_subsidy:cp.subsidy,coinbase_hash:h.hashes[0].clone(),archive_transaction_qualified:true,chain_qualified:false,virtual_transition_applied:false,current_authorized:false}
+ .Ok(Admission{next:move next,report:move r})
+}
+pub fn review(parent:kaspa.historical_indexed.ArchiveBlock,rows:[kaspa.utxostate.Record],merges:[kaspa.historical_indexed.ArchiveBlock],child:kaspa.historical_indexed.ArchiveBlock)->Result<Admission,Error>{
+ let .Ok(base)=kaspa.historical_indexed.bind_source(.Custom450,parent,rows) else{return .Err(.PriorRoot)}
+ gate(base,parent,merges,child)
+}
+pub fn extend(prev:Admission,parent:kaspa.historical_indexed.ArchiveBlock,merges:[kaspa.historical_indexed.ArchiveBlock],child:kaspa.historical_indexed.ArchiveBlock)->Result<Admission,Error>{gate(prev.next,parent,merges,child)}
+pub fn report(a:Admission)->Report{a.report.clone()}
+// Immutable derived archive rows only; no general or current UTXO state.
+pub fn archive_rows(a:Admission)->Vec<kaspa.utxostate.Record>{kaspa.historical_indexed.rows(a.next)}
+pub fn wait_current(header:[u8],claim:[u8],body:[Vec<u8>])->Result<CurrentWait,Error>{
+ let .Ok(r)=kaspa.tn10_tx_roster.review(header,claim,body) else{return .Err(.Body)}
+ .Ok(CurrentWait{block_id:r.block_id.clone(),declared_root:r.declared_root.clone(),unresolved_input_count:r.needs.len(),current_authorized:false,archive_transaction_qualified:false})
+}

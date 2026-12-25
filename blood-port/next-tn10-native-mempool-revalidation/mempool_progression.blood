@@ -1,0 +1,194 @@
+namespace kaspa.tn10_native_acquisition
+priv struct MempoolPair{
+ first:kaspa.txrequestlife.Completed,second:kaspa.txrequestlife.Completed,life:kaspa.tn10_tx_request_durable.Plan,
+ left:kaspa.tn10_tx_relay_durable.Plan,right:kaspa.tn10_tx_relay_durable.Plan
+}
+priv fn mp_replay(mut registry:kaspa.txrequestlife.Registry,mut life:kaspa.tn10_tx_request_durable.Plan,mut ret:kaspa.tn10_tx_relay_durable.Plan,
+ before:PostbodyCurrent,args:[str],pin:[u8],s:kaspa.txrelaycapture.Scope,f:[kaspa.txrelaycapture.Record],start:u64)->Result<kaspa.txrequestlife.Completed,str> needs{std.sys.Fs}{
+ let a=before.authority
+ let .Ok(v)=stable_dependency_view(args,pin,before) else{return .Err("Stale before transaction claim")}
+ let .Ok(job)=kaspa.txrequestlife.claim(mut registry,a,s,f[0].bytes,tx_diag_policy(),tx_diag_filters(),f[1].bytes,start,start+1,start+2) else{return .Err("Exact transaction claim refused")}
+ let .Ok(tok)=kaspa.tn10_tx_request_durable.current_claim(mut life,v.view,s.owner,f[0].bytes,tx_diag_policy(),tx_diag_filters(),f[1].bytes,start,start+1,start+2) else{return .Err("Exact durable transaction claim refused")}
+ if kaspa.txrequestlife.job_summary(registry,job).token!=tok{return .Err("Transaction claim token mismatch")}
+ for i in 2..f.len(){
+  let .Ok(v)=stable_dependency_view(args,pin,before) else{return .Err("Stale before transaction response")}
+  let now=start+f[i].monotonic_ms
+  if !(kaspa.txrequestlife.receive(mut registry,mut job,a,s,f[i].bytes,now) is .Ok){return .Err("Ordered transaction response refused")}
+  let .Ok(k)=kaspa.tn10_tx_request_durable.current_receive(mut life,v.view,s.owner,tok,f[i].bytes,now) else{return .Err("Durable response refused")}
+  if k!=.Found&&k!=.ReportedNotFound{return .Err("Durable response classification refused")}
+ }
+ let now=start+f.len()+1
+ let .Ok(v)=stable_dependency_view(args,pin,before) else{return .Err("Stale before transaction finish")}
+ let .Ok(c)=kaspa.txrequestlife.finish(mut registry,mut job,a,s,now) else{return .Err("Incomplete transaction lifecycle")}
+ if !(kaspa.tn10_tx_request_durable.current_finish(mut life,v.view,s.owner,tok,now,mut ret) is .Ok){return .Err("Durable completed lifecycle/retention link refused")}
+ let sm=kaspa.txrequestlife.completed_summary(c);let r=kaspa.tn10_tx_relay_durable.report(ret)
+ if sm.phase!=.Finished||sm.token!=tok||sm.requested!=f.len()-2||sm.released!=sm.requested||sm.active_ids!=0||sm.active_jobs!=0||
+    r.revision!=1||r.ordered_reports.len()!=sm.requested||r.clock_ms!=now||r.local_tx_status_authenticated||r.actual_mempool_written{return .Err("Lifecycle/retention projection disagrees")}
+ .Ok(move c)
+}
+priv fn mp_pair(before:PostbodyCurrent,args:[str],pin:[u8],s:kaspa.txrelaycapture.Scope,t:kaspa.txrelaycapture.Scope,f:MempoolInput)->Result<MempoolPair,str> needs{std.sys.Fs}{
+ let a=before.authority
+ let .Ok(registry)=kaspa.txrequestlife.open(a,s,0) else{return .Err("Owner registry scope refused")}
+ let .Ok(life)=kaspa.tn10_tx_request_durable.current_begin(before.view,11,0) else{return .Err("Durable request scope refused")}
+ let .Ok(left)=kaspa.tn10_tx_relay_durable.current_begin(before.view,s.owner,11,0) else{return .Err("First owner retention refused")}
+ let .Ok(right)=kaspa.tn10_tx_relay_durable.current_begin(before.view,t.owner,11,0) else{return .Err("Second owner retention refused")}
+ let first=mp_replay(mut registry,mut life,mut left,before,args,pin,s,f.first,0)?
+ let second=mp_replay(mut registry,mut life,mut right,before,args,pin,t,f.second,50)?
+ let r=kaspa.tn10_tx_request_durable.report(life)
+ if r.revision!=f.first.len()+f.second.len()||r.active_rows.len()!=0||r.live_jobs!=0||r.actual_requests_allowed||r.actual_mempool_authenticated||
+    !(kaspa.tn10_tx_request_durable.authorize_current(life) is .Err(.CurrentAuthority)){return .Err("Durable local diagnostic registry disagrees")}
+ .Ok(MempoolPair{first:move first,second:move second,life:move life,left:move left,right:move right})
+}
+priv fn mp_archive_report(a:MempoolArchive,receipts:[kaspa.txrequestlife.Completed])->Option<str>{
+ let out="[";let n:u64=0
+ for c in receipts{
+  let d=kaspa.txrequestlife.completed_summary(c);let r=kaspa.txrequestlife.completed_review(c)
+  for x in kaspa.txrelaycapture.reviewed_responses(r){
+   if n>0{out="${out},"};n+=1
+   if x.kind==.Transaction{
+    let .Some(t)=x.transaction else{return .None};let .Some(b)=mempool_archive_match(a,t) else{return .None}
+    out="${out}{\"owner\":${d.owner},\"id\":${quote(x.id)},\"kind\":\"Found\",\"originalRow\":${b.row},\"ordinal\":${b.ordinal},\"blockId\":${quote(b.block)},\"bodyDigest\":${quote(b.body)},\"fullHash\":${quote(t.full_hash)},\"canonicalPin\":${quote(sha(t.canonical))},\"historicalSignedWitnessPresent\":true,\"currentStatusAuthenticated\":false}"
+   }else{out="${out}{\"owner\":${d.owner},\"id\":${quote(x.id)},\"kind\":\"ReportedNotFound\",\"currentStatusAuthenticated\":false}"}
+  }
+ };.Some("${out}]")
+}
+priv fn mp_owner_json(r:kaspa.tn10_tx_peer_durable.OwnerProof)->str{
+ "{\"owner\":${r.owner},\"token\":${r.token},\"startMs\":${r.start_ms},\"finishMs\":${r.finish_ms},\"completionPin\":${quote(r.completion_pin)},\"retentionScope\":${quote(r.retention_scope)},\"retentionRevision\":${r.retention_revision},\"retentionBase\":${quote(r.retention_base)},\"retentionWal\":${quote(r.retention_wal)},\"retentionImage\":${quote(r.retention_image)},\"batchPin\":${quote(r.batch_pin)},\"retentionLink\":${quote(r.retention_link)},\"pin\":${quote(r.pin)}}"
+}
+priv fn mp_missing_label(v:kaspa.txpeerselection.MissingState)->str{
+ match v{.NotAnnouncedBySecond=>"NotAnnouncedBySecond",.AnnouncedNotRequested=>"AnnouncedNotRequested",.ReturnedBySecond=>"ReturnedBySecond",.NotFoundBySecond=>"NotFoundBySecond"}
+}
+priv fn mp_peer_json(r:kaspa.tn10_tx_peer_durable.Report)->str{
+ let list="["
+ for i in 0..r.missing.len(){let x=r.missing[i];if i>0{list="${list},"}
+  list="${list}{\"id\":${quote(x.id)},\"state\":\"${mp_missing_label(x.state)}\",\"secondFullHash\":${optional_id(x.second_full_hash)},\"secondCanonicalPin\":${optional_id(x.second_canonical_pin)}}"
+ };list="${list}]"
+ "{\"scope\":${quote(r.scope)},\"lifeScope\":${quote(r.life_scope)},\"lifeBase\":${quote(r.life_base)},\"lifeWal\":${quote(r.life_wal)},\"lifeImage\":${quote(r.life_image)},\"first\":${mp_owner_json(r.first)},\"second\":${mp_owner_json(r.second)},\"missing\":${list},\"pairPin\":${quote(r.pair_pin)},\"basePin\":${quote(r.base_pin)},\"walPin\":${quote(r.wal_pin)},\"imagePin\":${quote(r.image_pin)},\"diagnosticOnly\":${jb(r.diagnostic_only)},\"sameDiagnosticLifecycleLinked\":${jb(r.same_diagnostic_lifecycle_linked)},\"sameLiveRegistryAuthenticated\":${jb(r.same_live_registry_authenticated)},\"actualPeerIdentityAuthenticated\":${jb(r.actual_peer_identity_authenticated)},\"mempoolAbsenceAuthenticated\":${jb(r.mempool_absence_authenticated)},\"nextRequestAllowed\":${jb(r.next_request_allowed)},\"currentAdmissionAllowed\":${jb(r.current_admission_allowed)},\"synced\":${jb(r.synced)}}"
+}
+priv fn mp_slot_json(x:kaspa.orphantxreview.InputSlot)->str{
+ "{\"producerId\":${quote(x.producer_id)},\"producerFull\":${quote(x.producer_full)},\"outputIndex\":${x.output_index},\"value\":${x.value},\"scriptVersion\":${x.script_version},\"script\":${quote(x.script)},\"daaScore\":${x.daa_score},\"coinbase\":${jb(x.coinbase)},\"acceptedUtxoAuthenticated\":${jb(x.accepted_utxo_authenticated)}}"
+}
+priv fn mp_rate_json(r:Option<kaspa.mempoolrevalidation.Rate>)->str{if r is .Some(x){"{\"fee\":${x.fee},\"mass\":${x.mass}}"}else{"null"}}
+priv fn mp_verdict(v:kaspa.mempoolrevalidation.Verdict)->str{
+ match v{.ReportedAlreadyAccepted=>"ReportedAlreadyAccepted",.ReportedDuplicate=>"ReportedDuplicate",.ReportedDisallowedOrphan=>"ReportedDisallowedOrphan",.ReportedValidationFailed=>"ReportedValidationFailed",.ReportedContextFailed=>"ReportedContextFailed",.ReportedForbiddenConflict=>"ReportedForbiddenConflict",.ReportedMissingRate=>"ReportedMissingRate",.ReportedRateInsufficient=>"ReportedRateInsufficient",.ReportedBoundaryPassed=>"ReportedBoundaryPassed"}
+}
+priv fn mp_items_json(p:kaspa.mempoolrevalidation.BatchPlan)->str{
+ let list="[";let items=kaspa.mempoolrevalidation.planned_items(p)
+ for i in 0..items.len(){let x=items[i];if i>0{list="${list},"};let pr=if x.priority==.LowP2P{"LowP2P"}else{"HighRpc"};let r=if x.rbf==.Allowed{"Allowed"}else{"Forbidden"}
+  let fee=if x.provisional_fee is .Some(f){"${f}"}else{"null"}
+  list="${list}{\"id\":${quote(x.id)},\"full\":${quote(x.full)},\"priority\":\"${pr}\",\"rbf\":\"${r}\",\"estimatedSize\":${x.estimated_size},\"compute\":${x.compute},\"transient\":${x.transient},\"normalizedNoncontextual\":${x.normalized_noncontextual},\"declaredStorage\":${x.declared_storage},\"provisionalFee\":${fee},\"provisionalNormalizedRate\":${mp_rate_json(x.provisional_normalized_rate)}}"
+ };"${list}]"
+}
+priv fn mp_chunks_json(p:kaspa.mempoolrevalidation.BatchPlan)->str{
+ let out="[";let chunks=kaspa.mempoolrevalidation.planned_chunks(p)
+ for i in 0..chunks.len(){let x=chunks[i];if i>0{out="${out},"};out="${out}{\"lower\":${x.lower},\"upper\":${x.upper},\"normalizedMass\":${x.normalized_mass}}"};"${out}]"
+}
+priv fn mp_decisions_json(r:kaspa.mempoolrevalidation.Review)->str{
+ let out="[";let ds=kaspa.mempoolrevalidation.reviewed_decisions(r)
+ for i in 0..ds.len(){let x=ds[i];if i>0{out="${out},"};out="${out}{\"id\":${quote(x.id)},\"verdict\":\"${mp_verdict(x.verdict)}\",\"reportedConflicts\":${x.reported_conflicts},\"allReportedRatesPass\":${jb(x.all_reported_rates_pass)},\"wouldPassReportedBoundary\":${jb(x.would_pass_reported_boundary)},\"actualRemovalAllowed\":${jb(x.actual_removal_allowed)},\"admitted\":${jb(x.admitted)}}"};"${out}]"
+}
+priv fn mp_life_kind(k:kaspa.tn10_tx_request_durable.Kind)->u64{
+ match k{.Claim=>1,.Found=>2,.ReportedNotFound=>3,.Disconnect=>4,.Expire=>5,.Failed=>6,.Finish=>7}
+}
+priv fn mp_life_json(r:kaspa.tn10_tx_request_durable.Receipt)->str{
+ let out="["
+ for i in 0..r.events.len(){let e=r.events[i];if i>0{out="${out},"}
+  out="${out}{\"kind\":${mp_life_kind(e.kind)},\"owner\":${e.owner},\"token\":${e.token},\"now\":${e.now},\"packetPin\":${quote(e.packet_pin)},\"txid\":${optional_id(e.txid)},\"fullHash\":${optional_id(e.full_hash)},\"canonicalPin\":${optional_id(e.canonical_pin)},\"beforeRowsPin\":${quote(e.before_rows_pin)},\"afterRowsPin\":${quote(e.after_rows_pin)},\"retentionPin\":${optional_id(e.retention_pin)},\"pin\":${quote(e.pin)},\"summary\":${tx_job_json(e.summary)}}"
+ };out="${out}]"
+ "{\"scope\":${quote(r.scope)},\"revision\":${r.revision},\"clockMs\":${r.clock_ms},\"liveJobs\":${r.live_jobs},\"activeRows\":${r.active_rows.len()},\"events\":${out},\"basePin\":${quote(r.base_pin)},\"walPin\":${quote(r.wal_pin)},\"imagePin\":${quote(r.image_pin)},\"diagnosticOnly\":${jb(r.diagnostic_only)},\"actualRequestsAllowed\":${jb(r.actual_requests_allowed)},\"actualMempoolAuthenticated\":${jb(r.actual_mempool_authenticated)},\"currentAdmissionAllowed\":${jb(r.current_admission_allowed)},\"synced\":${jb(r.synced)}}"
+}
+priv fn mp_rows_json(r:kaspa.orphantxreview.Roster)->str{
+ let out="[";let rows=kaspa.orphantxreview.reviewed_rows(r)
+ for i in 0..rows.len(){let x=rows[i];if i>0{out="${out},"};let slots="["
+  for j in 0..x.slots.len(){if j>0{slots="${slots},"};let q=if x.slots[j] is .Some(sl){mp_slot_json(sl)}else{"null"};slots="${slots}${q}"}
+  let phase=match x.phase{.Unpopulated=>"Unpopulated",.PartiallyPopulated=>"PartiallyPopulated",.AwaitingRevalidation=>"AwaitingRevalidation"}
+  let pr=if x.priority==.LowP2P{"LowP2P"}else{"HighRpc"}
+  out="${out}{\"id\":${quote(x.id)},\"phase\":\"${phase}\",\"priority\":\"${pr}\",\"slots\":${slots}]}"
+ };"${out}]"
+}
+priv fn mp_event_json(e:kaspa.orphantxreview.ResultEvidence)->str{
+ let fs=kaspa.orphantxreview.reviewed_fills(e);let sc=kaspa.orphantxreview.reviewed_scheduled(e);let fills="[";let ids:Vec<Vec<u8>>=[]
+ for i in 0..fs.len(){let f=fs[i];if i>0{fills="${fills},"};fills="${fills}{\"candidate\":${quote(f.candidate)},\"inputIndex\":${f.input_index},\"slot\":${mp_slot_json(f.slot)}}"}
+ for x in sc{ids.push(x.candidate.clone())}
+ "{\"producer\":${quote(kaspa.orphantxreview.reviewed_producer(e))},\"fills\":${fills}],\"scheduled\":${hashes(ids)},\"repeated\":${jb(kaspa.orphantxreview.repeated(e))}}"
+}
+pub fn offline_tx_mempool_review_command()->u8 needs{std.sys.Fs,std.sys.Env,std.sys.Stdio}{
+ let args:Vec<str>=[];for i in 0..16{let .Some(a)=std.sys.Env.arg(i) else{break};args.push(a)}
+ if args.len()!=12&&args.len()!=15{return err("Expected offline-tx-mempool-review LOOKAHEAD_PIN OWNER_A OWNER_B ARCHIVE_FILE SHA BUNDLE SHA [retain|recover PATH --diagnostic-pair-only]")}
+ let disk=args.len()==15;let path=if disk{args[13].clone()}else{""}
+ if disk{
+  if (args[12]!="retain"&&args[12]!="recover")||args[14]!="--diagnostic-pair-only"||args[1].starts_with(path){return err("Explicit private peer diagnostic pair only")}
+  let .Some(_)=kaspa.tn10_tx_peer_durable.paths(path) else{return err("Invalid private peer diagnostic path")}
+  let .Ok(st)=try std.sys.Fs.lstat(path) else{return err("Private diagnostic directory required")}
+  if st.kind!=.Dir{return err("Private diagnostic directory required")}
+ }
+ let .Some(pin)=parse_hex(args[5]) else{return err("Invalid lookahead pin")}
+ let .Some(o1)=tx_owner(args[6]) else{return err("Invalid first owner")};let .Some(o2)=tx_owner(args[7]) else{return err("Invalid second owner")}
+ if o1==o2{return err("Distinct diagnostic owners required")}
+ let .Some(ap)=parse_hex(args[9]) else{return err("Invalid archive pin")}
+ let .Ok(ar)=read_pinned(args[8],2097152,ap) else{return err("Pinned historical archive refused")}
+ let .Some(archive)=read_mempool_archive(ar,ap) else{return err("Exact pinned archive proof refused")}
+ let .Some(bp)=parse_hex(args[11]) else{return err("Invalid revalidation bundle pin")}
+ let .Ok(raw)=read_pinned(args[10],2097152,bp) else{return err("Pinned revalidation bundle refused")}
+ let .Some(input)=read_mempool_input(raw) else{return err("Malformed bounded revalidation bundle")}
+ let before=match read_postbody_guard(args[1],args[2],args[3],pin){.Ok(v)=>move v,.Err(e)=>return err(e)}
+ let a=before.authority;let s=scoped_tx(before,o1);let t=scoped_tx(before,o2)
+ let pair=match mp_pair(before,args,pin,s,t,input){.Ok(v)=>move v,.Err(e)=>return err(e)}
+ let receipts:Vec<kaspa.txrequestlife.Completed>=[pair.first.clone(),pair.second.clone()]
+ let .Some(archive_json)=mp_archive_report(archive,receipts) else{return err("Found content absent from exact signed historical archive")}
+ let .Ok(peer)=kaspa.txpeerselection.review_pair(a,pair.first,pair.second) else{return err("Two-owner missing-vs-content review refused")}
+ let .Ok(v)=stable_dependency_view(args,pin,before) else{return err("Stale before paired checkpoint")}
+ let .Ok(plan)=kaspa.tn10_tx_peer_durable.current_prepare(v.view,peer,pair.life,pair.left,pair.right) else{return err("Exact owner lifecycle and peer retention checkpoint refused")}
+ let pr=kaspa.tn10_tx_peer_durable.report(plan)
+ if !pr.same_diagnostic_lifecycle_linked||pr.same_live_registry_authenticated||pr.actual_peer_identity_authenticated||pr.mempool_absence_authenticated||
+   pr.next_request_allowed||pr.current_admission_allowed||pr.synced||!(kaspa.tn10_tx_peer_durable.authorize_current(plan) is .Err(.CurrentAuthority)){return err("Peer diagnostic checkpoint attempted authority")}
+ // Repeat the isolated ownership/strict retry/local expiry controls
+ // separately, never actual mempool or external request. 
+ if !tx_controls(a,s,input.first)||!tx_controls(a,t,input.second){return err("Request lifecycle owner/expiry controls failed")}
+ let .Ok(roster)=kaspa.orphantxreview.open(a,t,receipts,input.candidates,100) else{return err("Exact provisional orphan roster refused")}
+ let events:Vec<kaspa.orphantxreview.ResultEvidence>=[];let events_json="["
+ for i in 0..input.producers.len(){
+  let .Ok(v)=stable_dependency_view(args,pin,before) else{return err("Stale before reported producer")}
+  // Locate producer in earlier complete exact transcript; no external
+  // supplied transaction object or actual accepted-state assertion.
+  let chosen:Option<kaspa.txrequestlife.Completed>=.None
+  for c in receipts{
+   let review=kaspa.txrequestlife.completed_review(c)
+   for res in kaspa.txrelaycapture.reviewed_responses(review){if res.id==input.producers[i]&&res.kind==.Transaction{chosen=.Some(c.clone())}}
+  }
+  let .Some(c)=chosen else{return err("Reported producer absent from exact completed receipts")}
+  let .Ok(e)=kaspa.orphantxreview.apply_reported_producer(mut roster,v.authority,t,c,input.producers[i],101+i) else{return err("Provisional producer dependency refused")}
+  if i>0{events_json="${events_json},"};events_json="${events_json}${mp_event_json(e)}";events.push(move e)
+ };events_json="${events_json}]"
+ let .Ok(v)=stable_dependency_view(args,pin,before) else{return err("Stale before revalidation")}
+ let .Ok(batch)=kaspa.mempoolrevalidation.plan_batch(v.authority,t,roster,events,receipts,200) else{return err("Complete ordered provisional revalidation plan refused")}
+ // Real native calls enforce representative owner and exact generation
+ // seal; a forged stale scope cannot consume same events or plan.
+ let stale=t.clone();stale.generation[0]=stale.generation[0]^1
+ if !(kaspa.mempoolrevalidation.plan_batch(v.authority,stale,roster,events,receipts,200) is .Err(.Scope))||
+ !(kaspa.mempoolrevalidation.plan_batch(v.authority,s,roster,events,receipts,200) is .Err(.Scope)){return err("Revalidation scope controls failed")}
+ let .Ok(review)=kaspa.mempoolrevalidation.review_reported_results(v.authority,t,batch,input.outcomes) else{return err("Exact ordered reported outcomes refused")}
+ if !(kaspa.mempoolrevalidation.review_reported_results(v.authority,stale,batch,input.outcomes) is .Err(.Scope))||
+ !(kaspa.mempoolrevalidation.review_reported_results(v.authority,s,batch,input.outcomes) is .Err(.Scope)){return err("Reported outcome scope controls failed")}
+ let sm=kaspa.mempoolrevalidation.summary(review);let rs=kaspa.orphantxreview.summary(roster)
+ if sm.current_pool_authenticated||sm.actual_fee_authenticated||sm.actual_conflicts_authenticated||sm.actual_validation_authenticated||
+  sm.actual_removal_allowed||sm.accepted_state_authenticated||sm.next_wave_allowed||sm.admission_allowed||sm.broadcast_allowed||sm.synced||
+  rs.current_pool_authenticated||rs.actual_missing_utxo_authenticated||rs.producer_acceptance_authenticated||rs.provisional_entries_authenticated||
+  rs.admission_allowed||rs.announcement_allowed||rs.synced{return err("Provisional revalidation attempted authority")}
+ let peer_json=mp_peer_json(pr);let written=false;let recovered=false
+ if disk{
+  let .Some(p)=kaspa.tn10_tx_peer_durable.paths(path) else{return err("Invalid peer diagnostic path")}
+  if !(stable_dependency_view(args,pin,before) is .Ok){return err("Stale before private pair")}
+  if args[12]=="retain"{
+   let .Ok(pending)=kaspa.tn10_tx_peer_durable.begin_disk(p,plan) else{return err("Private peer diagnostic pair create refused")}
+   if !(stable_dependency_view(args,pin,before) is .Ok){return err("Stale before private pair commit")}
+   let .Ok(rr)=kaspa.tn10_tx_peer_durable.commit_disk(pending) else{return err("Private peer diagnostic pair commit refused")}
+   if mp_peer_json(rr)!=peer_json{return err("Private peer commit receipt disagrees")};written=true
+  }
+  let .Ok(v)=stable_dependency_view(args,pin,before) else{return err("Stale before private peer recovery")}
+  let .Ok(rr)=kaspa.tn10_tx_peer_durable.current_recover(p,v.view,peer,pair.life,pair.left,pair.right) else{return err("Exact private peer pair recovery refused")}
+  if mp_peer_json(rr)!=peer_json{return err("Peer private cold receipt disagrees")};recovered=true
+ }
+ let .Ok(after)=stable_dependency_view(args,pin,before) else{return err("Stale final mempool diagnostic")}
+ emit("{\"event\":\"offline-tx-mempool-review\",\"network\":\"kaspa-testnet-10\",\"protocol\":11,${postbody_current_json(after)},\"ownerA\":${o1},\"ownerB\":${o2},\"representativeOwner\":${t.owner},\"archiveBundlePin\":${quote(ap)},\"historicalArchiveSourcePin\":\"${MEMPOOL_ARCHIVE_SOURCE}\",\"wireBundlePin\":${quote(bp)},\"archiveReports\":${archive_json},\"archiveBlockCount\":4,\"archiveFixedTargetAndMerkleVerified\":true,\"archiveIsCurrentAcceptedPast\":false,\"firstLifecycle\":${tx_job_json(kaspa.txrequestlife.completed_summary(pair.first))},\"secondLifecycle\":${tx_job_json(kaspa.txrequestlife.completed_summary(pair.second))},\"firstRetention\":${tx_retention_json(kaspa.tn10_tx_relay_durable.report(pair.left))},\"secondRetention\":${tx_retention_json(kaspa.tn10_tx_relay_durable.report(pair.right))},\"lifeReceipt\":${mp_life_json(kaspa.tn10_tx_request_durable.report(pair.life))},\"peerReceipt\":${peer_json},\"reportedProducerEvents\":${events_json},\"provisionalRows\":${mp_rows_json(roster)},\"scheduledOrder\":${hashes(kaspa.orphantxreview.reviewed_ready_order(roster))},\"items\":${mp_items_json(batch)},\"chunks\":${mp_chunks_json(batch)},\"decisions\":${mp_decisions_json(review)},\"reportedPass\":${sm.reported_pass},\"reportedFail\":${sm.reported_fail},\"argsFeerateThresholds\":${sm.args_feerate_thresholds},\"awaitingRevalidation\":${rs.awaiting_revalidation},\"populatedSlots\":${rs.populated_slots},\"unpopulatedSlots\":${rs.unpopulated_slots},\"declaredReplayClockOnly\":true,\"reportedPolicyOnly\":true,\"staleGenerationRefused\":true,\"wrongRepresentativeOwnerRefused\":true,\"strictRetryBoundaryVerified\":true,\"localExpiryBoundaryVerified\":true,\"diagnosticPairWritten\":${jb(written)},\"diagnosticPairRecovered\":${jb(recovered)},\"currentPoolAuthenticated\":false,\"actualFeeAuthenticated\":false,\"actualConflictsAuthenticated\":false,\"actualValidationAuthenticated\":false,\"actualRemovalAllowed\":false,\"actualMissingUtxoAuthenticated\":false,\"producerAcceptanceAuthenticated\":false,\"provisionalEntriesAuthenticated\":false,\"acceptedStateAuthenticated\":false,\"nextWaveAllowed\":false,\"actualMempoolWritten\":false,\"broadcastAllowed\":false,\"txSubmitted\":false,\"postTransferAuthorityRechecked\":true}")
+}

@@ -1,0 +1,191 @@
+// Atomic outer DIAGNOSTIC two-owner peer-selection evidence checkpoint.
+// Rebind actual opaque Completed and PairReview to exact earlier diagnostic
+// lifecycle and transaction-retention Plans; no actual peer or pool status.
+namespace kaspa.tn10_tx_peer_durable
+@derive(Copy,Eq)
+pub enum Error{Scope,Bounds,Order,Identity,Missing,Link,Corrupt,Incomplete,Existing,CommitUnknown,CurrentAuthority}
+priv struct Scope{priv mode:u8,priv protocol:u32,priv generation:Vec<u8>,priv source:Vec<u8>,priv catalog:Vec<u8>,priv lifecycle:Vec<u8>,priv local:kaspa.tn10_local_authority.LocalSummary,priv pin:Vec<u8>}
+pub struct OwnerProof{pub owner:u64,pub token:u64,pub start_ms:u64,pub finish_ms:u64,pub completion_pin:Vec<u8>,pub retention_scope:Vec<u8>,pub retention_revision:u64,pub retention_base:Vec<u8>,pub retention_wal:Vec<u8>,pub retention_image:Vec<u8>,pub batch_pin:Vec<u8>,pub retention_link:Vec<u8>,pub pin:Vec<u8>}
+pub struct MissingProof{pub id:Vec<u8>,pub state:kaspa.txpeerselection.MissingState,pub second_full_hash:Option<Vec<u8>>,pub second_canonical_pin:Option<Vec<u8>>}
+pub struct Report{pub scope:Vec<u8>,pub life_scope:Vec<u8>,pub life_base:Vec<u8>,pub life_wal:Vec<u8>,pub life_image:Vec<u8>,pub first:OwnerProof,pub second:OwnerProof,pub missing:Vec<MissingProof>,pub pair_pin:Vec<u8>,pub base_pin:Vec<u8>,pub wal_pin:Vec<u8>,pub image_pin:Vec<u8>,pub diagnostic_only:bool,pub same_diagnostic_lifecycle_linked:bool,pub same_live_registry_authenticated:bool,pub actual_peer_identity_authenticated:bool,pub mempool_absence_authenticated:bool,pub next_request_allowed:bool,pub current_admission_allowed:bool,pub synced:bool}
+pub struct Pair{priv report:Report,priv base:Vec<u8>,priv wal:Vec<u8>,priv image:Vec<u8>,priv before:kaspa.persist.Row,priv after:kaspa.persist.Row}
+pub struct Paths{priv checkpoint:str,priv wal:str}
+pub struct Pending{priv paths:Paths,priv pair:Pair}
+priv fn cp(x:[u8])->Vec<u8>{let o:Vec<u8>=[];o.push_bytes(x);move o}
+priv fn sha(x:[u8])->Vec<u8>{cp(std.crypto.sha256(x))}
+priv fn ids(mut o:Vec<u8>,v:[Vec<u8>]){o.push_u64_le(v.len());for h in v{o.push_bytes(h)}}
+priv fn opt(mut o:Vec<u8>,a:Option<Vec<u8>>){if a is .Some(h){o.push(1);o.push_bytes(h)}else{o.push(0)}}
+priv fn blob(mut o:Vec<u8>,v:[u8]){o.push_u64_le(v.len());o.push_bytes(v)}
+priv fn contains(v:[Vec<u8>],id:[u8])->bool{for x in v{if x==id{return true}};false}
+priv fn local_pin(s:kaspa.tn10_local_authority.LocalSummary,tag:[u8])->Result<Vec<u8>,Error>{
+ if s.known_status_rows!=1||!s.local_genesis_body_known||s.proof_adoption_allowed||s.current_history_authenticated||s.local_pruning_point!=s.genesis_id{return .Err(.Scope)}
+ let o=cp(tag);for x in [s.genesis_id.clone(),s.capture_pin.clone(),s.checkpoint_image_sha256.clone(),s.empty_utxo_root.clone(),s.local_pruning_point.clone()]{if x.len()!=32{return .Err(.Scope)};o.push_bytes(x)}
+ if s.genesis_pruning_comparison_verified&&s.genesis_proof_pin.len()!=32{return .Err(.Scope)}
+ if !s.genesis_pruning_comparison_verified&&s.genesis_proof_pin.len()!=0{return .Err(.Scope)}
+ o.push(if s.genesis_pruning_comparison_verified{1}else{0});blob(mut o,s.genesis_proof_pin);.Ok(sha(o))
+}
+priv fn make_scope(mode:u8,proto:u32,g:[u8],src:[u8],cat:[u8],life:[u8],l:kaspa.tn10_local_authority.LocalSummary)->Result<Scope,Error>{
+ if (mode!=1&&mode!=2)||(proto!=10&&proto!=11){return .Err(.Scope)}
+ let x=cp(b"KBTXPSC1");x.push(mode);x.push_u32_le(proto)
+ for a in [cp(g),cp(src),cp(cat),cp(life)]{if a.len()!=32{return .Err(.Scope)};x.push_bytes(a)}
+ x.push_bytes(local_pin(l,b"KBTXPLC1")?)
+ .Ok(Scope{mode:mode,protocol:proto,generation:cp(g),source:cp(src),catalog:cp(cat),lifecycle:cp(life),local:l.clone(),pin:sha(x)})
+}
+priv fn old_scope(s:Scope,owner:Option<u64>)->Result<Vec<u8>,Error>{
+ let o:Vec<u8>=[]
+ if owner is .Some(x){o.push_bytes(b"KBTXRSC1");o.push(s.mode);o.push_u64_le(x)}else{o.push_bytes(b"KBTXJSC1");o.push(s.mode)}
+ o.push_u32_le(s.protocol)
+ for q in [s.generation.clone(),s.source.clone(),s.catalog.clone(),s.lifecycle.clone()]{o.push_bytes(q)}
+ o.push_bytes(local_pin(s.local,if owner.is_some(){b"KBTXRLC1"}else{b"KBTXJLC1"})?);.Ok(sha(o))
+}
+priv fn bound(s:Scope,r:kaspa.txrelaycapture.Review)->bool{
+ let q=kaspa.txrelaycapture.reviewed_scope(r);let l=kaspa.txrelaycapture.reviewed_local(r)
+ q.owner!=0&&q.protocol==s.protocol&&q.generation==s.generation&&q.source==s.source&&q.lifecycle==s.lifecycle&&local_pin(l,b"KBTXPLC1")==local_pin(s.local,b"KBTXPLC1")
+}
+priv fn noauth(s:kaspa.txrequestlife.Summary)->bool{!s.request_scope_authenticated&&!s.actual_requests_allowed&&!s.local_mempool_authenticated&&!s.admission_allowed&&!s.synced}
+priv fn summary_equal(a:kaspa.txrequestlife.Summary,b:kaspa.txrequestlife.Summary)->bool{
+ noauth(a)&&noauth(b)&&a.active_ids==b.active_ids&&a.active_jobs==b.active_jobs&&a.owner==b.owner&&a.token==b.token&&a.phase==b.phase&&a.requested==b.requested&&a.responses==b.responses&&a.transaction_releases==b.transaction_releases&&a.notfound_releases==b.notfound_releases&&a.released==b.released&&a.retained_successor==b.retained_successor
+}
+priv fn completion_pin(r:kaspa.txrelaycapture.Review)->Result<Vec<u8>,Error>{
+ let o=cp(b"KBTXJFIN1");let w=kaspa.txrelaycapture.reviewed_window(r);if w.len()!=2||w[0]>w[1]{return .Err(.Order)}
+ for n in w{o.push_u64_le(n)}
+ let a=kaspa.txrelaycapture.reviewed_records(r);o.push_u64_le(a.len());for x in a{o.push(if x.incoming{1}else{0});o.push_u64_le(x.monotonic_ms);blob(mut o,x.bytes)}
+ .Ok(sha(o))
+}
+priv fn transcript_pin(r:kaspa.txrelaycapture.Review,q:kaspa.tn10_tx_relay_durable.Receipt)->Result<Vec<u8>,Error>{
+ let sum=kaspa.txrelaycapture.summary(r);let w=kaspa.txrelaycapture.reviewed_window(r);let raw=kaspa.txrelaycapture.reviewed_records(r)
+ let wanted=kaspa.txrelaycapture.planned_ids(kaspa.txrelaycapture.reviewed_plan(r))
+ if w.len()!=2||w[0]>w[1]||!sum.transcript_structurally_complete||sum.nearly_synced_authenticated||sum.local_tx_status_authenticated||sum.request_scope_authenticated||sum.requests_allowed||sum.mempool_admission_allowed||sum.broadcast_allowed||sum.synced||
+ wanted.len()==0||wanted.len()>16||wanted.len()!=sum.requested||raw.len()!=wanted.len()+2{return .Err(.Order)}
+ let o=cp(b"KBTXRTR1");o.push_bytes(q.scope);o.push_u64_le(w[0]);o.push_u64_le(w[1]);o.push_u64_le(sum.announced);o.push_u64_le(sum.requested);o.push_u64_le(sum.returned_transactions);o.push_u64_le(sum.not_found)
+ o.push_u64_le(sum.reported_throttle_limit);o.push(if sum.skipped_reported_unsynced{1}else{0});o.push_u64_le(sum.suppressed_reported_known);o.push_u64_le(sum.suppressed_reported_in_flight)
+ ids(mut o,wanted);o.push_u64_le(raw.len())
+ for x in raw{o.push(if x.incoming{1}else{0});o.push_u64_le(x.monotonic_ms);blob(mut o,x.bytes)}
+ .Ok(sha(o))
+}
+priv fn batch_pin(r:kaspa.txrelaycapture.Review,q:kaspa.tn10_tx_relay_durable.Receipt)->Result<Vec<u8>,Error>{
+ let tp=transcript_pin(r,q)?;let win=kaspa.txrelaycapture.reviewed_window(r);let raw=kaspa.txrelaycapture.reviewed_records(r)
+ let rows=kaspa.txrelaycapture.reviewed_responses(r);let wanted=kaspa.txrelaycapture.planned_ids(kaspa.txrelaycapture.reviewed_plan(r))
+ if rows.len()!=wanted.len(){return .Err(.Order)}
+ let o=cp(b"KBTXREV1");o.push_bytes(q.scope);o.push_bytes(tp);o.push_u64_le(win[0]);o.push_u64_le(win[1]);o.push_u64_le(rows.len())
+ let expected:Vec<kaspa.tn10_tx_relay_durable.OutcomeReport>=[]
+ for i in 0..rows.len(){let res=rows[i];let w=raw[i+2];if res.id!=wanted[i]||!w.incoming{return .Err(.Identity)}
+  let f:Option<Vec<u8>>=.None;let c:Option<Vec<u8>>=.None;let k:kaspa.tn10_tx_relay_durable.OutcomeKind=.ReportedNotFound
+  if res.kind==.Transaction{let .Some(x)=res.transaction else{return .Err(.Identity)};if x.id!=res.id||x.full_hash.len()!=32{return .Err(.Identity)};f=.Some(x.full_hash.clone());c=.Some(sha(x.canonical));k=.Found}
+  else if res.transaction.is_some(){return .Err(.Identity)}
+  let wh=sha(w.bytes);o.push(if k==.Found{1}else{2});o.push_bytes(res.id);o.push_bytes(wh);o.push_u64_le(w.monotonic_ms);opt(mut o,f);opt(mut o,c)
+  expected.push(kaspa.tn10_tx_relay_durable.OutcomeReport{kind:k,id:res.id.clone(),full_hash:f.clone(),canonical_pin:c.clone(),response_wire_pin:wh,reported_ms:w.monotonic_ms,batch_pin:[],local_status_authenticated:false})
+ }
+ let p=sha(o);if !contains(q.active_batch_pins,p){return .Err(.Missing)}
+ let k:u64=0
+ for x in q.ordered_reports{
+  if x.batch_pin!=p{continue}
+  if k>=expected.len(){return .Err(.Identity)};let e=expected[k]
+  if x.kind!=e.kind||x.id!=e.id||x.full_hash!=e.full_hash||x.canonical_pin!=e.canonical_pin||x.response_wire_pin!=e.response_wire_pin||x.reported_ms!=e.reported_ms||x.local_status_authenticated{return .Err(.Identity)};k+=1
+ }
+ if k!=expected.len(){return .Err(.Missing)};.Ok(move p)
+}
+priv fn owner_bytes(x:OwnerProof)->Vec<u8>{
+ let o=cp(b"KBTXPOW1");o.push_u64_le(x.owner);o.push_u64_le(x.token);o.push_u64_le(x.start_ms);o.push_u64_le(x.finish_ms);o.push_bytes(x.completion_pin)
+ o.push_bytes(x.retention_scope);o.push_u64_le(x.retention_revision)
+ for h in [x.retention_base.clone(),x.retention_wal.clone(),x.retention_image.clone(),x.batch_pin.clone(),x.retention_link.clone()]{o.push_bytes(h)}
+ move o
+}
+priv fn binding(s:Scope,life:kaspa.tn10_tx_request_durable.Receipt,done:kaspa.txrequestlife.Completed,ret:kaspa.tn10_tx_relay_durable.Receipt)->Result<(OwnerProof,u64),Error>{
+ let r=kaspa.txrequestlife.completed_review(done);let d=kaspa.txrequestlife.completed_summary(done);let w=kaspa.txrelaycapture.reviewed_window(r)
+ if !bound(s,r)||d.phase!=.Finished||!noauth(d)||d.owner!=kaspa.txrelaycapture.reviewed_scope(r).owner||d.token==0||d.requested==0||d.released!=d.requested||d.responses!=d.requested||d.retained_successor!=0{return .Err(.Identity)}
+ if !ret.diagnostic_only||ret.local_tx_status_authenticated||ret.actual_mempool_written||ret.mempool_admission_allowed||ret.broadcast_allowed||ret.synced||ret.revision==0||ret.scope!=old_scope(s,.Some(d.owner))?{return .Err(.Scope)}
+ let cp0=completion_pin(r)?;let bp=batch_pin(r,ret)?
+ let x=cp(b"KBTXJLINK");x.push_u64_le(d.owner);x.push_u64_le(d.token);x.push_bytes(ret.scope);x.push_u64_le(ret.revision);x.push_bytes(ret.base_pin);x.push_bytes(ret.wal_pin);x.push_bytes(ret.image_pin);ids(mut x,ret.active_batch_pins)
+ let lp=sha(x);let row:Option<u64>=.None
+ for j in 0..life.events.len(){let ev=life.events[j]
+  if ev.kind==.Finish&&ev.owner==d.owner&&ev.token==d.token{
+   if row.is_some()||!summary_equal(ev.summary,d)||ev.packet_pin!=cp0||ev.now!=w[1]||ev.retention_pin!=.Some(lp.clone()){return .Err(.Link)}
+   row=.Some(j)
+  }
+ }
+ let .Some(idx)=row else{return .Err(.Missing)}
+ let out=OwnerProof{owner:d.owner,token:d.token,start_ms:w[0],finish_ms:w[1],completion_pin:cp0,retention_scope:ret.scope.clone(),retention_revision:ret.revision,retention_base:ret.base_pin.clone(),retention_wal:ret.wal_pin.clone(),retention_image:ret.image_pin.clone(),batch_pin:move bp,retention_link:move lp,pin:[]}
+ out.pin=sha(owner_bytes(out));.Ok((move out,idx))
+}
+priv fn missing_code(s:kaspa.txpeerselection.MissingState)->u8{match s{.NotAnnouncedBySecond=>1,.AnnouncedNotRequested=>2,.ReturnedBySecond=>3,.NotFoundBySecond=>4}}
+priv fn missing(s:Scope,a:kaspa.tn10_local_authority.LocalAuthority,r:kaspa.txpeerselection.PairReview)->Result<Vec<MissingProof>,Error>{
+ let f=kaspa.txrequestlife.completed_review(kaspa.txpeerselection.first_completed(r));let q=kaspa.txrequestlife.completed_review(kaspa.txpeerselection.second_completed(r))
+ let raw=kaspa.txrelaycapture.reviewed_records(q);if raw.len()<3{return .Err(.Order)}
+ let .Ok(inv)=kaspa.txrelaycapture.observe_inv(a,kaspa.txrelaycapture.reviewed_scope(q),raw[0].bytes,raw[0].monotonic_ms) else{return .Err(.Identity)}
+ let known=kaspa.txrelaycapture.inventory_ids(inv);let later=kaspa.txrelaycapture.reviewed_responses(q)
+ let out:Vec<MissingProof>=[];let m=kaspa.txpeerselection.reviewed_missing(r)
+ let found:u64=0;let again:u64=0;let announced:u64=0;let absent:u64=0
+ for x in kaspa.txrelaycapture.reviewed_responses(f){
+  if x.kind!=.NotFound{continue}
+  let k:kaspa.txpeerselection.MissingState=.NotAnnouncedBySecond;let full:Option<Vec<u8>>=.None;let canonical:Option<Vec<u8>>=.None
+  if contains(known,x.id){k=.AnnouncedNotRequested
+   for y in later{if y.id==x.id{if y.kind==.Transaction{let .Some(t)=y.transaction else{return .Err(.Identity)};if t.id!=x.id{return .Err(.Identity)};k=.ReturnedBySecond;full=.Some(t.full_hash.clone());canonical=.Some(sha(t.canonical))}else{k=.NotFoundBySecond}}}
+  }
+  if out.len()>=m.len(){return .Err(.Missing)};let w=m[out.len()]
+  if w.id!=x.id||w.state!=k||w.second_full!=full{return .Err(.Identity)}
+  match k{.ReturnedBySecond=>found+=1,.NotFoundBySecond=>again+=1,.AnnouncedNotRequested=>announced+=1,.NotAnnouncedBySecond=>absent+=1}
+  out.push(MissingProof{id:x.id.clone(),state:k,second_full_hash:full,second_canonical_pin:canonical})
+ }
+ let z=kaspa.txpeerselection.pair_summary(r)
+ if out.len()==0||out.len()>16||out.len()!=m.len()||out.len()!=z.first_missing||found!=z.returned_content||again!=z.repeated_notfound||announced!=z.announced_not_requested||absent!=z.not_announced||z.still_without_content!=again+announced+absent||z.second_requested_missing!=found+again||z.second_announced_missing!=found+again+announced{return .Err(.Identity)}
+ if z.actual_peer_identity_authenticated||z.same_live_registry_authenticated||z.nearly_synced_authenticated||z.mempool_absence_authenticated||z.mempool_admission_allowed||z.next_request_allowed||z.broadcast_allowed||z.synced{return .Err(.Scope)}
+ if !bound(s,f)||!bound(s,q){return .Err(.Scope)};.Ok(move out)
+}
+priv fn pair_bytes(r:Report)->Vec<u8>{
+ let x=cp(b"KBTXPPR1")
+ for h in [r.scope.clone(),r.life_scope.clone(),r.life_base.clone(),r.life_wal.clone(),r.life_image.clone(),r.first.pin.clone(),r.second.pin.clone()]{x.push_bytes(h)}
+ x.push_u64_le(r.missing.len())
+ for m in r.missing{x.push_bytes(m.id);x.push(missing_code(m.state));opt(mut x,m.second_full_hash);opt(mut x,m.second_canonical_pin)}
+ move x
+}
+priv fn marker(r:Report,phase:u8)->kaspa.persist.Row{let o=cp(b"KBTXPST1");o.push(phase);o.push_bytes(r.pair_pin);o.push_bytes(pair_bytes(r));kaspa.persist.Row{key:[28,1],value:move o}}
+priv fn prepare(s:Scope,a:kaspa.tn10_local_authority.LocalAuthority,pair:kaspa.txpeerselection.PairReview,life:kaspa.tn10_tx_request_durable.Plan,first:kaspa.tn10_tx_relay_durable.Plan,second:kaspa.tn10_tx_relay_durable.Plan)->Result<Pair,Error>{
+ if local_pin(s.local,b"KBTXPLC1")!=local_pin(kaspa.txpeerselection.pair_local(pair),b"KBTXPLC1")||local_pin(s.local,b"KBTXPLC1")!=local_pin(kaspa.tn10_local_authority.local_summary(a),b"KBTXPLC1"){return .Err(.Scope)}
+ let l=kaspa.tn10_tx_request_durable.report(life)
+ if !l.diagnostic_only||l.actual_requests_allowed||l.actual_mempool_authenticated||l.current_admission_allowed||l.synced||l.scope!=old_scope(s,.None)?{return .Err(.Scope)}
+ let f=kaspa.tn10_tx_relay_durable.report(first);let q=kaspa.tn10_tx_relay_durable.report(second)
+ let x=binding(s,l,kaspa.txpeerselection.first_completed(pair),f)?;let y=binding(s,l,kaspa.txpeerselection.second_completed(pair),q)?
+ if x.0.owner==y.0.owner||x.0.token>=y.0.token||x.0.finish_ms>y.0.start_ms||x.1>=y.1{return .Err(.Order)}
+ let m=missing(s,a,pair)?;
+ let r=Report{scope:s.pin.clone(),life_scope:l.scope.clone(),life_base:l.base_pin.clone(),life_wal:l.wal_pin.clone(),life_image:l.image_pin.clone(),first:x.0.clone(),second:y.0.clone(),missing:move m,pair_pin:[],base_pin:[],wal_pin:[],image_pin:[],diagnostic_only:true,same_diagnostic_lifecycle_linked:true,same_live_registry_authenticated:false,actual_peer_identity_authenticated:false,mempool_absence_authenticated:false,next_request_allowed:false,current_admission_allowed:false,synced:false}
+ r.pair_pin=sha(pair_bytes(r));let before=marker(r,0);let after=marker(r,1)
+ let .Ok(b)=kaspa.persist.initial([before.clone()]) else{return .Err(.Corrupt)}
+ let .Ok(z)=kaspa.journal.encode_frame(b,0,kaspa.persist.Batch{remove:[before.clone()],add:[after.clone()]}) else{return .Err(.Corrupt)}
+ let base=kaspa.persist.encode(b);let wal=kaspa.journal.wal_header(b);wal.push_bytes(z.frame);let im=kaspa.persist.encode(z.snapshot)
+ let .Ok(q)=kaspa.journal.replay(b,wal) else{return .Err(.Corrupt)}
+ if q.incomplete_tail||q.frames!=1||q.valid_bytes!=wal.len()||kaspa.persist.encode(q.snapshot)!=im{return .Err(.Corrupt)}
+ r.base_pin=sha(base);r.wal_pin=sha(wal);r.image_pin=sha(im)
+ .Ok(Pair{report:move r,base:move base,wal:move wal,image:move im,before:move before,after:move after})
+}
+pub fn report(p:Pair)->Report{p.report.clone()}
+pub fn base(p:Pair)->Vec<u8>{p.base.clone()}
+pub fn wal(p:Pair)->Vec<u8>{p.wal.clone()}
+pub fn image(p:Pair)->Vec<u8>{p.image.clone()}
+pub fn authorize_current(_p:Pair)->Result<(),Error>{.Err(.CurrentAuthority)}
+pub fn paths(root:str)->Option<Paths>{
+ let prefix="/tmp/blood-tx-peer-";if !root.starts_with(prefix)||root.len()<prefix.len()+8||root.len()>prefix.len()+64{return .None}
+ for i in prefix.len()..root.len(){let x=root.byte(i);if !((x>=48&&x<=57)||(x>=65&&x<=90)||(x>=97&&x<=122)||x==45||x==95){return .None}}
+ .Some(Paths{checkpoint:"${root}/tx-peer-diagnostic.snap",wal:"${root}/tx-peer-diagnostic.wal"})
+}
+priv fn absent(p:str)->bool needs{std.sys.Fs}{let x=try std.sys.Fs.lstat(p);if x is .Err(e){return e.kind is .NotFound};false}
+priv fn read(p:str,cap:u64)->Result<Vec<u8>,Error> needs{std.sys.Fs}{let .Ok(x)=try std.sys.Fs.read_regular_bounded_nofollow(p,cap) else{return .Err(.Corrupt)};.Ok(cp(x.view_of()))}
+priv fn boundary(p:Paths,plan:Pair,done:bool)->Result<(),Error> needs{std.sys.Fs}{
+ let b=read(p.checkpoint,kaspa.persist.MAX_IMAGE_BYTES)?;let w=read(p.wal,kaspa.journal.MAX_WAL)?
+ if b!=plan.base{return .Err(.Corrupt)};let .Ok(cp0)=kaspa.persist.decode(b) else{return .Err(.Corrupt)}
+ let expected=if done{plan.wal.clone()}else{kaspa.journal.wal_header(cp0)};let im=if done{plan.image.clone()}else{plan.base.clone()}
+ if w!=expected{if w.len()<expected.len()&&expected[0..w.len()]==w{return .Err(.Incomplete)};return .Err(.Corrupt)}
+ let .Ok(q)=kaspa.journal.recover(p.checkpoint,p.wal) else{return .Err(.Corrupt)}
+ if q.incomplete_tail||q.frames!=(if done{1}else{0})||q.valid_bytes!=w.len()||kaspa.persist.encode(q.snapshot)!=im{return .Err(.Corrupt)}
+ .Ok(())
+}
+pub fn begin_disk(p:Paths,q:Pair)->Result<Pending,Error> needs{std.sys.Fs}{
+ if !absent(p.checkpoint)||!absent(p.wal){return .Err(.Existing)}
+ if !(kaspa.journal.create_pair(p.checkpoint,p.wal,[q.before.clone()]) is .Ok){return .Err(.CommitUnknown)};boundary(p,q,false)?;.Ok(Pending{paths:p.clone(),pair:q.clone()})
+}
+pub fn commit_disk(p:Pending)->Result<Report,Error> needs{std.sys.Fs}{
+ boundary(p.paths,p.pair,false)?
+ let .Ok(x)=kaspa.journal.append_commit(p.paths.checkpoint,p.paths.wal,0,kaspa.persist.Batch{remove:[p.pair.before.clone()],add:[p.pair.after.clone()]}) else{return .Err(.CommitUnknown)}
+ if kaspa.persist.encode(x)!=p.pair.image{return .Err(.CommitUnknown)};boundary(p.paths,p.pair,true)?;.Ok(report(p.pair))
+}
+pub fn recover(p:Paths,q:Pair)->Result<Report,Error> needs{std.sys.Fs}{boundary(p,q,true)?;.Ok(report(q))}

@@ -1,0 +1,115 @@
+// Immutable bounded reconstructed lane version store, no DB/cache/IO.
+// Unknown ancestry fails closed; declared pruned means verified absence
+// in a diagnostic retention view, not a fabricated unknown-as-pruned.
+namespace kaspa.virtual_lanestore
+@derive(Copy,Eq)
+pub enum Error{Bounds,Malformed,Duplicate,MissingVersion,MissingMarker,UnknownAncestry,Scope,Root,Binding,Authority,Arithmetic}
+@derive(Copy,Eq)
+pub enum Relation{Canonical,Fork,Pruned}
+@derive(Copy,Eq)
+pub enum MarkerKind{LeafUpdate,Structural}
+pub struct Version{pub key:Vec<u8>,pub score:u64,pub block:Vec<u8>,pub tip:Vec<u8>}
+pub struct Marker{pub score:u64,pub block:Vec<u8>,pub kind:MarkerKind,pub keys:Vec<Vec<u8>>}
+pub struct Known{pub block:Vec<u8>,pub relation:Relation}
+pub struct Store{priv rows:Vec<Version>,priv markers:Vec<Marker>,priv pin:Vec<u8>}
+pub struct View{priv store:Store,priv known:Vec<Known>,priv imported_ok:bool}
+pub struct Page{pub rows:Vec<Version>,pub last:Option<Vec<u8>>}
+pub struct Update{pub key:Vec<u8>,pub tip:Vec<u8>,pub is_new:bool}
+pub struct Changes{pub leaf_updates:Vec<Vec<u8>>,pub structural:Vec<Vec<u8>>,pub new_count:u64,pub expired_count:u64,pub active_after:u64}
+fn hx(s:[u8])->Vec<u8>{let o:Vec<u8>=[];for i in 0..s.len()/2{let a=s[2*i];let b=s[2*i+1];o.push(((if a<=57{a-48}else{a-87})<<4)|(if b<=57{b-48}else{b-87}))};move o}
+fn sha(v:[u8])->Vec<u8>{let o:Vec<u8>=[];for x in std.crypto.sha256(v){o.push(x)};move o}
+fn n(mut b:Vec<u8>,v:u64){for j in 0..8{b.push(((v>>(8*j))&255).to_u8())}}
+fn blob(mut b:Vec<u8>,v:[u8]){n(mut b,v.len());for x in v{b.push(x)}}
+fn hashes(mut b:Vec<u8>,v:[Vec<u8>]){n(mut b,v.len());for x in v{blob(mut b,x)}}
+fn cmp(a:[u8],b:[u8])->std.Ordering{for i in 0..32{if a[i]<b[i]{return .Less};if a[i]>b[i]{return .Greater}};.Equal}
+fn vcmp(a:Version,b:Version)->std.Ordering{let c=cmp(a.key,b.key);if c!=.Equal{return c};if a.score>b.score{return .Less};if a.score<b.score{return .Greater};cmp(a.block,b.block)}
+fn mcmp(a:Marker,b:Marker)->std.Ordering{if a.score>b.score{return .Less};if a.score<b.score{return .Greater};if a.kind!=b.kind{return if a.kind==.LeafUpdate{.Less}else{.Greater}};cmp(a.block,b.block)}
+fn zero(x:[u8])->bool{x==Vec.filled(32,0u8)}
+fn cp(v:[Vec<u8>])->Vec<Vec<u8>>{let o:Vec<Vec<u8>>=[];for x in v{o.push(x.clone())};move o}
+pub fn open(rows:[Version],markers:[Marker])->Result<Store,Error>{
+ if rows.len()>1024||markers.len()>1024{return .Err(.Bounds)}
+ let v:Vec<Version>=[];let m:Vec<Marker>=[];let count:u64=0
+ for x in rows{if x.key.len()!=32||x.block.len()!=32||x.tip.len()!=32{return .Err(.Malformed)};v.push(x.clone())}
+ for x in markers{
+  if x.block.len()!=32||x.keys.len()==0||x.keys.len()>64||x.keys.len()>4096-count{return .Err(.Bounds)}
+  let seen:Vec<Vec<u8>>=[];for k in x.keys{if k.len()!=32||seen.contains(k){return .Err(.Malformed)};seen.push(k.clone())}
+  count+=x.keys.len();m.push(x.clone())
+ }
+ v.sort_by{a,b=>vcmp(a,b)};m.sort_by{a,b=>mcmp(a,b)}
+ for i in 1..v.len(){if vcmp(v[i-1],v[i])==.Equal{return .Err(.Duplicate)}}
+ for i in 1..m.len(){if mcmp(m[i-1],m[i])==.Equal{return .Err(.Duplicate)}}
+ // Enforce exact logical correspondence of every leaf index and version.
+ // Structural entries index branch changes only, never a lane version.
+ for x in v{
+  let found=false
+  for y in m{if y.score==x.score&&y.block==x.block&&y.keys.contains(x.key){if y.kind!=.LeafUpdate{return .Err(.MissingMarker)};found=true}}
+  if !found{return .Err(.MissingMarker)}
+ }
+ for y in m{if y.kind==.LeafUpdate{for k in y.keys{let found=false;for x in v{if x.score==y.score&&x.block==y.block&&x.key==k{found=true}};if !found{return .Err(.MissingVersion)}}}}
+ let b:Vec<u8>=[75,66,86,76,83,84,48,49];n(mut b,v.len())
+ for x in v{blob(mut b,x.key);n(mut b,x.score);blob(mut b,x.block);blob(mut b,x.tip)}
+ n(mut b,m.len());for y in m{n(mut b,y.score);blob(mut b,y.block);b.push(if y.kind==.LeafUpdate{0u8}else{1u8});hashes(mut b,y.keys)}
+ .Ok(Store{rows:move v,markers:move m,pin:sha(b)})
+}
+pub fn store_pin(s:Store)->Vec<u8>{s.pin.clone()}
+pub fn view(s:Store,known:[Known],imported_ok:bool)->Result<View,Error>{
+ if known.len()>1024{return .Err(.Bounds)}
+ let k:Vec<Known>=[];let seen:Vec<Vec<u8>>=[]
+ for x in known{if x.block.len()!=32||zero(x.block)||seen.contains(x.block){return .Err(.Malformed)};seen.push(x.block.clone());k.push(x.clone())}
+ .Ok(View{store:s.clone(),known:move k,imported_ok:imported_ok})
+}
+fn canonical(v:View,h:[u8])->Result<bool,Error>{
+ if zero(h){if v.imported_ok{return .Ok(true)};return .Err(.UnknownAncestry)}
+ for k in v.known{if k.block==h{return .Ok(k.relation==.Canonical)}};.Err(.UnknownAncestry)
+}
+pub fn latest(v:View,key:[u8],min:u64,target:u64)->Result<Option<Version>,Error>{
+ if key.len()!=32{return .Err(.Malformed)}
+ if min>target{return .Ok(.None)}
+ for x in v.store.rows{if x.key==key&&x.score<=target&&x.score>=min{if canonical(v,x.block)?{return .Ok(.Some(x.clone()))}}}
+ .Ok(.None)
+}
+// Same cursor semantics as advance_canonical_lane: optional cursor is
+// exclusive, key ascending, newest canonical score <= target and >= min.
+pub fn page(v:View,after:Option<Vec<u8>>,min:u64,target:u64,limit:u64)->Result<Page,Error>{
+ if limit==0||limit>64{return .Err(.Bounds)}
+ if after is .Some(k){if k.len()!=32{return .Err(.Malformed)}}
+ let keys:Vec<Vec<u8>>=[];let out:Vec<Version>=[];let last:Option<Vec<u8>>=.None
+ if min>target{return .Ok(Page{rows:[],last:.None})}
+ for x in v.store.rows{
+  if after is .Some(k){if cmp(x.key,k)!=.Greater{continue}}
+  if keys.contains(x.key){continue};keys.push(x.key.clone())
+  if latest(v,x.key,min,target)? is .Some(y){last=.Some(y.key.clone());out.push(y);if out.len()==limit{break}}
+ }
+ .Ok(Page{rows:move out,last:move last})
+}
+fn saturating_sub(a:u64,b:u64)->u64{if a>=b{a-b}else{0}}
+pub fn prune_cutoff(blue:u64,f:u64)->u64{saturating_sub(saturating_sub(blue,f),1)}
+// Exact expiry scan: only old canonical LeafUpdate score band, dedup,
+// subsequent selected-parent lookup excludes anticone newer entries.
+pub fn expiry(v:View,parent:u64,current:u64,f:u64)->Result<Vec<Vec<u8>>,Error>{
+ if f==0{return .Err(.Bounds)}
+ let old=saturating_sub(parent,f);let cutoff=saturating_sub(current,f);let seen:Vec<Vec<u8>>=[];let expired:Vec<Vec<u8>>=[]
+ if cutoff<=old{return .Ok(move expired)}
+ for m in v.store.markers{
+  if m.kind!=.LeafUpdate||m.score<old||m.score>=cutoff{continue}
+  if !canonical(v,m.block)?{continue}
+  for k in m.keys{
+   if seen.contains(k){continue};seen.push(k.clone())
+   if latest(v,k,cutoff,parent)?.is_none(){expired.push(k.clone())}
+  }
+ }
+ .Ok(move expired)
+}
+// Actual BlockLaneChanges final marker semantics: re-touch overrides expiry,
+// so distinct structural and leaf marker sets; counts cancel if reactivated.
+pub fn changes(expired:[Vec<u8>],updates:[Update],extra:[Vec<u8>],before:u64)->Result<Changes,Error>{
+ if expired.len()>64||updates.len()>64||extra.len()>64||before>64{return .Err(.Bounds)}
+ let e:Vec<Vec<u8>>=[];let a:Vec<Vec<u8>>=[];let nc:u64=0
+ for k in expired{if k.len()!=32||e.contains(k){return .Err(.Duplicate)};e.push(k.clone())}
+ for u in updates{if u.key.len()!=32||u.tip.len()!=32||a.contains(u.key)||(e.contains(u.key)&&!u.is_new){return .Err(.Malformed)};a.push(u.key.clone());if u.is_new{nc+=1}}
+ if e.len()>before+nc||before+nc-e.len()>64{return .Err(.Arithmetic)}
+ let structural:Vec<Vec<u8>>=[];for k in e{if !a.contains(k){structural.push(k.clone())}}
+ a.sort_by{a,b=>cmp(a,b)};structural.sort_by{a,b=>cmp(a,b)}
+ for k in extra{if k.len()!=32||a.contains(k)||e.contains(k)||structural.contains(k){return .Err(.Duplicate)};structural.push(k.clone())}
+ .Ok(Changes{leaf_updates:move a,structural:move structural,new_count:nc,expired_count:e.len(),active_after:before+nc-e.len()})
+}

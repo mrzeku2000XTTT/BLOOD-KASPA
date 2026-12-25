@@ -1,0 +1,201 @@
+// Actual official Blood grpc.Channel + grpc.ServerConnection over h2c.
+// Only local diagnostic service, no arbitrary host input or public peer.
+namespace kaspa.grpcprobe
+
+const PATH:str="/protowire.P2P/MessageStream"
+const MAX_MESSAGE:u64=512
+priv fn limits()->grpc.EnvelopeLimits { grpc.EnvelopeLimits {max_recv_message_bytes:MAX_MESSAGE,max_send_message_bytes:MAX_MESSAGE} }
+priv fn id(n:u8)->Vec<u8> {
+    let out:Vec<u8>=[]
+    for i in 0..16 { out.push(n) }
+    move out
+}
+priv fn ver(n:u8,wrong:bool)->Vec<u8> fails {grpc.Status} {
+    let network:Vec<u8>=if wrong { [109,97,105,110] } else { kaspa.peerhandshake.tn10_name() }
+    let .Some(wire)=kaspa.peerhandshake.encode_version(kaspa.peerhandshake.VersionInfo {
+        protocol_version:11,services:0,timestamp_bits:123,address:.None,peer_id:id(n),
+        user_agent:[66,108,111,111,100,45,71,82,80,67],
+        disable_relay_tx:true,subnetwork_id:.None,network:move network
+    }) else { fail grpc.Status.internal("fixture version") }
+    move wire
+}
+priv fn ping(pong:bool,nonce:u64)->Vec<u8> {
+    kaspa.p2pcodec.encode_keepalive(kaspa.p2pcodec.Keepalive {pong:pong,nonce:nonce})
+}
+priv fn check(ok:bool) fails {grpc.Status} {
+    if !ok { fail grpc.Status.internal("local transcript mismatch") }
+}
+priv fn equals_ping(data:Vec<u8>,pong:bool,nonce:u64)->bool {
+    let .Some(k)=kaspa.p2pcodec.decode_keepalive(data) else { return false }
+    k.pong==pong && k.nonce==nonce
+}
+@derive(Copy)
+struct PeerService {stage:u8=0,decision:kaspa.peerhandshake.GateDecision=.BadVersionRecord}
+impl grpc.ServerHandler for PeerService {
+    fn start(mut h:Self,mut call:grpc.ServerCall) fails {grpc.Status} {
+        if !call.path_eq(PATH) { fail grpc.Status.unimplemented("diagnostic path only") }
+        if h.stage!=0 { fail grpc.Status.failed_precondition("one stream per test") }
+        if !(call.encoding() is .Identity) { fail grpc.Status.invalid_argument("identity only") }
+        call.negotiate_response_encoding(.IdentityOnly)
+        call.send_message(ver(2,false)?)?
+        h.stage=1
+    }
+    fn message(mut h:Self,mut call:grpc.ServerCall,payload:Vec<u8>) fails {grpc.Status} {
+        if h.stage==1 {
+            let .Some(.Version(v))=kaspa.peerhandshake.decode_message(payload) else { fail grpc.Status.invalid_argument("Version expected") }
+            h.decision=kaspa.peerhandshake.gate(v,id(2),[127,0,0,1],[])
+            call.send_message(kaspa.peerhandshake.encode_verack())?
+            h.stage=2
+            return
+        }
+        if h.stage==2 {
+            if !(kaspa.peerhandshake.decode_message(payload) is .Some(.Verack)) { fail grpc.Status.invalid_argument("Verack expected") }
+            if !(h.decision is .Accepted(11)) { fail grpc.Status.invalid_argument("network or version refused") }
+            call.send_message(kaspa.peerhandshake.encode_ready())?
+            h.stage=3
+            return
+        }
+        if h.stage==3 {
+            if !(kaspa.peerhandshake.decode_message(payload) is .Some(.Ready)) { fail grpc.Status.invalid_argument("Ready expected") }
+            h.stage=4
+            return
+        }
+        if h.stage==4 {
+            if !equals_ping(payload,false,150) { fail grpc.Status.invalid_argument("Ping expected") }
+            call.send_message(ping(true,150))?
+            call.send_message(ping(false,18446744073709551615))?
+            h.stage=5
+            return
+        }
+        if h.stage==5 {
+            if !equals_ping(payload,true,18446744073709551615) { fail grpc.Status.invalid_argument("Pong expected") }
+            h.stage=6
+            return
+        }
+        fail grpc.Status.failed_precondition("unexpected additional message")
+    }
+    fn half_close(mut h:Self,mut call:grpc.ServerCall) fails {grpc.Status} {
+        if h.stage!=6 { fail grpc.Status.failed_precondition("incomplete transcript") }
+        // Real gRPC trailers with status OK, client must observe EOF after all messages.
+        call.finish(grpc.Status.ok())
+        h.stage=7
+    }
+    fn cancel(mut h:Self,mut call:grpc.ServerCall,cause:grpc.CancelCause) {
+        h.stage=255
+    }
+}
+
+priv fn server(listener:std.os.Fd)->bool needs {std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Stdio} {
+    let accepted:Option<std.os.Fd>=try { .Some(std.sys.Net.accept(listener)?) } catch { e => { std.sys.Stdio.eprintln("local accept: $e"); .None } }
+    let .Some(peer)=accepted else { return false }
+    let config=http.H2Config {mode:.Streaming,max_streams:1,max_body:4096,max_send_body:4096,max_buffered:8192,max_send_buffered:8192}
+    let socket:http.H2Socket=try { http.H2Socket.accept(move peer,config)? } catch { e=>{std.sys.Stdio.eprintln("local h2 accept: $e"); return false} }
+    let connection=grpc.ServerConnection.new_with_limits(move socket,PeerService {},limits())
+    let started=std.sys.Clock.now()
+    while !connection.is_closed() && std.sys.Clock.now()-started<8000000000 {
+        connection.poll(std.sys.Clock.now()+2000000)
+    }
+    let closed=connection.is_closed()
+    connection.close()
+    closed
+}
+
+priv fn channel(port:u16)->grpc.Channel needs {std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Random,http.HostLookup} fails {grpc.Status} {
+    let cfg=grpc.ChannelConfig.cleartext("127.0.0.1",port)?.with_private_ips()
+        .with_connect_timeout_ms(2000).with_default_timeout_ms(4000)
+        .with_envelope_limits(limits()).with_queue_limits(8,4096)
+    grpc.Channel.open(move cfg)?
+}
+priv fn recv_message(mut ch:grpc.Channel,r:grpc.CallReceiver)->Vec<u8> needs {std.sys.Net,std.sys.Poll,std.sys.Clock} fails {grpc.Status} {
+    let .Some(m)=grpc.Channel.recv(mut ch,r)? else { fail grpc.Status.internal("unexpected stream end") }
+    move m
+}
+priv fn exchange(mut ch:grpc.Channel,mode:u8)->bool needs {std.sys.Net,std.sys.Poll,std.sys.Clock} fails {grpc.Status} {
+    let path=if mode==3 {"/diagnostic/Unknown"} else {PATH}
+    let pair=grpc.Channel.bidi_stream(mut ch,path,grpc.CallOptions.default().with_timeout_ms(4000))?
+    let tx=pair.0
+    let rx=pair.1
+    if mode==2 {
+        let oversized:Vec<u8>=[]
+        for i in 0..513 { oversized.push(0) }
+        let err:Option<grpc.Status>=try { grpc.Channel.send(mut ch,tx,oversized)?; .None } catch { e=>.Some(e) }
+        grpc.Channel.cancel(mut ch,rx)
+        grpc.Channel.release(mut ch,rx)
+        let .Some(status)=err else { return false }
+        return status.code is .ResourceExhausted
+    }
+    if mode==3 {
+        let err:Option<grpc.Status>=try { let _=grpc.Channel.recv(mut ch,rx)?; .None } catch { e=>.Some(e) }
+        grpc.Channel.release(mut ch,rx)
+        let .Some(status)=err else { return false }
+        return status.code is .Unimplemented
+    }
+    grpc.Channel.send(mut ch,tx,ver(1,mode==1)?)?
+    let .Some(.Version(v))=kaspa.peerhandshake.decode_message(recv_message(mut ch,rx)?) else { fail grpc.Status.internal("no server Version") }
+    check(v.peer_id==id(2) && kaspa.peerhandshake.gate(v,id(1),[127,0,0,1],[]) is .Accepted(11))?
+    check(kaspa.peerhandshake.decode_message(recv_message(mut ch,rx)?) is .Some(.Verack))?
+    grpc.Channel.send(mut ch,tx,kaspa.peerhandshake.encode_verack())?
+    if mode==1 {
+        let err:Option<grpc.Status>=try { let _=grpc.Channel.recv(mut ch,rx)?; .None } catch { e=> .Some(e) }
+        grpc.Channel.release(mut ch,rx)
+        let .Some(status)=err else { return false }
+        return status.code is .InvalidArgument
+    }
+    check(kaspa.peerhandshake.decode_message(recv_message(mut ch,rx)?) is .Some(.Ready))?
+    grpc.Channel.send(mut ch,tx,kaspa.peerhandshake.encode_ready())?
+    grpc.Channel.send(mut ch,tx,ping(false,150))?
+    check(equals_ping(recv_message(mut ch,rx)?,true,150))?
+    check(equals_ping(recv_message(mut ch,rx)?,false,18446744073709551615))?
+    grpc.Channel.send(mut ch,tx,ping(true,18446744073709551615))?
+    grpc.Channel.half_close(mut ch,tx)?
+    check(grpc.Channel.recv(mut ch,rx)?.is_none())?
+    grpc.Channel.release(mut ch,rx)
+    true
+}
+priv fn client(port:u16,mode:u8)->bool needs {std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Random,http.HostLookup,std.sys.Stdio} {
+    let ch:grpc.Channel=try { channel(port)? } catch { e=>{std.sys.Stdio.eprintln("local channel: ${e.message}");return false} }
+    let outcome:bool=try { exchange(mut ch,mode)? } catch { e=>{std.sys.Stdio.eprintln("local exchange: ${e.message}");false} }
+    grpc.Channel.close(move ch)
+    outcome
+}
+priv fn run_local(mode:u8)->bool needs {std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Random,http.HostLookup,std.tasks.Tasks,std.sys.Stdio} fails {std.sys.IoError} {
+    let listener=std.sys.Net.listen(std.sys.SocketAddr.localhost(0),std.sys.ListenOptions {backlog:1,reuse_addr:false})?
+    defer std.sys.Net.close_quiet(move listener)
+    let port=std.sys.Net.local_port(listener)?
+    if port==0 {return false}
+    let both:bool=scope {
+        let t:std.tasks.Task<bool,std.tasks.NoError>=fork {client(port,mode)}
+        let srv=server(listener)
+        let joined=std.tasks.Task.join<bool,std.tasks.NoError>(move t)
+        let ok=match joined { .Ok {value}=>value, .Err {..}=>false }
+        srv && ok
+    }
+    both
+}
+test "official runtime local h2c bidirectional Kaspa MessageStream and OK status" {
+    provide {http.LiteralLookup,std.sys.SystemStdio,std.sys.Net.Live,std.sys.Poll.Live,std.sys.Clock.Live,std.sys.Random.Live,std.tasks.Tasks = std.tasks.PoolTasks} {
+        assert run_local(0)?
+    }
+}
+test "official runtime local h2c wrong network returns InvalidArgument status" {
+    provide {http.LiteralLookup,std.sys.SystemStdio,std.sys.Net.Live,std.sys.Poll.Live,std.sys.Clock.Live,std.sys.Random.Live,std.tasks.Tasks = std.tasks.PoolTasks} {
+        assert run_local(1)?
+    }
+}
+
+test "official runtime h2c oversized message rejects ResourceExhausted before network send" {
+    provide {http.LiteralLookup,std.sys.SystemStdio,std.sys.Net.Live,std.sys.Poll.Live,std.sys.Clock.Live,std.sys.Random.Live,std.tasks.Tasks = std.tasks.PoolTasks} {
+        assert run_local(2)?
+    }
+}
+test "official runtime h2c wrong service returns Unimplemented" {
+    provide {http.LiteralLookup,std.sys.SystemStdio,std.sys.Net.Live,std.sys.Poll.Live,std.sys.Clock.Live,std.sys.Random.Live,std.tasks.Tasks = std.tasks.PoolTasks} {
+        assert run_local(3)?
+    }
+}
+test "official grpc pure frame exact Kaspa ping vector" {
+    let packet=ping(false,150)
+    assert packet==[130,1,3,8,150,1]
+    let framed=grpc.frame_message(packet,.Identity,limits())?
+    assert framed==[0,0,0,0,6,130,1,3,8,150,1]
+}

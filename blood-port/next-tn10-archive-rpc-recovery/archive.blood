@@ -1,0 +1,172 @@
+// Separate, explicitly archived diagnostic query adapter using existing
+// RPC envelope Reply and wallet schema inspection. No server or network.
+namespace kaspa.rpc_lab
+@derive(Copy,Eq)
+pub enum ArchiveError{Scope,Binding,Read,Corrupt,Unavailable,BodyUnavailable,Malformed,Reversed}
+pub struct ArchiveScope{
+ pub point:Vec<u8>,pub root:Vec<u8>,pub generation:Vec<u8>,pub index_pin:Vec<u8>,pub pair_pin:Vec<u8>,
+ pub archival_only:bool,pub archive_sha:Vec<u8>,pub scope_label:str,pub current_synced:bool,pub current_utxo_index_available:bool
+}
+pub struct ArchiveView{priv scope:ArchiveScope,priv index:kaspa.tn10_archive_index.View,priv utxo:kaspa.persist.Snapshot}
+pub struct HeaderDiagnostic{
+ pub scope:ArchiveScope,pub record:kaspa.tn10_archive_index.Record,pub rpc_header:Vec<u8>,pub transactions_exposed:bool,pub current_consensus_authenticated:bool
+}
+pub struct LocatorDiagnostic{pub scope:ArchiveScope,pub hashes:Vec<Vec<u8>>}
+pub struct UtxoDiagnostic{
+ pub scope:ArchiveScope,pub id:Vec<u8>,pub index:u32,pub entry:Option<kaspa.utxovalue.Entry>,
+ pub rpc_utxo:Option<Vec<u8>>,pub absence_only_within_archive:bool,pub current_membership_proven:bool
+}
+priv fn sha(a:[u8])->Vec<u8>{cp(std.crypto.sha256(a))}
+priv fn read_archive(path:str,limit:u64)->Result<Vec<u8>,ArchiveError> needs {std.sys.Fs}{
+ let .Ok(r)=try std.sys.Fs.read_regular_bounded_nofollow(path,limit) else{return .Err(.Read)}
+ .Ok(cp(r.view_of()))
+}
+// All current and archival binding is obtained from actual previous
+// disk recovery. No input claim of index/consensus/cache readiness.
+pub fn reopen_archive(root:str,c:kaspa.tn10_atomic_pruning.Historical,s:kaspa.tn10_atomic_pruning.PairSpec,pair_pin:[u8],
+ hm:kaspa.tn10_trusted_journal.Manifest,um:kaspa.tn10_pruning_stage.Manifest,chunks:[Vec<u8>],index_pin:[u8])->Result<ArchiveView,ArchiveError> needs {std.sys.Fs}{
+ let .Some(p)=kaspa.tn10_atomic_recovery.paths(root) else{return .Err(.Scope)}
+ let .Some(ip)=kaspa.tn10_archive_index.paths(root) else{return .Err(.Scope)}
+ let .Ok(q)=kaspa.tn10_atomic_recovery.reopen(p,c,s,pair_pin,hm,um,chunks) else{return .Err(.Read)}
+ let .Ok(v)=kaspa.tn10_archive_index.reopen(ip,q,index_pin) else{return .Err(.Read)}
+ let a=kaspa.tn10_atomic_recovery.report(q);let b=kaspa.tn10_archive_index.inspect(v)
+ if !a.diagnostic_only||a.current_adoption_allowed||a.pair.current_adoption_allowed||!b.archival_only||
+ b.current_chain_authenticated||b.current_sync_allowed||a.pair.rows!=198||b.header_count!=68||b.paired_generation!=a.pair.generation||
+ a.pair.generation!=s.generation||b.pair_pin!=a.pair.pair_pin||b.point!=a.pair.point||b.root!=a.pair.root||b.sequence!=a.pair.sequence||
+ a.pair.utxo_journal_pin!=s.utxo_wal||b.index_pin!=index_pin{return .Err(.Binding)}
+ // Separate fixed existing immutable UTXO-child filenames in the same
+ // validated disposable root. No broad path access. Pinned exact bytes
+ // and actual disk journal recovery, not in-memory caller test rows.
+ let hb="${root}/archive-utxo.base";let hw="${root}/archive-utxo.wal"
+ let base=read_archive(hb,kaspa.persist.MAX_IMAGE_BYTES)?;let wal=read_archive(hw,kaspa.tn10_pruning_stage.MAX_STAGE_WAL)?
+ if sha(base)!=s.utxo_base||sha(wal)!=s.utxo_wal{return .Err(.Binding)}
+ let .Ok(r)=kaspa.journal.recover(hb,hw) else{return .Err(.Corrupt)}
+ if r.incomplete_tail||r.valid_bytes!=wal.len()||r.frames!=3||kaspa.persist.count(r.snapshot)!=199||
+ sha(kaspa.persist.encode(r.snapshot))!=s.utxo_image{return .Err(.Binding)}
+ let scope=ArchiveScope{point:b.point.clone(),root:b.root.clone(),generation:b.paired_generation.clone(),index_pin:b.index_pin.clone(),
+ pair_pin:b.pair_pin.clone(),archival_only:true,archive_sha:a.pair.archive.clone(),scope_label:"Custom450 Devnet skip-PoW archive",current_synced:false,current_utxo_index_available:false}
+ .Ok(ArchiveView{scope:move scope,index:move v,utxo:r.snapshot.clone()})
+}
+pub fn archive_scope(v:ArchiveView)->ArchiveScope{v.scope.clone()}
+priv fn rpc_work(w:[u8])->Vec<u8>{
+ let b=hex(w);let p:u64=0
+ while p+1<b.len()&&b[p]==48{p+=1}
+ cp(b[p..b.len()])
+}
+// Pinned RpcBlockHeader projection. Official format expands parent levels,
+// unsigned full hashes, and lower-case minimal hex integer blue work.
+// No RpcBlock verbose fields or transaction array are fabricated.
+priv fn header_payload(r:kaspa.tn10_archive_index.Record)->Option<Vec<u8>>{
+ let h=kaspa.header.parse_preimage(r.canonical)?
+ if !kaspa.header.matches_preimage_hash(r.canonical,r.id)||h.timestamp>9223372036854775807||h.blue_work_be.len()!=24{return .None}
+ let out:Vec<u8>=[]
+ scalar(mut out,1,h.version.to_u64());text(mut out,3,hex(h.hash_merkle_root));text(mut out,4,hex(h.accepted_id_merkle_root));text(mut out,5,hex(h.utxo_commitment))
+ scalar(mut out,6,h.timestamp);scalar(mut out,7,h.bits.to_u64());scalar(mut out,8,h.nonce);scalar(mut out,9,h.daa_score);text(mut out,10,rpc_work(h.blue_work_be))
+ let at:u64=0
+ for n in h.level_counts{
+   if at>h.parents.len()||n>(h.parents.len()-at)/32{return .None}
+   let level:Vec<u8>=[]
+   for j in 0..n{let start=at+32*j;text(mut level,1,hex(h.parents[start..start+32]))}
+   at+=32*n;msg(mut out,12,level)
+ }
+ if at!=h.parents.len(){return .None}
+ scalar(mut out,13,h.blue_score);text(mut out,14,hex(h.pruning_point));text(mut out,15,hex(r.id))
+ if out.len()>262144{return .None}
+ .Some(move out)
+}
+pub fn archive_header(v:ArchiveView,id:[u8],transactions:bool)->Result<HeaderDiagnostic,ArchiveError>{
+ if id.len()!=32{return .Err(.Malformed)}
+ let .Some(r)=kaspa.tn10_archive_index.by_hash(v.index,id) else{return .Err(.Unavailable)}
+ if transactions{return .Err(.BodyUnavailable)}
+ let .Some(h)=header_payload(r) else{return .Err(.Corrupt)}
+ .Ok(HeaderDiagnostic{scope:v.scope.clone(),record:move r,rpc_header:move h,transactions_exposed:false,current_consensus_authenticated:false})
+}
+// Diagnostic selected-chain locator, not an official RPC method. Explicit
+// archival endpoints, inherited pinned selected-chain locator semantics.
+pub fn archive_locator(v:ArchiveView,low:[u8],high:[u8])->Result<LocatorDiagnostic,ArchiveError>{
+ if low.len()!=32||high.len()!=32{return .Err(.Malformed)}
+ let x=kaspa.tn10_archive_index.locator(v.index,low,high)
+ if x is .Err(.Reversed){return .Err(.Reversed)}
+ let .Ok(ids)=x else{return .Err(.Unavailable)}
+ .Ok(LocatorDiagnostic{scope:v.scope.clone(),hashes:move ids})
+}
+priv fn utxo_payload(e:kaspa.utxovalue.Entry)->Vec<u8>{
+ let sp:Vec<u8>=[];scalar(mut sp,1,e.version.to_u64());text(mut sp,2,hex(e.script))
+ let out:Vec<u8>=[];scalar(mut out,1,e.amount);msg(mut out,2,sp);scalar(mut out,3,e.block_daa_score)
+ if e.is_coinbase{scalar(mut out,4,1)}
+ if e.covenant_id is .Some(id){text(mut out,6,hex(id))}
+ move out
+}
+// Exact outpoint query over immutable archive physical rows, not an
+// official RPC UTXO-by-address method and never current membership.
+pub fn archive_outpoint(v:ArchiveView,id:[u8],index:u32)->Result<UtxoDiagnostic,ArchiveError>{
+ if id.len()!=32{return .Err(.Malformed)}
+ let .Some(k)=kaspa.utxokey.encode_key(id,index) else{return .Err(.Malformed)}
+ let key:Vec<u8>=[27];key.push_bytes(k)
+ let e:Option<kaspa.utxovalue.Entry>=.None;let wire:Option<Vec<u8>>=.None
+ if kaspa.persist.get(v.utxo,key) is .Some(raw){
+  let .Some(d)=kaspa.utxovalue.decode_entry(raw,false) else{return .Err(.Corrupt)}
+  if d.legacy||kaspa.utxovalue.encode_entry(d.entry,false)!=.Some(raw.clone()){return .Err(.Corrupt)}
+  wire=.Some(utxo_payload(d.entry));e=.Some(d.entry.clone())
+ }
+ let absent=e.is_none()
+ .Ok(UtxoDiagnostic{scope:v.scope.clone(),id:cp(id),index:index,entry:move e,rpc_utxo:move wire,
+ absence_only_within_archive:absent,current_membership_proven:false})
+}
+// Existing exact bounded varint/hash parser helpers. GetHeaders and
+// GetVirtualChainFromBlock have a start hash and two optional scalars.
+priv fn range_request(data:[u8],headers:bool)->bool{
+ let off:u64=0;let seen:u64=0
+ while off<data.len(){
+  let .Some(k)=read_var(data,off) else{return false};off=k.next
+  if k.value==10{
+   if seen&1!=0{return false};seen|=1
+   let .Some(n)=read_var(data,off) else{return false}
+   if n.value!=64||n.value>data.len()-n.next||decode_hex32(data[n.next..n.next+64]).is_none(){return false}
+   off=n.next+64
+  }else if k.value==16||k.value==24{
+   let bit=if k.value==16{2u64}else{4u64}
+   if seen&bit!=0{return false};seen|=bit
+   let .Some(n)=read_var(data,off) else{return false};off=n.next
+   if ((headers&&bit==4)||(!headers&&bit==2))&&n.value>1{return false}
+  }else{return false}
+ }
+ seen&1==1
+}
+pub fn dispatch_current(v:ArchiveView,wire:[u8])->Reply{
+ // Explicit distinct current-facing refusal path; no archived values
+ // returned as current GetBlock/GetSink/GetHeaders/GetUTXO state.
+ if !v.scope.archival_only||v.scope.current_synced||v.scope.current_utxo_index_available{return .Unsupported}
+ let .Some(r)=parse_req(wire) else{return .Malformed}
+ if r.field==1094{
+  if r.payload.len()!=0{return .Malformed};return wrap(r.id,1095,[])
+ }
+ if r.field==1025{
+  let .Some(q)=block_query(r.payload) else{return .Malformed}
+  let reason=if kaspa.tn10_archive_index.by_hash(v.index,q.id).is_some(){"Archived block only; no authenticated current Testnet 10 consensus header"}
+   else{"Current Testnet 10 header unavailable: archive-only diagnostic"}
+  return wrap(r.id,1026,make_error(reason))
+ }
+ if r.field==1047||r.field==1029{
+  if !range_request(r.payload,r.field==1047){return .Malformed}
+  let text=if r.field==1047{"Not implemented"}else{"Current virtual chain unavailable: no authenticated current virtual state"}
+  return wrap(r.id,r.field+1,make_error(text))
+ }
+ // Exact existing current-wallet request schema inspection and prior
+ // observed/reference no-index error contract. No active query executed.
+ if kaspa.wallet_index_rpc.method(r.field.to_u64()) is .Some(m){
+  let q=kaspa.wallet_index_rpc.inspect(m,r.payload)
+  if q is .Err(.Malformed){return .Malformed}
+  let reason=match q{
+   .Err(.InvalidAddress)=>"The address is invalid",
+   .Err(.InvalidConversion)=>"Invalid wallet or UTXO index request fields",
+   .Err(.InconsistentMempool)=>"transaction query must either not filter transactions or include orphans",
+   .Ok(_)=>if m==.ReturnAddress{"Current UTXO return-address history unavailable: no authenticated current accepted history"}
+   else if m==.MempoolByAddress{"Current address mempool unavailable: no active authenticated current mempool"}
+   else{"Method unavailable. Run the node with the --utxoindex argument."},
+   .Err(.Malformed)=>"Malformed request"
+  }
+  return wrap(r.id,r.field+1,make_error(reason))
+ }
+ .Unsupported
+}

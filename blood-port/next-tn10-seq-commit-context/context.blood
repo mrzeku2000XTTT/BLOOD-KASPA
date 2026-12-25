@@ -1,0 +1,207 @@
+// Compact parent-lane evidence -> actual archival accepted-source transition.
+// No current root bootstrap, persistent SMT writes, or admission capability.
+namespace kaspa.tn10_seq_context
+@derive(Copy,Eq)
+pub enum Error{Scope,Header,Path,MissingShortcut,Metadata,LaneRoot,LaneRange,Body,Acceptance,Order,Arithmetic,WrongCommit,MissingHistory}
+pub struct ParentWitness{
+ // Exact canonical linked selected-chain header path, parent first;
+ // complete through the older inactivity cutoff. Not a live chain proof.
+ path:Vec<Vec<u8>>,lanes:Vec<kaspa.active_sequence.Lane>,lanes_root:Vec<u8>,
+ payload_context:Vec<u8>,parent_seq:Vec<u8>,count:u64
+}
+priv struct Parent{
+ id:Vec<u8>,timestamp:u64,blue:u64,sequence:Vec<u8>,lanes:Vec<kaspa.active_sequence.Lane>,lanes_root:Vec<u8>,
+ activity_root:Vec<u8>,parent_shortcut:Vec<u8>,parent_shortcut_blue:u64,
+ child_shortcut:Vec<u8>,child_shortcut_blue:u64,child_shortcut_seq:Vec<u8>,path_length:u64
+}
+pub struct LaneAction{
+ id:Vec<u8>,key:Vec<u8>,prior:Vec<u8>,digest:Vec<u8>,new_tip:Vec<u8>,count:u64,is_new:bool
+}
+priv struct Resolution{lanes:Vec<kaspa.active_sequence.Lane>,updates:Vec<LaneAction>,expired:u64,added:u64}
+pub struct SequenceReceipt{
+ parent:Vec<u8>,point:Vec<u8>,utxo_root:Vec<u8>,previous_sequence:Vec<u8>,previous_lanes_root:Vec<u8>,previous_activity_root:Vec<u8>,
+ previous_shortcut:Vec<u8>,previous_shortcut_blue:u64,shortcut:Vec<u8>,shortcut_blue:u64,shortcut_seq:Vec<u8>,path_length:u64,
+ accepted_ids:Vec<Vec<u8>>,global_ordinals:Vec<u32>,source_ids:Vec<Vec<u8>>,payload_leaves:Vec<Vec<u8>>,
+ context:Vec<u8>,payload_root:Vec<u8>,lanes_root:Vec<u8>,activity_root:Vec<u8>,payload_context:Vec<u8>,state_root:Vec<u8>,seq:Vec<u8>,
+ active_before:u64,expired:u64,added:u64,active_after:u64,updates:Vec<LaneAction>,own_ordinary_excluded:u64,
+ archive_fixture_root_checked:bool,current_history_authenticated:bool,current_smt_import_allowed:bool,live_admission_allowed:bool
+}
+pub struct CurrentWait{
+ id:Vec<u8>,declared_sequence:Vec<u8>,previous_output_refs:u64,direct_parent_refs:u64,
+ canonical_body_bound:bool,selected_sequence_authenticated:bool,selected_active_root_authenticated:bool,
+ inactivity_cutoff_authenticated:bool,accepted_order_authenticated:bool,current_smt_import_allowed:bool,live_admission_allowed:bool
+}
+priv fn bytes(a:[u8])->Vec<u8>{let b:Vec<u8>=[];b.push_bytes(a);move b}
+priv fn known_parent()->Vec<u8>{[233,142,215,83,235,10,60,80,196,149,177,64,23,137,28,27,220,49,254,138,36,68,37,149,88,20,42,217,240,176,44,152]}
+priv fn known_child()->Vec<u8>{[178,33,165,12,11,50,137,17,163,127,11,119,109,202,230,16,219,59,243,52,9,34,22,75,116,192,227,227,144,214,23,165]}
+priv fn lane_id_cmp(a:[u8],b:[u8])->std.Ordering{
+ for i in 0..20{if a[i]<b[i]{return .Less};if a[i]>b[i]{return .Greater}};.Equal
+}
+// This seal uses precisely the known original archive parent; arbitrary
+// headers/path/complete flags cannot create a current-state authority.
+// Both older and newer inactivity cutoffs use the latest eligible ancestor,
+// including blue score gaps; every link is the actual original first parent.
+priv fn seal_parent(w:ParentWitness,child_blue:u64)->Result<Parent,Error>{
+ if w.path.len()<2||w.path.len()>256||w.count!=w.lanes.len()||w.lanes.len()>64||w.lanes_root.len()!=32||w.payload_context.len()!=32||w.parent_seq.len()!=32{return .Err(.Metadata)}
+ let .Some(h)=kaspa.header.parse_preimage(w.path[0]) else{return .Err(.Header)}
+ if !kaspa.header.matches_preimage_hash(w.path[0],known_parent())||h.blue_score!=687||child_blue!=691{return .Err(.Scope)}
+ // Original pinned Custom450 archive finality/inactivity threshold =200.
+ let before_cut=h.blue_score-201;let after_cut=child_blue-201
+ let older:Option<(Vec<u8>,u64,Vec<u8>)>=.None;let newer:Option<(Vec<u8>,u64,Vec<u8>)>=.None
+ let expected_id=known_parent();let previous_blue:u64=std.u64.MAX;let total:u64=0
+ for i in 0..w.path.len(){
+   let pre=w.path[i];if pre.len()>32768||pre.len()>2097152-total{return .Err(.Path)};total+=pre.len()
+   let .Some(current)=kaspa.header.parse_preimage(pre) else{return .Err(.Header)}
+   if !kaspa.header.matches_preimage_hash(pre,expected_id)||current.blue_score>=previous_blue||current.accepted_id_merkle_root.len()!=32{return .Err(.Path)}
+   if i==1&&current.accepted_id_merkle_root!=w.parent_seq{return .Err(.Metadata)}
+   if current.blue_score<=after_cut&&newer.is_none(){newer=.Some((expected_id.clone(),current.blue_score,current.accepted_id_merkle_root.clone()))}
+   if current.blue_score<=before_cut&&older.is_none(){older=.Some((expected_id.clone(),current.blue_score,current.accepted_id_merkle_root.clone()))}
+   previous_blue=current.blue_score
+   if i==w.path.len()-1{if older.is_none()||newer.is_none(){return .Err(.MissingShortcut)}}
+   else{if older.is_some()||current.level_counts.len()==0||current.level_counts[0]==0{return .Err(.Path)};expected_id=bytes(current.parents[0..32])}
+ }
+ let .Some((old_id,old_blue,old_seq))=older else{return .Err(.MissingShortcut)}
+ let .Some((new_id,new_blue,new_seq))=newer else{return .Err(.MissingShortcut)}
+ let seen:Vec<Vec<u8>>=[]
+ for l in w.lanes{
+   if l.id.len()!=20||l.key.len()!=32||l.tip.len()!=32||seen.contains(l.key)||l.last_blue<h.blue_score-200||l.last_blue>h.blue_score{return .Err(.LaneRange)}
+   seen.push(l.key.clone())
+ }
+ let .Some(e)=kaspa.active_sequence.engine(200) else{return .Err(.Arithmetic)}
+ let .Some(root)=kaspa.active_sequence.lane_root(e,w.lanes) else{return .Err(.LaneRoot)}
+ if root!=w.lanes_root{return .Err(.LaneRoot)}
+ // Exact metadata composition from upstream seq_commit/SMT import.
+ let .Some(ar)=kaspa.seqcommit.activity_root_hash(old_seq,root) else{return .Err(.Arithmetic)}
+ let .Some(sr)=kaspa.seqcommit.seq_state_root(ar,w.payload_context) else{return .Err(.Arithmetic)}
+ let .Some(seq)=kaspa.seqcommit.seq_commit(w.parent_seq,sr) else{return .Err(.Arithmetic)}
+ if seq!=h.accepted_id_merkle_root{return .Err(.Metadata)}
+ .Ok(Parent{id:known_parent(),timestamp:h.timestamp,blue:h.blue_score,sequence:move seq,lanes:w.lanes.clone(),lanes_root:move root,activity_root:move ar,
+ parent_shortcut:move old_id,parent_shortcut_blue:old_blue,child_shortcut:move new_id,child_shortcut_blue:new_blue,child_shortcut_seq:move new_seq,path_length:w.path.len()})
+}
+priv struct Group{id:Vec<u8>,leaves:Vec<u8>}
+priv struct Collection{groups:Vec<Group>,payloads:Vec<Vec<u8>>,ids:Vec<Vec<u8>>,ordinals:Vec<u32>,source_ids:Vec<Vec<u8>>}
+// This private pure helper is tested against compiled Rust collect method.
+// All production callers first derive sources from opaque acceptance proof.
+priv fn collect(s:[kaspa.active_sequence.Source])->Result<Collection,Error>{
+ if s.len()==0||s.len()>64{return .Err(.Order)}
+ let groups:Vec<Group>=[];let payloads:Vec<Vec<u8>>=[];let ids:Vec<Vec<u8>>=[];let ord:Vec<u32>=[];let src:Vec<Vec<u8>>=[]
+ let cb=Vec.filled(20,0u8);cb[0]=1
+ let global:u64=0
+ for i in 0..s.len(){
+  let block=s[i];if block.id.len()!=32||src.contains(block.id){return .Err(.Order)};src.push(block.id.clone())
+  let .Some(pl)=kaspa.active_sequence.miner_payload_leaf(block) else{return .Err(.Arithmetic)};payloads.push(pl)
+  let last:u64=0;let count:u64=0
+  if i==0&&block.accepted.len()==0{return .Err(.Order)}
+  for tx in block.accepted{
+   if tx.id.len()!=32||tx.lane_id.len()!=20||ids.contains(tx.id)||global>=2048{return .Err(.Order)}
+   if i==0&&count==0{if tx.ordinal!=0||tx.lane_id!=cb{return .Err(.Order)}}
+   else{if tx.ordinal==0||tx.lane_id==cb||(count>0&&tx.ordinal<=last){return .Err(.Order)}}
+   let .Some(al)=kaspa.seqcommit.activity_leaf(tx.id,tx.version,global.to_u32()) else{return .Err(.Arithmetic)}
+   let index:u64=groups.len()
+   for j in 0..groups.len(){if groups[j].id==tx.lane_id{index=j}}
+   if index==groups.len(){if groups.len()>=64{return .Err(.Order)};groups.push(Group{id:tx.lane_id.clone(),leaves:al})}
+   else{let g=groups[index].clone();g.leaves.push_bytes(al);groups[index]=move g}
+   ids.push(tx.id.clone());ord.push(global.to_u32());global+=1;last=tx.ordinal;count+=1
+  }
+ }
+ // Rust uses BTreeMap<[u8;20],Vec<Hash>>, so use exact raw lane-id order.
+ groups.sort_by{a,b=>lane_id_cmp(a.id,b.id)}
+ .Ok(Collection{groups:move groups,payloads:move payloads,ids:move ids,ordinals:move ord,source_ids:move src})
+}
+// Same inclusive current window and no stale parent references. A compact
+// root-bound complete parent lane set can be retained without replaying all
+// genesis-to-parent materialized Branch states. No persistence here.
+priv fn resolve(parent:[kaspa.active_sequence.Lane],parent_blue:u64,current_blue:u64,f:u64,parent_seq:[u8],context:[u8],groups:[Group])->Result<Resolution,Error>{
+ if current_blue<=parent_blue||f==0||parent_seq.len()!=32||context.len()!=32||parent.len()>64||groups.len()>64{return .Err(.LaneRange)}
+ let cutoff=if current_blue>=f{current_blue-f}else{0}
+ let parent_cut=if parent_blue>=f{parent_blue-f}else{0}
+ let active:Vec<kaspa.active_sequence.Lane>=[];let seen:Vec<Vec<u8>>=[];let expired:u64=0;let added:u64=0
+ for l in parent{
+  if l.last_blue<parent_cut||l.last_blue>parent_blue||l.id.len()!=20||l.tip.len()!=32||l.key.len()!=32||seen.contains(l.key){return .Err(.LaneRange)}
+  let .Some(k)=kaspa.seqcommit.lane_key(l.id) else{return .Err(.Arithmetic)};if k!=l.key{return .Err(.LaneRange)}
+  seen.push(l.key.clone());if l.last_blue<cutoff{expired+=1}else{active.push(l.clone())}
+ }
+ let updates:Vec<LaneAction>=[];let used:Vec<Vec<u8>>=[]
+ for g in groups{
+  if g.id.len()!=20||g.leaves.len()==0||g.leaves.len()%32!=0||used.contains(g.id){return .Err(.Order)};used.push(g.id.clone())
+  let .Some(key)=kaspa.seqcommit.lane_key(g.id) else{return .Err(.Arithmetic)}
+  let .Some(d)=kaspa.seqcommit.activity_digest_lane(g.leaves) else{return .Err(.Arithmetic)}
+  let i:u64=active.len()
+  for j in 0..active.len(){if active[j].key==key{i=j}}
+  let fresh=i==active.len();let old=if fresh{bytes(parent_seq)}else{active[i].tip.clone()}
+  let .Some(tip)=kaspa.seqcommit.lane_tip_next(old,key,d,context) else{return .Err(.Arithmetic)}
+  let l=kaspa.active_sequence.Lane{id:g.id.clone(),key:key.clone(),tip:tip.clone(),last_blue:current_blue}
+  if fresh{if active.len()>=64{return .Err(.LaneRange)};active.push(l);added+=1}else{active[i]=l}
+  updates.push(LaneAction{id:g.id.clone(),key:move key,prior:move old,digest:move d,new_tip:move tip,count:g.leaves.len()/32,is_new:fresh})
+ }
+ if active.len()+expired!=parent.len()+added{return .Err(.Arithmetic)}
+ .Ok(Resolution{lanes:move active,updates:move updates,expired:expired,added:added})
+}
+priv fn source(s:kaspa.historical_indexed.ArchiveBlock,r:kaspa.historical_indexed.SourceReceipt,selected:bool)->Result<kaspa.active_sequence.Source,Error>{
+ let .Some(h)=kaspa.header.parse_preimage(s.header) else{return .Err(.Header)}
+ let .Some(id)=kaspa.hash.header_hash(h) else{return .Err(.Header)}
+ if id!=bytes(r.id)||r.row!=s.row||s.body.len()==0||!kaspa.body.matches_body(s.body,h.hash_merkle_root)||r.accepted.len()+r.declined.len()!=s.body.len()-1||(selected&&r.declined.len()!=0){return .Err(.Acceptance)}
+ let .Some(cb)=kaspa.body.parse_full(s.body[0]) else{return .Err(.Body)}
+ let .Some(cb_id)=kaspa.txhash3.txid_v1(cb) else{return .Err(.Body)}
+ let accepted:Vec<kaspa.active_sequence.Accepted>=[]
+ if selected{accepted.push(kaspa.active_sequence.Accepted{ordinal:0,id:cb_id,version:cb.version,lane_id:cb.subnet.clone()})}
+ let ai:u64=0;let di:u64=0
+ for i in 1..s.body.len(){
+  let .Some(tx)=kaspa.body.parse_full(s.body[i]) else{return .Err(.Body)}
+  let .Some(tid)=kaspa.txhash.txid_v0(tx) else{return .Err(.Body)}
+  let .Some(full)=kaspa.txhash.full_hash(tx) else{return .Err(.Body)}
+  if ai<r.accepted.len()&&r.accepted[ai].ordinal==i{
+   let p=r.accepted[ai];if p.row!=s.row||bytes(p.id)!=tid||bytes(p.full_hash)!=full{return .Err(.Acceptance)};ai+=1
+   accepted.push(kaspa.active_sequence.Accepted{ordinal:i,id:move tid,version:tx.version,lane_id:tx.subnet.clone()})
+  }else{
+   if di>=r.declined.len(){return .Err(.Acceptance)}
+   let p=r.declined[di];if p.row!=s.row||p.ordinal!=i||bytes(p.id)!=tid||bytes(p.full_hash)!=full{return .Err(.Acceptance)};di+=1
+  }
+ }
+ if ai!=r.accepted.len()||di!=r.declined.len(){return .Err(.Acceptance)}
+ .Ok(kaspa.active_sequence.Source{id:move id,blue_work_be:h.blue_work_be.clone(),miner_payload:cb.payload.clone(),accepted:move accepted})
+}
+// Full positive original archive boundary with complete prior root metadata
+// and exact native accepted-past transaction witnesses; no current authority.
+pub fn review_custom691(w:ParentWitness,parent:kaspa.historical_indexed.ArchiveBlock,rows:[kaspa.utxostate.Record],merged:[kaspa.historical_indexed.ArchiveBlock],child:kaspa.historical_indexed.ArchiveBlock)->Result<SequenceReceipt,Error>{
+ if parent.row!=688||child.row!=691||merged.len()!=3||merged[0].row!=690||merged[1].row!=687||merged[2].row!=689||w.path.len()==0||w.path[0]!=parent.header{return .Err(.Scope)}
+ let .Some(h)=kaspa.header.parse_preimage(child.header) else{return .Err(.Header)}
+ if !kaspa.header.matches_preimage_hash(child.header,known_child())||h.level_counts.len()==0||h.level_counts[0]==0||h.parents[0..32]!=known_parent(){return .Err(.Header)}
+ let p=seal_parent(w,h.blue_score)?
+ let .Ok(base)=kaspa.historical_indexed.bind_source(.Custom450,parent,rows) else{return .Err(.Acceptance)}
+ let .Ok(proof)=kaspa.historical_indexed.accept_child(base,merged,child) else{return .Err(.Acceptance)}
+ let bound=kaspa.historical_indexed.child_bound(proof)
+ if bytes(kaspa.historical_indexed.block_id(bound))!=known_child()||kaspa.historical_indexed.root(bound)!=h.utxo_commitment||kaspa.historical_indexed.source_count(proof)!=4{return .Err(.Acceptance)}
+ let bs=[parent.clone(),merged[0].clone(),merged[1].clone(),merged[2].clone()]
+ let ss:Vec<kaspa.active_sequence.Source>=[]
+ for i in 0..bs.len(){let .Some(r)=kaspa.historical_indexed.source_receipt(proof,i) else{return .Err(.Acceptance)};ss.push(source(bs[i],r,i==0)?)}
+ let c=collect(ss)?
+ if c.ids.len()!=1+kaspa.historical_indexed.accepted_count(proof){return .Err(.Acceptance)}
+ let own=kaspa.historical_indexed.own_spends(proof)
+ for q in own{if c.ids.contains(bytes(q.id)){return .Err(.Acceptance)}}
+ let .Some(ctx)=kaspa.seqcommit.mergeset_context_hash(p.timestamp,h.daa_score,h.blue_score) else{return .Err(.Arithmetic)}
+ let r=resolve(p.lanes,p.blue,h.blue_score,200,p.sequence,ctx,c.groups)?
+ let .Some(e)=kaspa.active_sequence.engine(200) else{return .Err(.Arithmetic)}
+ let .Some(lr)=kaspa.active_sequence.lane_root(e,r.lanes) else{return .Err(.LaneRoot)}
+ let flat:Vec<u8>=[];for b in c.payloads{flat.push_bytes(b)}
+ let .Some(pr)=kaspa.seqcommit.activity_digest_lane(flat) else{return .Err(.Arithmetic)}
+ let .Some(pd)=kaspa.seqcommit.payload_and_context_digest(ctx,pr) else{return .Err(.Arithmetic)}
+ let .Some(ar)=kaspa.seqcommit.activity_root_hash(p.child_shortcut_seq,lr) else{return .Err(.Arithmetic)}
+ let .Some(sr)=kaspa.seqcommit.seq_state_root(ar,pd) else{return .Err(.Arithmetic)}
+ let .Some(seq)=kaspa.seqcommit.seq_commit(p.sequence,sr) else{return .Err(.Arithmetic)}
+ if seq!=h.accepted_id_merkle_root{return .Err(.WrongCommit)}
+ .Ok(SequenceReceipt{parent:p.id.clone(),point:known_child(),utxo_root:h.utxo_commitment.clone(),previous_sequence:p.sequence.clone(),previous_lanes_root:p.lanes_root.clone(),previous_activity_root:p.activity_root.clone(),
+ previous_shortcut:p.parent_shortcut.clone(),previous_shortcut_blue:p.parent_shortcut_blue,shortcut:p.child_shortcut.clone(),shortcut_blue:p.child_shortcut_blue,shortcut_seq:p.child_shortcut_seq.clone(),path_length:p.path_length,
+ accepted_ids:c.ids.clone(),global_ordinals:c.ordinals.clone(),source_ids:c.source_ids.clone(),payload_leaves:c.payloads.clone(),context:move ctx,payload_root:move pr,lanes_root:move lr,activity_root:move ar,payload_context:move pd,state_root:move sr,seq:move seq,
+ active_before:p.lanes.len(),expired:r.expired,added:r.added,active_after:r.lanes.len(),updates:r.updates.clone(),own_ordinary_excluded:own.len(),
+ archive_fixture_root_checked:true,current_history_authenticated:false,current_smt_import_allowed:false,live_admission_allowed:false})
+}
+// A captured current candidate has declared sequence and canonical body,
+// not prior authorized sequence metadata, lane set or mergeset acceptance.
+// In particular the candidate's own body is not its accepted-past roster.
+pub fn wait_current(header:[u8],id:[u8],body:[Vec<u8>])->Result<CurrentWait,Error>{
+ let .Ok(r)=kaspa.tn10_tx_roster.review(header,id,body) else{return .Err(.Body)}
+ let .Some(h)=kaspa.header.parse_preimage(header) else{return .Err(.Header)}
+ .Ok(CurrentWait{id:r.block_id.clone(),declared_sequence:h.accepted_id_merkle_root.clone(),previous_output_refs:r.needs.len(),direct_parent_refs:h.level_counts[0],canonical_body_bound:true,
+ selected_sequence_authenticated:false,selected_active_root_authenticated:false,inactivity_cutoff_authenticated:false,accepted_order_authenticated:false,current_smt_import_allowed:false,live_admission_allowed:false})
+}

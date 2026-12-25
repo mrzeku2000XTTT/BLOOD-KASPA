@@ -1,0 +1,189 @@
+// Exact raw-wire selected-chain header progression only. No outbound
+// method, socket, independently authenticated proof, state, or admission.
+namespace kaspa.headercapture
+
+pub const MAX_PACKET:u64=2097152
+pub const MAX_TOTAL:u64=2097152
+pub const MAX_CANONICAL:u64=2097152
+pub const MAX_HEADERS:u64=1024
+pub const MAX_RECORDS:u64=512
+pub const MAX_RANGES:u64=4
+pub const READ_MS:u64=120000
+pub const TOTAL_MS:u64=900000
+
+@derive(Copy,Eq)
+pub enum Mode{Ordinary,PostTrustedCandidate}
+@derive(Copy,Eq)
+pub enum Phase{Headers,Ack,Between,Antipast,AntipastDone,AntipastComplete,Sealed,Failed}
+@derive(Copy,Eq)
+pub enum Error{Protocol,Endpoint,Clock,Timeout,Bounds,Malformed,Route,Order,Duplicate,PeerReject,Incomplete,Terminal}
+@derive(Copy,Eq)
+pub enum Event{NeedAck,RangeDone,AntipastChunk,AntipastDone}
+pub struct Record{pub bytes:Vec<u8>,pub incoming:bool,pub monotonic_ms:u64}
+pub struct Range{pub low:Vec<u8>,pub high:Vec<u8>,pub route:u32,pub headers:u64,pub chunks:u64,pub acknowledgements:u64}
+pub struct Antipast{pub sink:Vec<u8>,pub relay:Vec<u8>,pub route:u32,pub headers:u64}
+pub struct Capture{
+ priv phase:Phase,priv mode:Mode,priv protocol:u32,priv low:Vec<u8>,priv high:Vec<u8>,
+ priv route:u32,priv start_ms:u64,priv last_ms:u64,priv raw_bytes:u64,priv canonical_bytes:u64,
+ priv current_headers:u64,priv current_chunks:u64,priv current_acks:u64,priv reached:bool,
+ priv all_headers:Vec<kaspa.peerheader.HeaderWitness>,priv raw:Vec<Record>,
+ priv ranges:Vec<Range>,priv anti:Option<Antipast>,priv failure:Option<Error>
+}
+pub struct Observation{
+ priv mode:Mode,priv protocol:u32,priv start_ms:u64,priv end_ms:u64,
+ priv ranges:Vec<Range>,priv anti:Option<Antipast>,
+ priv headers:Vec<kaspa.peerheader.HeaderWitness>,priv raw:Vec<Record>,priv raw_bytes:u64,priv canonical_bytes:u64
+}
+pub fn capture_phase(c:Capture)->Phase{c.phase}
+pub fn capture_failure(c:Capture)->Option<Error>{c.failure}
+pub fn observation_mode(o:Observation)->Mode{o.mode}
+pub fn observation_protocol(o:Observation)->u32{o.protocol}
+pub fn observation_window(o:Observation)->Vec<u64>{[o.start_ms,o.end_ms]}
+pub fn observation_ranges(o:Observation)->Vec<Range>{o.ranges.clone()}
+pub fn observation_antipast(o:Observation)->Option<Antipast>{o.anti.clone()}
+pub fn observation_headers(o:Observation)->Vec<kaspa.peerheader.HeaderWitness>{o.headers.clone()}
+pub fn observation_records(o:Observation)->Vec<Record>{o.raw.clone()}
+pub fn observation_sizes(o:Observation)->Vec<u64>{[o.raw_bytes,o.canonical_bytes,o.headers.len(),o.raw.len()]}
+
+priv fn cp(data:[u8])->Vec<u8>{let out:Vec<u8>=[];for b in data{out.push(b)};move out}
+priv fn genesis()->Vec<u8>{[248,150,163,3,72,115,190,23,57,252,67,89,35,104,153,253,61,101,210,188,148,249,120,13,240,208,218,62,177,204,67,112]}
+priv fn poison(mut c:Capture,e:Error){c.phase=.Failed;c.failure=.Some(e);c.raw=[];c.all_headers=[];c.ranges=[];c.anti=.None;c.raw_bytes=0;c.canonical_bytes=0}
+priv fn timed(c:Capture,now:u64)->Option<Error>{
+ if now<c.last_ms||now>std.u64.MAX-TOTAL_MS{return .Some(.Clock)}
+ if now-c.last_ms>=READ_MS||now-c.start_ms>=TOTAL_MS{return .Some(.Timeout)}
+ .None
+}
+priv fn room(c:Capture,raw:[u8])->bool{raw.len()>0&&raw.len()<=MAX_PACKET&&raw.len()<=MAX_TOTAL-c.raw_bytes&&c.raw.len()<MAX_RECORDS}
+priv fn retain(mut c:Capture,raw:[u8],incoming:bool,now:u64){
+ c.raw.push(Record{bytes:cp(raw),incoming:incoming,monotonic_ms:now});c.raw_bytes+=raw.len();c.last_ms=now
+}
+priv fn known(c:Capture,h:[u8])->bool{
+ if c.low==h{return true}
+ for r in c.ranges{if r.low==h||r.high==h{return true}}
+ for w in c.all_headers{if w.hash==h{return true}}
+ false
+}
+// RequestHeaders and RequestAntipast have identical strict two-Hash nested
+// protobuf shape (fields 1 and 2) but distinct outer field and semantics.
+priv fn request_route(field:u32,low:[u8],high:[u8],raw:[u8])->Result<u32,Error>{
+ if low.len()!=32||high.len()!=32{return .Err(.Endpoint)}
+ let .Some(m)=kaspa.peerstream.decode_envelope(raw,128) else{return .Err(.Malformed)}
+ if m.payload_field!=field||m.response_id!=0{return .Err(.Protocol)}
+ let .Some(.RequestHeaders(req))=kaspa.peersync.decode_payload(45,m.payload) else{return .Err(.Malformed)}
+ if req.low!=low||req.high!=high{return .Err(.Endpoint)}
+ let .Some(payload)=kaspa.peersync.encode_payload(.RequestHeaders(req)) else{return .Err(.Malformed)}
+ let .Some(canonical)=kaspa.peerstream.encode_envelope(kaspa.peerstream.Envelope{
+  payload_field:field,request_id:m.request_id,response_id:0,payload:move payload},128) else{return .Err(.Malformed)}
+ if canonical!=raw{return .Err(.Malformed)}
+ .Ok(m.request_id)
+}
+pub fn start(protocol:u32,mode:Mode,low:[u8],high:[u8],request:[u8],now:u64)->Result<Capture,Error>{
+ if (protocol!=10&&protocol!=11)||(mode is .PostTrustedCandidate&&protocol!=11){return .Err(.Protocol)}
+ // Actual genesis diagnostic is an ordinary empty range; do not represent
+ // configured-genesis as a new post-trusted pruning point.
+ if mode is .PostTrustedCandidate&&low==genesis(){return .Err(.Endpoint)}
+ if now>std.u64.MAX-TOTAL_MS{return .Err(.Clock)}
+ let r=request_route(45,low,high,request)
+ if r is .Err(e){return .Err(e)}
+ let .Ok(route)=r else{return .Err(.Malformed)}
+ .Ok(Capture{phase:.Headers,mode:mode,protocol:protocol,low:cp(low),high:cp(high),route:route,start_ms:now,last_ms:now,raw_bytes:request.len(),canonical_bytes:0,
+  current_headers:0,current_chunks:0,current_acks:0,reached:low==high,all_headers:[],raw:[Record{bytes:cp(request),incoming:false,monotonic_ms:now}],
+  ranges:[],anti:.None,failure:.None})
+}
+priv fn append(mut c:Capture,data:[u8],antipast:bool)->Option<Error>{
+ let .Some(rows)=kaspa.peerheader.decode_headers_chunk(data) else{return .Some(.Malformed)}
+ if rows.len()>MAX_HEADERS-c.all_headers.len(){return .Some(.Bounds)}
+ for i in 0..rows.len(){
+  let w=rows[i]
+  if known(c,w.hash){return .Some(.Duplicate)}
+  if w.canonical.len()>MAX_CANONICAL-c.canonical_bytes{return .Some(.Bounds)}
+  // Pinned antipast_hashes_between excludes low and includes high as the
+  // final returned header. The chosen high may not be followed by anything.
+  if !antipast&&w.hash==c.high{
+   if i+1!=rows.len(){return .Some(.Endpoint)}
+   c.reached=true
+  }
+  if antipast&&c.anti is .Some(a)&&w.hash==a.relay{c.reached=true}
+  c.canonical_bytes+=w.canonical.len();c.all_headers.push(w.clone());c.current_headers+=1
+ }
+ c.current_chunks+=1
+ .None
+}
+pub fn receive(mut c:Capture,raw:[u8],now:u64)->Result<Event,Error>{
+ if c.phase is .Failed||c.phase is .Sealed{return .Err(.Terminal)}
+ if timed(c,now) is .Some(e){poison(mut c,e);return .Err(e)}
+ if !room(c,raw){poison(mut c,.Bounds);return .Err(.Bounds)}
+ let .Some(m)=kaspa.peerstream.decode_envelope(raw,MAX_PACKET) else{poison(mut c,.Malformed);return .Err(.Malformed)}
+ if m.payload_field==22&&m.request_id==0&&m.response_id==0{poison(mut c,.PeerReject);return .Err(.PeerReject)}
+ if m.request_id!=0||m.response_id!=c.route{poison(mut c,.Route);return .Err(.Route)}
+ if c.phase is .Headers{
+  if m.payload_field==41{
+   if c.reached{poison(mut c,.Endpoint);return .Err(.Endpoint)}
+   if append(mut c,m.payload,false) is .Some(e){poison(mut c,e);return .Err(e)}
+   retain(mut c,raw,true,now);c.phase=.Ack;return .Ok(.NeedAck)
+  }
+  if m.payload_field==43&&m.payload.len()==0{
+   if !c.reached||c.current_chunks!=c.current_acks{poison(mut c,.Incomplete);return .Err(.Incomplete)}
+   c.ranges.push(Range{low:c.low.clone(),high:c.high.clone(),route:c.route,headers:c.current_headers,chunks:c.current_chunks,acknowledgements:c.current_acks})
+   retain(mut c,raw,true,now);c.phase=.Between;return .Ok(.RangeDone)
+  }
+ }
+ if c.phase is .Antipast&&m.payload_field==41{
+  if append(mut c,m.payload,true) is .Some(e){poison(mut c,e);return .Err(e)}
+  retain(mut c,raw,true,now);c.phase=.AntipastDone;return .Ok(.AntipastChunk)
+ }
+ if c.phase is .AntipastDone&&m.payload_field==43&&m.payload.len()==0{
+  if !c.reached{poison(mut c,.Incomplete);return .Err(.Incomplete)}
+  let .Some(a)=c.anti else{poison(mut c,.Incomplete);return .Err(.Incomplete)}
+  c.anti=.Some(Antipast{sink:a.sink.clone(),relay:a.relay.clone(),route:a.route,headers:c.current_headers})
+  retain(mut c,raw,true,now);c.phase=.AntipastComplete;return .Ok(.AntipastDone)
+ }
+ poison(mut c,.Order);.Err(.Order)
+}
+// Each nonempty ordinary BlockHeaders chunk needs one observed blank field42,
+// including the final chunk containing high. Never emits or sends anything.
+pub fn ack(mut c:Capture,raw:[u8],now:u64)->Result<(),Error>{
+ if c.phase is .Failed||c.phase is .Sealed{return .Err(.Terminal)}
+ if timed(c,now) is .Some(e){poison(mut c,e);return .Err(e)}
+ if c.phase!=.Ack||raw!=[210,2,0]{poison(mut c,.Order);return .Err(.Order)}
+ if !room(c,raw){poison(mut c,.Bounds);return .Err(.Bounds)}
+ retain(mut c,raw,false,now);c.phase=.Headers;c.current_acks+=1;.Ok(())
+}
+// A second independent range request on the *observed same logical stream*,
+// after exact Done only. Binds low to prior observed high (not admitted state),
+// and uses a new caller-expected high. No actual transport availability implied.
+pub fn continue_range(mut c:Capture,high:[u8],request:[u8],now:u64)->Result<(),Error>{
+ if c.phase is .Failed||c.phase is .Sealed{return .Err(.Terminal)}
+ if timed(c,now) is .Some(e){poison(mut c,e);return .Err(e)}
+ if c.phase!=.Between{poison(mut c,.Order);return .Err(.Order)}
+ if c.ranges.len()>=MAX_RANGES||!room(c,request){poison(mut c,.Bounds);return .Err(.Bounds)}
+ if known(c,high)&&high!=c.high{poison(mut c,.Endpoint);return .Err(.Endpoint)}
+ let r=request_route(45,c.high,high,request)
+ if r is .Err(e){poison(mut c,e);return .Err(e)}
+ let .Ok(route)=r else{poison(mut c,.Malformed);return .Err(.Malformed)}
+ c.low=c.high.clone();c.high=cp(high);c.route=route;c.reached=c.low==c.high
+ c.current_headers=0;c.current_chunks=0;c.current_acks=0
+ retain(mut c,request,false,now);c.phase=.Headers;.Ok(())
+}
+// Separate optional RequestAntipast 55 semantics: one chunk + Done,
+// no RequestNextHeaders. This explicit observed relay context is untrusted.
+pub fn begin_antipast(mut c:Capture,relay:[u8],request:[u8],now:u64)->Result<(),Error>{
+ if c.phase is .Failed||c.phase is .Sealed{return .Err(.Terminal)}
+ if timed(c,now) is .Some(e){poison(mut c,e);return .Err(e)}
+ if c.phase!=.Between{poison(mut c,.Order);return .Err(.Order)}
+ if !room(c,request){poison(mut c,.Bounds);return .Err(.Bounds)}
+ if known(c,relay){poison(mut c,.Endpoint);return .Err(.Endpoint)}
+ let r=request_route(55,c.high,relay,request)
+ if r is .Err(e){poison(mut c,e);return .Err(e)}
+ let .Ok(route)=r else{poison(mut c,.Malformed);return .Err(.Malformed)}
+ c.route=route;c.reached=false;c.current_headers=0;c.current_chunks=0;c.current_acks=0
+ c.anti=.Some(Antipast{sink:c.high.clone(),relay:cp(relay),route:route,headers:0})
+ retain(mut c,request,false,now);c.phase=.Antipast;.Ok(())
+}
+pub fn finish(mut c:Capture,now:u64)->Result<Observation,Error>{
+ if c.phase is .Failed||c.phase is .Sealed{return .Err(.Terminal)}
+ if timed(c,now) is .Some(e){poison(mut c,e);return .Err(e)}
+ if c.phase!=.Between&&c.phase!=.AntipastComplete{poison(mut c,.Incomplete);return .Err(.Incomplete)}
+ c.phase=.Sealed
+ .Ok(Observation{mode:c.mode,protocol:c.protocol,start_ms:c.start_ms,end_ms:now,ranges:c.ranges.clone(),anti:c.anti.clone(),headers:c.all_headers.clone(),raw:c.raw.clone(),raw_bytes:c.raw_bytes,canonical_bytes:c.canonical_bytes})
+}

@@ -1,0 +1,150 @@
+// Read-only official wallet/index request schemas and error-only responses.
+// The actual earlier sealed unsynced lifecycle gate is reused; no second
+// status/authority issuer, active index, wallet, key, network, or write path.
+namespace kaspa.wallet_index_rpc
+
+pub const MAX_PAYLOAD:u64=4096
+@derive(Copy,Eq)
+pub enum Method{Utxos,UtxosV2,CovenantUtxos,Balance,Balances,CoinSupply,ReturnAddress,MempoolByAddress}
+@derive(Copy,Eq)
+pub enum Error{Malformed,InvalidAddress,InvalidConversion,InconsistentMempool}
+pub struct Inspection{method:Method,addresses:u64,covenants:u64,has_cursor:bool,
+    from_daa:Option<u64>,to_daa:Option<u64>,limit:Option<u64>,budget:Option<u64>,accepting_daa:Option<u64>,
+    script_filters:u64,include_orphan_pool:bool,filter_transaction_pool:bool}
+pub enum Outcome{Message(Vec<u8>),Malformed,Unsupported}
+@derive(Copy)
+priv struct Var{value:u64,next:u64}
+priv struct Field{number:u64,wire:u64,value:u64,data:Vec<u8>}
+@derive(Copy)
+priv struct Rule{number:u64,wire:u64,repeated:bool}
+pub fn method(field:u64)->Option<Method>{
+    match field{1052=>.Some(.Utxos),1120=>.Some(.UtxosV2),1122=>.Some(.CovenantUtxos),1077=>.Some(.Balance),
+      1079=>.Some(.Balances),1086=>.Some(.CoinSupply),1112=>.Some(.ReturnAddress),1084=>.Some(.MempoolByAddress),_=>.None}
+}
+priv fn reply_field(m:Method)->u64{
+    match m{.Utxos=>1053,.UtxosV2=>1121,.CovenantUtxos=>1123,.Balance=>1078,.Balances=>1080,
+       .CoinSupply=>1087,.ReturnAddress=>1113,.MempoolByAddress=>1085}
+}
+priv fn v(d:[u8],start:u64)->Option<Var>{
+    let at=start;let n:u64=0
+    for j in 0..10{
+        if at>=d.len(){return .None};let b=d[at].to_u64();at+=1
+        if j==9&&b>1{return .None};n=n|((b&127)<<(7*j))
+        if b<128{if j!=0&&b==0{return .None};return .Some(Var{value:n,next:at})}
+    };.None
+}
+priv fn fields(data:[u8])->Result<Vec<Field>,Error>{
+    if data.len()>MAX_PAYLOAD{return .Err(.Malformed)}
+    let pos:u64=0;let out:Vec<Field>=[]
+    while pos<data.len(){
+        if out.len()>=256{return .Err(.Malformed)}
+        let .Some(k)=v(data,pos) else{return .Err(.Malformed)}
+        let num=k.value>>3;let w=k.value&7
+        if num==0||num>536870911{return .Err(.Malformed)}
+        let .Some(n)=v(data,k.next) else{return .Err(.Malformed)}
+        if w==0{out.push(Field{number:num,wire:w,value:n.value,data:[]});pos=n.next}
+        else if w==2{
+            if n.value>data.len()-n.next{return .Err(.Malformed)}
+            let a:Vec<u8>=[];a.push_bytes(data[n.next..n.next+n.value])
+            out.push(Field{number:num,wire:w,value:0,data:move a});pos=n.next+n.value
+        }else{return .Err(.Malformed)}
+    }
+    .Ok(move out)
+}
+priv fn r(n:u64,w:u64,repeat:bool)->Rule{Rule{number:n,wire:w,repeated:repeat}}
+priv fn shape(f:[Field],rules:[Rule])->Result<(),Error>{
+    let counts:Vec<u64>=Vec.filled(rules.len(),0u64)
+    for x in f{
+        let found=for j in 0..rules.len(){
+            let k=rules[j]
+            if x.number==k.number{
+                if x.wire!=k.wire||(!k.repeated&&counts[j]>0)||counts[j]>=64{return .Err(.Malformed)}
+                counts[j]+=1;break true
+            }
+        }else{false};if !found{return .Err(.Malformed)}
+    };.Ok(())
+}
+priv fn field(f:[Field],n:u64)->Option<Field>{
+    for k in f{if k.number==n{return .Some(k.clone())}};.None
+}
+priv fn scalar(f:[Field],n:u64)->Option<u64>{let x=field(f,n)?;.Some(x.value)}
+priv fn uint_or(f:[Field],n:u64,default:u64)->u64{
+    if scalar(f,n) is .Some(x){x}else{default}
+}
+priv fn str_value(a:[u8])->Result<str,Error>{
+    let b=std.bytes.Bytes.new();for x in a{b.push_byte(x)}
+    try{.Ok(b.to_str()?)}catch{std.Malformed{..}=>.Err(.Malformed)}
+}
+priv fn address(a:[u8])->Result<(),Error>{
+    let s=str_value(a)?
+    let .Some(t)=kaspa.address.decode(s) else{return .Err(.InvalidAddress)}
+    if kaspa.address.encode(t.prefix,t.version,t.payload)!=.Some(s.clone()){return .Err(.InvalidAddress)}
+    // Unlike mining payAddress, upstream address-to-script RPC queries do
+    // not require a specific prefix; NO current index exists either way.
+    .Ok(())
+}
+priv fn hex_value(a:[u8],exact:u64)->Result<(),Error>{
+    let text=str_value(a)?
+    if text.len()%2!=0||(exact>0&&text.len()!=exact){return .Err(.InvalidConversion)}
+    for i in 0..text.len(){
+        let b=text.byte(i);if !((b>=48&&b<=57)||(b>=65&&b<=70)||(b>=97&&b<=102)){return .Err(.InvalidConversion)}
+    };.Ok(())
+}
+priv fn outpoint(a:[u8])->Result<(),Error>{
+    let f=fields(a)?;shape(f,[r(1,2,false),r(2,0,false)])?
+    let .Some(t)=field(f,1) else{return .Err(.InvalidConversion)}
+    hex_value(t.data,64)?
+    if uint_or(f,2,0)>4294967295{return .Err(.InvalidConversion)};.Ok(())
+}
+priv fn spk(a:[u8])->Result<(),Error>{
+    let f=fields(a)?;shape(f,[r(1,0,false),r(2,2,false)])?
+    if uint_or(f,1,0)>65535{return .Err(.InvalidConversion)}
+    if field(f,2) is .Some(k){hex_value(k.data,0)?};.Ok(())
+}
+priv fn addr_cursor(a:[u8])->Result<(),Error>{
+    let f=fields(a)?;shape(f,[r(1,2,false),r(2,0,false),r(3,2,false)])?
+    if field(f,1) is .Some(k){address(k.data)?}
+    if field(f,3) is .Some(k){outpoint(k.data)?};.Ok(())
+}
+priv fn covenant_cursor(a:[u8])->Result<(),Error>{
+    let f=fields(a)?;shape(f,[r(1,2,false),r(2,0,false),r(3,2,false),r(4,2,false)])?
+    let .Some(id)=field(f,1) else{return .Err(.InvalidConversion)}
+    let .Some(script)=field(f,3) else{return .Err(.InvalidConversion)}
+    let .Some(point)=field(f,4) else{return .Err(.InvalidConversion)}
+    hex_value(id.data,64)?;spk(script.data)?;outpoint(point.data)?;.Ok(())
+}
+pub fn inspect(m:Method,payload:[u8])->Result<Inspection,Error>{
+    let f=fields(payload)?
+    let rules:Vec<Rule>=match m{
+        .Utxos=>[r(1,2,true)],.Balances=>[r(1,2,true)],.Balance=>[r(1,2,false)],.CoinSupply=>[],
+        .UtxosV2=>[r(1,2,true),r(2,0,false),r(3,0,false),r(4,2,false),r(8,0,false)],
+        .CovenantUtxos=>[r(1,2,true),r(2,0,false),r(3,0,false),r(4,2,true),r(5,2,false),r(6,0,false)],
+        .ReturnAddress=>[r(1,2,false),r(2,0,false)],.MempoolByAddress=>[r(1,2,true),r(2,0,false),r(3,0,false)]
+    }
+    shape(f,rules)?
+    let count:u64=0;let cov:u64=0;let cursor=false
+    let from:Option<u64>=.None;let to:Option<u64>=.None;let limit:Option<u64>=.None;let budget:Option<u64>=.None
+    let accepting:Option<u64>=.None;let scripts:u64=0;let orphan=false;let filter_pool=false
+    if m==Method.Balance&&field(f,1).is_none(){return .Err(.InvalidAddress)}
+    if m==Method.ReturnAddress{
+        let .Some(k)=field(f,1) else{return .Err(.InvalidConversion)};hex_value(k.data,64)?;accepting=.Some(uint_or(f,2,0))
+    }else if m==Method.CovenantUtxos{
+        for x in f{if x.number==1{hex_value(x.data,64)?;cov+=1}else if x.number==4{spk(x.data)?;scripts+=1}
+                   else if x.number==5{covenant_cursor(x.data)?;cursor=true}}
+        from=scalar(f,2);to=scalar(f,3);budget=scalar(f,6)
+    }else{
+        for x in f{if x.number==1{address(x.data)?;count+=1}}
+        if m==Method.UtxosV2{
+            if field(f,4) is .Some(k){addr_cursor(k.data)?;cursor=true}
+            from=scalar(f,2);to=scalar(f,3);limit=scalar(f,8)
+        }else if m==Method.MempoolByAddress{
+            let orphans=uint_or(f,2,0);let filter=uint_or(f,3,0)
+            if orphans>1||filter>1{return .Err(.Malformed)}
+            if filter==1&&orphans==0{return .Err(.InconsistentMempool)}
+            orphan=orphans==1;filter_pool=filter==1
+        }
+    }
+    // No range/query policy or cursor is applied to unavailable current state.
+    // Exact valid typed index data returns the original NoUtxoIndex first.
+    .Ok(Inspection{method:m,addresses:count,covenants:cov,has_cursor:cursor,from_daa:from,to_daa:to,limit:limit,budget:budget,accepting_daa:accepting,script_filters:scripts,include_orphan_pool:orphan,filter_transaction_pool:filter_pool})
+}

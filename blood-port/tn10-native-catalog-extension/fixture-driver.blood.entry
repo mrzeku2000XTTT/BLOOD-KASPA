@@ -1,0 +1,83 @@
+// Separate private test executable. Production CLI entry contains only
+// read-only status. No external peer or current consensus write.
+namespace kaspa.tn10_native_catalog_extension
+struct FixtureState{
+    priv progress:kaspa.tn10_sync_progress.Progress,priv sync:kaspa.tn10_sync_progress.Recovered,
+    priv archive:kaspa.archive_indexed_disk.Active,priv global:kaspa.node_checkpoint_catalog.View
+}
+priv fn out(s:str)->u8 needs {std.sys.Stdio}{try{std.sys.Stdio.write_out(std.bytes.of_str(s))?;0}catch{std.sys.IoError{..}=>4}}
+priv fn diag(s:str)->u8 needs {std.sys.Stdio}{std.sys.Stdio.eprintln(s);5}
+priv fn initialize(n:kaspa.tn10_node_startup.Paths,g:kaspa.node_checkpoint_catalog.Paths,
+    ss:[kaspa.tn10_sync_progress.Source],rs:[kaspa.node_checkpoint_catalog.Roster],ws:[kaspa.archive_indexed_disk.Witness])->Option<FixtureState> needs {std.sys.Fs}{
+    let p=initial(ss[0])?
+    let .Ok(s)=kaspa.tn10_sync_progress.initialize(n.sync,n.catalog,p) else{return .None}
+    let .Ok(q)=kaspa.archive_indexed_disk.initial(ws[0]) else{return .None}
+    let .Ok(a)=kaspa.archive_indexed_disk.initialize(g.archive,q,ws[0]) else{return .None}
+    let .Ok(t)=kaspa.node_checkpoint_catalog.prepare(g,.None,kaspa.archive_indexed_disk.active_digest(a),kaspa.tn10_sync_progress.generation_digest(s),ws[0],ss,rs[0]) else{return .None}
+    let .Ok(v)=kaspa.node_checkpoint_catalog.commit(g,t) else{return .None}
+    if !check_sync(s,0)||!check_global(v,0){return .None}
+    .Some(FixtureState{progress:move p,sync:move s,archive:move a,global:move v})
+}
+priv fn advance(mut f:FixtureState,n:kaspa.tn10_node_startup.Paths,g:kaspa.node_checkpoint_catalog.Paths,
+    ss:[kaspa.tn10_sync_progress.Source],rs:[kaspa.node_checkpoint_catalog.Roster],ws:[kaspa.archive_indexed_disk.Witness],j:u64)->bool needs {std.sys.Fs}{
+    if j==1{
+        let .Ok(q)=kaspa.archive_indexed_disk.prepare(f.archive,ws[0],ws[1]) else{return false}
+        let .Ok(a)=kaspa.archive_indexed_disk.commit(g.archive,q,ws[0],ws[1]) else{return false};f.archive=move a
+    }
+    if !(transition(mut f.progress,ss,j) is .Ok)||!check_progress(f.progress,j){return false}
+    let .Ok(q)=kaspa.tn10_sync_progress.prepare(f.sync,f.progress) else{return false}
+    if kaspa.tn10_sync_progress.plan_digest(q)!=expected_generation()[j]{return false}
+    let .Ok(s)=kaspa.tn10_sync_progress.commit(n.sync,n.catalog,q) else{return false}
+    if !check_sync(s,j){return false}
+    let .Ok(z)=kaspa.node_checkpoint_catalog.prepare(g,.Some(f.global.clone()),kaspa.archive_indexed_disk.active_digest(f.archive),kaspa.tn10_sync_progress.generation_digest(s),ws[1],ss,rs[1]) else{return false}
+    if kaspa.node_checkpoint_catalog.plan_digest(z)!=expected_global_digest()[j]{return false}
+    let .Ok(v)=kaspa.node_checkpoint_catalog.commit(g,z) else{return false}
+    if !check_global(v,j){return false}
+    let .Ok(cold)=kaspa.tn10_sync_progress.reopen(n.sync,n.catalog,ss) else{return false}
+    if !check_sync(cold,j){return false}
+    f.sync=move cold;f.global=move v;true
+}
+priv fn run()->u8 needs {std.sys.Fs,std.sys.Env,std.sys.Stdio}{
+    let .Some(mode)=std.sys.Env.arg(0) else{return 2}
+    let .Some(prefix)=std.sys.Env.arg(1) else{return 2}
+    if std.sys.Env.arg(2).is_some(){return 2}
+    let .Some(n)=kaspa.tn10_node_startup.paths_for_prefix(prefix) else{return 2}
+    let .Some(g)=kaspa.tn10_node_catalog_query.paths(n,"${prefix}-catalog") else{return 2}
+    let .Some(c)=config() else{return diag("config")}
+    let .Some(ss)=sources() else{return diag("sources")}
+    let .Some(rs)=rosters() else{return diag("rosters")}
+    let .Some(ws)=witnesses() else{return diag("witnesses")}
+    if mode=="stage"{
+        let .Ok(h)=kaspa.tn10_node_startup.initialize(n,c,ss) else{return diag("startup initialize")}
+        let .Some(f)=initialize(n,g,ss,rs,ws) else{return diag("initial catalog/sync")}
+        for j in 1..9{if !advance(mut f,n,g,ss,rs,ws,j){return diag("advance generation ${j}")}}
+        let .Ok(s)=open(n,c,g,ws[1],ss,rs[1]) else{return diag("open stage status")}
+        let .Ok(t)=status(s) else{return diag("stage status")}
+        if t.catalog.catalog.digest!=expected_global_digest()[8]||t.catalog.current.progress.partial.staged_count!=2||t.node.lifecycle.clean_shutdown{return diag("stage status mismatch")}
+        let n0=out("STAGED_ACTUAL_ROUTE403_404_DURABLE\n");if n0!=0{return n0}
+        let b=std.bytes.Bytes.new()
+        try{std.sys.Stdio.read_in(mut b)?;77}catch{std.sys.IoError{..}=>6}
+    }else if mode=="resume"{
+        let .Ok(h)=kaspa.tn10_node_startup.startup(n,c,ss) else{return diag("restart")}
+        let .Ok(l)=kaspa.tn10_node_startup.readiness(kaspa.tn10_node_startup.running_view(h)) else{return diag("restart readiness")}
+        if l.origin!=.UncleanRestart||l.epoch!=2||l.clean_shutdown||l.progress_generation!=.Some(expected_generation()[8].clone()){return diag("restart not exact")}
+        let .Some(s)=kaspa.tn10_node_startup.query(kaspa.tn10_node_startup.running_view(h)) else{return diag("no startup sync")}
+        let .Ok(v)=kaspa.node_checkpoint_catalog.reopen(g,ws[1],ss,rs[1]) else{return diag("reopen global")}
+        let .Ok(a)=kaspa.archive_indexed_disk.reopen(g.archive,ws[1]) else{return diag("reopen archive")}
+        let p=kaspa.tn10_sync_progress.progress(s)
+        if !check_sync(s,8)||!check_global(v,8)||!check_progress(p,8){return diag("reopen stage mismatch")}
+        let .Ok(b)=bind(kaspa.tn10_node_startup.running_view(h),v) else{return diag("restart native bind")}
+        let .Ok(st)=status(b) else{return diag("restart status")}
+        if st.catalog.current.progress.partial.staged_count!=2{return diag("lost staged routes")}
+        let duplicate=p.clone();if !(kaspa.tn10_sync_progress.receive(mut duplicate,reply4()) is .Err){return diag("duplicate accepted")}
+        if !(kaspa.tn10_sync_progress.retire(mut duplicate,405) is .Err){return diag("pending retired")}
+        let f=FixtureState{progress:move p,sync:move s,archive:move a,global:move v}
+        for j in 9..16{if !advance(mut f,n,g,ss,rs,ws,j){return diag("resume generation ${j}")}}
+        let .Ok(clean)=kaspa.tn10_node_startup.shutdown(h,ss) else{return diag("clean shutdown")}
+        let .Ok(finish)=bind(clean,f.global) else{return diag("final native bind")}
+        let .Ok(st)=status(finish) else{return diag("final status")}
+        if !st.node.lifecycle.clean_shutdown||st.node.lifecycle.epoch!=2||st.catalog.catalog.digest!=expected_global_digest()[15]||st.catalog.current.progress.partial.source_count!=9||st.catalog.current.progress.evidence_count!=37{return diag("final status mismatch")}
+        out("CLEAN_RESTART_FINAL_NINE_ROW_SOURCE\n")
+    }else{2}
+}
+pub fn main()->u8{provide {std.sys.Host}{run()}}

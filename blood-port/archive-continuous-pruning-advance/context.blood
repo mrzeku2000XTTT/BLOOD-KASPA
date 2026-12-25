@@ -1,0 +1,192 @@
+// Authentic public archive header/body/derived context only. No ordinary
+// validation, accepted-state application, transaction signing or networking.
+namespace kaspa.advance_context
+
+pub struct SourceBlock {pub id:Vec<u8>,pub header_preimage:Vec<u8>,pub body_wire:Vec<u8>}
+pub struct RewardBasis {
+    pub source_row:u64,pub source_hash:Vec<u8>,pub blue:bool,pub daa_eligible:bool,
+    pub subsidy:u64,pub miner_script_version:u16,pub miner_script:Vec<u8>,
+    pub ordinary_source_transactions:u64
+}
+pub struct ContextRow {
+    pub row:u64,pub id:Vec<u8>,pub window:kaspa.advance_windows.WindowFrame,
+    pub blue_score:u64,pub blue_work:Vec<u8>,pub timestamp:u64,pub bits:u32,
+    pub evaluated_pow_le:Vec<u8>,pub pow_meets_target:bool,pub block_level:u64,
+    pub header_parent_levels:u64,pub declared_utxo_root:Vec<u8>,pub declared_sequence_root:Vec<u8>,
+    pub pruning_point:Vec<u8>,pub context_hash:Vec<u8>,pub shortcut_row:u64,pub shortcut_header_sequence:Vec<u8>,
+    pub parent_sequence:Vec<u8>,pub current_coinbase:kaspa.peerblockbody.TxWitness,
+    pub ordinary_unvalidated:Vec<kaspa.peerblockbody.TxWitness>,
+    pub merge_reward_basis:Vec<RewardBasis>
+}
+pub struct Archive {priv rows:Vec<ContextRow>,priv windows:kaspa.advance_windows.WindowState}
+pub fn rows(a:Archive)->Vec<ContextRow> {a.rows.clone()}
+pub fn windows(a:Archive)->kaspa.advance_windows.WindowState {a.windows.clone()}
+pub fn at(a:Archive,row:u64)->Option<ContextRow> {
+    if row==0 || row>a.rows.len() {return .None}
+    .Some(a.rows[row-1].clone())
+}
+@derive(Copy)
+pub enum Error {WrongNetwork,Unsupported,WrongIdentity,BadHeader,BadBody,WrongGraph,WrongWindows,WrongLevels,
+    WrongPruning,WrongCoinbase,WrongRewardBasis,BadProof}
+fn get_index(ids:Vec<Vec<u8>>,id:[u8])->Option<u64> {
+    for i in 0..ids.len() {if ids[i]==id {return .Some(i)}}
+    .None
+}
+fn proof_level(v:Vec<u8>)->Option<u64> {
+    if v.len()!=32 {return .None}
+    for i in 0..32 {
+        let x=v[31-i].to_u64()
+        if x!=0 {
+            let n:u64=0
+            while x>0 {x=x>>1;n+=1}
+            let bits=8*(31-i)+n
+            return .Some(if bits>254 {0} else {254-bits})
+        }
+    }
+    .Some(254)
+}
+// Complete unpruned graph. At every level derive candidates by direct
+// parents' measured level or previously checked compressed higher parents;
+// remove strict ancestors. Multiple retained incomparable indirect parents are also checked.
+fn check_levels(row:u64,headers:Vec<kaspa.header.Header>,ids:Vec<Vec<u8>>,offsets:Vec<u64>,edges:Vec<u64>,
+                levels:Vec<u64>,past:Vec<u8>,n:u64)->bool {
+    let h=headers[row]
+    for lev in 1..255 {
+        let cand:Vec<u64>=[]
+        for pos in offsets[row]..offsets[row+1] {
+            let p=edges[pos]
+            if p==0 || levels[p]>=lev {if !cand.contains(p) {cand.push(p)}}
+            else {
+                let ph=headers[p]
+                if lev>=ph.level_counts.len() {if !cand.contains(0) {cand.push(0)}}
+                else {
+                    let start:u64=0
+                    for k in 0..lev {start+=ph.level_counts[k]}
+                    for k in start..start+ph.level_counts[lev] {
+                        let .Some(v)=get_index(ids,ph.parents[k*32..k*32+32]) else {return false}
+                        if !cand.contains(v) {cand.push(v)}
+                    }
+                }
+            }
+        }
+        let retained:Vec<u64>=[]
+        for a in cand {
+            let ancestral=false
+            for b in cand {if a!=b && past[b*n+a]!=0 {ancestral=true}}
+            if !ancestral {retained.push(a)}
+        }
+        if retained==[0u64] {return h.level_counts.len()==lev}
+        // Upstream accepts either identical order or identical sets at
+        // each indirect level, with exact equal cardinality.
+        if retained.len()==0 || lev>=h.level_counts.len() || h.level_counts[lev]!=retained.len() {return false}
+        let start:u64=0
+        for k in 0..lev {start+=h.level_counts[k]}
+        let seen:Vec<u64>=[]
+        for k in start..start+retained.len() {
+            let .Some(q)=get_index(ids,h.parents[k*32..k*32+32]) else {return false}
+            if !retained.contains(q) || seen.contains(q) {return false}
+            seen.push(q)
+        }
+    }
+    false
+}
+pub fn reconstruct(seed:kaspa.genesis_bootstrap.Bootstrap,source:[SourceBlock],authority:kaspa.archive_pruning.Authority)->Result<Archive,Error> {
+    let g=kaspa.genesis_bootstrap.metadata(seed)
+    if !(g.network is .Devnet)||kaspa.archive_pruning.count(authority)<source.len()+1 {return .Err(.WrongNetwork)}
+    if source.len()==0 || source.len()>657 {return .Err(.Unsupported)}
+    let known=archive_hashes()
+    let .Some(gh)=kaspa.header.parse_preimage(kaspa.genesis_bootstrap.header_preimage(seed)) else {return .Err(.BadHeader)}
+    let .Some(gb)=kaspa.peerblockbody.decode_body(kaspa.genesis_bootstrap.body_fixture(seed)) else {return .Err(.BadBody)}
+    let ids:Vec<Vec<u8>>=[g.genesis_hash.clone()]
+    let headers:Vec<kaspa.header.Header>=[gh]
+    let bodies:Vec<kaspa.peerblockbody.BodyWitness>=[gb]
+    let offsets:Vec<u64>=[0,0];let edges:Vec<u64>=[]
+    let n=source.len()+1;let past=Vec.filled(n*n,0u8);past[0]=1
+    let m:Vec<kaspa.advance_windows.Meta>=[kaspa.advance_windows.Meta{id:g.genesis_hash.clone(),bits:g.genesis_bits,
+        timestamp:g.genesis_timestamp,blue_score:0,blue_work_be:Vec.filled(24,0u8),daa_score:0}]
+    for i in 0..source.len() {
+        let s=source[i];let row=i+1
+        if s.id!=known[i] {return .Err(.WrongIdentity)}
+        if s.header_preimage.len()>65536 || s.body_wire.len()>65536 {return .Err(.Unsupported)}
+        if !kaspa.header.matches_preimage_hash(s.header_preimage,s.id) {return .Err(.BadHeader)}
+        let .Some(h)=kaspa.header.parse_preimage(s.header_preimage) else {return .Err(.BadHeader)}
+        if h.level_counts.len()==0 || h.level_counts[0]==0 || h.level_counts[0]>81 ||
+            h.version!=kaspa.consensus_params.core_constants().block_version {return .Err(.BadHeader)}
+        let .Some(b)=kaspa.peerblockbody.decode_body(s.body_wire) else {return .Err(.BadBody)}
+        if h.hash_merkle_root!=b.hash_merkle_root || b.transactions.len()!=if row<212 {1} else {2} {return .Err(.BadBody)}
+        past[row*n+row]=1
+        for j in 0..h.level_counts[0] {
+            let .Some(p)=get_index(ids,h.parents[j*32..j*32+32]) else {return .Err(.WrongGraph)}
+            edges.push(p)
+            for k in 0..row {if past[p*n+k]!=0 {past[row*n+k]=1}}
+        }
+        offsets.push(edges.len())
+        m.push(kaspa.advance_windows.Meta{id:s.id.clone(),bits:h.bits,timestamp:h.timestamp,blue_score:h.blue_score,
+            blue_work_be:h.blue_work_be.clone(),daa_score:h.daa_score})
+        ids.push(s.id.clone());headers.push(h);bodies.push(b)
+    }
+    let .Some(win)=kaspa.advance_windows.reconstruct(kaspa.advance_windows.custom_1bps(),m,offsets,edges) else {return .Err(.WrongWindows)}
+    let wf=kaspa.advance_windows.frames(win)
+    let out:Vec<ContextRow>=[]
+    let levels:Vec<u64>=[254]
+    let subnet=Vec.filled(20,0u8);subnet[0]=1
+    for row in 1..n {
+        let h=headers[row];let w=wf[row];let sp=w.selected
+        if h.parents[0..32]!=ids[sp] || w.reds.len()!=0 {return .Err(.WrongGraph)}
+        let .Some(actual)=kaspa.archive_pruning.at(authority,row) else{return .Err(.WrongPruning)}
+        let .Some(point)=kaspa.archive_pruning.at(authority,actual.point) else{return .Err(.WrongPruning)}
+        if ids[row]!=actual.id||h.pruning_point!=point.id {return .Err(.WrongPruning)}
+        if !check_levels(row,headers,ids,offsets,edges,levels,past,n) {return .Err(.WrongLevels)}
+        let .Some(proof)=kaspa.pow_validation.check_claimed_header(h,ids[row]) else {return .Err(.BadProof)}
+        if proof.passed {return .Err(.BadProof)}
+        let .Some(lv)=proof_level(proof.pow_le) else {return .Err(.BadProof)}
+        let b=bodies[row];let cb=b.transactions[0]
+        if cb.tx.version!=kaspa.consensus_params.core_constants().tx_version_toccata || cb.tx.inputs.len()!=0 ||
+            cb.tx.subnet!=subnet || cb.tx.storage_mass!=0 || cb.tx.gas!=0 || cb.tx.lock_time!=0 {return .Err(.WrongCoinbase)}
+        let .Valid(payload)=kaspa.coinbase_reward.deserialize_payload(.Devnet,cb.tx.payload) else {return .Err(.WrongCoinbase)}
+        if payload.blue_score!=h.blue_score || payload.subsidy!=44000000000 || h.daa_score>=2629800 {return .Err(.WrongCoinbase)}
+        let ordinary:Vec<kaspa.peerblockbody.TxWitness>=[]
+        for j in 1..b.transactions.len() {
+            let t=b.transactions[j]
+            if t.tx.version!=0 || t.tx.inputs.len()==0 || t.tx.outputs.len()==0 || t.tx.subnet!=Vec.filled(20,0u8) {return .Err(.Unsupported)}
+            ordinary.push(t.clone())
+        }
+        let basis:Vec<RewardBasis>=[];let payout:u64=0
+        // No fee evidence is asserted. For each source, preserve actual
+        // payload/script and eligibility; verify only payout script and
+        // lower subsidy floor, never imply exact fee/reward validation.
+        for member in w.ordered_mergeset {
+            let mc=bodies[member].transactions[0]
+            let .Valid(pay)=kaspa.coinbase_reward.deserialize_payload(.Devnet,mc.tx.payload) else {return .Err(.WrongRewardBasis)}
+            let eligible=w.eligible.contains(member);let blue=w.blues.contains(member)
+            basis.push(RewardBasis{source_row:member,source_hash:ids[member].clone(),blue:blue,daa_eligible:eligible,
+                subsidy:pay.subsidy,miner_script_version:pay.script_version,miner_script:pay.script_public_key.clone(),
+                ordinary_source_transactions:bodies[member].transactions.len()-1})
+            if blue && eligible {
+                if payout>=cb.tx.outputs.len() {return .Err(.WrongRewardBasis)}
+                let o=cb.tx.outputs[payout]
+                if o.value<pay.subsidy || o.script_version!=pay.script_version || o.script!=pay.script_public_key ||
+                    o.has_covenant {return .Err(.WrongRewardBasis)}
+                payout+=1
+            }
+        }
+        if payout!=cb.tx.outputs.len() {return .Err(.WrongRewardBasis)}
+        let .Some(ctx)=kaspa.seqcommit.mergeset_context_hash(headers[sp].timestamp,h.daa_score,h.blue_score) else {return .Err(.BadHeader)}
+        let shortcut:u64=0
+        if h.blue_score>=201 {
+            shortcut=sp;let cutoff=h.blue_score-201
+            while shortcut!=0 && headers[shortcut].blue_score>cutoff {
+                shortcut=wf[shortcut].selected
+            }
+        }
+        // The ancestry is independently derived, but the chosen
+        // ancestor's sequence digest is a declared archived header value.
+        out.push(ContextRow{row:row,id:ids[row].clone(),window:w.clone(),blue_score:h.blue_score,blue_work:h.blue_work_be.clone(),
+            timestamp:h.timestamp,bits:h.bits,evaluated_pow_le:move proof.pow_le,pow_meets_target:proof.passed,block_level:lv,
+            header_parent_levels:h.level_counts.len(),declared_utxo_root:h.utxo_commitment.clone(),declared_sequence_root:h.accepted_id_merkle_root.clone(),
+            pruning_point:h.pruning_point.clone(),context_hash:move ctx,shortcut_row:shortcut,shortcut_header_sequence:headers[shortcut].accepted_id_merkle_root.clone(),
+            parent_sequence:headers[sp].accepted_id_merkle_root.clone(),current_coinbase:cb.clone(),ordinary_unvalidated:move ordinary,merge_reward_basis:move basis})
+        levels.push(lv)
+    }
+    .Ok(Archive{rows:move out,windows:move win})
+}

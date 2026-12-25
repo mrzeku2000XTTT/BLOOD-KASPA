@@ -1,0 +1,54 @@
+namespace kaspa.wallet_rpc
+priv const PATH:str="/protowire.RPC/MessageStream"
+pub fn local_port(s:str)->Option<u16>{
+    if s.len()==0||s.len()>5{return .None}
+    let n:u64=0
+    for i in 0..s.len(){
+        let c=s.byte(i);if c<48||c>57{return .None};n=n*10+(c-48).to_u64()
+    }
+    if n<1024||n>65535{return .None};.Some(n.to_u16())
+}
+priv fn limits()->grpc.EnvelopeLimits{grpc.EnvelopeLimits{max_recv_message_bytes:MAX_REPLY,max_send_message_bytes:MAX_REPLY}}
+priv fn channel(port:u16)->grpc.Channel needs {std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Random,http.HostLookup} fails {grpc.Status}{
+    let cfg=grpc.ChannelConfig.cleartext("127.0.0.1",port)?.with_private_ips()
+       .with_connect_timeout_ms(2000).with_default_timeout_ms(4000)
+       .with_envelope_limits(limits()).with_queue_limits(16,32768)
+    grpc.Channel.open(move cfg)?
+}
+priv fn exchange(mut c:grpc.Channel)->Option<Status> needs {std.sys.Net,std.sys.Poll,std.sys.Clock} fails {grpc.Status}{
+    let p=grpc.Channel.bidi_stream(mut c,PATH,grpc.CallOptions.default().with_timeout_ms(4000))?
+    let tx=p.0;let rx=p.1;let replies:Vec<Vec<u8>>=[]
+    for kind in kinds(){
+        grpc.Channel.send(mut c,tx,request(kind))?
+        let .Some(reply)=grpc.Channel.recv(mut c,rx)? else{grpc.Channel.release(mut c,rx);return .None}
+        replies.push(move reply)
+    }
+    grpc.Channel.half_close(mut c,tx)?
+    let end=grpc.Channel.recv(mut c,rx)?
+    grpc.Channel.release(mut c,rx)
+    if end.is_some(){return .None}
+    let .Ok(s)=observe(replies) else{return .None};.Some(move s)
+}
+priv fn error(msg:str)->u8 needs {std.sys.Stdio}{std.sys.Stdio.eprintln(msg);2}
+priv fn run()->u8 needs {std.sys.Env,std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Random,http.HostLookup,std.sys.Stdio}{
+    let .Some(cmd)=std.sys.Env.arg(0) else{return error("Use status <local port> or balance <local port> <public testnet address>")}
+    let .Some(p)=std.sys.Env.arg(1) else{return error("Explicit numeric local port required")}
+    let .Some(port)=local_port(p) else{return error("Only ephemeral numeric 127.0.0.1 port 1024..65535")}
+    let watch:Option<str>=.None
+    if cmd=="status"{if std.sys.Env.arg(2).is_some(){return error("Unexpected status arguments")}}
+    else if cmd=="balance"{
+        let .Some(a)=std.sys.Env.arg(2) else{return error("Public testnet address required")}
+        if std.sys.Env.arg(3).is_some()||!valid_watch(a){return error("Invalid public testnet address")}
+        watch=.Some(move a)
+    }else{return error("Unsupported wallet RPC command")}
+    let c:grpc.Channel=try{channel(port)?}catch{e=>{std.sys.Stdio.eprintln("Local status connection refused");return 2}}
+    let s=try{exchange(mut c)?}catch{e=>{std.sys.Stdio.eprintln("Local RPC exchange failed");.None}}
+    grpc.Channel.close(move c)
+    let .Some(v)=s else{return error("Malformed, inconsistent or unavailable native local RPC status")}
+    let .Ok(j)=status_json(v,watch) else{return error("Status encoding refused")}
+    let rc:u8=if watch.is_some(){3}else{0}
+    try{std.sys.Stdio.write_out("${j}\n")?;rc}catch{std.sys.IoError{..}=>1}
+}
+pub fn main()->u8 needs {std.sys.Env}{
+    provide {http.LiteralLookup,std.sys.SystemStdio,std.sys.Net.Live,std.sys.Poll.Live,std.sys.Clock.Live,std.sys.Random.Live}{run()}
+}

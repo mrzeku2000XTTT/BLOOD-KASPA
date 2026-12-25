@@ -1,0 +1,98 @@
+// Deterministic bounded in-memory UTXO index for the historical corpus.
+// Blood 0.0.22 shipped std.BTreeMap compares exact byte keys; no hash seeds,
+// linear search across the full state, or iteration order in consensus hashes.
+namespace kaspa.advance_transactions
+
+pub const MAX_ROWS:u64=8192
+pub const MAX_INDEX_BYTES:u64=8388608
+pub struct UtxoIndex{
+    priv tree:std.BTreeMap<Vec<u8>,kaspa.utxostate.Record>,
+    priv bytes:u64
+}
+@derive(Copy,Eq)
+pub enum IndexError {Limit,Malformed,Duplicate,MissingRemoval,RemovalMismatch,UnremovedOutput}
+priv fn index_key(id:[u8],index:u32)->Option<Vec<u8>>{
+    if id.len()!=32{return .None}
+    let key:Vec<u8>=[]
+    key.push_bytes(id)
+    for i in 0..4{key.push(((index.to_u64()>>(8*i))&255).to_u8())}
+    .Some(move key)
+}
+priv fn row_key(r:kaspa.utxostate.Record)->Option<Vec<u8>>{index_key(r.tx_id,r.index)}
+priv fn exact(a:kaspa.utxostate.Record,b:kaspa.utxostate.Record)->bool{
+    a.tx_id==b.tx_id&&a.index==b.index&&a.amount==b.amount&&a.script_version==b.script_version&&
+    a.script==b.script&&a.daa_score==b.daa_score&&a.coinbase==b.coinbase&&a.covenant_id==b.covenant_id
+}
+priv fn row_size(r:kaspa.utxostate.Record)->Option<u64>{
+    // This archive profile contains no covenants, and requires nonzero amounts.
+    if r.tx_id.len()!=32||r.covenant_id.is_some()||r.amount==0||r.amount>kaspa.mass.max_sompi()||
+        r.daa_score>std.i64.MAX.to_u64()||r.script.len()>kaspa.utxostate.MAX_SCRIPT_BYTES{return .None}
+    .Some(63+r.script.len())
+}
+pub fn index_count(s:UtxoIndex)->u64{s.tree.len()}
+pub fn index_payload(s:UtxoIndex)->u64{s.bytes}
+pub fn index_lookup(s:UtxoIndex,id:[u8],index:u32)->Option<kaspa.utxostate.Record>{
+    let k=index_key(id,index)?
+    s.tree.get_cloned(k)
+}
+pub fn index_rows(s:UtxoIndex)->Vec<kaspa.utxostate.Record>{
+    let out:Vec<kaspa.utxostate.Record>=[]
+    for entry in s.tree.entries_cloned(){out.push(entry.1.clone())}
+    move out
+}
+pub fn index_from_rows(rows:[kaspa.utxostate.Record])->Result<UtxoIndex,IndexError>{
+    if rows.len()>MAX_ROWS{return .Err(.Limit)}
+    let tree:std.BTreeMap<Vec<u8>,kaspa.utxostate.Record>=std.BTreeMap.new()
+    let total:u64=0
+    for r in rows{
+        let .Some(k)=row_key(r) else{return .Err(.Malformed)}
+        let .Some(n)=row_size(r) else{return .Err(.Malformed)}
+        if n>MAX_INDEX_BYTES-total{return .Err(.Limit)}
+        if tree.contains(k){return .Err(.Duplicate)}
+        total+=n;tree.insert(move k,r.clone())
+    }
+    .Ok(UtxoIndex{tree:move tree,bytes:total})
+}
+// Preflight all removals, additions, cardinality and bytes before touching
+// the index. Source acceptance sees one immutable input view and then calls
+// this mutator on a private clone of the sealed predecessor. A failed batch
+// cannot produce a new authenticated state.
+priv fn index_apply_mut(mut s:UtxoIndex,d:kaspa.utxostate.Diff)->Result<(),IndexError>{
+    if d.remove.len()>kaspa.utxostate.MAX_SIDE_ROWS||d.add.len()>kaspa.utxostate.MAX_SIDE_ROWS{return .Err(.Limit)}
+    let removed:std.BTreeMap<Vec<u8>,bool>=std.BTreeMap.new()
+    let added:std.BTreeMap<Vec<u8>,bool>=std.BTreeMap.new()
+    let total=s.bytes
+    for r in d.remove{
+        let .Some(k)=row_key(r) else{return .Err(.Malformed)}
+        let .Some(n)=row_size(r) else{return .Err(.Malformed)}
+        if removed.contains(k){return .Err(.Duplicate)}
+        let .Some(old)=s.tree.get_cloned(k) else{return .Err(.MissingRemoval)}
+        if !exact(old,r){return .Err(.RemovalMismatch)}
+        if n>total{return .Err(.Malformed)};total-=n
+        removed.insert(move k,true)
+    }
+    if d.remove.len()>s.tree.len()||d.add.len()>MAX_ROWS-(s.tree.len()-d.remove.len()){return .Err(.Limit)}
+    for r in d.add{
+        let .Some(k)=row_key(r) else{return .Err(.Malformed)}
+        let .Some(n)=row_size(r) else{return .Err(.Malformed)}
+        if added.contains(k){return .Err(.Duplicate)}
+        if s.tree.contains(k)&&!removed.contains(k){return .Err(.UnremovedOutput)}
+        if n>MAX_INDEX_BYTES-total{return .Err(.Limit)};total+=n
+        added.insert(move k,true)
+    }
+    for r in d.remove{
+        let .Some(k)=row_key(r) else{return .Err(.Malformed)}
+        let .Some(_)=s.tree.remove(k) else{return .Err(.MissingRemoval)}
+    }
+    for r in d.add{
+        let .Some(k)=row_key(r) else{return .Err(.Malformed)}
+        s.tree.insert(move k,r.clone())
+    }
+    s.bytes=total
+    .Ok(())
+}
+pub fn index_apply(s:UtxoIndex,d:kaspa.utxostate.Diff)->Result<UtxoIndex,IndexError>{
+    let result=s.clone()
+    let _=index_apply_mut(mut result,d)?
+    .Ok(move result)
+}

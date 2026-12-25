@@ -1,0 +1,226 @@
+// Strict bounded wallet read-only local RPC observation. A responding
+// loopback server is not current accepted-chain or wallet UTXO authority.
+namespace kaspa.wallet_rpc
+pub const MAX_REPLY:u64=4096
+@derive(Copy,Eq)
+pub enum Kind{Network,Info,ServerInfo,Sync,Count,Sink,Dag,Peers}
+@derive(Copy,Eq)
+pub enum Error{Encoding,Bounds,WrongId,WrongKind,RpcError,Inconsistent,UnsupportedServer,InvalidAddress}
+pub struct Status{
+    priv version:Vec<u8>,priv network:Vec<u8>,priv sink:Vec<u8>,priv daa:u64,
+    priv block_estimate:u64,priv header_estimate:u64,priv peers:u64,
+    priv api:u64,priv revision:u64,priv mempool:u64
+}
+pub fn has_current_balance(s:Status)->bool{false}
+pub fn observed_peers(s:Status)->u64{s.peers}
+pub fn observed_daa(s:Status)->u64{s.daa}
+pub fn expected_genesis()->str{"f896a3034873be1739fc4359236899fd3d65d2bc94f9780df0d0da3eb1cc4370"}
+pub fn kinds()->[Kind;8]{[.Network,.Info,.ServerInfo,.Sync,.Count,.Sink,.Dag,.Peers]}
+priv fn request_field(k:Kind)->u64{
+    match k{.Network=>1001,.Info=>1063,.ServerInfo=>1092,.Sync=>1094,.Count=>1033,.Sink=>1012,.Dag=>1035,.Peers=>1016}
+}
+pub fn request_id(k:Kind)->u64{
+    match k{.Network=>1,.Info=>2,.ServerInfo=>3,.Sync=>4,.Count=>5,.Sink=>6,.Dag=>11,.Peers=>99}
+}
+priv fn var(mut out:Vec<u8>,n:u64){
+    let x=n;while x>=128{out.push(((x&127)|128).to_u8());x=x>>7};out.push(x.to_u8())
+}
+// Closed typed set of empty read-only requests; no generic attacker-
+// supplied RPC method, address, body or signing request encoder.
+pub fn request(k:Kind)->Vec<u8>{
+    let out:Vec<u8>=[];var(mut out,101*8);var(mut out,request_id(k))
+    var(mut out,(request_field(k)*8)|2);out.push(0);move out
+}
+@derive(Copy)
+priv struct Cursor{at:u64}
+priv fn uint(data:[u8],mut c:Cursor)->Result<u64,Error>{
+    let value:u64=0
+    for i in 0..10{
+        if c.at>=data.len(){return .Err(.Encoding)}
+        let b=data[c.at].to_u64();c.at+=1
+        if i==9&&b>1{return .Err(.Encoding)}
+        if b<128{
+            if i>0&&b==0{return .Err(.Encoding)};return .Ok(value|(b<<(7*i)))
+        };value=value|((b&127)<<(7*i))
+    };.Err(.Encoding)
+}
+priv fn bytes(data:[u8],mut c:Cursor,max:u64)->Result<Vec<u8>,Error>{
+    let n=uint(data,mut c)?
+    if n>data.len()-c.at{return .Err(.Encoding)}
+    if n>max{return .Err(.Bounds)}
+    let out=data[c.at..c.at+n].to_vec();c.at+=n;.Ok(move out)
+}
+priv fn bit(mut seen:u64,f:u64)->Result<(),Error>{
+    if f>63||f==0{return .Err(.Encoding)}
+    let b=1u64<<f;if seen&b!=0{return .Err(.Encoding)};seen=seen|b;.Ok(())
+}
+priv fn boolean(data:[u8],mut c:Cursor)->Result<bool,Error>{
+    let x=uint(data,mut c)?;if x>1{return .Err(.Encoding)};.Ok(x==1)
+}
+priv fn ascii_equal(a:[u8],s:str)->bool{
+    if a.len()!=s.len(){return false};for i in 0..a.len(){if a[i]!=s.byte(i){return false}};true
+}
+priv fn safe_ascii(a:[u8])->bool{
+    for b in a{if b<32||b>126||b==34||b==92{return false}};true
+}
+priv fn ascii(a:[u8])->Option<str>{
+    if !safe_ascii(a){return .None};let d=std.bytes.Bytes.new();d.push_bytes(a)
+    try{.Some(d.to_str()?)}catch{std.Malformed{..}=>.None}
+}
+priv fn field(data:[u8],mut c:Cursor)->Result<u64,Error>{
+    let k=uint(data,mut c)?
+    if k>>3==1000{return .Err(.RpcError)}
+    if k>>3==0||k>>3>536870911{return .Err(.Encoding)};.Ok(k)
+}
+priv fn unwrap(data:[u8],k:Kind)->Result<Vec<u8>,Error>{
+    if data.len()==0||data.len()>MAX_REPLY{return .Err(.Bounds)}
+    let c=Cursor{at:0};let got=0u64;let seen_id=false;let seen_kind=false;let p:Vec<u8>=[]
+    while c.at<data.len(){
+        let f=uint(data,mut c)?
+        if f==808{
+            if seen_id{return .Err(.Encoding)};seen_id=true;got=uint(data,mut c)?
+        }else{
+            if f!=(((request_field(k)+1)*8)|2){return .Err(.WrongKind)}
+            if seen_kind{return .Err(.Encoding)};seen_kind=true;p=bytes(data,mut c,MAX_REPLY)?
+        }
+    }
+    if !seen_id||got!=request_id(k){return .Err(.WrongId)}
+    if !seen_kind{return .Err(.WrongKind)}
+    .Ok(move p)
+}
+priv fn exact_text(d:[u8],name:str)->Result<Vec<u8>,Error>{
+    let c=Cursor{at:0};if field(d,mut c)?!=10{return .Err(.Encoding)}
+    let a=bytes(d,mut c,128)?
+    if c.at!=d.len()||!ascii_equal(a,name){return .Err(.Inconsistent)};.Ok(move a)
+}
+priv struct Info{version:Vec<u8>,synced:bool,indexed:bool,notify:bool,message_id:bool,mempool:u64}
+priv fn info(d:[u8])->Result<Info,Error>{
+    let c=Cursor{at:0};let seen:u64=0
+    let r=Info{version:[],synced:false,indexed:false,notify:false,message_id:false,mempool:0}
+    while c.at<d.len(){
+        let f=field(d,mut c)?;bit(mut seen,f>>3)?
+        match f{
+            10=>{let id=bytes(d,mut c,64)?;if id.len()!=0{return .Err(.UnsupportedServer)}},
+            16=>{r.mempool=uint(d,mut c)?},
+            26=>{r.version=bytes(d,mut c,128)?},
+            32=>{r.indexed=boolean(d,mut c)?},
+            40=>{r.synced=boolean(d,mut c)?},
+            88=>{r.notify=boolean(d,mut c)?},
+            96=>{r.message_id=boolean(d,mut c)?},
+            _=>return .Err(.Encoding)
+        }
+    }
+    if !ascii_equal(r.version,"Blood 0.10 genesis-only lab")||!r.message_id||r.notify{return .Err(.UnsupportedServer)}
+    .Ok(move r)
+}
+priv struct Server{version:Vec<u8>,network:Vec<u8>,api:u64,revision:u64,indexed:bool,synced:bool,daa:u64}
+priv fn server(d:[u8])->Result<Server,Error>{
+    let c=Cursor{at:0};let seen:u64=0
+    let r=Server{version:[],network:[],api:0,revision:0,indexed:false,synced:false,daa:0}
+    while c.at<d.len(){
+        let f=field(d,mut c)?;bit(mut seen,f>>3)?
+        match f{
+            8=>{r.api=uint(d,mut c)?;if r.api>4294967295{return .Err(.Bounds)}},
+            16=>{r.revision=uint(d,mut c)?;if r.revision>4294967295{return .Err(.Bounds)}},
+            26=>{r.version=bytes(d,mut c,128)?},34=>{r.network=bytes(d,mut c,32)?},
+            40=>{r.indexed=boolean(d,mut c)?},48=>{r.synced=boolean(d,mut c)?},56=>{r.daa=uint(d,mut c)?},
+            _=>return .Err(.Encoding)
+        }
+    }
+    if !ascii_equal(r.version,"Blood 0.10 genesis-only lab")||!ascii_equal(r.network,"testnet-10")||r.api!=0||r.revision!=0{return .Err(.UnsupportedServer)}
+    .Ok(move r)
+}
+priv fn sync(d:[u8])->Result<bool,Error>{
+    if d.len()==0{return .Ok(false)}
+    let c=Cursor{at:0};if field(d,mut c)?!=8{return .Err(.Encoding)}
+    let v=boolean(d,mut c)?;if c.at!=d.len(){return .Err(.Encoding)};.Ok(v)
+}
+priv fn counts(d:[u8])->Result<[u64;2],Error>{
+    let c=Cursor{at:0};let seen:u64=0;let r=[0u64;2]
+    while c.at<d.len(){
+        let f=field(d,mut c)?;bit(mut seen,f>>3)?
+        if f==8{r[0]=uint(d,mut c)?}else if f==16{r[1]=uint(d,mut c)?}else{return .Err(.Encoding)}
+    };.Ok(r)
+}
+priv struct Dag{count:[u64;2],daa:u64,sink:Vec<u8>}
+priv fn dag(d:[u8])->Result<Dag,Error>{
+    let c=Cursor{at:0};let seen:u64=0;let tips:u64=0;let parents:u64=0
+    let out=Dag{count:[0u64;2],daa:0,sink:[]}
+    while c.at<d.len(){
+        let f=field(d,mut c)?;if f!=34&&f!=58{bit(mut seen,f>>3)?}
+        match f{
+            10=>{if !ascii_equal(bytes(d,mut c,32)?,"kaspa-testnet-10"){return .Err(.Inconsistent)}},
+            16=>{out.count[0]=uint(d,mut c)?},24=>{out.count[1]=uint(d,mut c)?},
+            34=>{tips+=1;if tips>1||!ascii_equal(bytes(d,mut c,64)?,expected_genesis()){return .Err(.Inconsistent)}},
+            41=>{if d.len()-c.at<8{return .Err(.Encoding)};c.at+=8}, // fixed64 difficulty, not used as balance authority
+            48=>{let _=uint(d,mut c)?},
+            58=>{parents+=1;if parents>1||!ascii_equal(bytes(d,mut c,64)?,expected_genesis()){return .Err(.Inconsistent)}},
+            66=>{if !ascii_equal(bytes(d,mut c,64)?,expected_genesis()){return .Err(.Inconsistent)}},
+            72=>{out.daa=uint(d,mut c)?},82=>{out.sink=bytes(d,mut c,64)?},
+            _=>return .Err(.Encoding)
+        }
+    }
+    if tips!=1||parents!=1||seen&((1u64<<1)|(1u64<<8)|(1u64<<10))!=((1u64<<1)|(1u64<<8)|(1u64<<10))||!ascii_equal(out.sink,expected_genesis()){return .Err(.Inconsistent)}
+    .Ok(move out)
+}
+priv fn uuid(a:[u8])->bool{
+    if a.len()!=36{return false}
+    for i in 0..36{
+        let b=a[i];if i==8||i==13||i==18||i==23{if b!=45{return false}}
+        else if !((b>=48&&b<=57)||(b>=97&&b<=102)){return false}
+    };true
+}
+priv fn peer(d:[u8])->Result<(),Error>{
+    let c=Cursor{at:0};let seen:u64=0;let version:u64=0
+    while c.at<d.len(){
+        let f=field(d,mut c)?;bit(mut seen,f>>3)?
+        match f{
+            10=>{if !uuid(bytes(d,mut c,36)?){return .Err(.Encoding)}},
+            18=>{let _=bytes(d,mut c,128)?},
+            24|56|80=>{let _=uint(d,mut c)?}, // signed int64 bits, not displayed
+            48|88=>{if boolean(d,mut c)?{return .Err(.Inconsistent)}},
+            66=>{let _=bytes(d,mut c,256)?},
+            72=>{version=uint(d,mut c)?},
+            _=>return .Err(.Encoding)
+        }
+    }
+    if seen&2==0||version<10||version>4294967295{return .Err(.Inconsistent)};.Ok(())
+}
+priv fn peers(d:[u8])->Result<u64,Error>{
+    let c=Cursor{at:0};let total:u64=0
+    while c.at<d.len(){
+        if field(d,mut c)?!=10{return .Err(.Encoding)}
+        if total>=1{return .Err(.Bounds)}
+        peer(bytes(d,mut c,1024)?)?;total+=1
+    };.Ok(total)
+}
+// Independently decoded response fields, matched each expected envelope and
+// exact pinned lab identity. Current UTXO authority unavailable even if a
+// substituted responder claimed isSynced=true; mismatch itself is refused.
+pub fn observe(replies:[Vec<u8>])->Result<Status,Error>{
+    if replies.len()!=8{return .Err(.Bounds)}
+    let _=exact_text(unwrap(replies[0],.Network)?,"testnet")?
+    let i=info(unwrap(replies[1],.Info)?)?
+    let s=server(unwrap(replies[2],.ServerInfo)?)?
+    let sy=sync(unwrap(replies[3],.Sync)?)?
+    let c=counts(unwrap(replies[4],.Count)?)?
+    let h=exact_text(unwrap(replies[5],.Sink)?,expected_genesis())?
+    let d=dag(unwrap(replies[6],.Dag)?)?
+    let p=peers(unwrap(replies[7],.Peers)?)?
+    if i.version!=s.version||i.synced!=s.synced||s.synced!=sy||i.indexed!=s.indexed||
+       sy||s.indexed||i.mempool!=0||s.daa!=0||d.daa!=s.daa||d.sink!=h||c!=d.count||c!=[0u64;2]{return .Err(.Inconsistent)}
+    .Ok(Status{version:s.version.clone(),network:s.network.clone(),sink:move h,daa:s.daa,
+       block_estimate:c[0],header_estimate:c[1],peers:p,api:s.api,revision:s.revision,mempool:i.mempool})
+}
+pub fn valid_watch(address:str)->bool{
+    let .Some(a)=kaspa.address.decode(address) else{return false}
+    a.prefix=="kaspatest"
+}
+pub fn status_json(s:Status,watch:Option<str>)->Result<str,Error>{
+    if has_current_balance(s){return .Err(.Inconsistent)}
+    let .Some(v)=ascii(s.version) else{return .Err(.Encoding)}
+    let .Some(n)=ascii(s.network) else{return .Err(.Encoding)}
+    let .Some(h)=ascii(s.sink) else{return .Err(.Encoding)}
+    let w=if watch is .Some(a){if !valid_watch(a){return .Err(.InvalidAddress)};"\"${a}\""}else{"null"}
+    .Ok("{\"mode\":\"watch-only-local-rpc\",\"network\":\"${n}\",\"reportedServerVersion\":\"${v}\",\"reportedGenesisSink\":\"${h}\",\"reportedRpcApiVersion\":${s.api},\"reportedRpcApiRevision\":${s.revision},\"reportedVirtualDaa\":${observed_daa(s)},\"reportedBlockEstimate\":${s.block_estimate},\"reportedHeaderEstimate\":${s.header_estimate},\"reportedPeerCount\":${observed_peers(s)},\"reportedMempoolSize\":${s.mempool},\"synced\":false,\"utxoIndexed\":false,\"currentStateAuthority\":false,\"liveBalanceAvailable\":false,\"address\":${w},\"balance\":null,\"availability\":\"UnavailableUnsynced\",\"rpcTransportObserved\":true,\"loopbackCleartextUnauthenticated\":true,\"addressSentToNode\":false}")
+}

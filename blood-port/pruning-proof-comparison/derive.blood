@@ -1,0 +1,258 @@
+// Build level-local proof GHOSTDAG from proof parent relations and compact
+// target work plus pinned level floor. No externally supplied color/score/work
+// witnesses accepted; structure-only success is not a superior MLS proof.
+namespace kaspa.pruningproofstructure
+
+pub struct ProofRows {headers:Vec<u64>}
+pub struct DerivedRow {
+    header:u64,selected_parent:u64,blues:Vec<u64>,reds:Vec<u64>,
+    blue_score:u64,blue_work_be:Vec<u8>
+}
+pub struct DerivedLevel {rows:Vec<DerivedRow>}
+pub struct DerivedProof {
+    structure:StructureOnly,
+    levels:Vec<DerivedLevel>,
+    canonical_pow_checked:bool
+}
+@derive(Copy)
+pub enum DeriveError {
+    Shape(Error),
+    InvalidBits(u64),
+    Coloring(u64),
+    InvalidMetadata,
+    InvalidClaimedIdentity(u64),
+    InvalidPow(u64),
+    InvalidGenesis(u64),
+    CanonicalBound
+}
+fn copy_bytes(b:[u8])->Vec<u8> {
+    let out:Vec<u8>=[]
+    for x in b{out.push(x)}
+    move out
+}
+fn reverse(b:[u8])->Vec<u8> {
+    let out:Vec<u8>=[]
+    for j in 0..b.len(){out.push(b[b.len()-1-j])}
+    move out
+}
+fn proof_hash(pool:[u8],hash_id:u64)->Vec<u8> {
+    copy_bytes(pool[hash_id*32..hash_id*32+32])
+}
+fn row_hash(pool:[u8],header:HeaderMeta)->Vec<u8> {proof_hash(pool,header.hash_id)}
+fn work_floor(base:[u8],floor:[u8])->Vec<u8> {
+    if cmp(base,floor)<0{return copy_bytes(floor)}
+    copy_bytes(base)
+}
+fn mapped(rows:[u64],locals:[u64])->Vec<u64> {
+    let out:Vec<u64>=[]
+    for j in locals{out.push(rows[j])}
+    move out
+}
+
+// Reproduce known-parent filtering within proof level. Root is the
+// first supplied proof block, not necessarily network genesis; pinned
+// level GHOSTDAG inserts ORIGIN for that first unknown-parent child.
+fn derive_level(pool:[u8],headers:[HeaderMeta],bits_work:[u8],proof:ProofRows,genesis:u64,level:u64,max_level:u64,k:u64)
+    ->Result<DerivedLevel,DeriveError> {
+    let rs=proof.headers
+    let n=rs.len()
+    if n==0{return .Err(.Shape(.EmptyLevel))}
+    for j in 0..n {
+        if rs[j]>=headers.len(){return .Err(.InvalidMetadata)}
+        if headers[rs[j]].level<level{return .Err(.Shape(.WrongBlockLevel))}
+        for p in 0..j{if rs[p]==rs[j]{return .Err(.Shape(.DuplicateLevelHeader))}}
+    }
+    let floor=kaspa.blockwork.level_work_be(level.to_u8(),max_level.to_u8())
+    let keys:Vec<kaspa.ghostdag.BlockKey>=[]
+    let offsets:Vec<u64>=[0]
+    let edges:Vec<u64>=[]
+    for i in 0..n {
+        let h=headers[rs[i]]
+        let own=work_floor(bits_work[rs[i]*24..rs[i]*24+24],floor)
+        keys.push(kaspa.ghostdag.BlockKey {hash:row_hash(pool,h),own_work_le:reverse(own)})
+        let start=edges.len()
+        for pid in parent_ids(h,level,genesis) {
+            for j in 0..n {
+                if headers[rs[j]].hash_id!=pid{continue}
+                if j>=i{return .Err(.Shape(.ForwardParent))}
+                if cmp(headers[rs[j]].work_be,h.work_be)>=0{return .Err(.Shape(.HeaderWork))}
+                edges.push(j)
+            }
+        }
+        if i!=0&&start==edges.len(){return .Err(.Shape(.NoKnownParent))}
+        offsets.push(edges.len())
+    }
+    let .Some(colors)=kaspa.ghostdag.color_dag(keys,offsets,edges,k) else {return .Err(.Coloring(level))}
+    let out:Vec<DerivedRow>=[]
+    for j in 0..n {
+        let c=colors[j]
+        let sp=ORIGIN_PARENT
+        if j!=0{sp=rs[c.selected_parent]}
+        out.push(DerivedRow {header:rs[j],selected_parent:sp,blues:mapped(rs,c.blues),reds:mapped(rs,c.reds),
+            blue_score:c.blue_score,blue_work_be:reverse(c.blue_work_le)})
+    }
+    .Ok(DerivedLevel {rows:move out})
+}
+fn make_witness(l:DerivedLevel)->LevelWitness {
+    let hs:Vec<u64>=[]
+    let selected:Vec<u64>=[]
+    let scores:Vec<u64>=[]
+    let work:Vec<u8>=[]
+    for r in l.rows {
+        hs.push(r.header)
+        selected.push(r.selected_parent)
+        scores.push(r.blue_score)
+        for b in r.blue_work_be{work.push(b)}
+    }
+    LevelWitness {headers:move hs,selected:move selected,scores:move scores,work_be:move work}
+}
+// Trusted inputs must independently establish header identity/block-level/
+// bits/metadata authenticity. This function itself recomputes actual
+// local GHOSTDAG; it does not check claimed PoW or global header validity.
+pub fn derive_trusted(pool:[u8],headers:[HeaderMeta],bits:[u32],proof:[ProofRows],
+    genesis:u64,max_level:u64,m:u64,max_parents:u64,k:u64)->Result<DerivedProof,DeriveError> {
+    if max_level>=MAX_LEVELS||m==0||m>SCORE_LIMIT||k>kaspa.ghostdag.MAX_LAB_K||bits.len()!=headers.len(){return .Err(.InvalidMetadata)}
+    if proof.len()!=max_level+1{return .Err(.Shape(.LevelCount))}
+    let metadata=validate_meta(pool,headers,genesis,max_level,max_parents)
+    if metadata is .Err(e){return .Err(.Shape(e))}
+    let total:u64=0
+    for l in proof {
+        if l.headers.len()==0{return .Err(.Shape(.EmptyLevel))}
+        if l.headers.len()>MAX_HEADERS||l.headers.len()>MAX_LEVEL_OCCURRENCES-total{return .Err(.Shape(.Bound))}
+        total+=l.headers.len()
+    }
+    let base:Vec<u8>=[]
+    for j in 0..bits.len() {
+        let .Some(w)=kaspa.blockwork.calc_work_be(bits[j]) else {return .Err(.InvalidBits(j))}
+        for b in w{base.push(b)}
+    }
+    let derived:Vec<DerivedLevel>=[]
+    let witnesses:Vec<LevelWitness>=[]
+    for level in 0..proof.len() {
+        let result=derive_level(pool,headers,base,proof[level],genesis,level,max_level,k)
+        if result is .Err(e){return .Err(e)}
+        let .Ok(l)=move result else {return .Err(.InvalidMetadata)}
+        witnesses.push(make_witness(l))
+        derived.push(move l)
+    }
+    let result=inspect(pool,headers,witnesses,genesis,max_level,m,max_parents)
+    if result is .Err(e){return .Err(.Shape(e))}
+    let .Ok(receipt)=move result else {return .Err(.InvalidMetadata)}
+    .Ok(DerivedProof {structure:move receipt,levels:move derived,canonical_pow_checked:false})
+}
+
+// Canonical header path: verify actual supplied header identities and PoW
+// digest, derive actual block level, then create the trusted metadata.
+// Explicitly no nonce generation/search, no full network expected-target
+// (DAA) or header admission validation.
+pub const MAX_CANONICAL_HEADERS:u64=16
+pub struct ClaimedHeader {header:kaspa.header.Header,claimed_hash:Vec<u8>}
+pub struct CheckedHeaders {
+    pool:Vec<u8>,headers:Vec<HeaderMeta>,bits:Vec<u32>,genesis_id:u64,
+    pow_digests_le:Vec<PowDigest>
+}
+pub struct PowDigest {bytes:Vec<u8>} // empty only for canonical genesis bypass
+fn hash_header(h:kaspa.header.Header)->Option<Vec<u8>> {
+    let .Some(pre)=kaspa.header.preimage(h) else {return .None}
+    let digest=try {std.crypto.blake2b_keyed(b"BlockHash",pre,32)?} catch {
+        std.crypto.Blake2bError.InvalidKeyLength=>return .None,
+        std.crypto.Blake2bError.InvalidOutputLength=>return .None
+    }
+    .Some(move digest)
+}
+pub fn level_from_pow(pow_le:[u8],max:u64)->Option<u64> {
+    if pow_le.len()!=32||max>=MAX_LEVELS{return .None}
+    let bits:u64=0
+    for j in 0..32 {
+        let x=pow_le[j].to_u64()
+        if x==0{continue}
+        let width:u64=0
+        while x!=0 {width+=1;x=x>>1}
+        bits=j*8+width
+    }
+    if bits>=max{.Some(0)}else{.Some(max-bits)}
+}
+fn intern(mut pool:Vec<u8>,h:[u8])->Option<u64> {
+    if h.len()!=32{return .None}
+    let n=pool.len()/32
+    for j in 0..n{if cmp(pool[j*32..j*32+32],h)==0{return .Some(j)}}
+    if n>=MAX_HASHES{return .None}
+    for b in h{pool.push(b)}
+    .Some(n)
+}
+pub fn check_canonical_headers(input:[ClaimedHeader],genesis:[u8],max_level:u64,max_parents:u64)
+    ->Result<CheckedHeaders,DeriveError> {
+    if input.len()==0||input.len()>MAX_CANONICAL_HEADERS||genesis.len()!=32||max_level>=MAX_LEVELS
+        ||max_parents==0||max_parents>255||is_origin(genesis){return .Err(.CanonicalBound)}
+    let pool:Vec<u8>=[]
+    let .Some(g)=intern(mut pool,genesis) else {return .Err(.CanonicalBound)}
+    let out:Vec<HeaderMeta>=[]
+    let bits:Vec<u32>=[]
+    let digests:Vec<PowDigest>=[]
+    let refs:u64=0
+    for j in 0..input.len() {
+        let h=input[j].header
+        let claim=input[j].claimed_hash
+        if claim.len()!=32||h.level_counts.len()>255{return .Err(.InvalidClaimedIdentity(j))}
+        if h.blue_score>=SCORE_LIMIT||h.daa_score>=SCORE_LIMIT{return .Err(.Shape(.HeaderScore))}
+        let counts:u64=0
+        for count in h.level_counts {
+            if count>MAX_PARENT_REFS-refs-counts{return .Err(.CanonicalBound)}
+            counts+=count
+        }
+        refs+=counts
+        if h.parents.len()!=32*counts{return .Err(.InvalidClaimedIdentity(j))}
+        if h.level_counts.len()>0&&h.level_counts[0]>max_parents{return .Err(.Shape(.DirectParents))}
+        for p in 0..counts {
+            if is_origin(h.parents[p*32..p*32+32]){return .Err(.Shape(.OriginParent))}
+        }
+        let .Some(computed)=hash_header(h) else {return .Err(.InvalidClaimedIdentity(j))}
+        if computed!=claim{return .Err(.InvalidClaimedIdentity(j))}
+        let .Some(id)=intern(mut pool,claim) else {return .Err(.CanonicalBound)}
+        for old in out{if old.hash_id==id{return .Err(.InvalidMetadata)}}
+        let level=max_level
+        let digest:Vec<u8>=[]
+        if h.level_counts.len()==0 {
+            // Exactly pinned genesis exemption, but bind configured hash.
+            if id!=g{return .Err(.InvalidGenesis(j))}
+        } else {
+            if id==g{return .Err(.InvalidGenesis(j))}
+            if h.level_counts[0]==0{return .Err(.Shape(.DirectParents))}
+            let .Some(pow)=kaspa.pow_validation.check_claimed_header(h,copy_bytes(claim)) else {return .Err(.InvalidPow(j))}
+            if !pow.passed{return .Err(.InvalidPow(j))}
+            let .Some(actual_level)=level_from_pow(pow.pow_le,max_level) else {return .Err(.InvalidPow(j))}
+            level=actual_level
+            digest=pow.pow_le.clone()
+        }
+        let offsets:Vec<u64>=[0]
+        let raw_parents:Vec<u64>=[]
+        let at:u64=0
+        for n in h.level_counts {
+            for q in 0..n {
+                let .Some(p)=intern(mut pool,h.parents[at*32..at*32+32]) else {return .Err(.CanonicalBound)}
+                raw_parents.push(p)
+                at+=1
+            }
+            offsets.push(at)
+        }
+        out.push(HeaderMeta {hash_id:id,level:level,blue_score:h.blue_score,daa_score:h.daa_score,work_be:h.blue_work_be.clone(),
+            offsets:move offsets,parents:move raw_parents})
+        bits.push(h.bits)
+        digests.push(PowDigest {bytes:move digest})
+    }
+    let validated=validate_meta(pool,out,g,max_level,max_parents)
+    if validated is .Err(e){return .Err(.Shape(e))}
+    .Ok(CheckedHeaders {pool:move pool,headers:move out,bits:move bits,genesis_id:g,pow_digests_le:move digests})
+}
+pub fn derive_canonical(input:[ClaimedHeader],proof:[ProofRows],genesis:[u8],max_level:u64,m:u64,max_parents:u64,k:u64)
+    ->Result<DerivedProof,DeriveError> {
+    if max_level>=MAX_LEVELS||proof.len()!=max_level+1{return .Err(.Shape(.LevelCount))}
+    let result=check_canonical_headers(input,genesis,max_level,max_parents)
+    if result is .Err(e){return .Err(e)}
+    let .Ok(checked)=move result else {return .Err(.InvalidMetadata)}
+    let valid=derive_trusted(checked.pool,checked.headers,checked.bits,proof,checked.genesis_id,max_level,m,max_parents,k)
+    if valid is .Err(e){return .Err(e)}
+    let .Ok(receipt)=move valid else {return .Err(.InvalidMetadata)}
+    receipt.canonical_pow_checked=true
+    .Ok(move receipt)
+}

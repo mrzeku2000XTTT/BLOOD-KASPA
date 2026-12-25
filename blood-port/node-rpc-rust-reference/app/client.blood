@@ -1,0 +1,135 @@
+// Native Blood fixed read-only comparator for the pinned RPC service.
+// No arbitrary RPC payload, host, credentials, wallet or transaction operation.
+namespace kaspa.rpc_ref
+const MAX_REPLY:u64=4096
+const PATH:str="/protowire.RPC/MessageStream"
+struct Vector {name:str,id:u64,response_field:u32,wire:Vec<u8>}
+@derive(Copy)
+struct Var {value:u64,next:u64}
+priv fn var(d:[u8],from:u64)->Option<Var> {
+    let p=from;let n:u64=0
+    for i in 0..10 {
+        if p>=d.len(){return .None}
+        let b=d[p].to_u64();p+=1
+        if i==9 && b>1{return .None}
+        n=n|((b&127)<<(7*i))
+        if b<128 {
+            if i!=0 && b==0{return .None}
+            return .Some(Var {value:n,next:p})
+        }
+    }
+    .None
+}
+priv fn envelope_matches(d:[u8],id:u64,field:u32)->bool {
+    if d.len()==0 || d.len()>MAX_REPLY{return false}
+    let p:u64=0;let got_id:u64=0;let seen_id=false;let seen_field=false
+    while p<d.len() {
+        let .Some(k)=var(d,p) else {return false}
+        p=k.next
+        if k.value==808 {
+            if seen_id{return false}
+            seen_id=true
+            let .Some(n)=var(d,p) else {return false}
+            got_id=n.value;p=n.next
+        } else {
+            if k.value!=field.to_u64()*8+2 || seen_field{return false}
+            seen_field=true
+            let .Some(n)=var(d,p) else {return false}
+            if n.value>d.len()-n.next{return false}
+            p=n.next+n.value
+        }
+    }
+    seen_field && got_id==id
+}
+priv fn emit(v:Vector,d:[u8]) needs {std.sys.Stdio} fails {grpc.Status} {
+    let b=std.text.Builder.new()
+    b.push_str("RPC ${v.name} ")
+    for x in d {b.push_hex(x.to_u64(),2,.Lower)}
+    b.push_str("\n")
+    let result=try std.sys.Stdio.write_out(b.finish())
+    if result is .Err{fail grpc.Status.internal("bounded reply output failed")}
+}
+priv fn limits()->grpc.EnvelopeLimits {grpc.EnvelopeLimits {max_recv_message_bytes:MAX_REPLY,max_send_message_bytes:MAX_REPLY}}
+priv fn port_arg(s:str)->Option<u16> {
+    if s.len()==0 || s.len()>5{return .None}
+    let n:u64=0
+    for i in 0..s.len(){
+        let b=s.byte(i)
+        if b<48 || b>57{return .None}
+        n=n*10+(b-48).to_u64()
+    }
+    if n<1024 || n>65535{return .None}
+    .Some(n.to_u16())
+}
+priv fn mode_arg(s:str)->Option<u8> {
+    if s=="reference"{return .Some(0)}
+    if s=="blood"{return .Some(1)}
+    if s=="blood-dag"{return .Some(2)}
+    if s=="blood-subnetwork"{return .Some(3)}
+    .None
+}
+priv fn channel(port:u16)->grpc.Channel needs {std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Random,http.HostLookup} fails {grpc.Status} {
+    let c=grpc.ChannelConfig.cleartext("127.0.0.1",port)?.with_private_ips()
+        .with_connect_timeout_ms(2000).with_default_timeout_ms(6000)
+        .with_envelope_limits(limits()).with_queue_limits(16,32768)
+    grpc.Channel.open(move c)?
+}
+priv fn compare(mut ch:grpc.Channel,mode:u8)->bool needs {std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Stdio} fails {grpc.Status} {
+    let p=grpc.Channel.bidi_stream(mut ch,PATH,grpc.CallOptions.default().with_timeout_ms(6000))?
+    let tx=p.0;let rx=p.1
+    let vals=vectors()
+    if mode==2 || mode==3 {
+        let i=if mode==2 {vals.len()-2} else {vals.len()-1}
+        grpc.Channel.send(mut ch,tx,vals[i].wire)?
+        let e:Option<grpc.Status>=try {let _=grpc.Channel.recv(mut ch,rx)?;.None} catch {x=>.Some(x)}
+        grpc.Channel.release(mut ch,rx)
+        let .Some(status)=e else {return false}
+        if !(status.code is .Unimplemented){return false}
+        let result=try std.sys.Stdio.write_out("RPC UNIMPLEMENTED ${vals[i].name}\n")
+        return !(result is .Err)
+    }
+    let n=if mode==0 {vals.len()} else {vals.len()-2}
+    for i in 0..n {
+        let v=vals[i]
+        grpc.Channel.send(mut ch,tx,v.wire)?
+        let .Some(d)=grpc.Channel.recv(mut ch,rx)? else {return false}
+        if !envelope_matches(d,v.id,v.response_field){return false}
+        emit(v,d)?
+    }
+    grpc.Channel.half_close(mut ch,tx)?
+    let end=grpc.Channel.recv(mut ch,rx)?
+    grpc.Channel.release(mut ch,rx)
+    end.is_none()
+}
+priv fn execute()->u8 needs {std.sys.Env,std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Random,http.HostLookup,std.sys.Stdio} {
+    let .Some(s)=std.sys.Env.arg(0) else {return 3}
+    let .Some(m)=std.sys.Env.arg(1) else {return 3}
+    if std.sys.Env.arg(2).is_some(){return 3}
+    let .Some(port)=port_arg(s) else {return 3}
+    let .Some(mode)=mode_arg(m) else {return 3}
+    let ch:grpc.Channel=try {channel(port)?} catch {e=>{std.sys.Stdio.eprintln("local RPC channel: ${e.message}");return 1}}
+    let passed=try {compare(mut ch,mode)?} catch {e=>{std.sys.Stdio.eprintln("local RPC compare: ${e.message}");false}}
+    grpc.Channel.close(move ch)
+    if !passed{return 1}
+    let result=try std.sys.Stdio.write_out("RPC COMPLETE ${m}\n")
+    if result is .Err{return 1}
+    0
+}
+pub fn main()->u8 needs {std.sys.Env} {
+    provide {http.LiteralLookup,std.sys.SystemStdio,std.sys.Net.Live,std.sys.Poll.Live,std.sys.Clock.Live,std.sys.Random.Live} {execute()}
+}
+test "pure fixed CLI denies arbitrary host and method" {
+    assert port_arg("127.0.0.1").is_none() && port_arg("80").is_none() && port_arg("65536").is_none()
+    assert port_arg("1024")==.Some(1024)
+    assert mode_arg("reference")==.Some(0) && mode_arg("submit").is_none()
+}
+test "pure response envelope validates identity and exact response kind only" {
+    let raw=sample_response()
+    assert envelope_matches(raw,0,1089)
+    assert !envelope_matches(raw,1,1089) && !envelope_matches(raw,0,1088)
+    let duplicate=raw.clone()
+    for b in raw{duplicate.push(b)}
+    assert !envelope_matches(duplicate,0,1089)
+    assert !envelope_matches(raw[0..raw.len()-1],0,1089)
+    assert !envelope_matches([255],0,1089)
+}

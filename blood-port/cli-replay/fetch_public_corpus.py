@@ -8,7 +8,7 @@ BASE="https://raw.githubusercontent.com/kaspanet/rusty-kaspa/2607c4629fe3eddad4e
 manifest=json.loads((Path(__file__).with_name("public-corpus-sha256.json")).read_text())
 for name,want in manifest.items():
     p=ROOT/name
-    if not any(p.resolve().is_relative_to(ROOT/sub) for sub in ("testing/integration/testdata", "crypto/txscript", "crypto/muhash", "crypto/hashes", "crypto/smt", "protocol/p2p/proto", "consensus/core/src", "consensus/pow/src", "consensus/src/processes", "consensus/src/model/stores", "consensus/src/pipeline/header_processor", "consensus/src/pipeline/body_processor", "consensus/seq-commit/src", "consensus/src/pipeline/virtual_processor")):
+    if not any(p.resolve().is_relative_to(ROOT/sub) for sub in ("testing/integration/testdata", "crypto/txscript", "crypto/muhash", "crypto/hashes", "crypto/smt", "crypto/merkle", "protocol/p2p/proto", "consensus/core/src", "consensus/pow/src", "consensus/src/processes", "consensus/src/model/stores", "consensus/src/pipeline/header_processor", "consensus/src/pipeline/body_processor", "consensus/seq-commit/src", "consensus/src/pipeline/virtual_processor")):
         raise RuntimeError("unsafe manifest path")
     if p.is_file() and hashlib.sha256(p.read_bytes()).hexdigest()==want:
         print("verified",name); continue

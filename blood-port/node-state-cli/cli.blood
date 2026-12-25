@@ -1,0 +1,180 @@
+// Standalone native *fixture-only* offline state CLI. Actual callable service
+// does validation and persistence; this entrypoint never accepts arbitrary
+// checkpoint, state image, file path or consensus authority from arguments.
+namespace kaspa.node_state_cli
+
+pub const SNAPSHOT:str="blood-state-lab-v1.snapshot"
+pub const WAL:str="blood-state-lab-v1.wal"
+pub const INTENT:str="blood-state-lab-v1.intent"
+pub const EXPECTED_PIN:str="dcc0871a862f4d8ee77d3ab48f150996e530e92b675856252444dfd4bc36bba3"
+
+@derive(Copy,Eq)
+pub enum Action {Help,Version,Pin,Init,Initial,Replayed,Reverted,Replay,Inverse,Denied}
+pub fn command(args:[str])->Action{
+    if args.len()==1{
+        if args[0]=="--help" || args[0]=="-h"{return .Help}
+        if args[0]=="--version"{return .Version}
+        if args[0]=="--fixture-pin"{return .Pin}
+    }
+    if args.len()<2 || args[0]!="--offline-lab"{return .Denied}
+    if args.len()==2 && args[1]=="init"{return .Init}
+    if args.len()==3 && args[1]=="status"{
+        if args[2]=="initial"{return .Initial}
+        if args[2]=="replayed"{return .Replayed}
+        if args[2]=="reverted"{return .Reverted}
+    }
+    if args.len()==3 && args[1]=="replay" && args[2]==EXPECTED_PIN{return .Replay}
+    if args.len()==4 && args[1]=="inverse" && args[2]==EXPECTED_PIN && args[3]=="--authorize-inverse"{return .Inverse}
+    .Denied
+}
+fn bytes32(b:[u8])->[u8;32]{let v:[u8;32]=[0u8;32];for i in 0..32{v[i]=b[i]};v}
+pub fn hex(bytes:[u8])->Option<str>{
+    let out=std.bytes.Bytes.new()
+    let digits="0123456789abcdef"
+    for b in bytes{
+        out.push_byte(digits.byte((b>>4).to_u64()))
+        out.push_byte(digits.byte((b&15).to_u64()))
+    }
+    try {.Some(out.to_str()?)} catch {std.Malformed {..}=>.None}
+}
+pub fn pinned(raw:[u8])->bool{
+    if raw!=expected_request(){return false}
+    kaspa.node_replay_service.intent_digest(raw)==.Some(bytes32(expected_request_digest())) &&
+        hex(expected_request_digest())==.Some(EXPECTED_PIN)
+}
+pub fn claim_for(a:Action)->Option<kaspa.node_replay_service.Claim>{
+    if a is .Initial || a is .Init || a is .Reverted || a is .Inverse{
+        let rev:u64=if a is .Inverse || a is .Reverted {2} else {0}
+        return .Some(kaspa.node_replay_service.Claim {revision:rev,checkpoint:[1u8;32],
+            root:bytes32(root_0()),marker_digest:[0u8;32]})
+    }
+    if a is .Replay || a is .Replayed{
+        return .Some(kaspa.node_replay_service.Claim {revision:1,checkpoint:[3u8;32],
+            root:bytes32(root_2()),marker_digest:bytes32(both_digest())})
+    }
+    .None
+}
+fn offline_trust()->kaspa.node_replay_service.OfflineAuthority{
+    // Only this pinned PUBLIC synthetic laboratory fixture may use these
+    // explicit scoped claims; no externally supplied trust or node state.
+    kaspa.node_replay_service.OfflineAuthority{offline_only:true,checkpoint_authenticated:true}
+}
+fn step_authority()->kaspa.replay_driver.Authority{
+    kaspa.replay_driver.Authority{roots_authenticated:true,source_contexts_authenticated:true,
+        accepted_refs_authenticated:true,replay:kaspa.replay_orchestrator.Trust{
+        utxo_view_complete:true,source_order_authenticated:true,remaining_source_rules_complete:true,coinbase_accounting_resolved:true}}
+}
+fn fixed_authorization()->kaspa.node_replay_service.Authorization{
+    kaspa.node_replay_service.Authorization{offline_only:true,intent_authenticated:true,
+        expected_intent_digest:bytes32(expected_request_digest()),start:offline_trust(),
+        chain:kaspa.chain_replay.Authority{predecessor_authenticated:true,checkpoint_path_authenticated:true,source_order_authenticated:true},
+        steps:[step_authority(),step_authority()]}
+}
+pub fn status_json(s:kaspa.node_replay_service.Status)->Option<str>{
+    let c=kaspa.node_replay_service.claim(s)
+    let .Some(cp)=hex(c.checkpoint) else{return .None}
+    let .Some(root)=hex(c.root) else{return .None}
+    let .Some(receipt)=hex(c.marker_digest) else{return .None}
+    let .Some(img)=hex(kaspa.node_replay_service.snapshot_digest(s)) else{return .None}
+    let .Some(raw)=hex(kaspa.node_replay_service.status_bytes(s)) else{return .None}
+    let count=kaspa.node_replay_service.state_count(s)
+    if kaspa.node_replay_service.evidence_scope(s)!=.OfflineClaimOnly{return .None}
+    .Some("{\"mode\":\"offline-public-fixture-lab\",\"evidenceScope\":\"OfflineClaimOnly\",\"native\":true,\"fullAdmission\":false,\"networkSupported\":false,\"synced\":false,\"revision\":${c.revision},\"checkpoint\":\"${cp}\",\"root\":\"${root}\",\"receiptDigest\":\"${receipt}\",\"snapshotDigest\":\"${img}\",\"utxoRecords\":${count},\"intentDigest\":\"${EXPECTED_PIN}\",\"statusHex\":\"${raw}\"}")
+}
+fn error_text(e:kaspa.node_replay_service.Error)->str {
+    match e {
+        .NotOffline=>"offline mode required",
+        .MissingCheckpointAuthority=>"missing offline checkpoint authority",
+        .MissingIntentAuthority=>"missing explicit retained intent authority",
+        .IntentDigestMismatch=>"intent digest mismatch",
+        .InvalidSnapshot=>"invalid or unreadable local snapshot/WAL",
+        .InvalidClaim=>"expected offline checkpoint claim does not match",
+        .InvalidIntent=>"invalid retained intent",
+        .Bounds=>"bounded input limit exceeded",
+        .ReceiptMismatch=>"local receipt mismatch",
+        .CommitUnknown=>"durable outcome uncertain; do not retry blindly",
+        .Persistence(p)=>match p {
+            .CommitUnknown=>"durable outcome uncertain; do not retry blindly",
+            .IncompleteTail=>"incomplete WAL; reconcile externally",
+            .Diverged=>"different or later journal generation",
+            .BeforeRootMismatch=>"predecessor root does not match",
+            .AfterRootMismatch=>"successor root does not match",
+            .Stale=>"stale revision",
+            .NeedsCheckpoint=>"journal checkpoint required",
+            .ChainRejected(_)=>"bounded accepted-past replay rejected",
+            _=>"persistence validation refused"
+        }
+    }
+}
+fn out(msg:str)->u8 needs {std.sys.Stdio}{
+    try {std.sys.Stdio.write_out(std.bytes.of_str(msg))?;0} catch {std.sys.IoError {..}=>1}
+}
+fn reject(msg:str)->u8 needs {std.sys.Stdio}{
+    std.sys.Stdio.eprintln(msg);2
+}
+fn absent(path:str)->bool needs {std.sys.Fs}{
+    let r=try std.sys.Fs.lstat(path)
+    if r is .Err(e){return e.kind is .NotFound}
+    false
+}
+fn read_pinned()->Option<Vec<u8>> needs {std.sys.Fs}{
+    let .Ok(data)=try std.sys.Fs.read_regular_bounded_nofollow(INTENT,kaspa.node_replay_service.MAX_INTENT) else{return .None}
+    if !pinned(data.view_of()){return .None}
+    let bytes:Vec<u8>=[]
+    for b in data.view_of(){bytes.push(b)}
+    .Some(move bytes)
+}
+// No arbitrary filesystem paths accepted; fixed reserved names in the
+// caller's dedicated *empty private* cwd. No deletes or overwrites of
+// existing files. Incomplete initial pair is intentionally not repaired.
+fn setup()->u8 needs {std.sys.Fs,std.sys.Stdio}{
+    if !absent(SNAPSHOT) || !absent(WAL) || !absent(INTENT){
+        return reject("Refusing existing lab files (including links). Use a fresh empty private directory.")
+    }
+    let raw=expected_request()
+    if !pinned(raw){return reject("Embedded public fixture digest mismatch")}
+    // Independent exact initial claim is embedded from published fixture.
+    let .Some(c)=claim_for(.Init) else{return reject("Initial fixture claim invalid")}
+    let r=kaspa.node_replay_service.initialize(SNAPSHOT,WAL,rows_0(),c,offline_trust())
+    if r is .Err(e){return reject("Offline fixture initialization refused or uncertain: ${error_text(e)}. Preserve files.")
+    }
+    let .Ok(s)=r else{return reject("Initialization uncertain; preserve files")}
+    if !absent(INTENT){return reject("Unexpected intent path appeared; preserve files")}
+    if (try std.sys.Fs.write_durable(INTENT,raw,std.os.SyncMode.Stable)) is .Err{
+        return reject("Intent retention uncertain; preserve files, use new empty private directory")
+    }
+    if read_pinned().is_none(){return reject("Retained fixture intent verification failed; preserve files")}
+    let .Some(json)=status_json(s) else{return reject("State status encoding failed; preserve files")}
+    out("${json}\n")
+}
+fn run_existing(a:Action)->u8 needs {std.sys.Fs,std.sys.Stdio}{
+    let .Some(raw)=read_pinned() else{return reject("Missing, altered, oversized or nonregular retained pinned fixture intent; no mutation")}
+    let result=if a is .Replay{
+        kaspa.node_replay_service.execute(SNAPSHOT,WAL,raw,fixed_authorization())
+    } else if a is .Inverse{
+        kaspa.node_replay_service.inverse(SNAPSHOT,WAL,raw,fixed_authorization(),true)
+    } else {
+        let .Some(c)=claim_for(a) else{return reject("Expected state claim required")}
+        kaspa.node_replay_service.reopen(SNAPSHOT,WAL,c,offline_trust())
+    }
+    if result is .Err(e){return reject("Offline fixture state refused or uncertain: ${error_text(e)}. Preserve files.")}
+    let .Ok(s)=result else{return reject("Unexpected service result; preserve files")}
+    let .Some(json)=status_json(s) else{return reject("State status encoding failed; preserve files")}
+    out("${json}\n")
+}
+pub fn main()->u8 needs {std.sys.Env,std.sys.Fs,std.sys.Stdio}{
+    let args:Vec<str>=[]
+    for i in 0..5{
+        let .Some(a)=std.sys.Env.arg(i) else{break}
+        args.push(a)
+    }
+    if std.sys.Env.arg(5).is_some(){return reject("Too many command arguments")}
+    match command(args){
+        .Help=>out("blood-state-lab 0.10.0-dev: native PUBLIC FIXTURE ONLY, offline.\nRun in an empty private scratch directory. Fixed reserved local filenames; no custom paths, wallet, network, full block admission or actual Kaspa consensus status.\n--fixture-pin | --version | --help\n--offline-lab init\n--offline-lab status initial|replayed|reverted\n--offline-lab replay <exact pinned fixture intent digest>\n--offline-lab inverse <exact pinned fixture intent digest> --authorize-inverse\nOnly the embedded public signed witness history with synthetic later checkpoint claims is supported. Every reported state is OfflineClaimOnly. No deletion or partial-tail repair.\n"),
+        .Version=>out("blood-state-lab 0.10.0-dev; Blood 0.0.22; pinned Rusty Kaspa v2.3.0; offline fixture only\n"),
+        .Pin=>out("${EXPECTED_PIN}\n"),
+        .Init=>setup(),
+        .Denied=>reject("Unsupported command or missing exact offline fixture authorization. Use --help."),
+        a=>run_existing(a)
+    }
+}

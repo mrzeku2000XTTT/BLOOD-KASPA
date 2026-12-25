@@ -1,0 +1,251 @@
+// Pinned RPC KaspadRequest/KaspadResponse subset. No live state, wallet,
+// mempool or write methods. Source-only immutable local genesis evidence.
+namespace kaspa.rpc_lab
+
+pub const MAX_MESSAGE:u64=4096
+pub const MAX_CALLS:u64=16
+const SERVER_VERSION:str="Blood 0.10 genesis-only lab"
+pub struct State {
+    priv driver:kaspa.delivery.Driver,
+    priv header:Vec<u8>,priv tx:Vec<u8>,
+    priv genesis:[u8;32],priv blue_score:u64,priv virtual_daa:u64
+}
+@derive(Copy)
+struct Var {value:u64,next:u64}
+struct Req {id:u64,field:u32,payload:Vec<u8>}
+pub enum Reply { Message(Vec<u8>), Malformed, Unsupported }
+@derive(Copy)
+struct BlockQuery {id:[u8;32],transactions:bool}
+priv fn cp(data:[u8])->Vec<u8> {
+    let out:Vec<u8>=[]
+    for b in data {out.push(b)}
+    move out
+}
+priv fn bytes(s:str)->Vec<u8> {
+    let out:Vec<u8>=[]
+    for i in 0..s.len() {out.push(s.byte(i))}
+    move out
+}
+priv fn hex(data:[u8])->Vec<u8> {
+    let out:Vec<u8>=[]
+    let alphabet="0123456789abcdef"
+    for b in data {out.push(alphabet.byte((b>>4).to_u64()));out.push(alphabet.byte((b&15).to_u64()))}
+    move out
+}
+priv fn nibble(b:u8)->Option<u8> {
+    if b>=48 && b<=57 {return .Some(b-48)}
+    if b>=97 && b<=102 {return .Some(b-87)}
+    .None
+}
+priv fn decode_hex32(data:[u8])->Option<[u8;32]> {
+    if data.len()!=64 {return .None}
+    let h:[u8;32]=[0u8;32]
+    for i in 0..32 {
+        let .Some(a)=nibble(data[2*i]) else {return .None}
+        let .Some(b)=nibble(data[2*i+1]) else {return .None}
+        h[i]=(a<<4)|b
+    }
+    .Some(h)
+}
+priv fn read_var(d:[u8],at:u64)->Option<Var> {
+    let p=at
+    let v:u64=0
+    for i in 0..10 {
+        if p>=d.len(){return .None}
+        let b=d[p].to_u64();p+=1
+        if i==9 && b>1{return .None}
+        v=v|((b&127)<<(7*i))
+        if b<128 {
+            if i!=0 && b==0{return .None}
+            return .Some(Var {value:v,next:p})
+        }
+    }
+    .None
+}
+priv fn put_var(mut d:Vec<u8>,v:u64) {
+    let n=v
+    while n>=128 {d.push(((n&127)|128).to_u8());n=n>>7}
+    d.push(n.to_u8())
+}
+priv fn scalar(mut d:Vec<u8>,f:u32,v:u64) {
+    if v==0{return}
+    put_var(mut d,f.to_u64()*8);put_var(mut d,v)
+}
+priv fn msg(mut d:Vec<u8>,f:u32,v:[u8]) {
+    put_var(mut d,f.to_u64()*8+2);put_var(mut d,v.len())
+    for b in v {d.push(b)}
+}
+priv fn text(mut d:Vec<u8>,f:u32,v:[u8]) {
+    if v.len()>0 {msg(mut d,f,v)}
+}
+priv fn parse_req(d:[u8])->Option<Req> {
+    if d.len()==0 || d.len()>MAX_MESSAGE{return .None}
+    let at:u64=0;let id:u64=0;let have_id=false
+    let field:u32=0;let payload:Vec<u8>=[]
+    while at<d.len() {
+        let .Some(k)=read_var(d,at) else {return .None}
+        at=k.next
+        if k.value==808 {
+            if have_id{return .None}
+            have_id=true
+            let .Some(n)=read_var(d,at) else {return .None}
+            id=n.value;at=n.next
+        } else {
+            let f=k.value>>3
+            if field!=0 || k.value&7!=2 || f<1001 || f>1124 {return .None}
+            let .Some(n)=read_var(d,at) else {return .None}
+            if n.value>d.len()-n.next{return .None}
+            field=f.to_u32();at=n.next+n.value
+            payload=cp(d[n.next..at])
+        }
+    }
+    if field==0{return .None}
+    .Some(Req {id:id,field:field,payload:move payload})
+}
+priv fn block_query(d:[u8])->Option<BlockQuery> {
+    let at:u64=0;let seen_hash=false;let seen_tx=false
+    let id:[u8;32]=[0u8;32];let tx=false
+    while at<d.len() {
+        let .Some(k)=read_var(d,at) else {return .None}
+        at=k.next
+        if k.value==10 {
+            if seen_hash{return .None}
+            seen_hash=true
+            let .Some(n)=read_var(d,at) else {return .None}
+            if n.value!=64 || n.value>d.len()-n.next{return .None}
+            let .Some(hash)=decode_hex32(d[n.next..n.next+64]) else {return .None}
+            id=hash;at=n.next+64
+        } else if k.value==24 {
+            if seen_tx{return .None}
+            seen_tx=true
+            let .Some(n)=read_var(d,at) else {return .None}
+            if n.value>1{return .None}
+            tx=n.value==1;at=n.next
+        } else {return .None}
+    }
+    if !seen_hash{return .None}
+    .Some(BlockQuery {id:id,transactions:tx})
+}
+priv fn make_header(h:kaspa.header.Header,hash:[u8])->Option<Vec<u8>> {
+    // The configured public TN10 genesis has no direct or higher parents and
+    // zero blue-work; refuse wider projection domains rather than fabricate.
+    if h.level_counts.len()!=0 || h.parents.len()!=0 || h.blue_work_be!=Vec.filled(24,0u8) || hash.len()!=32{return .None}
+    let out:Vec<u8>=[]
+    scalar(mut out,1,h.version.to_u64())
+    text(mut out,3,hex(h.hash_merkle_root))
+    text(mut out,4,hex(h.accepted_id_merkle_root))
+    text(mut out,5,hex(h.utxo_commitment))
+    scalar(mut out,6,h.timestamp)
+    scalar(mut out,7,h.bits.to_u64())
+    scalar(mut out,8,h.nonce)
+    scalar(mut out,9,h.daa_score)
+    text(mut out,10,bytes("0"))
+    scalar(mut out,13,h.blue_score)
+    text(mut out,14,hex(h.pruning_point))
+    text(mut out,15,hex(hash))
+    .Some(move out)
+}
+priv fn make_coinbase(t:kaspa.txlab.Tx)->Option<Vec<u8>> {
+    // Genesis only, no ordinary transaction/wallet projection.
+    if t.version!=0 || t.inputs.len()!=0 || t.outputs.len()!=0 || t.subnet.len()!=20 || t.payload.len()>256{return .None}
+    let out:Vec<u8>=[]
+    scalar(mut out,1,t.version.to_u64())
+    scalar(mut out,4,t.lock_time)
+    text(mut out,5,hex(t.subnet))
+    scalar(mut out,6,t.gas)
+    text(mut out,8,hex(t.payload))
+    scalar(mut out,10,t.storage_mass)
+    .Some(move out)
+}
+pub fn initialize(c:kaspa.checkpoint.Capture)->Option<State> {
+    let .Some(driver)=kaspa.delivery.bootstrap(c) else {return .None}
+    let s=kaspa.delivery.summary(driver)
+    let .Some(w)=kaspa.peerstream.decode_envelope(c.block,MAX_MESSAGE) else {return .None}
+    let .Some(bw)=kaspa.peerstream.decode_envelope(c.body,MAX_MESSAGE) else {return .None}
+    let .Some(block)=kaspa.peerblockbody.decode_block(w.payload) else {return .None}
+    let .Some(seed)=kaspa.genesis_bootstrap.verify_fixture(.Testnet10,block.header.canonical,bw.payload) else {return .None}
+    let meta=kaspa.genesis_bootstrap.metadata(seed)
+    if s.trusted_checkpoint!=s.genesis || s.committed_utxo_count!=0 || block.body.transactions.len()!=1 ||
+        block.header.hash!=cp(s.genesis) || meta.virtual_daa_score!=0 ||
+        kaspa.delivery.known(driver,s.genesis)!=.Some(.Body) {return .None}
+    let .Some(h)=make_header(block.header.header,block.header.hash) else {return .None}
+    let .Some(t)=make_coinbase(block.body.transactions[0].tx) else {return .None}
+    .Some(State {driver:move driver,header:move h,tx:move t,genesis:s.genesis,
+        blue_score:meta.genesis_blue_score,virtual_daa:meta.virtual_daa_score})
+}
+// Explicit internal lab feed of one archival candidate through the real queue.
+// Not exposed over RPC. Keeps only evidence, never a newly trusted block.
+pub fn attach_blocked_evidence(mut s:State,h:[u8],id:[u8;32],r:[u8],tm:u64)->bool {
+    if kaspa.delivery.offer_header(mut s.driver,h,id)!=.Inserted{return false}
+    if kaspa.delivery.begin_delivery(mut s.driver,id,.Body).is_none(){return false}
+    if kaspa.delivery.receive(mut s.driver,r)!=.LinkedToQueue{return false}
+    if kaspa.delivery.review(mut s.driver,id,tm)!=.Some(.WaitingHeaders){return false}
+    let .Some(status)=kaspa.delivery.status(s.driver,id) else {return false}
+    status.body is .Some(.Accepted(_)) && kaspa.delivery.known(s.driver,id).is_none() &&
+        kaspa.delivery.summary(s.driver).trusted_checkpoint==s.genesis
+}
+pub fn evidence_count(s:State)->u64 {kaspa.delivery.summary(s.driver).linked_bodies}
+priv fn make_error(reason:str)->Vec<u8> {
+    let err:Vec<u8>=[];text(mut err,1,bytes(reason))
+    let out:Vec<u8>=[];msg(mut out,1000,err)
+    move out
+}
+priv fn wrap(id:u64,field:u32,payload:[u8])->Reply {
+    let result:Vec<u8>=[]
+    scalar(mut result,101,id);msg(mut result,field,payload)
+    if result.len()>MAX_MESSAGE{return .Malformed}
+    .Message(move result)
+}
+pub fn dispatch(s:State,wire:[u8])->Reply {
+    let .Some(r)=parse_req(wire) else {return .Malformed}
+    let out:Vec<u8>=[]
+    if r.field==1025 {
+        let .Some(q)=block_query(r.payload) else {return .Malformed}
+        if q.id!=s.genesis {
+            if kaspa.delivery.status(s.driver,q.id).is_some() {
+                return wrap(r.id,1026,make_error("Block is unadmitted archive evidence; authenticated context missing"))
+            }
+            return wrap(r.id,1026,make_error("No authenticated local block"))
+        }
+        if kaspa.delivery.known(s.driver,q.id)!=.Some(.Body) {return .Malformed}
+        let b:Vec<u8>=[]
+        msg(mut b,1,s.header)
+        if q.transactions {msg(mut b,2,s.tx)}
+        // RpcBlock has optional verbose_data; not invented in this service.
+        msg(mut out,3,b)
+        return wrap(r.id,1026,out)
+    }
+    let matched=match r.field {
+        1001|1012|1033|1054|1063|1088|1092|1094=>true,
+        _=>false
+    }
+    // Every write, subscription, wallet/UTXO, fee, mining and unimplemented
+    // DAG operation refused without interpreting any nested fields.
+    if !matched{return .Unsupported}
+    if r.payload.len()!=0{return .Malformed}
+    match r.field {
+        1001=>{text(mut out,1,bytes("testnet"))},
+        1012=>{text(mut out,1,hex(s.genesis))},
+        1033=>{
+            // The authenticated local set consists only of genesis; queue
+            // observations are deliberately excluded from both counts.
+            if kaspa.delivery.known(s.driver,s.genesis)!=.Some(.Body){return .Malformed}
+            scalar(mut out,1,1);scalar(mut out,2,1)
+        },
+        1054=>{scalar(mut out,1,s.blue_score)},
+        1063=>{
+            // no P2P node id, notify command, UTXO index or real mempool/sync.
+            text(mut out,3,bytes(SERVER_VERSION));scalar(mut out,12,1)
+        },
+        1092=>{
+            // apiVersion/revision deliberately zero: do not claim complete
+            // official API compatibility. Network ID includes suffix.
+            text(mut out,3,bytes(SERVER_VERSION));text(mut out,4,bytes("testnet-10"))
+            scalar(mut out,7,s.virtual_daa)
+        },
+        1088|1094=>{}, // empty Ping response and explicit proto3 false sync
+        _=>{return .Unsupported}
+    }
+    // All eight empty-request supported methods have response field +1.
+    wrap(r.id,r.field+1,out)
+}

@@ -1,0 +1,320 @@
+// Original Custom450 archive, only exact sealed prefix and actual source
+// transaction/reward/sequence/state composition. No live PoW admission.
+namespace kaspa.archive_ordinary_extended
+
+@derive(Copy,Eq)
+pub enum Scope { CustomArchiveSkipPowOnly }
+@derive(Copy)
+pub enum Error { Scope,Bounds,Boundary(kaspa.genesis_coinbase_archive.Error),
+    Context(kaspa.archive_context.Error),History(kaspa.historical_extended.Error),
+    Binding(u64),State(u64),Source(u64),Reward(u64),Sequence(u64) }
+pub struct Lane {tip:Vec<u8>,last_blue:u64}
+pub struct LaneState {blue:u64,commit:Vec<u8>,coinbase:Lane,native:Option<Lane>}
+pub struct Sequence {
+    context:Vec<u8>,shortcut_row:u64,shortcut_digest:Vec<u8>,
+    activity_coinbase:Vec<u8>,activity_native:Vec<u8>,native_count:u64,
+    coinbase_parent:Vec<u8>,native_parent:Option<Vec<u8>>,
+    payloads:Vec<Vec<u8>>,payload_root:Vec<u8>,lanes_root:Vec<u8>,
+    activity_root:Vec<u8>,payload_context:Vec<u8>,state_root:Vec<u8>,
+    state:LaneState
+}
+pub struct Frame {
+    row:u64,id:Vec<u8>,selected:u64,sources:Vec<u64>,daa:u64,
+    before_root:Vec<u8>,after_root:Vec<u8>,utxo_count:u64,
+    accepted_count:u64,declined_count:u64,own_count:u64,
+    source_fees:Vec<u64>,reward_values:Vec<u64>,sequence:Sequence
+}
+pub struct Proof {priv frames:Vec<Frame>,priv bounds:Vec<kaspa.historical_extended.Bound>,
+    priv prior:kaspa.genesis_coinbase_archive.Frame}
+pub fn proof_scope(_p:Proof)->Scope{.CustomArchiveSkipPowOnly}
+pub fn frames(p:Proof)->Vec<Frame>{p.frames.clone()}
+pub fn at(p:Proof,row:u64)->Option<Frame>{
+    if row<213||row>=213+p.frames.len(){return .None}
+    .Some(p.frames[row-213].clone())
+}
+pub fn state_rows(p:Proof,row:u64)->Option<Vec<kaspa.utxostate.Record>>{
+    if row<211||row>=211+p.bounds.len(){return .None}
+    .Some(kaspa.historical_extended.rows(p.bounds[row-211]))
+}
+pub fn boundary(p:Proof)->kaspa.genesis_coinbase_archive.Frame{p.prior.clone()}
+fn vec(a:[u8])->Vec<u8>{let v:Vec<u8>=[];for b in a{v.push(b)};move v}
+fn push(mut v:Vec<u8>,a:[u8]){for b in a{v.push(b)}}
+fn le(mut v:Vec<u8>,n:u64){for i in 0..8{v.push(((n>>(8*i))&255).to_u8())}}
+fn zero()->Vec<u8>{Vec.filled(32,0u8)}
+fn b3(tag:[u8],a:[u8])->Option<Vec<u8>>{
+    if tag.len()>32{return .None}
+    let k:[u8;32]=[0u8;32]
+    for i in 0..tag.len(){k[i]=tag[i]}
+    .Some(vec(std.hash.blake3_keyed(k,a)))
+}
+fn pair(tag:[u8],a:[u8],b:[u8])->Option<Vec<u8>>{
+    if a.len()!=32||b.len()!=32{return .None}
+    let v=vec(a);push(mut v,b);b3(tag,v)
+}
+fn ck()->Option<Vec<u8>>{let n=Vec.filled(20,0u8);n[0]=1;kaspa.seqcommit.lane_key(n)}
+fn nk()->Option<Vec<u8>>{kaspa.seqcommit.lane_key(Vec.filled(20,0u8))}
+fn active(l:Lane)->Option<Vec<u8>>{
+    if l.tip.len()!=32{return .None}
+    let msg=l.tip.clone();le(mut msg,l.last_blue)
+    b3(b"SeqCommitActiveLeaf",msg)
+}
+fn recent(l:Lane,blue:u64)->bool{l.tip.len()==32 && l.last_blue<blue && blue-l.last_blue<=200}
+fn miner_leaf(id:[u8],work:[u8],cb:kaspa.peerblockbody.TxWitness)->Option<Vec<u8>>{
+    if id.len()!=32||work.len()!=24{return .None}
+    let p=kaspa.txhash3.payload_digest(cb.tx.payload)?
+    let m=vec(id);let start:u64=0
+    while start<24 && work[start]==0{start+=1}
+    le(mut m,24-start);push(mut m,work[start..24]);push(mut m,p)
+    b3(b"SeqCommitMinerPayloadLeaf",m)
+}
+// Pure lane-state transition for the supported two lanes. Inputs to this
+// private function are assembled by the actual sealed transaction adapter.
+// No generic caller-supplied proof or public claimed-root acceptance path.
+// Retain untouched lane's old score; after current-F expiry a re-touch
+// anchors on the parent commitment, not on its stale tip.
+fn transition(parent:LaneState,blue:u64,ctx:[u8],shortcut_row:u64,shortcut:[u8],
+    cb_flat:[u8],native_flat:[u8],payloads:Vec<Vec<u8>>)->Option<Sequence>{
+    if parent.commit.len()!=32||parent.blue>=blue||ctx.len()!=32||shortcut.len()!=32||
+        cb_flat.len()!=32||native_flat.len()%32!=0||native_flat.len()>4096||
+        payloads.len()==0||payloads.len()>81||
+        parent.coinbase.last_blue>parent.blue{return .None}
+    if parent.native is .Some(old){if old.last_blue>parent.blue||old.tip.len()!=32{return .None}}
+    let ckey=ck()?;let nkey=nk()?
+    let ca=kaspa.seqcommit.activity_digest_lane(cb_flat)?
+    let na=kaspa.seqcommit.activity_digest_lane(native_flat)?
+    let cp=if recent(parent.coinbase,blue){parent.coinbase.tip.clone()}else{parent.commit.clone()}
+    let ct=kaspa.seqcommit.lane_tip_next(cp,ckey,ca,ctx)?
+    let cl=Lane{tip:move ct,last_blue:blue}
+    let nl:Option<Lane>=.None
+    let np:Option<Vec<u8>>=.None
+    if native_flat.len()!=0{
+        let p=parent.commit.clone()
+        if parent.native is .Some(old){if recent(old,blue){p=old.tip.clone()}}
+        let n=kaspa.seqcommit.lane_tip_next(p,nkey,na,ctx)?
+        np=.Some(p);nl=.Some(Lane{tip:move n,last_blue:blue})
+    }else if parent.native is .Some(old){if recent(old,blue){nl=.Some(old.clone())}}
+    let a=active(cl)?
+    let lr=pair(b"SeqCommitActiveCollapsedNode",ckey,a)?
+    if nl is .Some(n){
+        lr=kaspa.archive_ordinary.two_lane_root(ckey,a,nkey,active(n)?)?
+    }
+    let flat:Vec<u8>=[]
+    for p in payloads{if p.len()!=32{return .None};push(mut flat,p)}
+    let pr=kaspa.seqcommit.activity_digest_lane(flat)?
+    let ar=kaspa.seqcommit.activity_root_hash(shortcut,lr)?
+    let pd=kaspa.seqcommit.payload_and_context_digest(ctx,pr)?
+    let sr=kaspa.seqcommit.seq_state_root(ar,pd)?
+    let sc=kaspa.seqcommit.seq_commit(parent.commit,sr)?
+    .Some(Sequence{context:vec(ctx),shortcut_row:shortcut_row,shortcut_digest:vec(shortcut),
+        activity_coinbase:move ca,activity_native:move na,native_count:native_flat.len()/32,
+        coinbase_parent:move cp,native_parent:move np,payloads:payloads.clone(),payload_root:move pr,
+        lanes_root:move lr,activity_root:move ar,payload_context:move pd,state_root:move sr,
+        state:LaneState{blue:blue,commit:move sc,coinbase:move cl,native:move nl}})
+}
+fn canonical(s:kaspa.archive_context.SourceBlock,row:u64)->Option<kaspa.historical_extended.ArchiveBlock>{
+    if !kaspa.header.matches_preimage_hash(s.header_preimage,s.id){return .None}
+    let h=kaspa.header.parse_preimage(s.header_preimage)?
+    let b=kaspa.peerblockbody.decode_body(s.body_wire)?
+    if h.hash_merkle_root!=b.hash_merkle_root{return .None}
+    let canonical_body:Vec<Vec<u8>>=[]
+    for t in b.transactions{canonical_body.push(t.canonical.clone())}
+    .Some(kaspa.historical_extended.ArchiveBlock{row:row,header:s.header_preimage.clone(),body:move canonical_body})
+}
+fn same_base(f:kaspa.genesis_coinbase_archive.Frame,c:kaspa.archive_context.ContextRow)->bool{
+    f.row==c.row&&f.id==c.id&&f.selected_parent==c.window.selected&&f.blues==c.window.blues&&
+    f.reds==c.window.reds&&f.non_daa==c.window.non_daa&&f.blue_score==c.blue_score&&
+    f.blue_work==c.blue_work&&f.daa_score==c.window.daa_score&&f.bits==c.bits&&
+    f.past_median_time==c.window.pmt&&f.daa_samples==c.window.difficulty_samples&&
+    f.pmt_samples==c.window.pmt_samples&&f.utxo_root==c.declared_utxo_root&&
+    f.evaluated_pow_le==c.evaluated_pow_le&&!c.pow_meets_target&&
+    f.sequence.sequence_commit==c.declared_sequence_root&&f.sequence.context==c.context_hash&&
+    f.sequence.shortcut_row==c.shortcut_row&&f.sequence.shortcut_digest==c.shortcut_header_sequence
+}
+// Materialize a complete old branch from its VERIFIED coinbase-only
+// accepted-past selected chain. A second independent MuHash and count
+// check at bind_source seals the row witnesses; no rows from the caller.
+fn old_rows(f:Vec<kaspa.genesis_coinbase_archive.Frame>,c:Vec<kaspa.archive_context.ContextRow>,row:u64)->Option<Vec<kaspa.utxostate.Record>>{
+    if row==0||row>212||f.len()!=212||c.len()<212{return .None}
+    let out:Vec<kaspa.utxostate.Record>=[]
+    let p=row
+    while p>0{
+        let fr=f[p-1];let s=fr.selected_parent
+        if s>=p{return .None}
+        if s>0{
+            let tx=c[s-1].current_coinbase
+            if fr.accepted_coinbase_id!=tx.id||fr.accepted_output_count!=tx.tx.outputs.len(){return .None}
+            for j in 0..tx.tx.outputs.len(){
+                let o=tx.tx.outputs[j]
+                if o.has_covenant||o.value==0{return .None}
+                out.push(kaspa.utxostate.Record{tx_id:tx.id.clone(),index:j.to_u32(),amount:o.value,
+                    script_version:o.script_version,script:o.script.clone(),daa_score:fr.daa_score,coinbase:true,covenant_id:.None})
+            }
+        }
+        p=s
+    }
+    if out.len()!=f[row-1].utxo_count{return .None}
+    .Some(move out)
+}
+fn match_spend(s:kaspa.historical_extended.Spend,t:kaspa.peerblockbody.TxWitness,row:u64,n:u64)->bool{
+    s.row==row&&s.ordinal==n&&s.id==t.id&&s.full_hash==t.full_hash
+}
+// Source receipts must account for every ordinary candidate in exact
+// original within-block order. Only accepted candidates enter activity
+// leaves and global merge indexes; a declined candidate has no index.
+fn receipts(child:kaspa.archive_context.ContextRow,all:Vec<kaspa.archive_context.ContextRow>,
+    p:kaspa.historical_extended.ChildProof,parent:LaneState)->Result<Sequence,Error>{
+    let m=child.window.ordered_mergeset
+    let row=child.row
+    if m.len()==0||m[0]!=child.window.selected||m.len()!=kaspa.historical_extended.source_count(p)||
+        m!=child.window.blues||child.window.reds.len()!=0||child.window.non_daa.len()!=0||
+        m!=child.window.eligible||child.parent_sequence!=parent.commit{return .Err(.Binding(row))}
+    let sp=all[m[0]-1]
+    let .Some(ctx)=kaspa.seqcommit.mergeset_context_hash(sp.timestamp,child.window.daa_score,child.blue_score) else{return .Err(.Sequence(row))}
+    if ctx!=child.context_hash{return .Err(.Sequence(row))}
+    let .Some(cb)=kaspa.seqcommit.activity_leaf(sp.current_coinbase.id,sp.current_coinbase.tx.version,0) else{return .Err(.Sequence(row))}
+    let leaves:Vec<Vec<u8>>=[];let ordinary:Vec<u8>=[];let idx:u64=1;let declined:u64=0
+    for i in 0..m.len(){
+        let sr=m[i];if sr==0||sr>=row{return .Err(.Source(row))}
+        let s=all[sr-1]
+        let .Some(r)=kaspa.historical_extended.source_receipt(p,i) else{return .Err(.Source(row))}
+        if r.row!=sr||r.id!=s.id||r.accepted.len()+r.declined.len()!=s.ordinary_unvalidated.len(){return .Err(.Source(row))}
+        let .Some(leaf)=miner_leaf(s.id,s.blue_work,s.current_coinbase) else{return .Err(.Source(row))}
+        leaves.push(leaf)
+        let a:u64=0;let d:u64=0
+        for j in 0..s.ordinary_unvalidated.len(){
+            let t=s.ordinary_unvalidated[j];let ordinal=j+1
+            if a<r.accepted.len()&&r.accepted[a].ordinal==ordinal{
+                if !match_spend(r.accepted[a],t,sr,ordinal){return .Err(.Source(row))}
+                let .Some(al)=kaspa.seqcommit.activity_leaf(t.id,t.tx.version,idx.to_u32()) else{return .Err(.Sequence(row))}
+                push(mut ordinary,al);idx+=1;a+=1
+            }else{
+                if d>=r.declined.len(){return .Err(.Source(row))}
+                let dd=r.declined[d]
+                if dd.row!=sr||dd.ordinal!=ordinal||dd.id!=t.id||dd.full_hash!=t.full_hash{return .Err(.Source(row))}
+                d+=1;declined+=1
+            }
+        }
+        if a!=r.accepted.len()||d!=r.declined.len(){return .Err(.Source(row))}
+    }
+    if idx-1!=kaspa.historical_extended.accepted_count(p)||declined!=kaspa.historical_extended.declined_count(p){return .Err(.Source(row))}
+    let .Some(q)=transition(parent,child.blue_score,ctx,child.shortcut_row,child.shortcut_header_sequence,cb,ordinary,leaves)
+        else{return .Err(.Sequence(row))}
+    if q.state.commit!=child.declared_sequence_root{return .Err(.Sequence(row))}
+    .Ok(move q)
+}
+fn rewards(child:kaspa.archive_context.ContextRow,p:kaspa.historical_extended.ChildProof)->Option<(Vec<u64>,Vec<u64>)>{
+    let m=child.window.ordered_mergeset
+    if m!=child.window.blues||m!=child.window.eligible||child.window.reds.len()!=0||child.window.non_daa.len()!=0||
+        m.len()!=child.merge_reward_basis.len(){return .None}
+    let basis:Vec<kaspa.coinbase_reward.RewardRecord>=[];let fees:Vec<u64>=[]
+    let sum:u64=0
+    for i in 0..m.len(){
+        let b=child.merge_reward_basis[i]
+        let r=kaspa.historical_extended.source_receipt(p,i)?
+        if b.source_row!=m[i]||r.row!=m[i]||r.id!=b.source_hash||!b.blue||!b.daa_eligible||b.subsidy!=44000000000||
+            r.fees>18446744073709551615u64-sum{return .None}
+        sum+=r.fees
+        fees.push(r.fees)
+        basis.push(kaspa.coinbase_reward.RewardRecord{block_id:b.source_hash.clone(),subsidy:b.subsidy,total_fees:r.fees,non_daa:false})
+    }
+    if sum!=kaspa.historical_extended.fees(p){return .None}
+    let a=kaspa.coinbase_reward.account_rewards(.Devnet,child.window.daa_score,basis,[])?
+    let cb=child.current_coinbase
+    if a.has_red_reward||a.ordered_nonzero_blues.len()!=m.len()||cb.tx.outputs.len()!=m.len(){return .None}
+    let values:Vec<u64>=[]
+    for i in 0..m.len(){
+        let b=child.merge_reward_basis[i];let o=cb.tx.outputs[i]
+        if o.has_covenant||o.value!=a.ordered_nonzero_blues[i].amount||b.source_hash!=a.ordered_nonzero_blues[i].block_id||
+            o.script!=b.miner_script||o.script_version!=b.miner_script_version{return .None}
+        values.push(o.value)
+    }
+    .Some((move fees,move values))
+}
+// Actual production path derives all prior state and source context from
+// the original public prefix. Every subsequent child uses its own selected
+// parent's already-verified branch, never the preceding linear source row.
+pub fn replay(seed:kaspa.genesis_bootstrap.Bootstrap,source:Vec<kaspa.archive_context.SourceBlock>)->Result<Proof,Error>{
+    if !(kaspa.genesis_bootstrap.metadata(seed).network is .Devnet){return .Err(.Scope)}
+    if source.len()<213||source.len()>221{return .Err(.Bounds)}
+    // Reject mutated wire/header identity cheaply before the expensive
+    // archive replayer. The context adapter verifies exact archived identities.
+    for s in source{if !kaspa.header.matches_preimage_hash(s.header_preimage,s.id){return .Err(.Binding(0))}}
+    let pre:Vec<kaspa.genesis_coinbase_archive.SourceBlock>=[]
+    for i in 0..212{
+        let s=source[i]
+        pre.push(kaspa.genesis_coinbase_archive.SourceBlock{id:s.id.clone(),header_preimage:s.header_preimage.clone(),body_wire:s.body_wire.clone()})
+    }
+    let b0=kaspa.genesis_coinbase_archive.inspect_first_spend_context(seed,pre)
+    if b0 is .Err(e){return .Err(.Boundary(e))}
+    let .Ok(b)=b0 else{return .Err(.Bounds)}
+    let ac=kaspa.archive_context.reconstruct(seed,source)
+    if ac is .Err(e){return .Err(.Context(e))}
+    let .Ok(a)=ac else{return .Err(.Bounds)}
+    let contexts=kaspa.archive_context.rows(a)
+    let base=kaspa.genesis_coinbase_archive.boundary_frame(b)
+    let f=kaspa.genesis_coinbase_archive.prior_frames(b);f.push(base.clone())
+    for i in 0..212{if !same_base(f[i],contexts[i]){return .Err(.Binding(i+1))}}
+    let .Some(rows211)=old_rows(f,contexts,211) else{return .Err(.State(211))}
+    let rows212=kaspa.genesis_coinbase_archive.boundary_rows(b)
+    let bounds:Vec<kaspa.historical_extended.Bound>=[]
+    let lane_states:Vec<LaneState>=[]
+    for row in 211..213{
+        let .Some(c)=canonical(source[row-1],row) else{return .Err(.Source(row))}
+        let checked=if row==211{kaspa.historical_extended.bind_source(.Custom450,c,rows211)}
+            else{kaspa.historical_extended.bind_source(.Custom450,c,rows212)}
+        if checked is .Err(e){return .Err(.History(e))}
+        let .Ok(h)=checked else{return .Err(.Binding(row))}
+        if kaspa.historical_extended.root(h)!=f[row-1].utxo_root{return .Err(.State(row))}
+        bounds.push(move h)
+        let fc=f[row-1]
+        lane_states.push(LaneState{blue:fc.blue_score,commit:fc.sequence.sequence_commit.clone(),
+            coinbase:Lane{tip:fc.sequence.lane_tip.clone(),last_blue:fc.blue_score},native:.None})
+    }
+    let out:Vec<Frame>=[]
+    for row in 213..source.len()+1{
+        let child=contexts[row-1]
+        let m=child.window.ordered_mergeset
+        let sp=child.window.selected
+        if sp<211||sp>=row||sp-211>=bounds.len()||m.len()==0||m[0]!=sp||
+            child.shortcut_row==0||child.shortcut_row>=row{return .Err(.Binding(row))}
+        if child.shortcut_row<=212{
+            if f[child.shortcut_row-1].sequence.sequence_commit!=child.shortcut_header_sequence{return .Err(.Binding(row))}
+        }else{
+            let i=child.shortcut_row-213
+            if i>=out.len()||out[i].sequence.state.commit!=child.shortcut_header_sequence{return .Err(.Binding(row))}
+        }
+        let parent=bounds[sp-211]
+        if kaspa.historical_extended.at(parent)!=sp||kaspa.historical_extended.block_id(parent)!=contexts[sp-1].id||
+            kaspa.historical_extended.root(parent)!=contexts[sp-1].declared_utxo_root{return .Err(.State(row))}
+        let merged:Vec<kaspa.historical_extended.ArchiveBlock>=[]
+        for i in 1..m.len(){
+            let r=m[i];if r==0||r>=row{return .Err(.Source(row))}
+            let .Some(s)=canonical(source[r-1],r) else{return .Err(.Source(row))}
+            merged.push(s)
+        }
+        let .Some(c)=canonical(source[row-1],row) else{return .Err(.Source(row))}
+        let p0=kaspa.historical_extended.accept_child(parent,merged,c)
+        if p0 is .Err(e){return .Err(.History(e))}
+        let .Ok(p)=p0 else{return .Err(.Source(row))}
+        let next=kaspa.historical_extended.child_bound(p)
+        if kaspa.historical_extended.at(next)!=row||kaspa.historical_extended.block_id(next)!=child.id||
+            kaspa.historical_extended.daa(next)!=child.window.daa_score||
+            kaspa.historical_extended.root(next)!=child.declared_utxo_root{return .Err(.State(row))}
+        let own=kaspa.historical_extended.own_spends(p)
+        if own.len()!=child.ordinary_unvalidated.len(){return .Err(.Source(row))}
+        for i in 0..own.len(){if !match_spend(own[i],child.ordinary_unvalidated[i],row,i+1){return .Err(.Source(row))}}
+        let q0=receipts(child,contexts,p,lane_states[sp-211])
+        if q0 is .Err(e){return .Err(e)}
+        let .Ok(q)=q0 else{return .Err(.Sequence(row))}
+        let .Some((fees,values))=rewards(child,p) else{return .Err(.Reward(row))}
+        let before=kaspa.historical_extended.root(parent)
+        let after=kaspa.historical_extended.root(next)
+        let n=kaspa.utxostate.count(kaspa.historical_extended.state(next))
+        out.push(Frame{row:row,id:child.id.clone(),selected:sp,sources:m.clone(),daa:child.window.daa_score,
+            before_root:move before,after_root:move after,utxo_count:n,
+            accepted_count:kaspa.historical_extended.accepted_count(p),declined_count:kaspa.historical_extended.declined_count(p),
+            own_count:own.len(),source_fees:move fees,reward_values:move values,sequence:q.clone()})
+        lane_states.push(q.state.clone());bounds.push(move next)
+    }
+    .Ok(Proof{frames:move out,bounds:move bounds,prior:move base})
+}

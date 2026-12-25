@@ -1,0 +1,172 @@
+// Read-only secondary address index of a complete, authenticated original
+// public archive root. In-memory sorted ranges, no keys, custody or writes.
+// Exact pinned RocksDB per-script suffix ordering; SDK maturity separate.
+namespace kaspa.archive_address_index
+
+pub const MAX_QUERY_ADDRESSES:u64=64
+pub const MAX_PAGE:u64=256
+@derive(Copy,Eq)
+pub enum Error{WrongAnchor,Bounds,Amount,MalformedRow,DuplicateKey,InvalidAddress,DuplicateAddress,Cursor,File,UnavailableCurrent}
+priv struct OrderedRow{key:Vec<u8>,bucket:Vec<u8>,record:kaspa.utxostate.Record}
+@derive(Copy)
+priv struct Bucket{start:u64,end:u64,total:u64}
+pub struct Index{
+    priv row:u64,priv root:Vec<u8>,priv block:[u8;32],priv daa:u64,
+    priv rows:Vec<OrderedRow>,priv buckets:std.BTreeMap<Vec<u8>,Bucket>,priv total:u64
+}
+pub struct Summary{row:u64,root:Vec<u8>,block:[u8;32],daa:u64,count:u64,address_buckets:u64,total_utxo_sompi:u64,
+    historical_only:bool,live_state:bool}
+pub struct Balance{address:str,balance:u64,utxo_count:u64}
+pub struct Entry{address:str,record:kaspa.utxostate.Record}
+priv struct Cursor{row:u64,root:Vec<u8>,query:[u8;32],slot:u64,daa:u64,id:[u8;32],index:u32}
+pub struct Page{entries:Vec<Entry>,next_token:Option<str>,next_entry:Option<Entry>}
+priv fn cmp(a:[u8],b:[u8])->std.Ordering{
+    let n=if a.len()<b.len(){a.len()}else{b.len()}
+    for i in 0..n{if a[i]<b[i]{return .Less};if a[i]>b[i]{return .Greater}}
+    if a.len()<b.len(){.Less}else if a.len()>b.len(){.Greater}else{.Equal}
+}
+priv fn bucket_key(version:u16,script:[u8])->Vec<u8>{
+    let k:Vec<u8>=[];k.push_u16_le(version);k.push_u64_le(script.len());k.push_bytes(script);move k
+}
+priv fn append_suffix(mut k:Vec<u8>,daa:u64,id:[u8],ix:u32){
+    for j in 0..8{k.push(((daa>>((7-j)*8))&255).to_u8())}
+    k.push_bytes(id);k.push_u32_le(ix)
+}
+priv fn full_key(b:[u8],daa:u64,id:[u8],ix:u32)->Vec<u8>{
+    let k:Vec<u8>=[];k.push_bytes(b);append_suffix(mut k,daa,id,ix);move k
+}
+priv fn cmp_row(a:OrderedRow,b:OrderedRow)->std.Ordering{cmp(a.key,b.key)}
+pub fn bind(b:kaspa.historical_indexed.Bound,s:kaspa.utxo_availability.FullState)->Result<Index,Error>{
+    let a=kaspa.utxo_availability.state_anchor(s)
+    if kaspa.utxo_availability.anchor_scope(a)!=kaspa.utxo_availability.Scope.ArchiveFixtureRoot||
+       kaspa.utxo_availability.row(a)!=kaspa.historical_indexed.at(b)||
+       kaspa.utxo_availability.expected_root(a)!=kaspa.historical_indexed.root(b)||
+       kaspa.utxo_availability.full_count(s)!=kaspa.historical_indexed.count(b){return .Err(.WrongAnchor)}
+    let raw=kaspa.utxo_availability.full_rows(s)
+    if raw.len()>8192||raw.len()!=kaspa.historical_indexed.count(b){return .Err(.Bounds)}
+    let ordered:Vec<OrderedRow>=[];let total:u64=0;let daa=kaspa.historical_indexed.daa(b)
+    for r in raw{
+        if r.tx_id.len()!=32||r.script.len()>8192||r.daa_score>daa{return .Err(.MalformedRow)}
+        if r.amount==0||r.amount>kaspa.mass.max_sompi()-total{return .Err(.Amount)}
+        let bucket=bucket_key(r.script_version,r.script)
+        let key=full_key(bucket,r.daa_score,r.tx_id,r.index)
+        total+=r.amount;ordered.push(OrderedRow{key:move key,bucket:move bucket,record:r.clone()})
+    }
+    ordered.sort_by(cmp_row)
+    let map:std.BTreeMap<Vec<u8>,Bucket>=std.BTreeMap.new()
+    let at:u64=0
+    while at<ordered.len(){
+        let start=at;let key=ordered[at].bucket.clone();let value:u64=0
+        while at<ordered.len()&&ordered[at].bucket==key{
+            if at>0&&ordered[at].key==ordered[at-1].key{return .Err(.DuplicateKey)}
+            value+=ordered[at].record.amount;at+=1
+        }
+        map.insert(move key,Bucket{start:start,end:at,total:value})
+    }
+    .Ok(Index{row:kaspa.historical_indexed.at(b),root:kaspa.historical_indexed.root(b),block:kaspa.historical_indexed.block_id(b),
+      daa:daa,rows:move ordered,buckets:move map,total:total})
+}
+pub fn summary(i:Index)->Summary{
+    Summary{row:i.row,root:i.root.clone(),block:i.block,daa:i.daa,count:i.rows.len(),address_buckets:i.buckets.len(),
+       total_utxo_sompi:i.total,historical_only:true,live_state:false}
+}
+priv fn script_for(address:str)->Result<Vec<u8>,Error>{
+    let .Ok(s)=kaspa.wallet_readonly.script_for_address(.Devnet,address) else{return .Err(.InvalidAddress)}
+    if kaspa.wallet_readonly.address_for_script(.Devnet,s.version,s.script)!=.Ok(address.clone()){return .Err(.InvalidAddress)}
+    .Ok(bucket_key(s.version,s.script))
+}
+pub fn balances(i:Index,addresses:[str])->Result<Vec<Balance>,Error>{
+    if addresses.len()==0||addresses.len()>MAX_QUERY_ADDRESSES{return .Err(.Bounds)}
+    let out:Vec<Balance>=[]
+    for a in addresses{
+        let k=script_for(a)?
+        let b=i.buckets.get_cloned(k)
+        let v:u64=0;let n:u64=0
+        if b is .Some(x){v=x.total;n=x.end-x.start}
+        out.push(Balance{address:a.clone(),balance:v,utxo_count:n})
+    }
+    .Ok(move out)
+}
+priv fn lower_bound(i:Index,b:Bucket,key:[u8])->u64{
+    let lo=b.start;let hi=b.end
+    while lo<hi{
+        let mid=lo+(hi-lo)/2
+        if cmp(i.rows[mid].key,key)==.Less{lo=mid+1}else{hi=mid}
+    };lo
+}
+priv fn as32(a:[u8])->Option<[u8;32]>{
+    if a.len()!=32{return .None};let r:[u8;32]=[0u8;32];for i in 0..32{r[i]=a[i]};.Some(r)
+}
+priv fn query_hash(addresses:[str],from:u64,to:u64)->[u8;32]{
+    let a:Vec<u8>=[];a.push_bytes(b"KBINDEXQUERY1");a.push_u64_le(from);a.push_u64_le(to);a.push(addresses.len().to_u8())
+    for p in addresses{a.push(p.len().to_u8());a.push_bytes(std.bytes.of_str(p))}
+    std.crypto.sha256(a)
+}
+priv fn hex(x:[u8])->str{
+    let b=std.bytes.Bytes.new();let d=b"0123456789abcdef"
+    for v in x{b.push_byte(d[(v>>4).to_u64()]);b.push_byte(d[(v&15).to_u64()])}
+    try{b.to_str()?}catch{std.Malformed{..}=>"invalid"}
+}
+priv fn ny(x:u8)->Option<u8>{
+    if x>=48&&x<=57{.Some(x-48)}else if x>=97&&x<=102{.Some(x-87)}else{.None}
+}
+priv fn unhex(s:str,n:u64)->Option<Vec<u8>>{
+    if s.len()!=n*2{return .None};let b:Vec<u8>=[];for j in 0..n{b.push(ny(s.byte(2*j))?*16+ny(s.byte(2*j+1))?)};.Some(move b)
+}
+priv fn le(b:[u8],at:u64,n:u64)->u64{
+    let x:u64=0;for i in 0..n{x=x|(b[at+i].to_u64()<<(8*i))};x
+}
+priv fn encode_cursor(c:Cursor)->str{
+    let b:Vec<u8>=[];b.push_bytes(b"KBI1");b.push_u64_le(c.row);b.push_bytes(c.root);b.push_bytes(c.query);b.push(c.slot.to_u8())
+    b.push_u64_le(c.daa);b.push_bytes(c.id);b.push_u32_le(c.index);b.push_bytes(std.crypto.sha256(b));hex(b)
+}
+priv fn decode_cursor(token:str)->Result<Cursor,Error>{
+    let .Some(b)=unhex(token,153) else{return .Err(.Cursor)}
+    if b[0..4]!=b"KBI1"||std.crypto.sha256(b[0..121])!=b[121..153]{return .Err(.Cursor)}
+    let root:Vec<u8>=[];root.push_bytes(b[12..44])
+    let .Some(q)=as32(b[44..76]) else{return .Err(.Cursor)}
+    let .Some(id)=as32(b[85..117]) else{return .Err(.Cursor)}
+    .Ok(Cursor{row:le(b,4,8),root:move root,query:q,slot:b[76].to_u64(),daa:le(b,77,8),id:id,index:le(b,117,4).to_u32()})
+}
+// Request order across scripts, per-bucket DAA big endian, raw txid, LE
+// output index. Inclusive cursor means first UNRETURNED entry, exactly the
+// original store's take(limit+1)/pop-last approach. Our portable cursor is
+// additionally tied to immutable root and ordered query, not a live RPC token.
+pub fn page(i:Index,addresses:[str],from:u64,to:u64,limit:u64,cursor:Option<str>)->Result<Page,Error>{
+    if addresses.len()==0||addresses.len()>MAX_QUERY_ADDRESSES||from>to||limit==0||limit>MAX_PAGE{return .Err(.Bounds)}
+    let keys:Vec<Vec<u8>>=[];let seen:std.BTreeMap<Vec<u8>,bool>=std.BTreeMap.new()
+    for a in addresses{
+        let k=script_for(a)?;if seen.contains(k){return .Err(.DuplicateAddress)}
+        seen.insert(k.clone(),true);keys.push(k)
+    }
+    let h=query_hash(addresses,from,to);let first:u64=0;let first_at:Option<u64>=.None
+    if cursor is .Some(t){
+        let c=decode_cursor(t)?
+        if c.row!=i.row||c.root!=i.root||c.query!=h||c.slot>=keys.len()||c.daa<from||c.daa>to{return .Err(.Cursor)}
+        let .Some(bucket)=i.buckets.get_cloned(keys[c.slot]) else{return .Err(.Cursor)}
+        let key=full_key(keys[c.slot],c.daa,c.id,c.index)
+        let p=lower_bound(i,bucket,key)
+        if p>=bucket.end||i.rows[p].key!=key{return .Err(.Cursor)}
+        first=c.slot;first_at=.Some(p)
+    }
+    let out:Vec<Entry>=[]
+    for slot in first..keys.len(){
+        if i.buckets.get_cloned(keys[slot]) is .Some(b){
+            let at=lower_bound(i,b,full_key(keys[slot],from,[0u8;32],0))
+            if slot==first{if first_at is .Some(pos){at=pos}}
+            while at<b.end{
+                let row=i.rows[at].record
+                if row.daa_score>to{break}
+                let entry=Entry{address:addresses[slot].clone(),record:row.clone()}
+                if out.len()==limit{
+                    let .Some(id)=as32(row.tx_id) else{return .Err(.MalformedRow)}
+                    let c=Cursor{row:i.row,root:i.root.clone(),query:h,slot:slot,daa:row.daa_score,id:id,index:row.index}
+                    return .Ok(Page{entries:move out,next_token:.Some(encode_cursor(c)),next_entry:.Some(move entry)})
+                }
+                out.push(entry);at+=1
+            }
+        }
+    }
+    .Ok(Page{entries:move out,next_token:.None,next_entry:.None})
+}
+

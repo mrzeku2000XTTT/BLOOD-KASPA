@@ -1,0 +1,126 @@
+// Read-only pinned genesis locator, header range, full block and body requests.
+// No data supplied by the peer is admitted; compare to independently sourced genesis.
+namespace kaspa.reference
+
+priv fn hash_object(tag:u8,hash:[u8])->Vec<u8> {
+    let out:Vec<u8>=[tag,34,10,32]
+    for i in 0..hash.len() {out.push(hash[i])}
+    move out
+}
+priv fn make_request(field:u32,route:u32,payload:Vec<u8>)->Vec<u8> fails {grpc.Status} {
+    let .Some(wire)=kaspa.peerstream.encode_envelope(kaspa.peerstream.Envelope {payload_field:field,request_id:route,response_id:0,payload:payload.clone()},512) else {fail grpc.Status.internal("request encoding failed")}
+    move wire
+}
+priv fn wait_data(mut ch:grpc.Channel,tx:grpc.CallSender,rx:grpc.CallReceiver,field:u32,route:u32)->Vec<u8> needs {std.sys.Net,std.sys.Poll,std.sys.Clock} fails {grpc.Status} {
+    for i in 0..8 {
+        let raw=receive(mut ch,rx)?
+        if raw==[50,0] {
+            grpc.Channel.send(mut ch,tx,[10,0])?
+            continue
+        }
+        if kaspa.p2pcodec.decode_keepalive(raw) is .Some(k) {
+            if !k.pong {grpc.Channel.send(mut ch,tx,ping(true,k.nonce))?;continue}
+        }
+        let .Some(w)=kaspa.peerstream.decode_envelope(raw,512) else {fail grpc.Status.internal("malformed reference data envelope")}
+        if w.payload_field==22 {fail grpc.Status.internal("reference Reject response")}
+        check(w.payload_field==field && w.request_id==0 && w.response_id==route,"unexpected response field or route ID")?
+        return move w.payload
+    }
+    fail grpc.Status.internal("too many interleaved messages")
+}
+priv fn good_header(w:kaspa.peerheader.HeaderWitness)->bool {
+    w.hash==genesis_hash() && w.canonical==genesis_canonical_header() && w.header.hash_merkle_root==genesis_root()
+}
+priv fn good_body(w:kaspa.peerblockbody.BodyWitness)->bool {
+    if w.transactions.len()!=1 || w.hash_merkle_root!=genesis_root() {return false}
+    let row=w.transactions[0]
+    row.canonical==genesis_canonical_coinbase() && row.full_hash==genesis_root() && row.id==genesis_txid()
+}
+priv fn sync_requests(mut ch:grpc.Channel,tx:grpc.CallSender,rx:grpc.CallReceiver)->bool needs {std.sys.Net,std.sys.Poll,std.sys.Clock} fails {grpc.Status} {
+    // Current IBD negotiation sends full no-bound locator as default route 53; response 54.
+    grpc.Channel.send(mut ch,tx,make_request(53,0,[])?)?
+    let locator=wait_data(mut ch,tx,rx,54,0)?
+    let .Some(hashes)=kaspa.ibd.decode_locator(locator) else {fail grpc.Status.internal("invalid IBD chain block locator")}
+    check(hashes.len()==1 && hashes[0]==genesis_hash(),"fresh local locator did not contain exactly the pinned TN10 genesis")?
+    // No descendants: low=high genesis. Reference RequestHeaders response is
+    // DoneHeaders with no chunk, per current server. Get actual genesis header
+    // from the full IbdBlock response next rather than invent a header range.
+    let endpoints=hash_object(10,genesis_hash())
+    for b in hash_object(18,genesis_hash()) {endpoints.push(b)}
+    grpc.Channel.send(mut ch,tx,make_request(45,0,endpoints)?)?
+    let done=wait_data(mut ch,tx,rx,43,0)?
+    check(done.len()==0,"nonempty DoneHeaders")?
+    // Pinned server still serves full IBD blocks (26 -> 13), although current
+    // ordinary IBD uses body-only batches. Nonblank fixed response ID 23.
+    grpc.Channel.send(mut ch,tx,make_request(26,23,hash_object(10,genesis_hash()))?)?
+    let full=wait_data(mut ch,tx,rx,13,23)?
+    let .Some(block)=kaspa.peerblockbody.decode_block(full) else {fail grpc.Status.internal("reference IbdBlock conversion or root binding failed")}
+    check(good_header(block.header) && good_body(block.body),"reference genesis full/header canonical identity mismatch")?
+    // Current body request (58 -> 57) with independent second route id 24.
+    grpc.Channel.send(mut ch,tx,make_request(58,24,hash_object(10,genesis_hash()))?)?
+    let body_bytes=wait_data(mut ch,tx,rx,57,24)?
+    let .Some(body)=kaspa.peerblockbody.decode_body(body_bytes) else {fail grpc.Status.internal("reference BlockBody conversion failed")}
+    check(good_body(body),"reference body canonical/hash/ID mismatch")?
+    true
+}
+priv fn sync_exchange(mut ch:grpc.Channel,protocol:u32)->bool needs {std.sys.Net,std.sys.Poll,std.sys.Clock} fails {grpc.Status} {
+    let .Some(v)=version(protocol) else {return false}
+    let call=grpc.Channel.bidi_stream(mut ch,PATH,grpc.CallOptions.default().with_timeout_ms(8000))?
+    let tx=call.0
+    let rx=call.1
+    grpc.Channel.send(mut ch,tx,v)?
+    let got_version=false
+    let got_verack=false
+    for i in 0..2 {
+        let m=receive(mut ch,rx)?
+        let .Some(h)=kaspa.peerhandshake.decode_message(m) else {fail grpc.Status.internal("reference handshake conversion")}
+        if h is .Version(refver) {
+            check(!got_version && refver.protocol_version==11 && ref_agent(refver.user_agent),"wrong reference version/user agent")?
+            check(kaspa.peerhandshake.gate(refver,peer_id(protocol.to_u8()),[127,0,0,1],[]) is .Accepted(11),"wrong reference network/identity")?
+            got_version=true
+            grpc.Channel.send(mut ch,tx,kaspa.peerhandshake.encode_verack())?
+        } else if h is .Verack {
+            check(!got_verack,"duplicate Verack")?
+            got_verack=true
+        } else {fail grpc.Status.internal("unexpected pre-ready payload")}
+    }
+    check(got_version && got_verack,"incomplete handshake")?
+    grpc.Channel.send(mut ch,tx,kaspa.peerhandshake.encode_ready())?
+    check(kaspa.peerhandshake.decode_message(receive(mut ch,rx)?) is .Some(.Ready),"missing reference Ready")?
+    let ok=sync_requests(mut ch,tx,rx)?
+    // Close after bounded read-only proof. No admission or additional sync.
+    grpc.Channel.half_close(mut ch,tx)?
+    grpc.Channel.release(mut ch,rx)
+    ok
+}
+priv fn sync_run(port:u16,p:u32)->bool needs {std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Random,http.HostLookup,std.sys.Stdio} {
+    let ch:grpc.Channel=try {get_channel(port)?} catch { e=>{std.sys.Stdio.eprintln("local reference channel: ${e.message}");return false} }
+    let ok=try {sync_exchange(mut ch,p)?} catch { e=>{std.sys.Stdio.eprintln("genesis reference sync: ${e.message}");false} }
+    grpc.Channel.close(move ch)
+    ok
+}
+priv fn sync_cli()->u8 needs {std.sys.Env,std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Random,http.HostLookup,std.sys.Stdio} fails {std.sys.IoError} {
+    let .Some(porttxt)=std.sys.Env.arg(0) else {return 3}
+    let .Some(versiontxt)=std.sys.Env.arg(1) else {return 3}
+    if std.sys.Env.arg(2).is_some() {return 3}
+    let .Some(port)=port_arg(porttxt) else {return 3}
+    let p:u32=if versiontxt=="10" {10} else if versiontxt=="11" {11} else {return 3}
+    if !sync_run(port,p) {return 1}
+    std.sys.Stdio.write_out("GENESIS PASS protocol=${p} locator=1 headers_done=1 ibdblock_route=23 body_route=24 header_hash=match canonical_header=match coinbase_id=match coinbase_full_hash=match merkle_root=match\n")?
+    0
+}
+pub fn main()->u8 needs {std.sys.Env} {
+    provide {http.LiteralLookup,std.sys.SystemStdio,std.sys.Net.Live,std.sys.Poll.Live,std.sys.Clock.Live,std.sys.Random.Live} {
+        try {sync_cli()?} catch {e=>{std.sys.Stdio.eprintln("local reference sync: $e");1}}
+    }
+}
+test "read-only exact wire requests and pinned genesis independent oracle" {
+    assert make_request(53,0,[])?==request_locator_wire()
+    let range=hash_object(10,genesis_hash())
+    for b in hash_object(18,genesis_hash()) {range.push(b)}
+    assert make_request(45,0,range)?==request_headers_wire()
+    assert make_request(26,23,hash_object(10,genesis_hash()))?==request_full_wire()
+    assert make_request(58,24,hash_object(10,genesis_hash()))?==request_body_wire()
+    let .Some(block)=kaspa.peerblockbody.decode_block(independent_genesis_block_wire()) else {assert false;return}
+    assert good_header(block.header) && good_body(block.body)
+}

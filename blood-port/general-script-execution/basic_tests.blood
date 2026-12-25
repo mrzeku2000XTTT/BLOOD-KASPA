@@ -1,0 +1,80 @@
+namespace kaspa.general_script
+test "raw and padded number helpers" {
+    assert cast_i64(std.u64.MAX)== -1
+    assert raw_u64([0,0,0,0,0,0,0,128]) is .Ok(9223372036854775808u64)
+    let .Ok(a)=padded_number(-1,2) else{assert false;return}
+    assert equal(a,[1,128])
+}
+fn hex_bytes(s:str)->Vec<u8>{
+    let b:Vec<u8>=[]
+    for i in 0..s.len()/2{
+        let a=s.byte(2*i);let c=s.byte(2*i+1)
+        b.push((if a>=97{a-87}else{a-48})*16+(if c>=97{c-87}else{c-48}))
+    }
+    move b
+}
+fn ctx()->kaspa.v1_context.V1Context{
+    kaspa.v1_context.V1Context{post_toccata:true,header:kaspa.context_validation.HeaderContext{header_daa_score:5000000000000,past_median_time_ms:5000000000000,pov_daa_score:5000000000000}}
+}
+fn reference(sig:[u8],spk:[u8],mass:u64,seq:u64,label:str)->bool{
+    let t=kaspa.validation.Tx{version:1,inputs:[kaspa.validation.Input{transaction_id:[0u8;32],index:0,signature_script:vecbytes(sig),sequence:seq,commit:.Budget(300)}],
+        outputs:[kaspa.validation.Output{value:9000000000,script_version:0,script:[0x51],covenant:.None}],lock_time:0,subnet:[0u8;20],gas:0,payload:[],storage_mass:mass}
+    let v=[kaspa.context_validation.UtxoEntry{transaction_id:[0u8;32],index:0,unspent:true,amount:10000000000,script_version:0,
+        script:vecbytes(spk),block_daa_score:0,is_coinbase:false,covenant_id:.None}]
+    let r=execute_input(t,v,ctx(),0)
+    if r is .Ok(_){return label=="OK"}
+    let .Err(e)=r else{return false}
+    match e{
+        .NegativeIndex|.NumberSize(_)|.NumberTooBig|.NumberEncoding|.DigestFailure=>label=="UNKNOWN_ERROR",
+        .Pure(p)=> (p is .NumberTooBig || p is .NumberEncoding) && label=="UNKNOWN_ERROR",
+        .LabLimit=>label=="PUSH_SIZE",
+        .InvalidRange(_,_)|.OutOfBoundsSubstring(_,_,_)=>label=="UNKNOWN_ERROR",
+        .InvalidStackOperation(_,_)|.EmptyStack=>label=="INVALID_STACK_OPERATION",
+        .InvalidSignatureEncoding=>label=="INVALID_SIG",
+        .InvalidKey=>label=="PUBKEYFORMAT",
+        .InvalidPubKeyCount(_)=>label=="PUBKEY_COUNT",
+        .InvalidSignatureCount(_)=>label=="SIG_COUNT",
+        .UnsatisfiedLockTime=>label=="UNSATISFIED_LOCKTIME",
+        .NullFail=>label=="NULLFAIL",
+        .EvalFalse=>label=="EVAL_FALSE",
+        _=>false
+    }
+}
+test "actual input lookup follows outpoint not caller view ordering" {
+    let t=introspect_input_daa_tx();let v=introspect_input_daa_view()
+    v.swap(0,1)
+    let .Ok(r)=execute_input(t,v,ctx(),0) else{assert false;return}
+    assert r.used_script_units==3
+    // Original expected value was 200; change the matched entry to 201.
+    v[0].block_daa_score=201
+    assert execute_input(t,v,ctx(),0) is .Err(.EvalFalse)
+}
+test "general context activation and duplicate state fail closed" {
+    let t=introspect_input_count_tx();let v=introspect_input_count_view();let c=ctx()
+    c.post_toccata=false
+    assert execute_input(t,v,c,0) is .Err(.Covenant(.ActivationNotEstablished))
+    c.post_toccata=true
+    v.push(v[0].clone())
+    assert execute_input(t,v,c,0) is .Err(.Covenant(.AmbiguousOutpoint(0)))
+}
+test "a known unknown previous script version never supplies proof for all inputs" {
+    let t=introspect_input_count_tx();let v=introspect_input_count_view()
+    assert execute_input(t,v,ctx(),0) is .Ok(_)
+    assert validate_programs(t,v,ctx()) is .Err(.UnsupportedVersion(4660))
+}
+test "legacy P2SH real original witness rejects wrong hash before signature checks" {
+    let t=legacy_multisig_tx();let v=legacy_multisig_view()
+    let n=t.inputs[0].signature_script.len()
+    t.inputs[0].signature_script[n-1]=0xaf
+    assert execute_input(t,v,ctx(),0) is .Err(.EvalFalse)
+}
+test "legacy P2SH budget insufficient for first sigop" {
+    let t=legacy_multisig_tx();let v=legacy_multisig_view()
+    t.inputs[0].commit=.Sigops(0)
+    assert execute_input(t,v,ctx(),0) is .Err(.ExceededCommittedScriptUnits(100303,9999))
+}
+test "legacy context rejects unknown covenant-bearing input" {
+    let t=upstream_legacy_schnorr_tx();let v=upstream_legacy_schnorr_view()
+    v[0].covenant_id=.Some([1u8;32])
+    assert execute_input(t,v,ctx(),0) is .Err(.V0CovenantUnsupported)
+}

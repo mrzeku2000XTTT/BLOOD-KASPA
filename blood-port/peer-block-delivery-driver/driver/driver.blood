@@ -1,0 +1,168 @@
+// Bounded offline transport-to-validation composition. Only the exact pinned
+// TN10 genesis may create a trusted queue witness. No live IBD or promotion.
+namespace kaspa.delivery
+
+pub const MAX_ROWS:u64=8
+pub const MAX_RECORD:u64=131072
+pub const MAX_REQUESTS:u32=16
+const FIRST_ROUTE:u32=400
+
+@derive(Copy,Eq)
+pub enum Mode { Body, Full }
+@derive(Copy,Eq)
+pub enum HeaderResult { Inserted, Duplicate, BadWire, BadIdentity, GenesisAlreadyTrusted, Capacity, QueueRefused }
+@derive(Copy,Eq)
+pub enum DeliveryResult { LinkedToQueue, NoOutstanding, BadWire, WrongRoute, WrongIdentity, WrongMerkle, QueueRefused }
+struct Row {id:[u8;32],header:Vec<u8>,root:Vec<u8>,delivered:bool}
+@derive(Copy)
+struct Pending {id:[u8;32],route:u32,mode:Mode}
+pub struct Driver {
+    priv seed:kaspa.genesis_bootstrap.Bootstrap,
+    priv genesis_image:Vec<u8>,
+    priv queue:kaspa.block_queue.Queue,
+    priv rows:Vec<Row>,
+    priv pending:Option<Pending>,
+    priv used_routes:u32
+}
+pub struct Summary {
+    genesis:[u8;32],
+    trusted_checkpoint:[u8;32],
+    committed_utxo_root:Vec<u8>,
+    committed_utxo_count:u64,
+    genesis_sequence_root:Vec<u8>,
+    queued:u64,linked_bodies:u64,retained_queue_bytes:u64,
+    pending:bool,requests_used:u32
+}
+priv fn cp(data:[u8])->Vec<u8> {
+    let out:Vec<u8>=[]
+    for b in data {out.push(b)}
+    move out
+}
+priv fn id32(data:[u8])->[u8;32] {
+    let id:[u8;32]=[0u8;32]
+    for i in 0..32 {id[i]=data[i]}
+    id
+}
+priv fn find(d:Driver,id:[u8;32])->Option<u64> {
+    for i in 0..d.rows.len() {if d.rows[i].id==id{return .Some(i)}}
+    .None
+}
+pub fn bootstrap(c:kaspa.checkpoint.Capture)->Option<Driver> {
+    // Prior checkpoint gate authenticates all four captures, route IDs,
+    // genesis preimage/body binding, locator chronology and empty MuHash.
+    let .Some(checked)=kaspa.checkpoint.bootstrap(c) else {return .None}
+    let .Some(image)=kaspa.checkpoint.image(checked) else {return .None}
+    let .Some(full)=kaspa.peerstream.decode_envelope(c.block,MAX_RECORD) else {return .None}
+    let .Some(body)=kaspa.peerstream.decode_envelope(c.body,MAX_RECORD) else {return .None}
+    let .Some(block)=kaspa.peerblockbody.decode_block(full.payload) else {return .None}
+    let .Some(seed)=kaspa.genesis_bootstrap.verify_fixture(.Testnet10,block.header.canonical,body.payload) else {return .None}
+    let m=kaspa.genesis_bootstrap.metadata(seed)
+    if !(m.trust is .VerifiedEmptyGenesis) || m.genesis_hash.len()!=32 || m.local_utxo_count!=0 {return .None}
+    let q=kaspa.block_queue.new_queue()
+    // Sole authority note. No peer-supplied opaque identity or local
+    // subset result can ever call note_trusted.
+    if kaspa.block_queue.note_trusted(mut q,id32(m.genesis_hash),.Body)!=.Inserted {return .None}
+    .Some(Driver {seed:move seed,genesis_image:move image,queue:move q,rows:[],pending:.None,used_routes:0})
+}
+pub fn checkpoint_image(d:Driver)->Vec<u8> {cp(d.genesis_image)}
+pub fn summary(d:Driver)->Summary {
+    let m=kaspa.genesis_bootstrap.metadata(d.seed)
+    let n:u64=0
+    for r in d.rows {if r.delivered {n+=1}}
+    Summary {genesis:id32(m.genesis_hash),trusted_checkpoint:id32(m.genesis_hash),
+        committed_utxo_root:cp(m.header_utxo_commitment),committed_utxo_count:m.local_utxo_count,
+        genesis_sequence_root:cp(m.sequence.virtual_seq_commit),queued:kaspa.block_queue.count(d.queue),
+        linked_bodies:n,retained_queue_bytes:kaspa.block_queue.used_bytes(d.queue),
+        pending:d.pending.is_some(),requests_used:d.used_routes}
+}
+pub fn known(d:Driver,id:[u8;32])->Option<kaspa.block_queue.Known> {
+    kaspa.block_queue.known(d.queue,id)
+}
+pub fn status(d:Driver,id:[u8;32])->Option<kaspa.block_queue.Status> {
+    kaspa.block_queue.status(d.queue,id)
+}
+pub fn ready(d:Driver)->Vec<[u8;32]> {kaspa.block_queue.ready(d.queue)}
+
+// Single-header chunk per offer, explicit claimed candidate hash, no
+// ambiguous route. The hash proves identity only, not consensus validity.
+pub fn offer_header(mut d:Driver,wire:[u8],expected:[u8;32])->HeaderResult {
+    let .Some(w)=kaspa.peerstream.decode_envelope(wire,MAX_RECORD) else {return .BadWire}
+    if w.payload_field!=41 || w.request_id!=0 || w.response_id!=0 {return .BadWire}
+    let .Some(hs)=kaspa.peerheader.decode_headers_chunk(w.payload) else {return .BadWire}
+    if hs.len()!=1 {return .BadWire}
+    let h=hs[0]
+    if h.hash!=cp(expected) {return .BadIdentity}
+    if expected==summary(d).trusted_checkpoint {return .GenesisAlreadyTrusted}
+    if find(d,expected) is .Some(i) {
+        if d.rows[i].header==h.canonical {return .Duplicate}
+        return .BadIdentity
+    }
+    if d.rows.len()>=MAX_ROWS {return .Capacity}
+    if kaspa.block_queue.submit_header(mut d.queue,h.canonical,h.hash)!=.Inserted {return .QueueRefused}
+    d.rows.push(Row {id:expected,header:cp(h.canonical),root:cp(h.header.hash_merkle_root),delivered:false})
+    .Inserted
+}
+priv fn request(p:Pending)->Option<Vec<u8>> {
+    let payload:Vec<u8>=[10,34,10,32]
+    for b in p.id {payload.push(b)}
+    let field:u32=if p.mode==.Body {58} else {26}
+    kaspa.peerstream.encode_envelope(kaspa.peerstream.Envelope {
+        payload_field:field,request_id:p.route,response_id:0,payload:move payload},MAX_RECORD)
+}
+// Generates a local fixture request envelope, not authorization to request
+// bodies on a real IBD flow (which requires verified header context).
+pub fn begin_delivery(mut d:Driver,id:[u8;32],mode:Mode)->Option<Vec<u8>> {
+    if d.pending.is_some() || d.used_routes>=MAX_REQUESTS {return .None}
+    let .Some(i)=find(d,id) else {return .None}
+    if d.rows[i].delivered {return .None}
+    let p=Pending {id:id,route:FIRST_ROUTE+d.used_routes,mode:mode}
+    let .Some(w)=request(p) else {return .None}
+    d.pending=.Some(p)
+    d.used_routes+=1
+    .Some(move w)
+}
+pub fn pending_request(d:Driver)->Option<Vec<u8>> {
+    let .Some(p)=d.pending else {return .None}
+    request(p)
+}
+pub fn cancel(mut d:Driver)->bool {
+    if d.pending.is_none(){return false}
+    // Never reuse a cancelled/completed route during this driver.
+    d.pending=.None
+    true
+}
+pub fn receive(mut d:Driver,wire:[u8])->DeliveryResult {
+    let .Some(p)=d.pending else {return .NoOutstanding}
+    let .Some(w)=kaspa.peerstream.decode_envelope(wire,MAX_RECORD) else {return .BadWire}
+    let field:u32=if p.mode==.Body {57} else {13}
+    if w.payload_field!=field || w.request_id!=0 || w.response_id!=p.route {return .WrongRoute}
+    let .Some(i)=find(d,p.id) else {return .QueueRefused}
+    let body:Option<kaspa.peerblockbody.BodyWitness>=.None
+    if p.mode==.Full {
+        let .Some(b)=kaspa.peerblockbody.decode_block(w.payload) else {return .BadWire}
+        if b.header.hash!=cp(p.id) || b.header.canonical!=d.rows[i].header {return .WrongIdentity}
+        body=.Some(b.body.clone())
+    } else {
+        body=kaspa.peerblockbody.decode_body(w.payload)
+    }
+    let .Some(b)=body else {return .BadWire}
+    if b.hash_merkle_root!=d.rows[i].root {return .WrongMerkle}
+    let rows:Vec<Vec<u8>>=[]
+    for tx in b.transactions {rows.push(tx.canonical.clone())}
+    let r=kaspa.block_queue.submit_body(mut d.queue,p.id,rows)
+    if r!=.Inserted && r!=.Duplicate {return .QueueRefused}
+    d.rows[i].delivered=true
+    d.pending=.None
+    .LinkedToQueue
+}
+// The only complete inherited anchor is the sealed genesis itself. No
+// supplied peer history/cache/status is turned into authority. Observation
+// time is explicit; archived fixtures use their recorded header times.
+pub fn review(mut d:Driver,id:[u8;32],observed_ms:u64)->Option<kaspa.block_queue.Phase> {
+    let m=kaspa.genesis_bootstrap.metadata(d.seed)
+    let a=kaspa.header_pipeline.Anchor {record:kaspa.daa_consensus.TrustedRecord {
+        block_id:cp(m.genesis_hash),blue_work_be:cp(m.genesis_blue_work),
+        blue_score:m.genesis_blue_score,daa_score:m.genesis_daa_score,bits:m.genesis_bits,
+        timestamp_ms:m.genesis_timestamp},difficulty_cache:[],median_cache:[],complete:true}
+    kaspa.block_queue.attempt(mut d.queue,id,observed_ms,a,[],id32(m.genesis_hash))
+}

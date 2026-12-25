@@ -1,0 +1,179 @@
+namespace kaspa.delivery
+
+test "pure actual reference capture authenticates only genesis and durable checkpoint image" {
+    let .Some(d)=bootstrap(actual_capture()) else {assert false;return}
+    let s=summary(d)
+    assert s.genesis==genesis_id() && s.trusted_checkpoint==genesis_id()
+    assert s.committed_utxo_root==genesis_root() && s.committed_utxo_count==0
+    assert s.genesis_sequence_root.len()==32 && s.queued==0 && s.linked_bodies==0 && !s.pending
+    assert known(d,genesis_id())==.Some(.Body) && known(d,id_0()).is_none()
+    let .Some(r)=kaspa.checkpoint.from_image(checkpoint_image(d)) else {assert false;return}
+    assert kaspa.checkpoint.summary(r).received_pairs==0
+    assert kaspa.checkpoint.summary(r).trusted_genesis==cp(genesis_id())
+    assert kaspa.checkpoint.image(r)==.Some(checkpoint_image(d))
+}
+test "pure tampered genesis capture never establishes trust" {
+    let c=actual_capture()
+    c.locator[12]=c.locator[12]^1
+    assert bootstrap(c).is_none()
+    let b=actual_capture()
+    b.body[b.body.len()-1]=b.body[b.body.len()-1]^1
+    assert bootstrap(b).is_none()
+}
+test "native three complete historical TN10 blocks route through actual decoder and real validation queue" {
+    let .Some(d)=bootstrap(actual_capture()) else {assert false;return}
+    let ids:Vec<[u8;32]>=[id_0(),id_1(),id_2()]
+    let wires:Vec<Vec<u8>>=[header_0(),header_1(),header_2()]
+    let responses:Vec<Vec<u8>>=[response_0(),response_1(),response_2()]
+    let requests:Vec<Vec<u8>>=[request_0(),request_1(),request_2()]
+    let times:Vec<u64>=[time_0(),time_1(),time_2()]
+    let expected_parents:Vec<Vec<[u8;32]>>=[parents_0(),parents_1(),parents_2()]
+    for i in 0..3 {
+        let id=ids[i]
+        assert offer_header(mut d,wires[i],id)==.Inserted
+        assert offer_header(mut d,wires[i],id)==.Duplicate
+        let mode:Mode=if i==1 {.Full} else {.Body}
+        assert begin_delivery(mut d,id,mode)==.Some(requests[i].clone())
+        assert pending_request(d)==.Some(requests[i].clone())
+        assert receive(mut d,responses[i])==.LinkedToQueue
+        assert pending_request(d).is_none()
+        assert receive(mut d,responses[i])==.NoOutstanding
+        assert begin_delivery(mut d,id,mode).is_none()
+        let .Some(before)=status(d,id) else {assert false;return}
+        assert before.body is .Some(.Accepted(_))
+        assert ready(d)==[id]
+        assert review(mut d,id,times[i])==.Some(.WaitingHeaders)
+        let .Some(after)=status(d,id) else {assert false;return}
+        assert after.attempts==1
+        assert after.dependencies.missing_headers==expected_parents[i] && after.dependencies.missing_bodies==expected_parents[i]
+        assert after.body is .Some(.Accepted(_))
+        assert after.header is .Some(.ContextFailure(.Unavailable(.MissingParent)))
+        assert known(d,id).is_none() && ready(d).len()==0
+    }
+    let s=summary(d)
+    assert s.queued==3 && s.linked_bodies==3 && s.requests_used==3 && !s.pending
+    assert s.retained_queue_bytes==canonical_size_0()+canonical_size_1()+canonical_size_2()
+    assert s.trusted_checkpoint==genesis_id() && s.committed_utxo_root==genesis_root() && s.committed_utxo_count==0
+}
+test "native wrong root, wrong route, wrong full block identity preserve pending and no state advancement" {
+    let .Some(d)=bootstrap(actual_capture()) else {assert false;return}
+    assert receive(mut d,response_0())==.NoOutstanding
+    assert offer_header(mut d,header_0(),id_0())==.Inserted
+    assert offer_header(mut d,header_1(),id_1())==.Inserted
+    assert begin_delivery(mut d,id_0(),.Body)==.Some(request_0())
+    let bytes=summary(d).retained_queue_bytes
+    assert begin_delivery(mut d,id_1(),.Full).is_none()
+    assert receive(mut d,late_response_0())==.WrongRoute
+    assert receive(mut d,wrong_body_0())==.WrongMerkle
+    assert receive(mut d,response_1())==.WrongRoute
+    assert receive(mut d,[255])==.BadWire
+    assert summary(d).linked_bodies==0 && summary(d).retained_queue_bytes==bytes
+    assert pending_request(d)==.Some(request_0())
+    assert receive(mut d,response_0())==.LinkedToQueue
+    assert begin_delivery(mut d,id_1(),.Full)==.Some(request_1())
+    let next_bytes=summary(d).retained_queue_bytes
+    assert receive(mut d,wrong_full_1())==.WrongIdentity
+    assert summary(d).retained_queue_bytes==next_bytes && summary(d).linked_bodies==1
+    assert receive(mut d,response_1())==.LinkedToQueue
+    assert summary(d).trusted_checkpoint==genesis_id()
+}
+test "pure bad claim, opaque message, multi-header and genesis resubmission do not mutate queue" {
+    let .Some(d)=bootstrap(actual_capture()) else {assert false;return}
+    assert offer_header(mut d,header_0(),id_1())==.BadIdentity
+    assert offer_header(mut d,response_0(),id_0())==.BadWire
+    assert offer_header(mut d,multi_header(),id_0())==.BadWire
+    assert offer_header(mut d,header_0()[0..header_0().len()-1],id_0())==.BadWire
+    assert offer_header(mut d,genesis_header(),genesis_id())==.GenesisAlreadyTrusted
+    let too_big:Vec<u8>=Vec.filled(MAX_RECORD+1,0u8)
+    assert offer_header(mut d,too_big,id_0())==.BadWire
+    assert begin_delivery(mut d,id_0(),.Body).is_none()
+    assert review(mut d,id_0(),time_0()).is_none()
+    assert summary(d).queued==0 && summary(d).retained_queue_bytes==0 && summary(d).requests_used==0
+}
+test "pure cancelled delivery uses fresh route and refuses delayed old response" {
+    let .Some(d)=bootstrap(actual_capture()) else {assert false;return}
+    assert offer_header(mut d,header_0(),id_0())==.Inserted
+    assert begin_delivery(mut d,id_0(),.Body)==.Some(request_0())
+    assert cancel(mut d) && !cancel(mut d)
+    assert begin_delivery(mut d,id_0(),.Body).is_some()
+    assert receive(mut d,response_0())==.WrongRoute
+    assert receive(mut d,late_response_0())==.LinkedToQueue
+    assert summary(d).requests_used==2 && summary(d).linked_bodies==1
+}
+test "pure bounded synthetic progression cannot promote any parent to trusted status" {
+    let .Some(d)=bootstrap(actual_capture()) else {assert false;return}
+    let ids=synth_ids();let headers=synth_headers()
+    // Child arrives first. Parent queue dependency defers its review.
+    assert offer_header(mut d,headers[1],ids[1])==.Inserted
+    assert offer_header(mut d,headers[0],ids[0])==.Inserted
+    assert ready(d)==[ids[0]]
+    assert review(mut d,ids[1],synth_time()).is_none()
+    assert begin_delivery(mut d,ids[0],.Body).is_some()
+    assert receive(mut d,synthetic_body())==.LinkedToQueue
+    assert review(mut d,ids[0],synth_time())==.Some(.HeaderUnavailable)
+    let .Some(r)=status(d,ids[0]) else {assert false;return}
+    assert r.header is .Some(.IsolationFailure(.UnsupportedProof))
+    assert r.dependencies.missing_headers.len()==0
+    assert ready(d)==[ids[1]] && known(d,ids[0]).is_none()
+    assert review(mut d,ids[1],synth_time())==.Some(.HeaderUnavailable)
+    let .Some(child)=status(d,ids[1]) else {assert false;return}
+    assert child.dependencies.missing_headers==[ids[0]]
+    for i in 2..8 {assert offer_header(mut d,headers[i],ids[i])==.Inserted}
+    let bytes=summary(d).retained_queue_bytes
+    assert offer_header(mut d,headers[8],ids[8])==.Capacity
+    assert offer_header(mut d,headers[1],ids[1])==.Duplicate
+    assert summary(d).queued==MAX_ROWS && summary(d).retained_queue_bytes==bytes
+    for i in 0..9 {assert known(d,ids[i]).is_none()}
+    assert summary(d).trusted_checkpoint==genesis_id()
+}
+test "pure bounded request budget with explicit cancellation does not recycle identifiers" {
+    let .Some(d)=bootstrap(actual_capture()) else {assert false;return}
+    assert offer_header(mut d,header_2(),id_2())==.Inserted
+    for i in 0..MAX_REQUESTS.to_u64() {
+        let .Some(w)=begin_delivery(mut d,id_2(),.Body) else {assert false;return}
+        let .Some(p)=kaspa.peerstream.decode_envelope(w,MAX_RECORD) else {assert false;return}
+        assert p.request_id==FIRST_ROUTE+i.to_u32()
+        assert cancel(mut d)
+    }
+    assert begin_delivery(mut d,id_2(),.Body).is_none()
+    assert summary(d).requests_used==MAX_REQUESTS && !summary(d).pending && summary(d).linked_bodies==0
+}
+test "pure header-only actual isolation cannot fabricate complete history" {
+    let .Some(d)=bootstrap(actual_capture()) else {assert false;return}
+    assert offer_header(mut d,header_2(),id_2())==.Inserted
+    assert review(mut d,id_2(),time_2())==.Some(.WaitingHeaders)
+    let .Some(r)=status(d,id_2()) else {assert false;return}
+    assert r.header is .Some(.ContextFailure(.Unavailable(.MissingParent)))
+    assert r.body.is_none() && known(d,id_2()).is_none()
+    assert summary(d).trusted_checkpoint==genesis_id() && summary(d).linked_bodies==0
+}
+
+priv fn review_single(id:[u8;32],wire:[u8],request:[u8],response:[u8],mode:Mode,tm:u64,ps:[[u8;32]],expected_bytes:u64) {
+    let .Some(d)=bootstrap(actual_capture()) else {assert false;return}
+    assert offer_header(mut d,wire,id)==.Inserted
+    let .Some(req)=begin_delivery(mut d,id,mode) else {assert false;return}
+    assert req==cp(request)
+    assert receive(mut d,response)==.LinkedToQueue
+    assert review(mut d,id,tm)==.Some(.WaitingHeaders)
+    let .Some(r)=status(d,id) else {assert false;return}
+    assert r.header is .Some(.ContextFailure(.Unavailable(.MissingParent)))
+    assert r.body is .Some(.Accepted(_))
+    let expect:Vec<[u8;32]>=[]
+    for p in ps {expect.push(p)}
+    assert r.dependencies.missing_headers==expect && r.dependencies.missing_bodies==expect
+    assert known(d,id).is_none()
+    assert summary(d).trusted_checkpoint==genesis_id() && summary(d).retained_queue_bytes==expected_bytes
+}
+test "pure public 7-transaction block delivery" {
+    review_single(id_0(),header_0(),request_0(),response_0(),.Body,time_0(),parents_0(),canonical_size_0())
+}
+test "native public 14-transaction full block delivery" {
+    review_single(id_1(),header_1(),full_alone_request(),full_alone_response(),.Full,time_1(),parents_1(),canonical_size_1())
+}
+test "pure public single-transaction block delivery" {
+    review_single(id_2(),header_2(),small_alone_request(),small_alone_response(),.Body,time_2(),parents_2(),canonical_size_2())
+}
+
+test "pure public single-transaction full block delivery" {
+    review_single(id_2(),header_2(),small_full_request(),small_full_response(),.Full,time_2(),parents_2(),canonical_size_2())
+}

@@ -1,0 +1,181 @@
+// Bounded revisioned snapshot for atomic logical multi-store commits.
+// Local Blood port format, not RocksDB, a WAL, or consensus commitment.
+namespace kaspa.persist
+
+pub const MAX_IMAGE_BYTES: u64 = 1048576
+pub const MAX_ROWS: u64 = 256
+pub const MAX_SIDE_ROWS: u64 = 128
+pub const MAX_VALUE_BYTES: u64 = 65596
+
+pub struct Row { pub key: Vec<u8>, pub value: Vec<u8> }
+pub struct Snapshot { priv revision: u64, priv rows: Vec<Row> }
+pub struct Batch { pub remove: Vec<Row>, pub add: Vec<Row> }
+
+@derive(Copy)
+pub enum Error {
+    Limit, InvalidRow, Duplicate, Corrupt, Stale, RevisionExhausted,
+    MissingRemoval, RemovalMismatch, UnremovedKey,
+    ReadFailed, AlreadyExists, CommitUnknown
+}
+
+priv fn le(mut out: Vec<u8>, value: u64, width: u64) {
+    for i in 0..width { out.push(((value >> (i*8)) & 255).to_u8()) }
+}
+priv fn integer(data: [u8], at: u64, width: u64) -> u64 {
+    let result: u64 = 0
+    for i in 0..width { result = result | (data[at+i].to_u64() << (i*8)) }
+    result
+}
+priv fn copy_bytes(data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..data.len() { out.push(data[i]) }
+    move out
+}
+priv fn less(a: [u8], b: [u8]) -> bool {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0..n {
+        if a[i] < b[i] { return true }
+        if a[i] > b[i] { return false }
+    }
+    a.len() < b.len()
+}
+
+// Only the named physical key shapes for virtual-state update are accepted.
+// Values are opaque bytes after width checks; upstream value validation and
+// the actual virtual-state serializer must remain outside this primitive.
+priv fn valid(row: Row) -> bool {
+    let key = row.key
+    if key.len() == 0 || row.value.len() > MAX_VALUE_BYTES { return false }
+    if key[0] == 27 {
+        if key.len() < 34 || key.len() > 37 { return false }
+        // Canonical compressed u32 output index, no redundant high zero.
+        if key.len() > 34 && key[key.len()-1] == 0 { return false }
+        return row.value.len() >= 27
+    }
+    if key[0] == 20 { return key.len() == 9 && row.value.len() == 32 }
+    if key[0] == 21 { return key.len() == 33 && row.value.len() == 8 }
+    if key[0] == 22 { return key.len() == 1 && row.value.len() == 8 }
+    if key[0] == 28 {
+        // Current (v1 suffix) only; legacy virtual-state migration not here.
+        return key.len() == 2 && key[1] == 1 && row.value.len() > 0
+    }
+    false
+}
+priv fn row_size(row: Row) -> u64 { 6 + row.key.len() + row.value.len() }
+
+priv fn canonical(rows: [Row], rev: u64) -> Result<Snapshot,Error> {
+    if rows.len() > MAX_ROWS { return .Err(.Limit) }
+    let size: u64 = 25 // header 21 bytes, footer 4 bytes
+    for i in 0..rows.len() {
+        if !valid(rows[i]) { return .Err(.InvalidRow) }
+        size = size + row_size(rows[i])
+        if size > MAX_IMAGE_BYTES { return .Err(.Limit) }
+    }
+    let out: Vec<Row> = []
+    for i in 0..rows.len() {
+        out.push(rows[i].clone())
+        let j = out.len()-1
+        while j > 0 && less(out[j].key,out[j-1].key) {
+            out.swap(j,j-1)
+            j = j-1
+        }
+    }
+    for i in 1..out.len() {
+        if out[i].key == out[i-1].key { return .Err(.Duplicate) }
+    }
+    .Ok(Snapshot { revision: rev, rows: move out })
+}
+
+pub fn initial(rows: [Row]) -> Result<Snapshot,Error> { canonical(rows,0) }
+pub fn revision(s: Snapshot) -> u64 { s.revision }
+pub fn count(s: Snapshot) -> u64 { s.rows.len() }
+priv fn find(rows: [Row], key: [u8]) -> Option<u64> {
+    for i in 0..rows.len() { if rows[i].key == key { return .Some(i) } }
+    .None
+}
+pub fn get(s: Snapshot,key: [u8]) -> Option<Vec<u8>> {
+    let .Some(i) = find(s.rows,key) else { return .None }
+    .Some(s.rows[i].value.clone())
+}
+
+pub fn encode(s: Snapshot) -> Vec<u8> {
+    let out = copy_bytes(b"KBP10DB!")
+    out.push(1)
+    le(mut out,s.revision,8)
+    le(mut out,s.rows.len(),4)
+    for i in 0..s.rows.len() {
+        let row = s.rows[i]
+        le(mut out,row.key.len(),2)
+        le(mut out,row.value.len(),4)
+        for b in row.key { out.push(b) }
+        for b in row.value { out.push(b) }
+    }
+    le(mut out,std.hash.crc32(out).to_u64(),4)
+    move out
+}
+
+pub fn decode(bytes: [u8]) -> Result<Snapshot,Error> {
+    if bytes.len() < 25 || bytes.len() > MAX_IMAGE_BYTES { return .Err(.Corrupt) }
+    let end = bytes.len()-4
+    if bytes[0..8] != b"KBP10DB!" || bytes[8] != 1 { return .Err(.Corrupt) }
+    if integer(bytes,end,4).to_u32() != std.hash.crc32(bytes[0..end]) { return .Err(.Corrupt) }
+    let rev = integer(bytes,9,8)
+    let n = integer(bytes,17,4)
+    if n > MAX_ROWS { return .Err(.Corrupt) }
+    let pos: u64 = 21
+    let rows: Vec<Row> = []
+    for _ in 0..n {
+        if end-pos < 6 { return .Err(.Corrupt) }
+        let k = integer(bytes,pos,2)
+        let v = integer(bytes,pos+2,4)
+        pos = pos+6
+        if k == 0 || k > 37 || v > MAX_VALUE_BYTES || k > end-pos || v > end-pos-k { return .Err(.Corrupt) }
+        let row = Row { key: copy_bytes(bytes[pos..pos+k]), value: copy_bytes(bytes[pos+k..pos+k+v]) }
+        if !valid(row) { return .Err(.Corrupt) }
+        if rows.len() != 0 && !less(rows[rows.len()-1].key,row.key) { return .Err(.Corrupt) }
+        rows.push(move row)
+        pos = pos+k+v
+    }
+    if pos != end { return .Err(.Corrupt) }
+    .Ok(Snapshot { revision: rev, rows: move rows })
+}
+
+priv fn validate_side(rows: [Row]) -> Result<(),Error> {
+    if rows.len() > MAX_SIDE_ROWS { return .Err(.Limit) }
+    let size = 0u64
+    for i in 0..rows.len() {
+        if !valid(rows[i]) { return .Err(.InvalidRow) }
+        size = size+row_size(rows[i])
+        if size > MAX_IMAGE_BYTES { return .Err(.Limit) }
+        for j in 0..i { if rows[i].key == rows[j].key { return .Err(.Duplicate) } }
+    }
+    .Ok(())
+}
+
+pub fn stage(base: Snapshot, expected: u64, batch: Batch) -> Result<Snapshot,Error> {
+    if expected != base.revision { return .Err(.Stale) }
+    if expected == 18446744073709551615 { return .Err(.RevisionExhausted) }
+    if validate_side(batch.remove) is .Err(err) { return .Err(err) }
+    if validate_side(batch.add) is .Err(err) { return .Err(err) }
+    let size: u64 = 25
+    for i in 0..base.rows.len() { size = size+row_size(base.rows[i]) }
+    for i in 0..batch.remove.len() {
+        let row = batch.remove[i]
+        let .Some(j) = find(base.rows,row.key) else { return .Err(.MissingRemoval) }
+        if base.rows[j].value != row.value { return .Err(.RemovalMismatch) }
+        size = size-row_size(row)
+    }
+    for i in 0..batch.add.len() {
+        let row = batch.add[i]
+        if find(base.rows,row.key).is_some() && find(batch.remove,row.key).is_none() { return .Err(.UnremovedKey) }
+        size = size+row_size(row)
+        if size > MAX_IMAGE_BYTES { return .Err(.Limit) }
+    }
+    if base.rows.len()-batch.remove.len()+batch.add.len() > MAX_ROWS { return .Err(.Limit) }
+    let rows: Vec<Row> = []
+    for i in 0..base.rows.len() {
+        if find(batch.remove,base.rows[i].key).is_none() { rows.push(base.rows[i].clone()) }
+    }
+    for i in 0..batch.add.len() { rows.push(batch.add[i].clone()) }
+    canonical(rows,expected+1)
+}

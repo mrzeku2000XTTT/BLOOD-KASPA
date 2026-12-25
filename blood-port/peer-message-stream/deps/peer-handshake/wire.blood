@@ -1,0 +1,239 @@
+// Offline bounded proto3 keepalive/handshake family, no transport operations.
+namespace kaspa.peerhandshake
+
+// Lab bounds. Source Version conversion truncates oversized userAgent; this
+// strict subset rejects it instead. Unknown and duplicate fields are refused.
+pub const MAX_WIRE: u64 = 512
+
+pub struct WireAddress {
+    timestamp_bits: u64
+    ip: Vec<u8>
+    port: u16
+}
+
+pub struct VersionInfo {
+    protocol_version: u32
+    services: u64
+    timestamp_bits: u64
+    address: Option<WireAddress>
+    peer_id: Vec<u8>
+    user_agent: Vec<u8>
+    disable_relay_tx: bool
+    subnetwork_id: Option<Vec<u8>>
+    network: Vec<u8>
+}
+
+pub enum HandshakeMessage {
+    Verack
+    Ready
+    Version(VersionInfo)
+}
+
+@derive(Copy)
+struct Varint {
+    value: u64
+    next: u64
+}
+
+struct ByteField {
+    bytes: Vec<u8>
+    next: u64
+}
+
+fn write_varint(mut out: Vec<u8>, value: u64) {
+    let n = value
+    while n >= 128 {
+        out.push(((n & 127) | 128).to_u8())
+        n = n >> 7
+    }
+    out.push(n.to_u8())
+}
+
+fn scalar(mut out: Vec<u8>, key: u64, value: u64) {
+    if value == 0 { return }
+    write_varint(mut out, key)
+    write_varint(mut out, value)
+}
+
+fn bytes_field(mut out: Vec<u8>, key: u64, data: [u8]) {
+    write_varint(mut out, key)
+    write_varint(mut out, data.len())
+    for i in 0..data.len() { out.push(data[i]) }
+}
+
+fn read_varint(data: [u8], from: u64) -> Option<Varint> {
+    let pos = from
+    let value: u64 = 0
+    for i in 0..10 {
+        if pos >= data.len() { return .None }
+        let b = data[pos].to_u64()
+        pos += 1
+        if i == 9 && b > 1 { return .None }
+        if b < 128 {
+            if i != 0 && b == 0 { return .None }
+            value = value | (b << (7*i))
+            return .Some(Varint { value: value, next: pos })
+        }
+        value = value | ((b & 127) << (7*i))
+    }
+    .None
+}
+
+fn read_bytes(data: [u8], from: u64) -> Option<ByteField> {
+    let .Some(length) = read_varint(data, from) else { return .None }
+    if length.value > MAX_WIRE || length.value > data.len() - length.next { return .None }
+    let out: Vec<u8> = []
+    let end = length.next + length.value
+    for i in length.next..end { out.push(data[i]) }
+    .Some(ByteField { bytes: move out, next: end })
+}
+
+fn valid_ip(ip: [u8]) -> bool { ip.len() == 4 || ip.len() == 16 }
+
+fn valid_utf8(data: [u8]) -> bool {
+    (try std.text.from_utf8_slice(data)).ok().is_some()
+}
+
+fn valid_version(v: VersionInfo) -> bool {
+    if v.peer_id.len() != 16 || v.user_agent.len() > 256 || v.network.len() > 64 { return false }
+    if !valid_utf8(v.user_agent) || !valid_utf8(v.network) { return false }
+    if v.address is .Some(a) { if !valid_ip(a.ip) { return false } }
+    if v.subnetwork_id is .Some(s) { if s.len() != 20 { return false } }
+    true
+}
+
+fn encode_address(a: WireAddress) -> Vec<u8> {
+    let out: Vec<u8> = []
+    scalar(mut out, 8, a.timestamp_bits)
+    bytes_field(mut out, 26, a.ip)
+    scalar(mut out, 32, a.port.to_u64())
+    move out
+}
+
+fn decode_address(body: [u8]) -> Option<WireAddress> {
+    let a = WireAddress { timestamp_bits: 0, ip: [], port: 0 }
+    let seen: u64 = 0
+    let pos: u64 = 0
+    while pos < body.len() {
+        let .Some(key) = read_varint(body, pos) else { return .None }
+        pos = key.next
+        if key.value != 8 && key.value != 26 && key.value != 32 { return .None }
+        let flag = 1u64 << (key.value >> 3)
+        if (seen & flag) != 0 { return .None }
+        seen = seen | flag
+        if key.value == 26 {
+            let .Some(field) = read_bytes(body, pos) else { return .None }
+            pos = field.next
+            a.ip = move field.bytes
+        } else {
+            let .Some(field) = read_varint(body, pos) else { return .None }
+            pos = field.next
+            if key.value == 8 { a.timestamp_bits = field.value }
+            else {
+                if field.value > 65535 { return .None }
+                a.port = field.value.to_u16()
+            }
+        }
+    }
+    if !valid_ip(a.ip) { return .None }
+    .Some(move a)
+}
+
+fn decode_subnetwork(body: [u8]) -> Option<Vec<u8>> {
+    if body.len() != 22 || body[0] != 10 || body[1] != 20 { return .None }
+    let out: Vec<u8> = []
+    for i in 2..22 { out.push(body[i]) }
+    .Some(move out)
+}
+
+// Encode the default route envelope. Address timestamp uses wire bits,
+// even though current upstream domain conversion ignores it.
+pub fn encode_version(v: VersionInfo) -> Option<Vec<u8>> {
+    if !valid_version(v) { return .None }
+    let body: Vec<u8> = []
+    scalar(mut body, 8, v.protocol_version.to_u64())
+    scalar(mut body, 16, v.services)
+    scalar(mut body, 24, v.timestamp_bits)
+    if v.address is .Some(a) {
+        let raw = encode_address(a)
+        bytes_field(mut body, 34, raw)
+    }
+    bytes_field(mut body, 42, v.peer_id)
+    if v.user_agent.len() != 0 { bytes_field(mut body, 50, v.user_agent) }
+    if v.disable_relay_tx { scalar(mut body, 64, 1) }
+    if v.subnetwork_id is .Some(s) {
+        let raw: Vec<u8> = []
+        bytes_field(mut raw, 10, s)
+        bytes_field(mut body, 74, raw)
+    }
+    if v.network.len() != 0 { bytes_field(mut body, 82, v.network) }
+    let out: Vec<u8> = []
+    bytes_field(mut out, 162, body)
+    if out.len() > MAX_WIRE { return .None }
+    .Some(move out)
+}
+
+pub fn encode_verack() -> Vec<u8> { [154,1,0] }
+pub fn encode_ready() -> Vec<u8> { [146,3,0] }
+
+fn decode_version_body(body: [u8]) -> Option<VersionInfo> {
+    let v = VersionInfo { protocol_version: 0, services: 0, timestamp_bits: 0, address: .None, peer_id: [], user_agent: [], disable_relay_tx: false, subnetwork_id: .None, network: [] }
+    let seen: u64 = 0
+    let pos: u64 = 0
+    while pos < body.len() {
+        let .Some(key) = read_varint(body, pos) else { return .None }
+        pos = key.next
+        let number = key.value >> 3
+        if number == 0 || number > 10 { return .None }
+        let flag = 1u64 << number
+        if (seen & flag) != 0 { return .None }
+        seen = seen | flag
+        if key.value == 8 || key.value == 16 || key.value == 24 || key.value == 64 {
+            let .Some(field) = read_varint(body, pos) else { return .None }
+            pos = field.next
+            if key.value == 8 {
+                if field.value > 4294967295 { return .None }
+                v.protocol_version = field.value.to_u32()
+            } else if key.value == 16 { v.services = field.value }
+            else if key.value == 24 { v.timestamp_bits = field.value }
+            else {
+                if field.value > 1 { return .None }
+                v.disable_relay_tx = field.value == 1
+            }
+        } else if key.value == 34 || key.value == 42 || key.value == 50 || key.value == 74 || key.value == 82 {
+            let .Some(field) = read_bytes(body, pos) else { return .None }
+            pos = field.next
+            if key.value == 34 {
+                let .Some(a) = decode_address(field.bytes) else { return .None }
+                v.address = .Some(move a)
+            } else if key.value == 42 { v.peer_id = move field.bytes }
+            else if key.value == 50 { v.user_agent = move field.bytes }
+            else if key.value == 74 {
+                let .Some(s) = decode_subnetwork(field.bytes) else { return .None }
+                v.subnetwork_id = .Some(move s)
+            } else { v.network = move field.bytes }
+        } else { return .None }
+    }
+    if !valid_version(v) { return .None }
+    .Some(move v)
+}
+
+// Read precisely one default-routed envelope. Valid protobuf variants with
+// unknown fields, nonminimal integer encodings or route metadata are excluded.
+pub fn decode_message(wire: [u8]) -> Option<HandshakeMessage> {
+    if wire.len() > MAX_WIRE { return .None }
+    let .Some(tag) = read_varint(wire, 0) else { return .None }
+    if tag.value != 154 && tag.value != 162 && tag.value != 402 { return .None }
+    let .Some(field) = read_bytes(wire, tag.next) else { return .None }
+    if field.next != wire.len() { return .None }
+    if tag.value == 154 {
+        if field.bytes.len() != 0 { return .None }
+        return .Some(.Verack)
+    }
+    if tag.value == 402 {
+        if field.bytes.len() != 0 { return .None }
+        return .Some(.Ready)
+    }
+    let .Some(v) = decode_version_body(field.bytes) else { return .None }
+    .Some(.Version(move v))
+}

@@ -1,0 +1,147 @@
+namespace kaspa.peerstream
+
+fn msg(field:u32, payload:Vec<u8>, request:u32, response:u32)->Envelope {
+    Envelope {payload_field:field,request_id:request,response_id:response,payload:payload.clone()}
+}
+fn ping_message()->Envelope { msg(16,[8,150,1],0,0) }
+fn ready_message()->Envelope { msg(50,[],0,0) }
+fn ping_frame()->Vec<u8> { [0,0,0,0,6,130,1,3,8,150,1] }
+
+fn fixture(m:Envelope, body:Vec<u8>, framed:Vec<u8>)->bool {
+    let .Some(encoded)=encode_envelope(m,1024) else { return false }
+    if encoded != body { return false }
+    let .Some(decoded)=decode_envelope(body,1024) else { return false }
+    if decoded.payload_field != m.payload_field || decoded.payload != m.payload || decoded.request_id != m.request_id || decoded.response_id != m.response_id { return false }
+    let .Some(frame)=frame_envelope(m,1024) else { return false }
+    frame == framed
+}
+
+test "independent routed protobuf with maximum u32 ID" {
+    let m=msg(42,[],4294967295,300)
+    let body:Vec<u8>=[210,2,0,168,6,172,2,176,6,255,255,255,255,15]
+    let frame:Vec<u8>=[0,0,0,0,14,210,2,0,168,6,172,2,176,6,255,255,255,255,15]
+    assert fixture(m,body,frame)
+}
+test "default route Ping framing matches protoc and struct" {
+    assert fixture(ping_message(),[130,1,3,8,150,1],ping_frame())
+}
+test "field ordering independent decoder and explicit default route" {
+    let .Some(m)=decode_envelope([176,6,0,168,6,1,146,3,0],32) else { assert false; return }
+    assert m.request_id == 0
+    assert m.response_id == 1
+    assert m.payload_field == 50
+    assert m.payload.len() == 0
+}
+test "router response ID takes precedence; request ID alone does not" {
+    assert route_hint(msg(42,[],9,7)) is .ResponseId(7)
+    assert route_hint(msg(42,[],9,0)) is .PayloadField(42)
+}
+test "invalid and reserved outer field numbers rejected" {
+    assert !supported_payload(30)
+    assert !supported_payload(31)
+    assert !supported_payload(35)
+    assert !supported_payload(36)
+    assert !supported_payload(62)
+    assert !supported_payload(68)
+    assert decode_envelope([242,1,0],32).is_none()
+    assert encode_envelope(msg(35,[],0,0),32).is_none()
+    assert decode_envelope([0],32).is_none()
+}
+test "single oneof, minimal keys, lengths and route widths" {
+    assert decode_envelope([130,1,0,138,1,0],32).is_none()
+    assert decode_envelope([130,1,0,130,1,0],32).is_none()
+    assert decode_envelope([130,1,2,7],32).is_none()
+    assert decode_envelope([130,129,0,0],32).is_none()
+    assert decode_envelope([130,1,0,168,6,1,168,6,2],32).is_none()
+    assert decode_envelope([130,1,0,176,6,128,128,128,128,16],32).is_none()
+    assert decode_envelope([168,6,1],32).is_none()
+}
+test "limit includes envelope overhead and hard policy bound" {
+    assert encode_envelope(ping_message(),5).is_none()
+    assert encode_envelope(ping_message(),6).is_some()
+    assert decode_envelope([130,1,3,8,150,1],5).is_none()
+    assert new_decoder(kaspa.grpc_record.MAX_P2P_PAYLOAD+1).is_none()
+}
+test "opaque application payload is not falsely validated by envelope" {
+    let .Some(m)=decode_envelope([18,1,255],32) else { assert false; return }
+    let .Some(.Routed {route:r,envelope:e})=classify(move m) else { assert false; return }
+    assert r is .PayloadField(2)
+    assert e.payload == [255]
+}
+test "classify validated control messages, not route-bearing controls" {
+    let .Some(.Keepalive(k))=classify(ping_message()) else { assert false; return }
+    assert !k.pong
+    assert k.nonce == 150
+    assert classify(ready_message()) is .Some(.Handshake(.Ready))
+    assert classify(msg(19,[],0,0)) is .Some(.Handshake(.Verack))
+    assert classify(msg(16,[8,1],0,1)).is_none()
+    assert classify(msg(20,[],0,0)).is_none()
+    assert classify(msg(17,[8,128],0,0)).is_none()
+}
+test "incremental every possible split of a Ping" {
+    let frame=ping_frame()
+    for i in 0..frame.len() {
+        let .Some(d)=new_decoder(32) else { assert false; return }
+        let .NeedMore(consumed,required)=feed(mut d,frame[0..i]) else { assert false; return }
+        assert consumed == i
+        if i < 5 { assert required == 5 } else { assert required == frame.len() }
+        assert buffered(d) == i
+        let .Event(n,.Keepalive(k))=feed(mut d,frame[i..frame.len()]) else { assert false; return }
+        assert n == frame.len()-i
+        assert k.nonce == 150
+        assert buffered(d) == 0
+        assert finish(mut d) is .Clean
+    }
+}
+test "coalesced records yield one event and precise input consumption" {
+    let frames=ping_frame()
+    let .Some(next)=frame_envelope(ready_message(),32) else { assert false; return }
+    for i in 0..next.len() { frames.push(next[i]) }
+    let .Some(d)=new_decoder(32) else { assert false; return }
+    let .Event(n,.Keepalive(k))=feed(mut d,frames) else { assert false; return }
+    assert n == 11
+    assert k.nonce == 150
+    let .Event(m,.Handshake(.Ready))=feed(mut d,frames[n..frames.len()]) else { assert false; return }
+    assert m == 8
+    assert finish(mut d) is .Clean
+}
+test "partial header and body EOF, then closed without recovery" {
+    let .Some(d)=new_decoder(32) else { assert false; return }
+    assert feed(mut d,[0,0]) is .NeedMore(2,5)
+    assert finish(mut d) is .Truncated(2)
+    assert feed(mut d,ping_frame()) is .Closed
+    let .Some(e)=new_decoder(32) else { assert false; return }
+    assert feed(mut e,[0,0,0,0,6,130]) is .NeedMore(6,11)
+    assert finish(mut e) is .Truncated(6)
+}
+test "compressed, invalid and oversized headers refuse before body" {
+    let .Some(d)=new_decoder(32) else { assert false; return }
+    assert feed(mut d,[1,0,0,0,0,1,2]) is .Fault(5,.UnsupportedCompression)
+    assert buffered(d) == 0
+    assert feed(mut d,ping_frame()) is .Closed
+    let .Some(e)=new_decoder(32) else { assert false; return }
+    assert feed(mut e,[2,0,0,0,0]) is .Fault(5,.InvalidFlag)
+    let .Some(f)=new_decoder(32) else { assert false; return }
+    assert feed(mut f,[0,255,255,255,255,1]) is .Fault(5,.TooLarge)
+    assert buffered(f) == 0
+}
+test "invalid envelopes and controls poison decoder" {
+    let .Some(d)=new_decoder(32) else { assert false; return }
+    assert feed(mut d,[0,0,0,0,0]) is .Fault(5,.InvalidEnvelope)
+    assert finish(mut d) is .AlreadyClosed
+    let .Some(e)=new_decoder(32) else { assert false; return }
+    assert feed(mut e,[0,0,0,0,3,162,1,0]) is .Fault(8,.InvalidControl)
+    assert feed(mut e,ping_frame()) is .Closed
+}
+test "reject notice terminates before later coalesced record" {
+    let m=msg(22,[10,1,120],8,9)
+    let .Some(frame)=frame_envelope(m,32) else { assert false; return }
+    let len=frame.len()
+    let next=ping_frame()
+    for i in 0..next.len() { frame.push(next[i]) }
+    let .Some(d)=new_decoder(32) else { assert false; return }
+    let .Event(consumed,.RejectNotice(e))=feed(mut d,frame) else { assert false; return }
+    assert consumed == len
+    assert e.response_id == 9
+    assert feed(mut d,frame[consumed..frame.len()]) is .Closed
+}

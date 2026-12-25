@@ -1,0 +1,171 @@
+namespace kaspa.dagstate
+
+fn fake_hash(i: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for j in 0..32 { if j<8 { out.push(((i>>(8*j))&255).to_u8()) } else { out.push(0) } }
+    move out
+}
+fn fake_work(i: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for j in 0..24 { if j<8 { out.push(((i>>(8*j))&255).to_u8()) } else { out.push(0) } }
+    move out
+}
+fn fake_parents(ids: [u64]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in ids {
+        for b in fake_hash(i) { out.push(b) }
+    }
+    move out
+}
+fn accepted_at(a: Admission, at: u64) -> bool {
+    if a is .Accepted(row) { row == at } else { false }
+}
+fn known_at(a: Admission, at: u64) -> bool {
+    if a is .AlreadyKnown(row) { row == at } else { false }
+}
+
+test "idempotence missing-parent retry and exact conflict atomicity" {
+    let .Some(s) = initialize(2,fake_hash(1),fake_work(1)) else { assert false; return }
+    let initial = snapshot(s)
+    assert admit(mut s,fake_hash(3),fake_work(1),fake_parents([2])) is .MissingParent(0)
+    assert snapshot(s) == initial
+    assert known_at(admit(mut s,fake_hash(1),fake_work(1),[]),0)
+    assert admit(mut s,fake_hash(1),fake_work(2),[]) is .ConflictingHash
+    assert snapshot(s) == initial
+    assert accepted_at(admit(mut s,fake_hash(2),fake_work(1),fake_parents([1])),1)
+    let one = snapshot(s)
+    assert known_at(admit(mut s,fake_hash(2),fake_work(1),fake_parents([1])),1)
+    assert admit(mut s,fake_hash(2),fake_work(2),fake_parents([1])) is .ConflictingHash
+    assert admit(mut s,fake_hash(2),fake_work(1),fake_parents([99])) is .ConflictingHash
+    assert snapshot(s) == one
+    assert accepted_at(admit(mut s,fake_hash(3),fake_work(1),fake_parents([2])),2)
+    assert count(s) == 3
+    assert lookup(s,fake_hash(3)) == .Some(2)
+    assert lookup(s,fake_hash(99)).is_none()
+    let .Some(c) = result(s,2) else { assert false; return }
+    assert c.selected_parent == 1 && c.blue_score == 2
+    assert c.blues == [1] && c.reds.len() == 0
+    assert c.blue_work_le == fake_work(2)
+}
+
+test "invalid admission never changes the state" {
+    let .Some(s) = initialize(2,fake_hash(1),fake_work(1)) else { assert false; return }
+    assert accepted_at(admit(mut s,fake_hash(2),fake_work(1),fake_parents([1])),1)
+    let before = snapshot(s)
+    assert admit(mut s,fake_hash(3),fake_work(1),fake_parents([1,2])) is .InvalidTopologyOrWork
+    assert admit(mut s,fake_hash(3),fake_work(1),fake_parents([2,2])) is .InvalidTopologyOrWork
+    assert admit(mut s,fake_hash(3),fake_work(0),fake_parents([2])) is .InvalidInput
+    assert admit(mut s,[3],fake_work(1),fake_parents([2])) is .InvalidInput
+    assert admit(mut s,fake_hash(3),fake_work(1),[2]) is .InvalidInput
+    assert admit(mut s,fake_hash(3),fake_work(1),[]) is .InvalidInput
+    assert snapshot(s) == before
+}
+
+test "cumulative work overflow staged and rejected without mutation" {
+    let work: Vec<u8> = []
+    for i in 0..24 { work.push(255) }
+    let .Some(s) = initialize(1,fake_hash(1),work) else { assert false; return }
+    assert accepted_at(admit(mut s,fake_hash(2),fake_work(1),fake_parents([1])),1)
+    let before = snapshot(s)
+    assert admit(mut s,fake_hash(3),fake_work(1),fake_parents([2])) is .InvalidTopologyOrWork
+    assert snapshot(s) == before
+}
+
+test "reopen preserves hash index and prefix and supports further admissions" {
+    let .Some(s) = initialize(1,fake_hash(1),fake_work(1)) else { assert false; return }
+    assert accepted_at(admit(mut s,fake_hash(2),fake_work(1),fake_parents([1])),1)
+    assert accepted_at(admit(mut s,fake_hash(3),fake_work(1),fake_parents([1])),2)
+    let before = snapshot(s)
+    let .Some(reopened) = restore(before) else { assert false; return }
+    assert snapshot(reopened) == before
+    assert accepted_at(admit(mut reopened,fake_hash(4),fake_work(1),fake_parents([2,3])),3)
+    assert accepted_at(admit(mut s,fake_hash(4),fake_work(1),fake_parents([2,3])),3)
+    assert snapshot(s) == snapshot(reopened)
+    // Same hash but declared parent order changed: conflict, not duplicate.
+    assert admit(mut reopened,fake_hash(4),fake_work(1),fake_parents([3,2])) is .ConflictingHash
+    let .Some(g) = result(reopened,0) else { assert false; return }
+    assert g.selected_parent == GENESIS_PARENT
+    let .Some(c) = result(reopened,3) else { assert false; return }
+    assert c.selected_parent == 2
+    assert c.blues == [2,1]
+    assert c.reds.len() == 0
+}
+
+test "tampered derived work and score rejected; truncate trailing and bounds reject" {
+    let .Some(s) = initialize(1,fake_hash(1),fake_work(1)) else { assert false; return }
+    assert accepted_at(admit(mut s,fake_hash(2),fake_work(1),fake_parents([1])),1)
+    let snap = snapshot(s)
+    let .Some(reopened) = restore(snap) else { assert false; return }
+    assert snapshot(reopened) == snap
+    let bad = snap.clone()
+    bad[bad.len()-1] = 1
+    assert restore(bad).is_none() // Cumulative work witness mismatch.
+    let score = snap.clone()
+    score[72] = 1 // Genesis witness score begins at byte 72.
+    assert restore(score).is_none()
+    let magic = snap.clone()
+    magic[0] = 0
+    assert restore(magic).is_none()
+    let count_too_big = snap.clone()
+    count_too_big[10] = 129
+    assert restore(count_too_big).is_none()
+    let trailing = snap.clone()
+    trailing.push(0)
+    assert restore(trailing).is_none()
+    assert restore(snap[..snap.len()-1]).is_none()
+    assert restore(snap[..11]).is_none()
+}
+
+test "restore maximum lab chain and reject further unique admissions" {
+    // Independently construct a simple chain journal with own work 1.
+    // This is not stuffed into state: restore rederives and checks all rows.
+    let data: Vec<u8> = [66,71,68,65,71,48,49,48]
+    put_u16(mut data,1)
+    put_u16(mut data,MAX_VERTICES)
+    for i in 0..MAX_VERTICES {
+        put_bytes(mut data,fake_hash(i))
+        put_bytes(mut data,fake_work(1))
+        if i==0 { put_rows(mut data,[]); put_u16(mut data,GENESIS_PARENT) }
+        else { put_rows(mut data,[i-1]); put_u16(mut data,i-1) }
+        put_u64(mut data,i)
+        if i==0 { put_rows(mut data,[]) } else { put_rows(mut data,[i-1]) }
+        put_rows(mut data,[])
+        put_bytes(mut data,fake_work(i))
+    }
+    let .Some(s) = restore(data) else { assert false; return }
+    assert count(s) == MAX_VERTICES
+    assert snapshot(s) == data
+    assert admit(mut s,fake_hash(MAX_VERTICES),fake_work(1),fake_parents([MAX_VERTICES-1])) is .Capacity
+    assert known_at(admit(mut s,fake_hash(MAX_VERTICES-1),fake_work(1),fake_parents([MAX_VERTICES-2])),MAX_VERTICES-1)
+    assert snapshot(s) == data
+}
+
+test "every strict prefix of a small canonical snapshot refuses restore" {
+    let .Some(s) = initialize(1,fake_hash(1),fake_work(1)) else { assert false; return }
+    assert accepted_at(admit(mut s,fake_hash(2),fake_work(1),fake_parents([1])),1)
+    assert accepted_at(admit(mut s,fake_hash(3),fake_work(1),fake_parents([1])),2)
+    assert accepted_at(admit(mut s,fake_hash(4),fake_work(1),fake_parents([2,3])),3)
+    let data = snapshot(s)
+    for cut in 0..data.len() { assert restore(data[..cut]).is_none() }
+    assert restore(data).is_some()
+}
+
+test "independent sibling arrival permutations preserve ordering by hash not local row" {
+    let .Some(a) = initialize(1,fake_hash(1),fake_work(1)) else { assert false; return }
+    let .Some(b) = initialize(1,fake_hash(1),fake_work(1)) else { assert false; return }
+    assert accepted_at(admit(mut a,fake_hash(2),fake_work(1),fake_parents([1])),1)
+    assert accepted_at(admit(mut a,fake_hash(3),fake_work(1),fake_parents([1])),2)
+    assert accepted_at(admit(mut b,fake_hash(3),fake_work(1),fake_parents([1])),1)
+    assert accepted_at(admit(mut b,fake_hash(2),fake_work(1),fake_parents([1])),2)
+    assert accepted_at(admit(mut a,fake_hash(4),fake_work(1),fake_parents([2,3])),3)
+    assert accepted_at(admit(mut b,fake_hash(4),fake_work(1),fake_parents([2,3])),3)
+    let .Some(ra) = result(a,3) else { assert false; return }
+    let .Some(rb) = result(b,3) else { assert false; return }
+    assert ra.selected_parent == 2
+    assert rb.selected_parent == 1
+    assert lookup(a,fake_hash(3)) == .Some(ra.selected_parent)
+    assert lookup(b,fake_hash(3)) == .Some(rb.selected_parent)
+    assert ra.blues == [2,1] && rb.blues == [1,2]
+    assert ra.reds.len()==0 && rb.reds.len()==0
+    assert ra.blue_score == rb.blue_score && ra.blue_work_le == rb.blue_work_le
+}

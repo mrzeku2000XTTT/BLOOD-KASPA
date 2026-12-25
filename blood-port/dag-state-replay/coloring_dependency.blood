@@ -1,0 +1,203 @@
+// Offline bounded ordinary level-0 GHOSTDAG coloring.
+// Input: complete topologically indexed parent DAG, known per-block work.
+// No header/PoW validation or durable consensus store.
+namespace kaspa.ghostdag
+
+pub const MAX_LAB_VERTICES: u64 = 128
+pub const MAX_LAB_K: u64 = 1024
+
+pub struct BlockKey {
+    hash: Vec<u8>,
+    own_work_le: Vec<u8>
+}
+
+pub struct Coloring {
+    selected_parent: u64,
+    blues: Vec<u64>,
+    reds: Vec<u64>,
+    blue_score: u64,
+    blue_work_le: Vec<u8>
+}
+
+fn zero_bytes(n: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..n { out.push(0) }
+    move out
+}
+
+fn zero_counts(n: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..n { out.push(0) }
+    move out
+}
+
+fn compare_key(keys: [BlockKey], work: [u8], a: u64, b: u64) -> std.Ordering {
+    // Unsigned 192-bit cumulative work; compare from high to low limb.
+    for i in 0..24 {
+        let j = 23-i
+        if work[a*24+j] < work[b*24+j] { return .Less }
+        if work[a*24+j] > work[b*24+j] { return .Greater }
+    }
+    // Hash's derived Rust Ord is raw lexicographic order.
+    for j in 0..32 {
+        if keys[a].hash[j] < keys[b].hash[j] { return .Less }
+        if keys[a].hash[j] > keys[b].hash[j] { return .Greater }
+    }
+    .Equal
+}
+
+fn checked_keys(keys: [BlockKey]) -> bool {
+    if keys.len() == 0 || keys.len() > MAX_LAB_VERTICES { return false }
+    for i in 0..keys.len() {
+        if keys[i].hash.len() != 32 || keys[i].own_work_le.len() != 24 { return false }
+        let positive = false
+        for x in keys[i].own_work_le {
+            if x != 0 { positive = true }
+        }
+        if !positive { return false }
+        for j in 0..i {
+            if keys[i].hash == keys[j].hash { return false }
+        }
+    }
+    true
+}
+
+// DAG relation in row-major inclusive ancestor matrix.
+// Verify every declared parent set is an antichain and every ancestor exists.
+// Duplicate listed parent also rejects.
+fn checked_ancestors(n: u64, offsets: [u64], edges: [u64]) -> Option<Vec<u8>> {
+    if offsets.len() != n+1 || offsets[0] != 0 || offsets[1] != 0 ||
+        offsets[n] != edges.len() || edges.len() > n*n { return .None }
+    let past = zero_bytes(n*n)
+    for row in 0..n {
+        past[row*n+row] = 1
+        let start = offsets[row]
+        let end = offsets[row+1]
+        if start > end || end > edges.len() { return .None }
+        if row > 0 && start == end { return .None }
+        for pos in start..end {
+            let parent = edges[pos]
+            if parent >= row { return .None }
+            for prior in start..pos {
+                let other = edges[prior]
+                // Inclusive ancestry also catches duplicate direct parents.
+                if past[parent*n+other] != 0 || past[other*n+parent] != 0 { return .None }
+            }
+            for ancestor in 0..row {
+                if past[parent*n+ancestor] != 0 { past[row*n+ancestor] = 1 }
+            }
+        }
+    }
+    .Some(move past)
+}
+
+fn anticone(past: [u8], n: u64, a: u64, b: u64) -> bool {
+    past[a*n+b] == 0 && past[b*n+a] == 0
+}
+
+fn add_row_work(mut work: [u8], row: u64, contribution: [u8]) -> bool {
+    let carry: u64 = 0
+    for i in 0..24 {
+        let sum = work[row*24+i].to_u64() + contribution[i].to_u64() + carry
+        work[row*24+i] = (sum & 255).to_u8()
+        carry = sum >> 8
+    }
+    carry == 0
+}
+
+fn read_work(work: [u8], row: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..24 { out.push(work[row*24+i]) }
+    move out
+}
+
+// Direct finite graph equivalent to the level-0 chain-lookup color check.
+// Every row's blue context is its complete blue past excluding itself.
+// The matrix stores exact anticone counts within each such context, so the
+// check can inspect all affected blue peers, rather than selected-chain maps.
+// Genesis is row 0, score/work zero, selected=n sentinel, no merge set.
+pub fn color_dag(keys: [BlockKey], offsets: [u64], edges: [u64], k: u64) -> Option<Vec<Coloring>> {
+    let n = keys.len()
+    if k > MAX_LAB_K || !checked_keys(keys) { return .None }
+    let .Some(past) = checked_ancestors(n,offsets,edges) else { return .None }
+    let blue_context = zero_bytes(n*n)
+    let anticone_sizes = zero_counts(n*n)
+    let scores = zero_counts(n)
+    let work = zero_bytes(n*24)
+    let rows: Vec<Coloring> = []
+    rows.push(Coloring {selected_parent: n, blues: [], reds: [], blue_score: 0, blue_work_le: zero_bytes(24)})
+    for row in 1..n {
+        let start = offsets[row]
+        let end = offsets[row+1]
+        let selected = edges[start]
+        for pos in start+1..end {
+            let candidate = edges[pos]
+            if compare_key(keys,work,candidate,selected) == .Greater { selected = candidate }
+        }
+        let ordered: Vec<u64> = []
+        for member in 0..row {
+            if past[row*n+member] != 0 && past[selected*n+member] == 0 {
+                ordered.push(member)
+            }
+        }
+        ordered.sort_by { a,b => compare_key(keys,work,a,b) }
+        // Selected parent and its inherited blue past are always blue.
+        for peer in 0..row {
+            blue_context[row*n+peer] = blue_context[selected*n+peer]
+            anticone_sizes[row*n+peer] = anticone_sizes[selected*n+peer]
+        }
+        blue_context[row*n+selected] = 1
+        anticone_sizes[row*n+selected] = 0
+        let blues: Vec<u64> = [selected]
+        let reds: Vec<u64> = []
+        for candidate in ordered {
+            if blues.len() == k+1 {
+                reds.push(candidate)
+                continue
+            }
+            let affected: Vec<u64> = []
+            let permitted = for peer in 0..row {
+                if blue_context[row*n+peer] != 0 && anticone(past,n,peer,candidate) {
+                    affected.push(peer)
+                    // Reject even when candidate itself has <=K peers, if
+                    // admitting it would make any existing peer exceed K.
+                    if affected.len() > k || anticone_sizes[row*n+peer] >= k {
+                        break false
+                    }
+                }
+            } else { true }
+            if !permitted {
+                reds.push(candidate)
+                continue
+            }
+            blue_context[row*n+candidate] = 1
+            anticone_sizes[row*n+candidate] = affected.len()
+            for peer in affected { anticone_sizes[row*n+peer] += 1 }
+            blues.push(candidate)
+        }
+        // Work and score exclude this block itself; precisely the selected
+        // parent's cumulative result plus the newly admitted merge-set blues.
+        scores[row] = scores[selected] + blues.len()
+        for i in 0..24 { work[row*24+i] = work[selected*24+i] }
+        for peer in blues {
+            if !add_row_work(mut work,row,keys[peer].own_work_le) { return .None }
+        }
+        // Sanity: complete inherited context size must match accumulated score.
+        let context_size: u64 = 0
+        for peer in 0..row {
+            if blue_context[row*n+peer] == 1 {
+                context_size += 1
+                if anticone_sizes[row*n+peer] > k { return .None }
+            }
+        }
+        if context_size != scores[row] { return .None }
+        rows.push(Coloring {
+            selected_parent: selected,
+            blues: move blues,
+            reds: move reds,
+            blue_score: scores[row],
+            blue_work_le: read_work(work,row)
+        })
+    }
+    .Some(move rows)
+}

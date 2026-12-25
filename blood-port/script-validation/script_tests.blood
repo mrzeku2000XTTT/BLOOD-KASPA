@@ -1,0 +1,116 @@
+namespace kaspa.script
+
+test "literal parser offsets and mixed push widths little endian" {
+    let v:Vec<u8>=[0,2,7,9,0x4c,1,42,0x4d,1,0,8,0x4e,1,0,0,0,10,0x51]
+    let .Ok(p)=parse(v) else {assert false;return}
+    assert p.len()==6
+    assert p[0].offset==0 && p[0].next==1 && p[0].data.len()==0
+    assert p[1].data[0]==7 && p[1].data[1]==9 && p[1].next==4
+    assert p[2].code==0x4c && p[2].data[0]==42 && p[2].next==7
+    assert p[3].code==0x4d && p[3].data[0]==8 && p[3].next==11
+    assert p[4].code==0x4e && p[4].data[0]==10 && p[4].next==17
+    assert p[5].code==0x51 && p[5].next==18
+}
+test "truncated pushes reject without trusting declared length" {
+    assert parse([0x4c]) is .Err(.MalformedPushSize)
+    assert parse([0x4d,1]) is .Err(.MalformedPushSize)
+    assert parse([0x4e,0xff,0xff,0xff,0xff]) is .Err(.MalformedPush(4294967295,0))
+    assert parse([3,1,2]) is .Err(.MalformedPush(3,2))
+}
+test "boolean negative zero and arbitrary width differ from arithmetic" {
+    assert !truthy([]) && !truthy([0,0x80])
+    assert truthy([0x80,0]) && truthy([0xff])
+    assert decode_number([0,0x80]) is .Ok(0)
+    assert decode_number([0x80,0]) is .Ok(128)
+    assert decode_number([0x80,0,0,0,0,0,0,0,0]) is .Err(.NumberTooBig)
+}
+test "number encoding boundaries and sign magnitude" {
+    let .Ok(max)=encode_number(std.i64.MAX) else {assert false;return}
+    assert max.len()==8 && max[7]==127
+    assert encode_number(std.i64.MIN) is .Err(.NumberEncoding)
+    let .Ok(neg)=encode_number(-128) else {assert false;return}
+    assert neg.len()==2 && neg[0]==0x80 && neg[1]==0x80
+    assert decode_number(neg) is .Ok(-128)
+    assert decode_number([1,0,0]) is .Ok(1)
+}
+test "nonminimal numeric input permitted but byte equality not numeric equality" {
+    let .Ok(a)=execute_standalone([2,1,0,0x51,0x9c],100) else {assert false;return}
+    assert a.used_script_units==1
+    assert execute_standalone([2,1,0,0x51,0x87],100) is .Err(.EvalFalse)
+}
+test "standalone false, early return, cleanstack, and empty" {
+    assert execute_standalone([],100) is .Err(.EvalFalse)
+    assert execute_standalone([0],100) is .Err(.EvalFalse)
+    assert execute_standalone([0x51,0x51],100) is .Err(.CleanStack(1))
+    assert execute_standalone([0x51,0x75],100) is .Err(.EmptyStack)
+    assert execute_standalone([0x6a],100) is .Err(.EarlyReturn)
+}
+test "nested inactive if preserves skip and balances per script" {
+    let .Ok(r)=execute_standalone([0,0x63,0x63,0x6a,0x67,0x6a,0x68,0x67,0x51,0x68],0) else {assert false;return}
+    assert r.used_script_units==0
+    assert execute_standalone([0x51,0x63,0x51],100) is .Err(.UnbalancedConditional)
+    assert execute_standalone([0x67],100) is .Err(.ConditionStackEmpty)
+}
+test "disabled and reserved opcode order in skipped branches" {
+    assert execute_standalone([0,0x63,0x80,0x68,0x51],100) is .Err(.DisabledOpcode(0x80))
+    assert execute_standalone([0,0x63,0x65,0x68,0x51],100) is .Err(.ReservedOpcode(0x65))
+    assert execute_standalone([0,0x63,0x50,0x68,0x51],100) is .Ok(_)
+    assert execute_standalone([0x50,0x51],100) is .Err(.ReservedOpcode(0x50))
+}
+test "unsupported opcodes are not NOP even in skipped branch" {
+    assert execute_standalone([0,0x63,0xac,0x68,0x51],100) is .Err(.UnsupportedOpcode(0xac))
+}
+test "push-only unlocking script and alternate stack resets" {
+    assert execute_non_p2sh_v0([0x51,0x76],[0x87],0,100) is .Err(.SignatureScriptNotPushOnly)
+    assert execute_non_p2sh_v0([0x51],[0x51,0x87],0,100) is .Ok(_)
+    // Alternate stack in same script works; pair signature only pushes.
+    assert execute_standalone([0x51,0x6b,0x6c],0) is .Ok(_)
+    assert execute_standalone([0x6c],0) is .Err(.EmptyStack)
+    assert execute_non_p2sh_v0([0x51],[0x51],1,100) is .Err(.UnsupportedVersion(1))
+    let p:Vec<u8>=[0xaa,0x20]
+    for i in 0..32 {p.push(0)}
+    p.push(0x87)
+    assert execute_non_p2sh_v0([],p,0,100) is .Err(.UnsupportedP2sh)
+}
+test "numeric operations overflow, division by zero, MIN unencodable" {
+    let max:Vec<u8>=[8,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0x7f,0x8b]
+    assert execute_standalone(max,100) is .Err(.NumberTooBig)
+    let min:Vec<u8>=[8,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0x8c]
+    assert execute_standalone(min,100) is .Err(.NumberEncoding)
+    assert execute_standalone([0x51,0,0x96],100) is .Err(.ArithmeticDomain)
+    assert execute_standalone([0x51,0,0x97],100) is .Err(.ArithmeticDomain)
+}
+test "meter literal uncharged, duplicate and numeric result charged" {
+    assert execute_standalone([0x51],0) is .Ok(_)
+    assert execute_standalone([0x51,0x76,0x87],1) is .Err(.ExceededCommittedScriptUnits(2,1))
+    let .Ok(r)=execute_standalone([0x51,0x76,0x87],2) else {assert false;return}
+    assert r.used_script_units==2 && r.non_push_ops==2
+    assert execute_standalone([0x51,0x6b,0x6c],0) is .Ok(_)
+}
+test "nonstandard spk surcharge and meter exact budget" {
+    let script:Vec<u8>=[]
+    for i in 0..35 {script.push(0x61)}
+    script.push(0x51)
+    assert execute_non_p2sh_v0([],script,0,99) is .Err(.ExceededCommittedScriptUnits(100,99))
+    let .Ok(r)=execute_non_p2sh_v0([],script,0,100) else {assert false;return}
+    assert r.used_script_units==100
+}
+test "combined stack limit" {
+    let v:Vec<u8>=[]
+    for i in 0..244 {v.push(0x51)}
+    v.push(0x6b)
+    v.push(0x51)
+    assert execute_standalone(v,0) is .Err(.StackSizeExceeded(245))
+}
+test "lab instruction cap not consensus rejection" {
+    let v:Vec<u8>=[]
+    for i in 0..4096 {v.push(0x61)}
+    v.push(0x51)
+    assert execute_standalone(v,0) is .Err(.LabLimit)
+}
+test "cat invert bitwise exact bytes" {
+    assert execute_standalone([1,0xff,1,0x0f,0x84,1,0x0f,0x87],20) is .Ok(_)
+    assert execute_standalone([1,0xff,2,0,0,0x84],20) is .Err(.ByteLengthMismatch)
+    assert execute_standalone([1,0xaa,1,0xbb,0x7e,2,0xaa,0xbb,0x87],20) is .Ok(_)
+    assert execute_standalone([1,0xff,0x83,1,0,0x87],20) is .Ok(_)
+}

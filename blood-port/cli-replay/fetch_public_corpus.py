@@ -1,0 +1,23 @@
+"""Fetch only the pinned, public ISC Kaspa reference fixtures and verify SHA-256.
+No local wallet data, write outside checkout, execution of downloaded content, or signing.
+"""
+from pathlib import Path
+import hashlib,json,urllib.request
+ROOT=Path(__file__).resolve().parents[2]
+BASE="https://raw.githubusercontent.com/kaspanet/rusty-kaspa/2607c4629fe3eddad4e957247c6955358fc96e04/"
+manifest=json.loads((Path(__file__).with_name("public-corpus-sha256.json")).read_text())
+for name,want in manifest.items():
+    p=ROOT/name
+    if not any(p.resolve().is_relative_to(ROOT/sub) for sub in ("testing/integration/testdata", "crypto/txscript", "protocol/p2p/proto")):
+        raise RuntimeError("unsafe manifest path")
+    if p.is_file() and hashlib.sha256(p.read_bytes()).hexdigest()==want:
+        print("verified",name); continue
+    if p.exists():
+        raise RuntimeError(f"Refusing to overwrite existing mismatched fixture {name}")
+    with urllib.request.urlopen(BASE+name,timeout=30) as response:
+        data=response.read(5_000_001)
+    if len(data)>5_000_000 or hashlib.sha256(data).hexdigest()!=want:
+        raise RuntimeError(f"fixture digest mismatch: {name}")
+    p.parent.mkdir(parents=True,exist_ok=True)
+    with p.open("xb") as out: out.write(data)
+    print("verified",name)

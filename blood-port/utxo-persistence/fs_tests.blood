@@ -1,0 +1,99 @@
+namespace kaspa.persist
+
+test "host native durable create commit reopen and corruption" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("fixture.snap")?
+        let .Ok(base) = create(path,before_rows()) else { assert false; return }
+        assert create(path,before_rows()) is .Err(.AlreadyExists)
+        let .Ok(read0) = reopen(path) else { assert false; return }
+        assert encode(read0) == encode(base)
+        assert commit(path,9,example_batch()) is .Err(.Stale)
+        let .Ok(next) = commit(path,0,example_batch()) else { assert false; return }
+        let .Ok(actual) = reopen(path) else { assert false; return }
+        assert revision(actual) == 1
+        assert encode(actual) == encode(next)
+        assert commit(path,0,example_batch()) is .Err(.Stale)
+        let corrupted = encode(next)
+        corrupted[25] = corrupted[25] ^ 1
+        std.sys.Fs.write(path,corrupted)?
+        assert reopen(path) is .Err(.Corrupt)
+        assert commit(path,1,example_batch()) is .Err(.Corrupt)
+        assert std.sys.Fs.read(path)? == corrupted
+    }
+}
+
+priv layer CrashTarget: std.sim.CutSweepTarget needs { std.sys.Fs } {
+    fn setup() fails { std.sys.IoError } {
+        if !(create("/state.snap",before_rows()) is .Ok) { fail std.sys.io(std.sys.IoKind.Invalid,"setup") }
+    }
+    fn run() fails { std.sys.IoError } {
+        if !(commit("/state.snap",0,example_batch()) is .Ok) {
+            fail std.sys.io(std.sys.IoKind.Other {code:91},"simulated cut")
+        }
+    }
+    fn verify() -> bool fails { std.sys.IoError } {
+        let .Ok(base) = initial(before_rows()) else { return false }
+        let .Ok(next) = stage(base,0,example_batch()) else { return false }
+        let .Ok(recovered) = reopen("/state.snap") else { return false }
+        let bytes = encode(recovered)
+        bytes == encode(base) || bytes == encode(next)
+    }
+}
+
+test "host simulated exhaustive commit edge power loss" {
+    provide { std.sim.SimDisk, std.sys.SimFs, CrashTarget } {
+        let report = std.sim.sim_fs_cut_sweep()?
+        dbg(report.edges())
+        dbg(report.checks())
+        assert report.baseline()
+        assert report.edges() > 0
+        assert report.checks() > 0
+        assert report.passed()
+    }
+}
+
+test "host simulated acknowledged stable commit survives restart" {
+    for seed in 0..32 {
+        provide { std.sim.SimDisk, std.sys.SimFs } {
+            let .Ok(base) = create("/state.snap",before_rows()) else { assert false; return }
+            let .Ok(next) = stage(base,0,example_batch()) else { assert false; return }
+            let .Ok(committed) = commit("/state.snap",0,example_batch()) else { assert false; return }
+            assert encode(committed) == encode(next)
+            std.sim.Disk.crash(seed)
+            let .Ok(after) = reopen("/state.snap") else { assert false; return }
+            assert encode(after) == encode(next)
+        }
+    }
+}
+
+test "host simulated write failure never publishes partial multi-store image" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let .Ok(base) = create("/state.snap",before_rows()) else { assert false; return }
+        // A tiny simulated volume blocks a new sibling image. Existing
+        // bytes plus temporary replacement cannot fit. Conservative unknown.
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at:0, space:encode(base).len() })
+        assert commit("/state.snap",0,example_batch()) is .Err(.CommitUnknown)
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at:0, space:0 })
+        std.sim.Disk.crash(7)
+        let .Ok(after) = reopen("/state.snap") else { assert false; return }
+        assert encode(after) == encode(base)
+    }
+}
+
+test "host native refuses final symlink without modifying target" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("fixture.snap")?
+        let alias = dir.join("alias.snap")?
+        let .Ok(base) = create(path,before_rows()) else { assert false; return }
+        std.sys.Fs.symlink(path,alias)?
+        assert reopen(alias) is .Err(.ReadFailed)
+        assert commit(alias,0,example_batch()) is .Err(.ReadFailed)
+        assert create(alias,before_rows()) is .Err(.AlreadyExists)
+        let .Ok(after) = reopen(path) else { assert false; return }
+        assert encode(after) == encode(base)
+    }
+}

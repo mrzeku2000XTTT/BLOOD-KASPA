@@ -1,0 +1,118 @@
+namespace kaspa.persist
+
+priv fn reseal(mut wire: Vec<u8>) {
+    wire.truncate(wire.len()-4)
+    let sum = std.hash.crc32(wire).to_u64()
+    le(mut wire,sum,4)
+}
+
+test "codec revisioned snapshot atomic stage and canonical order" {
+    let .Ok(base) = initial(before_rows()) else { assert false; return }
+    let .Ok(next) = stage(base,0,example_batch()) else { assert false; return }
+    assert revision(next) == 1
+    assert count(next) == 5
+    assert get(next,utxo(1,0).key).is_none()
+    assert get(next,utxo(2,4).key) == .Some(utxo(2,4).value)
+    assert get(next,marker(1).key) == .Some(marker(2).value)
+    assert get(next,chain_hash(9).key) == .Some(chain_hash(10).value)
+    assert get(next,chain_index(9).key).is_none()
+    assert get(next,chain_index(10).key) == .Some(chain_index(10).value)
+    let .Ok(expected) = canonical(after_rows(),1) else { assert false; return }
+    assert encode(next) == encode(expected)
+    let bytes = encode(next)
+    let .Ok(decoded) = decode(bytes) else { assert false; return }
+    assert encode(decoded) == bytes
+    assert revision(base) == 0
+    assert get(base,utxo(1,0).key).is_some()
+    assert stage(next,0,example_batch()) is .Err(.Stale)
+}
+
+test "codec IEEE CRC and independently pinned empty snapshot" {
+    assert std.hash.crc32(b"123456789") == 3421780262
+    let .Ok(empty) = initial([]) else { assert false; return }
+    // independently generated struct.pack('<8sBQI',b'KBP10DB!',1,0,0)+CRC32
+    let expected: Vec<u8> = [75, 66, 80, 49, 48, 68, 66, 33, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 163, 203, 255, 250]
+    assert encode(empty) == expected
+    assert decode(encode(empty)) is .Ok
+}
+
+test "codec one-bit mutation at every byte and truncated prefix rejected" {
+    let .Ok(base) = initial(before_rows()) else { assert false; return }
+    let bytes = encode(base)
+    for i in 0..bytes.len() {
+        let damaged = bytes.clone()
+        damaged[i] = damaged[i] ^ 1
+        assert decode(damaged) is .Err(.Corrupt)
+        assert decode(bytes[0..i]) is .Err(.Corrupt)
+    }
+    bytes.push(0)
+    assert decode(bytes) is .Err(.Corrupt)
+}
+
+test "codec checksum-valid malformed image rejected" {
+    let .Ok(base) = initial(before_rows()) else { assert false; return }
+    let bytes = encode(base)
+    bytes[8] = 2
+    reseal(mut bytes)
+    assert decode(bytes) is .Err(.Corrupt)
+    bytes[8] = 1
+    for i in 17..21 { bytes[i] = 255 }
+    reseal(mut bytes)
+    assert decode(bytes) is .Err(.Corrupt)
+    let wire = encode(base)
+    wire[21] = 255
+    wire[22] = 255
+    reseal(mut wire)
+    assert decode(wire) is .Err(.Corrupt)
+    let w = encode(base)
+    // First canonical row starts with prefix 20. Replace it with forbidden prefix 99.
+    w[27] = 99
+    reseal(mut w)
+    assert decode(w) is .Err(.Corrupt)
+}
+
+test "codec rejects unknown prefix and noncanonical UTXO key" {
+    let row = utxo(1,0)
+    row.key.push(0)
+    assert initial([row.clone()]) is .Err(.InvalidRow)
+    row.key[0] = 99
+    assert initial([row]) is .Err(.InvalidRow)
+    assert initial([marker(1),marker(2)]) is .Err(.Duplicate)
+}
+
+test "codec validates whole batch before publishing" {
+    let .Ok(base) = initial(before_rows()) else { assert false; return }
+    let expected = encode(base)
+    let wrong = utxo(1,0)
+    wrong.value[0] = 0
+    let b = Batch { remove: [marker(1),wrong], add: [utxo(2,0)] }
+    assert stage(base,0,b) is .Err(.RemovalMismatch)
+    let b2 = Batch { remove: [utxo(1,0)], add: [marker(2)] }
+    assert stage(base,0,b2) is .Err(.UnremovedKey)
+    let b3 = Batch { remove: [marker(1),utxo(3,0)], add: [] }
+    assert stage(base,0,b3) is .Err(.MissingRemoval)
+    let b4 = Batch { remove: [marker(1),marker(1)], add: [] }
+    assert stage(base,0,b4) is .Err(.Duplicate)
+    let b5 = Batch { remove: [], add: [utxo(2,0),utxo(2,0)] }
+    assert stage(base,0,b5) is .Err(.Duplicate)
+    assert encode(base) == expected
+}
+
+test "codec revision exhaustion and image bounds" {
+    let .Ok(last) = canonical([],18446744073709551615) else { assert false; return }
+    let .Ok(decoded) = decode(encode(last)) else { assert false; return }
+    assert revision(decoded) == 18446744073709551615
+    assert stage(last,18446744073709551615,Batch { add: [], remove: [] }) is .Err(.RevisionExhausted)
+    let rows: Vec<Row> = []
+    for i in 0..MAX_ROWS+1 { rows.push(utxo(i.to_u8(),0)) }
+    assert initial(rows) is .Err(.Limit)
+    let huge = utxo(0,0)
+    huge.value = fill(MAX_VALUE_BYTES,1)
+    let data: Vec<Row> = []
+    for i in 0..16 {
+        let r = huge.clone()
+        r.key[1] = i.to_u8()
+        data.push(move r)
+    }
+    assert initial(data) is .Err(.Limit)
+}

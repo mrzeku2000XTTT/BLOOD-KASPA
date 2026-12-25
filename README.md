@@ -15,7 +15,19 @@ blood test --engine native
 blood lint
 ```
 
-See [CLI replay instructions](blood-port/cli-replay/README-v0.9.md). For corpus replay, obtain the public `testing/integration/testdata` fixtures from the [pinned upstream repository](https://github.com/kaspanet/rusty-kaspa/tree/2607c4629fe3eddad4e957247c6955358fc96e04). The source-only snapshot omits private test receipts, compiler caches and compiled artifacts; the unrelated historical test receipt case is excluded. The verified private v0.9 checkpoint passed 494 tests in each of VM and native Linux, including coverage reused across packages. The public snapshot has not yet been independently rerun.
+Use `python3 blood-port/cli-replay/fetch_public_corpus.py` from the repository root to retrieve checksum-pinned public reference fixtures and test-oracle inputs. The Rust opcode source and protobuf files are reference inputs only, never execution dependencies. See [CLI replay instructions](blood-port/cli-replay/README-v0.9.md). For corpus replay, obtain the public `testing/integration/testdata` fixtures from the [pinned upstream repository](https://github.com/kaspanet/rusty-kaspa/tree/2607c4629fe3eddad4e957247c6955358fc96e04). The source-only snapshot omits private test receipts, compiler caches and compiled artifacts; the unrelated historical test receipt case is excluded. The verified private v0.9 checkpoint passed 494 tests in each of VM and native Linux, including coverage reused across packages. The updated public core passed 330/330 VM and native Linux cases, with zero lint findings. The separately published v0.10 development modules have their own verification and explicit limitations.
+
+## Current v0.10 development modules
+
+- [Header isolation](blood-port/block-validation/README.md): 16 VM/native tests.
+- [Sampled DAA arithmetic](blood-port/daa-window/README.md): 47 VM/native tests.
+- [DAG admission and snapshot replay](blood-port/dag-state-replay/README.md): 14 VM/native tests, 84 upstream fixture blocks.
+- [UTXO persistence primitive](blood-port/utxo-persistence/README.md): 7 VM codec tests, 12 native tests, 24 independent image fixtures per engine, 176 simulated recovery checks.
+- [Peer message stream](blood-port/peer-message-stream/README.md): 73 VM/native tests.
+- [Script validation subset](blood-port/script-validation/README.md): 82 VM/native groups, 651 upstream script vectors.
+- [Unsigned wallet CLI](blood-port/core-workspace/node-cli/WALLET-CLI.md): public-address inspection and draft construction only.
+
+These are separately bounded implementations, not an integrated live node. See [full migration roadmap](blood-port/KIP1-BLOOD-ROADMAP.md) and [upstream 70-crate inventory](blood-port/upstream-crates-v2.3.0.json).
 
 ## Roadmap
 1. Extend bounded GHOSTDAG and reachability into consensus and persistent state.

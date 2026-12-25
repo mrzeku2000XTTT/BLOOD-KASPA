@@ -1,0 +1,124 @@
+// Exact pinned bounded merge-depth/finality rules. Scope: complete local
+// graph diagnostics and original pre-pruning Custom450 archive only.
+// No imported processing state, current status, virtual or ledger authority.
+namespace kaspa.tn10_depth_gate
+@derive(Copy,Eq)
+pub enum Error{Bounds,Graph,MissingHistory,WrongProfile,SourcePin,Identity,Coloring,Pruning(u64),DepthContext(u64),DepthRejected(u64),Header,Body,Proof,Prefix}
+pub struct Frame{row:u64,selected:u64,score:u64,processing_point:u64,merge_root:u64,finality_point:u64,red_count:u64,red_direct:u64,red_kosher:u64,kosherizing_blues:Vec<u64>}
+pub struct DepthReview{priv frames:Vec<Frame>,priv colors:Vec<kaspa.ghostdag_archive.Coloring>}
+pub struct ArchiveReview{priv pin:Vec<u8>,priv ids:Vec<Vec<u8>>,priv depth:DepthReview}
+pub struct ArchiveReceipt{row:u64,id:Vec<u8>,selected_parent:Vec<u8>,merge_root:Vec<u8>,finality_point:Vec<u8>,processing_point:Vec<u8>,score:u64,archive_scope_only:bool,archive_pow_skipped:bool,temporal_context_verified:bool,full_header_valid:bool,current_authorized:bool}
+pub struct CurrentWait{block_id:Vec<u8>,own_declared_target_pow:bool,body_isolated:bool,unresolved_inputs:u64,merge_depth:u64,finality_depth:u64,missing_processing_pruning_state:bool,missing_depth_store:bool,missing_authenticated_chain_ancestry:bool,missing_dag_and_red_roster:bool,missing_daa_pmt_context:bool,current_authorized:bool}
+priv fn vec(a:[u8])->Vec<u8>{let b:Vec<u8>=[];b.push_bytes(a);move b}
+pub fn frames(d:DepthReview)->Vec<Frame>{d.frames.clone()}
+priv fn chain(g:kaspa.reachability.Graph,selected:[u64],a:u64,b:u64)->Result<bool,Error>{
+ let n=kaspa.reachability.row_count(g);if a==n{return .Ok(true)};if b==n{return .Ok(false)}
+ let .Some(v)=kaspa.reachability.is_chain_ancestor_of(g,selected,a,b) else{return .Err(.Graph)};.Ok(v)
+}
+priv fn dag(g:kaspa.reachability.Graph,a:u64,b:u64)->Result<bool,Error>{
+ let n=kaspa.reachability.row_count(g);if a==n{return .Ok(true)};if b==n{return .Ok(false)}
+ let .Some(v)=kaspa.reachability.is_dag_ancestor_of(g,a,b) else{return .Err(.Graph)};.Ok(v)
+}
+// Source calculate_block_at_depth: strict inequalities, inherited depth
+// marker of the selected parent, ORIGIN fallback after point movement and
+// inclusive forward walk stopping at first score >= required score.
+priv fn locate(g:kaspa.reachability.Graph,selected:[u64],scores:[u64],history:[Frame],row:u64,point:u64,depth:u64,finality:bool)->Result<u64,Error>{
+ let n=kaspa.reachability.row_count(g);let sp=selected[row];let bs=scores[row]
+ if sp==n{return .Ok(n)}
+ if bs<depth{return .Ok(0)}
+ let pbs=scores[point];if depth>std.u64.MAX-pbs{return .Err(.DepthContext(row))}
+ if bs<pbs+depth{return .Ok(n)}
+ if !chain(g,selected,point,sp)?{return .Ok(n)}
+ if sp>=history.len(){return .Err(.DepthContext(row))}
+ let previous=history[sp];let current=if finality{previous.finality_point}else{previous.merge_root}
+ if current==n{current=point}
+ if current>=n||!chain(g,selected,current,sp)?{return .Err(.DepthContext(row))}
+ // We have the complete chain, not an unchecked pruned iterator. Preserve
+ // source inclusive beginning; refusing missing path is stricter than panic.
+ let rev:Vec<u64>=[];let x=sp
+ while x!=current{if x>=n||rev.len()>=n{return .Err(.DepthContext(row))};rev.push(x);x=selected[x]}
+ rev.push(current)
+ let required=bs-depth
+ for j in 0..rev.len(){let r=rev[rev.len()-1-j];if scores[r]>=required{break};current=r}
+ .Ok(current)
+}
+// Entire complete graph, real recomputed GHOSTDAG. Processing pointers are
+// caller-supplied hypothetical context unless the exact archive wrapper
+// establishes genesis-before-pruning; no generic result is authority.
+pub fn evaluate(keys:[kaspa.ghostdag_archive.BlockKey],offsets:[u64],edges:[u64],k:u64,merge_depth:u64,finality_depth:u64,processing:[u64])->Result<DepthReview,Error>{
+ let n=keys.len();if n==0||n>512||processing.len()!=n||merge_depth==0||finality_depth<merge_depth||processing[0]!=0{return .Err(.Bounds)}
+ let .Some(graph)=kaspa.reachability.snapshot(offsets,edges) else{return .Err(.Graph)}
+ if kaspa.reachability.row_count(graph)!=n{return .Err(.Graph)}
+ let .Some(c)=kaspa.ghostdag_archive.color_dag(keys,offsets,edges,k) else{return .Err(.Coloring)}
+ let s:Vec<u64>=[];let scores:Vec<u64>=[];for x in c{s.push(x.selected_parent);scores.push(x.blue_score)}
+ let out:Vec<Frame>=[Frame{row:0,selected:n,score:0,processing_point:0,merge_root:n,finality_point:n,red_count:0,red_direct:0,red_kosher:0,kosherizing_blues:[]}]
+ for row in 1..n{
+  let point=processing[row];if point>=row{return .Err(.MissingHistory)}
+  // Actual upstream pre-PoW pruning ancestry: at least one direct parent
+  // must be in the processing point's inclusive DAG future.
+  let future=for j in offsets[row]..offsets[row+1]{if dag(graph,point,edges[j])?{break true}}else{false}
+  if !future{return .Err(.Pruning(row))}
+  let m=locate(graph,s,scores,out,row,point,merge_depth,false)?
+  let f=locate(graph,s,scores,out,row,point,finality_depth,true)?
+  let gd=c[row];let kosher:Vec<u64>=[];let loaded=false;let direct:u64=0;let rescued:u64=0
+  for r in gd.reds{
+   if dag(graph,m,r)?{direct+=1;continue}
+   if !loaded{for b in gd.blues{if chain(graph,s,m,b)?{kosher.push(b)}};loaded=true}
+   let ok=for b in kosher{if dag(graph,r,b)?{break true}}else{false}
+   if !ok{return .Err(.DepthRejected(row))};rescued+=1
+  }
+  out.push(Frame{row:row,selected:s[row],score:scores[row],processing_point:point,merge_root:m,finality_point:f,red_count:gd.reds.len(),red_direct:direct,red_kosher:rescued,kosherizing_blues:move kosher})
+ }
+ .Ok(DepthReview{frames:move out,colors:move c})
+}
+priv fn archive_pin()->Vec<u8>{[24, 14, 224, 82, 181, 251, 128, 92, 27, 211, 86, 71, 171, 105, 246, 158, 26, 55, 208, 204, 202, 202, 9, 252, 180, 179, 164, 19, 156, 106, 132, 165]}
+// Pinned source pin is set from the exact original canonical 321-header
+// prefix: LE64 count, then LE64 length + preimage for each original header.
+// Exact custom archive prefix all before pruning depth450. Every original
+// non-genesis declared pruning point is the configured original genesis.
+pub fn review_archive(raw:[Vec<u8>])->Result<ArchiveReview,Error>{
+ if raw.len()!=321{return .Err(.Bounds)}
+ let packed:Vec<u8>=[];packed.push_u64_le(raw.len())
+ for h in raw{if h.len()>32768||packed.len()>2097152-h.len()-8{return .Err(.Bounds)};packed.push_u64_le(h.len());packed.push_bytes(h)}
+ let pin=vec(std.crypto.sha256(packed));if pin!=archive_pin(){return .Err(.SourcePin)}
+ let ids:Vec<Vec<u8>>=[];let keys:Vec<kaspa.ghostdag_archive.BlockKey>=[];let hs:Vec<kaspa.header.Header>=[];let off:Vec<u64>=[0];let edges:Vec<u64>=[]
+ for row in 0..raw.len(){
+  let .Some(h)=kaspa.header.parse_preimage(raw[row]) else{return .Err(.Header)}
+  let .Some(id)=kaspa.hash.header_hash(h) else{return .Err(.Identity)}
+  let .Some(work)=kaspa.blockwork.calc_work_be(h.bits) else{return .Err(.Proof)}
+  let w:Vec<u8>=[];for j in 0..24{w.push(work[23-j])}
+  if row==0{if h.level_counts.len()!=0||h.blue_score!=0||h.daa_score!=0{return .Err(.Identity)}}else{
+   if h.level_counts.len()==0||h.level_counts[0]==0||h.level_counts[0]>81||h.blue_score>=450||h.pruning_point!=ids[0]{return .Err(.WrongProfile)}
+   for j in 0..h.level_counts[0]{let found=ids.len();for k in 0..ids.len(){if ids[k]==h.parents[j*32..j*32+32]{found=k;break}};if found>=row{return .Err(.MissingHistory)};edges.push(found)}
+  }
+  ids.push(vec(id));keys.push(kaspa.ghostdag_archive.BlockKey{hash:move id,own_work_le:move w});hs.push(move h);off.push(edges.len())
+ }
+ let d=evaluate(keys,off,edges,20,128,200,Vec.filled(raw.len(),0u64))?
+ for row in 0..raw.len(){let h=hs[row];let col=d.colors[row];if h.blue_score!=col.blue_score{return .Err(.Coloring)}
+  for j in 0..24{if h.blue_work_be[j]!=col.blue_work_le[23-j]{return .Err(.Coloring)}}
+  if row>0&&ids[col.selected_parent]!=h.parents[0..32]{return .Err(.Coloring)}
+ }
+ .Ok(ArchiveReview{pin:move pin,ids:move ids,depth:move d})
+}
+priv fn at_id(a:ArchiveReview,i:u64)->Vec<u8>{if i==a.ids.len(){Vec.filled(32,254u8)}else{a.ids[i].clone()}}
+pub fn archive_frames(a:ArchiveReview)->Vec<Frame>{frames(a.depth)}
+pub fn archive_receipt(a:ArchiveReview,row:u64)->Option<ArchiveReceipt>{
+ if row==0||row>=a.ids.len(){return .None};let f=a.depth.frames[row]
+ .Some(ArchiveReceipt{row:row,id:a.ids[row].clone(),selected_parent:at_id(a,f.selected),merge_root:at_id(a,f.merge_root),finality_point:at_id(a,f.finality_point),processing_point:at_id(a,f.processing_point),score:f.score,archive_scope_only:true,archive_pow_skipped:true,temporal_context_verified:false,full_header_valid:false,current_authorized:false})
+}
+// This is a current preflight, not a caller-supplied completion certificate.
+// Even correct isolated header/body/own proof cannot provide full processing
+// context, independently verified past work, DAA/PMT or active depth records.
+pub fn wait_current(raw:[u8],claim:[u8],body:[Vec<u8>],now:u64)->Result<CurrentWait,Error>{
+ let .Some(h)=kaspa.header.parse_preimage(raw) else{return .Err(.Header)}
+ let .Some(id)=kaspa.hash.header_hash(h) else{return .Err(.Identity)};if id!=claim{return .Err(.Identity)}
+ if h.level_counts.len()==0||h.parents.len()<h.level_counts[0]*32{return .Err(.Header)}
+ if kaspa.header_prefix.validate_tn10_prefix(h.version,h.timestamp,now,h.parents[0..h.level_counts[0]*32])!=.ContinueToPow{return .Err(.Prefix)}
+ let p=kaspa.consensus_params.parameters(.Testnet10)
+ if !kaspa.consensus_params.active(p.crescendo_activation,h.daa_score){return .Err(.WrongProfile)}
+ let .Some(target)=kaspa.difficulty.decode_compact_be(h.bits) else{return .Err(.Proof)}
+ for i in 0..32{if target[i]>p.max_difficulty_target_be[i]{return .Err(.WrongProfile)};if target[i]<p.max_difficulty_target_be[i]{break}}
+ let .Some(pow)=kaspa.pow_validation.check_claimed_header(h,id) else{return .Err(.Proof)};if !pow.passed{return .Err(.Proof)}
+ let .Ok(r)=kaspa.tn10_tx_roster.review(raw,claim,body) else{return .Err(.Body)}
+  .Ok(CurrentWait{block_id:move id,own_declared_target_pow:true,body_isolated:true,unresolved_inputs:r.needs.len(),merge_depth:p.blockrate.merge_depth,finality_depth:p.blockrate.finality_depth,missing_processing_pruning_state:true,missing_depth_store:true,missing_authenticated_chain_ancestry:true,missing_dag_and_red_roster:true,missing_daa_pmt_context:true,current_authorized:false})
+}

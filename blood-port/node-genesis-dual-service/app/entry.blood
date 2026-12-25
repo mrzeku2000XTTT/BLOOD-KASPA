@@ -1,0 +1,195 @@
+// Native two-listener, one-owner loopback node. Two RPC connections maximum
+// (active and post-disconnect), one P2P connection, absolute deadlines.
+namespace kaspa.dual_node
+const PEER_PATH:str="/protowire.P2P/MessageStream"
+const RPC_PATH:str="/protowire.RPC/MessageStream"
+const MAX_PEER:u64=512
+const MAX_RPC:u64=4096
+priv fn limits(n:u64)->grpc.EnvelopeLimits {grpc.EnvelopeLimits {max_recv_message_bytes:n,max_send_message_bytes:n}}
+priv fn local_id()->Vec<u8>{Vec.filled(16,222u8)}
+priv fn version(p:u32,wall:i64)->Option<Vec<u8>> {
+    kaspa.peerhandshake.encode_version(kaspa.peerhandshake.VersionInfo {
+        protocol_version:p,services:0,timestamp_bits:std.i64.cast_unsigned(wall),address:.None,peer_id:local_id(),
+        user_agent:bytes("/BloodDualGenesisLab:0.0.22/"),disable_relay_tx:true,subnetwork_id:.None,network:kaspa.peerhandshake.tn10_name()})
+}
+priv fn ping(pong:bool,n:u64)->Vec<u8>{kaspa.p2pcodec.encode_keepalive(kaspa.p2pcodec.Keepalive {pong:pong,nonce:n})}
+struct PeerHandler {
+    anchor:Anchor,roster:Roster,local_version:u32,
+    started:bool=false,got_version:bool=false,got_ack:bool=false,sent_ready:bool=false,ready:bool=false,pong_seen:bool=false,calls:u64=0,pre_address:bool=false,pre_ping:bool=false
+}
+impl grpc.ServerHandler for PeerHandler {
+    fn start(mut h:Self,mut call:grpc.ServerCall) fails {grpc.Status} {
+        if h.started || !call.path_eq(PEER_PATH){fail grpc.Status.unimplemented("one local P2P stream")}
+        call.negotiate_response_encoding(.IdentityOnly)
+        let wall=h.roster.wall_ms
+        let .Some(v)=version(h.local_version,wall) else{fail grpc.Status.internal("Version")}
+        call.send_message(v)?;h.started=true
+    }
+    fn message(mut h:Self,mut call:grpc.ServerCall,payload:Vec<u8>) fails {grpc.Status} {
+        // Close roster at any protocol error, not only when transport closes.
+        let result=try {peer_message(mut h,mut call,payload)?;true} catch {e=>{
+            close_peer(mut h.roster)
+            fail e
+        }}
+        let _=result
+    }
+    fn half_close(mut h:Self,mut call:grpc.ServerCall) fails {grpc.Status} {
+        close_peer(mut h.roster)
+        if !h.ready || !h.pong_seen{fail grpc.Status.failed_precondition("incomplete handshake/keepalive")}
+        call.finish(grpc.Status.ok())
+    }
+    fn cancel(mut h:Self,mut call:grpc.ServerCall,cause:grpc.CancelCause){close_peer(mut h.roster)}
+}
+priv fn peer_message(mut h:PeerHandler,mut call:grpc.ServerCall,payload:Vec<u8>) fails {grpc.Status} {
+    if !h.sent_ready {
+        let .Some(m)=kaspa.peerhandshake.decode_message(payload) else{fail grpc.Status.invalid_argument("expected handshake")}
+        if m is .Version(v) {
+            if h.got_version{fail grpc.Status.invalid_argument("duplicate Version")}
+            let .Accepted(p)=kaspa.peerhandshake.gate(v,local_id(),[127,0,0,1],[]) else{fail grpc.Status.invalid_argument("peer gate")}
+            let neg=if p<h.local_version{p}else{h.local_version}
+            if !note_version(mut h.roster,v,neg){fail grpc.Status.invalid_argument("roster gate")}
+            h.got_version=true;call.send_message(kaspa.peerhandshake.encode_verack())?
+        } else if m is .Verack {
+            if h.got_ack{fail grpc.Status.invalid_argument("duplicate Verack")};h.got_ack=true
+        } else {fail grpc.Status.invalid_argument("early Ready")}
+        if h.got_version && h.got_ack {h.sent_ready=true;call.send_message(kaspa.peerhandshake.encode_ready())?}
+        return
+    }
+    if !h.ready {
+        if !(kaspa.peerhandshake.decode_message(payload) is .Some(.Ready)){fail grpc.Status.invalid_argument("expected Ready")}
+        if !note_ready(mut h.roster){fail grpc.Status.invalid_argument("ready gate")}
+        h.ready=true;call.send_message(ping(false,150))?;return
+    }
+    if kaspa.p2pcodec.decode_keepalive(payload) is .Some(k) {
+        if k.pong {
+            if h.pong_seen || !note_pong(mut h.roster,k.nonce){fail grpc.Status.invalid_argument("Pong mismatch")}
+            h.pong_seen=true;return
+        }
+    }
+    if !h.pong_seen {
+        // Official v10/v11 ReceiveAddressesFlow begins concurrently with
+        // keepalive. Permit only one exact empty address request and one
+        // correctly routed Ping while our challenge is pending. No data
+        // or transaction access, no peer advertisement or authority grant.
+        let m=pending_control(payload)
+        if m==1 && !h.pre_address {h.pre_address=true}
+        else if m==2 && !h.pre_ping {h.pre_ping=true}
+        else {fail grpc.Status.failed_precondition("matching Pong required before data")}
+    }
+    if h.calls>=16{fail grpc.Status.resource_exhausted("peer request cap")};h.calls+=1
+    match p2p(h.anchor,payload) {
+        .Wire(w)=>{call.send_message(w)?},.Malformed=>{fail grpc.Status.invalid_argument("malformed P2P request")},
+        .Unknown=>{fail grpc.Status.invalid_argument("known genesis only")},.Unsupported=>{fail grpc.Status.unimplemented("read-only peer service")}
+    }
+}
+struct RpcHandler {anchor:Anchor,roster:Roster,started:bool=false,calls:u64=0}
+impl grpc.ServerHandler for RpcHandler {
+    fn start(mut h:Self,mut call:grpc.ServerCall) fails {grpc.Status} {
+        if h.started || !call.path_eq(RPC_PATH){fail grpc.Status.unimplemented("one local RPC stream")}
+        call.negotiate_response_encoding(.IdentityOnly);h.started=true
+    }
+    fn message(mut h:Self,mut call:grpc.ServerCall,payload:Vec<u8>) fails {grpc.Status} {
+        if h.calls>=16{fail grpc.Status.resource_exhausted("RPC request cap")};h.calls+=1
+        let reply=rpc(h.anchor,h.roster,payload)
+        match reply {.Message(w)=>{call.send_message(w)?},.Malformed=>{fail grpc.Status.invalid_argument("malformed RPC request")},.Unsupported=>{fail grpc.Status.unimplemented("read-only RPC service")}}
+    }
+    fn half_close(mut h:Self,mut call:grpc.ServerCall) fails {grpc.Status} {
+        if h.calls==0{fail grpc.Status.invalid_argument("empty stream")};call.finish(grpc.Status.ok())
+    }
+    fn cancel(mut h:Self,mut call:grpc.ServerCall,cause:grpc.CancelCause){h.started=true}
+}
+priv fn marker(s:str) needs {std.sys.Stdio} fails {std.sys.IoError}{std.sys.Stdio.write_out(s)?}
+priv fn wall_ms()->i64 needs {std.sys.Clock} {std.sys.Clock.wall().ns/1000000}
+priv fn read_roster(p:grpc.ServerConnection<PeerHandler>)->Roster {
+    p.dual_read<PeerHandler,Roster>(|h:PeerHandler| {h.roster.clone()})
+}
+priv fn port_wait(listener:std.os.Fd,ns:u64)->bool needs {std.sys.Poll} fails {std.sys.IoError} {
+    let p=std.sys.Poll.open()?
+    let outcome=try {
+        std.sys.Poll.register_fd(mut p,listener.borrow(),std.sys.Token {raw:1},std.sys.Interest.of(.Readable))?
+        let ev:Vec<std.sys.PollEvent>=[]
+        let n=std.sys.Poll.wait(mut p,mut ev,.Some(ns))?
+        n>0 && ev.len()>0 && ev[0].readable
+    }
+    std.sys.Poll.close(mut p)?
+    match outcome {.Ok(x)=>x,.Err(e)=>fail e}
+}
+priv fn config()->http.H2Config {http.H2Config {mode:.Streaming,max_streams:1,max_body:32768,max_send_body:32768,max_buffered:65536,max_send_buffered:65536}}
+// The pinned public Net API does not expose full accepted remote socket address.
+// Do not invent an endpoint or use FFI; leave optional peer address empty.
+priv fn poll_peer(mut p:grpc.ServerConnection<PeerHandler>) needs {std.sys.Clock,std.sys.Net,std.sys.Poll} {
+    let now=std.sys.Clock.now();let wall=wall_ms()
+    p.dual_update<PeerHandler>(|mut h:PeerHandler| {tick(mut h.roster,now,wall)})
+    if !p.is_closed(){p.poll(std.sys.Clock.now()+2000000)}
+    if p.is_closed(){p.dual_update<PeerHandler>(|mut h:PeerHandler| {close_peer(mut h.roster)})}
+}
+priv fn accept_rpc(listener:std.os.Fd,mut p:grpc.ServerConnection<PeerHandler>)->bool needs {std.sys.Clock,std.sys.Net,std.sys.Poll} fails {std.sys.IoError} {
+    let start=std.sys.Clock.now()
+    while std.sys.Clock.now()-start<4000000000 {
+        poll_peer(mut p)
+        if port_wait(listener,2000000)?{return true}
+    }
+    false
+}
+priv fn serve_rpc(listener:std.os.Fd,mut p:grpc.ServerConnection<PeerHandler>,a:Anchor)->bool needs {std.sys.Clock,std.sys.Net,std.sys.Poll,std.sys.Stdio} fails {std.sys.IoError} {
+    if !accept_rpc(listener,mut p)?{return false}
+    let fd=std.sys.Net.accept_nonblocking(listener)?
+    let sock:http.H2Socket=try {http.H2Socket.accept(move fd,config())?}catch{_=>{std.sys.Stdio.eprintln("RPC h2 accept failed");return false}}
+    let c=grpc.ServerConnection.new_with_limits(move sock,RpcHandler {anchor:a.clone(),roster:read_roster(p)},limits(MAX_RPC))
+    let start=std.sys.Clock.now()
+    while !c.is_closed() && std.sys.Clock.now()-start<6000000000 {
+        poll_peer(mut p);let r=read_roster(p)
+        c.dual_update<RpcHandler>(|mut h:RpcHandler| {h.roster=r.clone()})
+        c.poll(std.sys.Clock.now()+2000000)
+    }
+    let ok=c.is_closed();c.close();ok
+}
+priv fn server(p:u32)->u8 needs {std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Process,std.sys.Stdio} fails {std.sys.IoError} {
+    let .Some(a)=initialize() else{return 1}
+    let .Some(image)=checkpoint_image(a) else{return 1}
+    let .Some(s)=kaspa.checkpoint.from_image(image) else{return 1}
+    let .Some(resealed)=kaspa.checkpoint.bootstrap(capture(a)) else{return 1}
+    if kaspa.checkpoint.image(resealed)!=.Some(image.clone()){return 1}
+    if kaspa.checkpoint.summary(s).trusted_genesis!=trusted_hash(a){return 1}
+    let r=roster()
+    let lp=std.sys.Net.listen(std.sys.SocketAddr.localhost(0),std.sys.ListenOptions {backlog:1,reuse_addr:false})?
+    defer std.sys.Net.close_quiet(move lp)
+    let lr=std.sys.Net.listen(std.sys.SocketAddr.localhost(0),std.sys.ListenOptions {backlog:1,reuse_addr:false})?
+    defer std.sys.Net.close_quiet(move lr)
+    let pp=std.sys.Net.local_port(lp)?;let rp=std.sys.Net.local_port(lr)?;let pid=std.sys.Process.pid()
+    if pp==rp || pp<1024 || rp<1024{return 1}
+    marker("READY P2P ${pp} RPC ${rp} PID ${pid} synced=false\n")?
+    if !port_wait(lp,6000000000)?{return 2}
+    let fd=std.sys.Net.accept_nonblocking(lp)?
+    tick(mut r,std.sys.Clock.now(),wall_ms())
+    if !accept(mut r,[]){std.sys.Net.close_quiet(move fd);return 1}
+    let sock:http.H2Socket=try {http.H2Socket.accept(move fd,config())?}catch{_=>{std.sys.Stdio.eprintln("P2P h2 accept failed");return 1}}
+    let c=grpc.ServerConnection.new_with_limits(move sock,PeerHandler {anchor:a.clone(),roster:move r,local_version:p},limits(MAX_PEER))
+    defer c.close()
+    let start=std.sys.Clock.now()
+    while !c.is_closed() && !stats(read_roster(c)).active && std.sys.Clock.now()-start<4000000000 {poll_peer(mut c)}
+    let before=stats(read_roster(c))
+    if !before.active {marker("PEER REFUSED PID ${pid}\n")?;return 2}
+    marker("PEER ACTIVE protocol=${before.negotiated} pong=${before.pongs} PID ${pid}\n")?
+    if !serve_rpc(lr,mut c,a)?{return 2}
+    marker("RPC FIRST CLOSED PID ${pid}\n")?
+    let close_start=std.sys.Clock.now()
+    while !c.is_closed() && std.sys.Clock.now()-close_start<6000000000{poll_peer(mut c)}
+    if !c.is_closed(){return 2}
+    let after=stats(read_roster(c))
+    if after.active || after.closures!=1 || after.pongs!=1 || after.versions!=1 || after.ready!=1{return 1}
+    marker("PEER CLOSED protocol=${after.negotiated} pong=${after.pongs} PID ${pid}\n")?
+    if !serve_rpc(lr,mut c,a)?{return 2}
+    if checkpoint_image(a)!=.Some(image){return 1}
+    marker("NODE CLOSED unchanged_checkpoint=true PID ${pid}\n")?
+    0
+}
+pub fn main()->u8 needs {std.sys.Env} {
+    let .Some(v)=std.sys.Env.arg(0) else{return 3}
+    provide {http.LiteralLookup,std.sys.SystemStdio,std.sys.SystemProcess,std.sys.Net.Live,std.sys.Poll.Live,std.sys.Clock.Live,std.sys.Random.Live}{
+        if v=="client" {return try {client_command()?}catch{_=>{std.sys.Stdio.eprintln("client I/O failed");1}}}
+        if std.sys.Env.arg(1).is_some(){return 3}
+        let p:u32=if v=="10"{10}else if v=="11"{11}else{return 3}
+        try {server(p)?}catch{e=>{std.sys.Stdio.eprintln("dual node: $e");1}}
+    }
+}

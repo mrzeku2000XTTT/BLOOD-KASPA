@@ -8,6 +8,10 @@ An experimental independent implementation of the Kaspa protocol in Blood, track
 
 The Blood-native node now has durable startup and restart recovery, an offline read-only evidence query, and a bounded mempool policy/state implementation. The existing reference-peer handshake works in both directions on isolated loopback. No public synchronization, non-genesis current consensus admission or production wallet operation is enabled.
 
+- [Combined P2P and RPC service](blood-port/node-genesis-dual-service/README.md): one native process runs both listeners, serves 13 exact RPC replies and observes real matching keepalive with official Rust v10/v11 requesters; five separate-process local cases passed. It still reports unsynced genesis-only state.
+- [Nonlinear header authority](blood-port/tn10-nonlinear-header-authority/README.md): exact verified historical context for 321 headers, 291 multi-parent rows and independent window commitments; genuine current examples with missing ancestors remain blocked.
+- [RPC transaction intake](blood-port/rpc-transaction-admission/README.md): bounded protobuf decoding, unsigned draft and deterministic historical dependency/queue evaluation; no current acceptance or signing.
+- [Archive pruning startup preparation](blood-port/archive-pruning-startup-plan/README.md): exact 198 original pruning keys/values, source-bound checkpoint and restore; original archive PoW explicitly invalid for live import.
 - [Startup and recovery](blood-port/tn10-node-startup/README.md): actual native process-kill/restart checks preserve authenticated genesis and partial synchronization evidence.
 - [Durable synchronization progress](blood-port/tn10-sync-progress-store/README.md): exact immutable generations and crash recovery, with candidate data kept separate from accepted state.
 - [Read-only node query](blood-port/tn10-node-checkpoint-query/README.md): 14 separate-process checks, 251 headers, 42 missing references, and no active state writes.

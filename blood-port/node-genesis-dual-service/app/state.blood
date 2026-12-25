@@ -1,0 +1,144 @@
+// One configured, authenticated genesis authority used by both roles.
+// Only locally derived public genesis bytes; no network replay or evidence promotion.
+namespace kaspa.dual_node
+pub struct Anchor {
+    priv p2p:kaspa.peer_server.Genesis,
+    priv rpc:kaspa.rpc_parity.Adapter,
+    priv checkpoint:kaspa.checkpoint.Session,
+    priv wire:kaspa.checkpoint.Capture
+}
+priv fn copy_bytes(a:[u8])->Vec<u8> {let d:Vec<u8>=[];for x in a{d.push(x)};move d}
+priv fn bytes(s:str)->Vec<u8> {let d:Vec<u8>=[];for i in 0..s.len(){d.push(s.byte(i))};move d}
+priv fn hash_payload(h:[u8])->Vec<u8> {let d:Vec<u8>=[10,34,10,32];for b in h{d.push(b)};move d}
+priv fn fetch(g:kaspa.peer_server.Genesis,field:u32,route:u32,p:[u8])->Option<Vec<u8>> {
+    let .Some(w)=kaspa.peerstream.encode_envelope(kaspa.peerstream.Envelope {payload_field:field,request_id:route,response_id:0,payload:copy_bytes(p)},512) else{return .None}
+    let .Wire(a)=kaspa.peer_server.reply(g,w) else{return .None}
+    .Some(move a)
+}
+pub fn initialize()->Option<Anchor> {
+    let .Some(g)=kaspa.peer_server.initialize() else{return .None}
+    let id=kaspa.peer_server.trusted_hash(g)
+    if id.len()!=32{return .None}
+    let h=hash_payload(id)
+    let pair=copy_bytes(h);pair.push(18);for b in h[1..h.len()]{pair.push(b)}
+    let .Some(locator)=fetch(g,53,0,[]) else{return .None}
+    let .Some(done)=fetch(g,45,0,pair) else{return .None}
+    let .Some(block)=fetch(g,26,23,h) else{return .None}
+    let .Some(body)=fetch(g,58,24,h) else{return .None}
+    let c=kaspa.checkpoint.Capture {locator:move locator,done:move done,block:move block,body:move body}
+    let .Some(s)=kaspa.checkpoint.bootstrap(c) else{return .None}
+    let .Some(a)=kaspa.rpc_parity.initialize(c) else{return .None}
+    let q=kaspa.checkpoint.summary(s);let e=kaspa.rpc_parity.estimates(a)
+    if q.trusted_genesis!=id || q.evidence_head!=id || q.generation!=0 || q.received_pairs!=0 || q.pending.is_some() ||
+        e.stored_trusted_blocks!=1 || e.block_count!=0 || e.header_count!=0 || kaspa.rpc_parity.evidence_count(a)!=0{return .None}
+    .Some(Anchor {p2p:move g,rpc:move a,checkpoint:move s,wire:move c})
+}
+pub fn capture(a:Anchor)->kaspa.checkpoint.Capture {a.wire.clone()}
+pub fn checkpoint_image(a:Anchor)->Option<Vec<u8>> {kaspa.checkpoint.image(a.checkpoint)}
+pub fn trusted_hash(a:Anchor)->Vec<u8> {kaspa.peer_server.trusted_hash(a.p2p)}
+pub fn p2p(a:Anchor,wire:[u8])->kaspa.peer_server.Reply {kaspa.peer_server.reply(a.p2p,wire)}
+
+// Single verified local peer roster. Active requires complete handshake and
+// actual matching nonce, never merely a TCP connection or advertised address.
+@derive(Copy)
+pub enum Phase {Idle,Handshaking,PingPending,Active,Closed}
+pub struct Roster {
+    priv phase:Phase,
+    priv endpoint:Vec<u8>,priv identity:Vec<u8>,priv agent:Vec<u8>,priv advertised:u32,priv negotiated:u32,
+    priv tick:u64,priv wall_ms:i64,priv accepted_at:u64,priv ping_at:u64,priv ping_ms:u64,priv offset_ms:i64,
+    priv versions:u64,priv ready:u64,priv pongs:u64,priv closures:u64
+}
+@derive(Copy)
+pub struct Stats {active:bool,negotiated:u32,versions:u64,ready:u64,pongs:u64,closures:u64}
+priv fn roster()->Roster {Roster {phase:.Idle,endpoint:[],identity:[],agent:[],advertised:0,negotiated:0,tick:0,wall_ms:0,accepted_at:0,ping_at:0,ping_ms:0,offset_ms:0,versions:0,ready:0,pongs:0,closures:0}}
+priv fn tick(mut r:Roster,now:u64,wall:i64) {if now>=r.tick{r.tick=now;r.wall_ms=wall}}
+priv fn accept(mut r:Roster,endpoint:[u8])->bool {
+    if !(r.phase is .Idle) || endpoint.len()>32 || r.tick==0{return false}
+    r.endpoint=copy_bytes(endpoint);r.accepted_at=r.tick;r.phase=.Handshaking;true
+}
+priv fn note_version(mut r:Roster,v:kaspa.peerhandshake.VersionInfo,neg:u32)->bool {
+    if !(r.phase is .Handshaking) || r.versions!=0 || (neg!=10 && neg!=11) || v.protocol_version<neg || v.peer_id.len()!=16 || v.user_agent.len()>256{return false}
+    r.identity=copy_bytes(v.peer_id);r.agent=copy_bytes(v.user_agent);r.advertised=v.protocol_version;r.negotiated=neg
+    r.offset_ms=std.i64.saturating_sub(r.wall_ms,std.u64.cast_signed(v.timestamp_bits))
+    r.versions=1;true
+}
+priv fn note_ready(mut r:Roster)->bool {
+    if !(r.phase is .Handshaking) || r.versions!=1 || r.ready!=0{return false}
+    r.phase=.PingPending;r.ready=1;r.ping_at=r.tick;true
+}
+priv fn note_pong(mut r:Roster,n:u64)->bool {
+    if !(r.phase is .PingPending) || n!=150 || r.pongs!=0{return false}
+    r.phase=.Active;r.pongs=1;r.ping_ms=(r.tick-r.ping_at)/1000000;true
+}
+priv fn close_peer(mut r:Roster) {
+    if !(r.phase is .Idle) && !(r.phase is .Closed){r.phase=.Closed;r.closures+=1}
+}
+priv fn stats(r:Roster)->Stats {Stats {active:r.phase is .Active,negotiated:r.negotiated,versions:r.versions,ready:r.ready,pongs:r.pongs,closures:r.closures}}
+@derive(Copy)
+struct Var {value:u64,next:u64}
+priv fn read_var(a:[u8],at:u64)->Option<Var> {
+    let p=at;let v:u64=0
+    for i in 0..10 {
+        if p>=a.len(){return .None}
+        let b=a[p].to_u64();p+=1;v=v|((b&127)<<(7*i))
+        if i==9 && b>1{return .None}
+        if b<128{if i!=0 && b==0{return .None};return .Some(Var {value:v,next:p})}
+    }
+    .None
+}
+priv fn var(mut d:Vec<u8>,v:u64) {let n=v;while n>=128{d.push(((n&127)|128).to_u8());n=n>>7};d.push(n.to_u8())}
+priv fn scalar(mut d:Vec<u8>,f:u32,v:u64) {if v!=0{var(mut d,f.to_u64()*8);var(mut d,v)}}
+priv fn message(mut d:Vec<u8>,f:u32,v:[u8]) {var(mut d,f.to_u64()*8+2);var(mut d,v.len());for b in v{d.push(b)}}
+priv fn uuid(a:[u8])->Vec<u8> {
+    let out:Vec<u8>=[];let hex="0123456789abcdef"
+    for i in 0..a.len(){if i==4 || i==6 || i==8 || i==10{out.push(45)};out.push(hex.byte((a[i]>>4).to_u64()));out.push(hex.byte((a[i]&15).to_u64()))}
+    move out
+}
+// Pinned Rpc GetConnectedPeerInfo response. Upstream timeConnected is elapsed
+// milliseconds despite proto comment. Timings sampled on owning event loop.
+priv fn peer_list(r:Roster,id:u64)->kaspa.rpc_lab.Reply {
+    let p:Vec<u8>=[]
+    if r.phase is .Active {
+        let info:Vec<u8>=[]
+        message(mut info,1,uuid(r.identity));if r.endpoint.len()!=0{message(mut info,2,r.endpoint)}
+        scalar(mut info,3,r.ping_ms)
+        // inbound (field6 false), not IBD (field11 false).
+        scalar(mut info,7,std.i64.cast_unsigned(r.offset_ms))
+        if r.agent.len()!=0{message(mut info,8,r.agent)}
+        scalar(mut info,9,r.advertised.to_u64());scalar(mut info,10,(r.tick-r.accepted_at)/1000000)
+        message(mut p,1,info)
+    }
+    let out:Vec<u8>=[];scalar(mut out,101,id);message(mut out,1017,p)
+    .Message(move out)
+}
+// Strict full envelope read for peer-query interception. Other requests are
+// delegated unchanged to established read-only dispatcher; no new write path.
+priv fn rpc(a:Anchor,r:Roster,wire:[u8])->kaspa.rpc_lab.Reply {
+    if wire.len()==0 || wire.len()>4096{return .Malformed}
+    let p:u64=0;let id:u64=0;let id_seen=false;let field:u64=0;let data_len:u64=0
+    while p<wire.len(){
+        let .Some(k)=read_var(wire,p) else{return .Malformed};p=k.next
+        if k.value==808 {
+            if id_seen{return .Malformed};id_seen=true
+            let .Some(v)=read_var(wire,p) else{return .Malformed};id=v.value;p=v.next
+        } else {
+            if field!=0 || k.value&7!=2 || k.value>>3<1001 || k.value>>3>1124{return .Malformed}
+            field=k.value>>3
+            let .Some(n)=read_var(wire,p) else{return .Malformed}
+            if n.value>wire.len()-n.next{return .Malformed};data_len=n.value;p=n.next+n.value
+        }
+    }
+    if field==1016 {if data_len!=0{return .Malformed};return peer_list(r,id)}
+    kaspa.rpc_parity.dispatch(a.rpc,wire)
+}
+
+// External offline query cannot construct or inject a live peer roster.
+pub fn query_genesis(a:Anchor,wire:[u8])->kaspa.rpc_lab.Reply {rpc(a,roster(),wire)}
+
+// Only exact default-route, no-discovery controls before matching Pong.
+priv fn pending_control(wire:[u8])->u8 {
+    let .Some(w)=kaspa.peerstream.decode_envelope(wire,512) else{return 0}
+    if w.payload_field==6 && w.payload.len()==0 && w.request_id==0 && w.response_id==0{return 1}
+    if kaspa.p2pcodec.decode_keepalive(copy_bytes(wire)) is .Some(k){if !k.pong{return 2}}
+    0
+}

@@ -1,0 +1,77 @@
+namespace kaspa.nonlinear_header
+fn hexn(c:u8)->u8{if c>=48&&c<=57{c-48}else{c-87}}
+fn unhex(s:[u8])->Vec<u8>{let b:Vec<u8>=[];for i in 0..s.len()/2{b.push(hexn(s[2*i])*16+hexn(s[2*i+1]))};b}
+fn root()->Option<Authority>{
+    let .Some(g)=kaspa.genesis_bootstrap.bootstrap(.Testnet10) else{return .None}
+    let .Ok(p)=kaspa.full_window_authority.seal_genesis(g) else{return .None}
+    let .Ok(a)=open_tn10(g,p,genesis_proof(),[],1798150300000) else{return .None}
+    .Some(a)
+}
+test "genuine configured TN10 genesis binds complete root but not ordinary context"{
+    let .Some(a)=root() else{assert false;return}
+    let s=summary(a);assert s.scope is .Tn10PinnedService
+    assert s.rows==1&&s.nonlinear_rows==0&&s.ordinary_proof_passes==0
+    assert s.source_pin==genesis_source()&&s.context_pin==genesis_pin()&&s.root_proof_pin==genesis_proof()
+    assert s.complete_window_proof_row.is_none()&&s.bounded_header_context_complete
+    assert !s.historical_network_status_authenticated&&!s.body_context_authenticated&&!s.live_admission
+    let .Some(r)=at(a,0) else{assert false;return}
+    assert r.direct.len()==0&&r.parent_levels.len()==0&&r.daa_cache.len()==0&&r.pmt_cache.len()==0
+    assert r.bits==511705087&&r.pmt==1633687894966&&r.daa_score==0&&r.blue_score==0
+    assert r.measured_level==250&&!r.meets_declared_target&&!r.actual_ordinary_pow_required
+    assert current_context(a,r.id) is .Err(.NoContext)
+    assert verify_row(a,0,r.id,genesis_source(),genesis_pin()) is .Ok(_)
+    assert verify_row(a,0,r.id,genesis_source(),Vec.filled(32,1u8)) is .Err(.ProofMismatch)
+    assert verify_row(a,0,Vec.filled(32,1u8),genesis_source(),genesis_pin()) is .Err(.SourceMismatch(0))
+    assert at(a,1).is_none()&&window_at(a,1).is_none()
+}
+test "actual public nonlinear and direct headers measure valid proof then refuse missing parents"{
+    let .Some(g)=kaspa.genesis_bootstrap.bootstrap(.Testnet10) else{assert false;return}
+    let .Ok(p)=kaspa.full_window_authority.seal_genesis(g) else{assert false;return}
+    for (candidate,expected,level) in [(real_0(),missing_0(),level_0()),(real_8(),missing_8(),level_8()),(real_2(),missing_2(),level_2())]{
+        let .Err(.MissingParent(row,id,lv))=open_tn10(g,p,genesis_proof(),[candidate.clone()],1798150300000) else{assert false;return}
+        assert row==1&&id==expected&&lv==level
+    }
+    let .Err(.MissingParent(r,id,lv))=open_tn10(g,p,genesis_proof(),[real_0(),real_2()],1798150300000) else{assert false;return}
+    assert r==1&&id==missing_0()&&lv==level_0()
+}
+test "current extension retains exact prior genesis and refuses actual unresolved frontier"{
+    let .Some(a)=root() else{assert false;return}
+    let .Some(g)=kaspa.genesis_bootstrap.bootstrap(.Testnet10) else{assert false;return}
+    let .Ok(p)=kaspa.full_window_authority.seal_genesis(g) else{assert false;return}
+    let .Err(.MissingParent(row,id,l))=extend_tn10(a,g,p,[real_8()],1798150300000) else{assert false;return}
+    assert row==1&&id==missing_8()&&l==level_8()
+    assert extend_tn10(a,g,p,[],1798150300000) is .Err(.Bounds)
+    assert summary(a).context_pin==genesis_pin()
+}
+test "predefined unmined candidate cannot create context even at exact genesis"{
+    let .Some(g)=kaspa.genesis_bootstrap.bootstrap(.Testnet10) else{assert false;return}
+    let .Ok(p)=kaspa.full_window_authority.seal_genesis(g) else{assert false;return}
+    assert open_tn10(g,p,genesis_proof(),[unmined_candidate()],1798150300000) is .Err(.Isolation(1,.Rejected(.InvalidPoW)))
+}
+test "wrong genesis scope proof pin clock and malformed candidate fail closed"{
+    let .Some(g)=kaspa.genesis_bootstrap.bootstrap(.Testnet10) else{assert false;return}
+    let .Ok(p)=kaspa.full_window_authority.seal_genesis(g) else{assert false;return}
+    let .Some(d)=kaspa.genesis_bootstrap.bootstrap(.Devnet) else{assert false;return}
+    assert open_tn10(d,p,genesis_proof(),[],1798150300000) is .Err(.WrongGenesis)
+    assert open_tn10(g,p,Vec.filled(32,0u8),[],1798150300000) is .Err(.ProofMismatch)
+    assert open_tn10(g,p,genesis_proof(),[],0) is .Err(.Clock)
+    let x=real_0();x.id[0]^=1
+    assert open_tn10(g,p,genesis_proof(),[x],1798150300000) is .Err(.SourceMismatch(1))
+    assert open_tn10(g,p,genesis_proof(),Vec.filled(512,real_0()),1798150300000) is .Err(.Bounds)
+}
+fn toy_frame(row:u64,sp:u64,blues:Vec<u64>,reds:Vec<u64>)->kaspa.archive_windows.WindowFrame{
+    kaspa.archive_windows.WindowFrame{row:row,selected:sp,blues:blues.clone(),reds:reds.clone(),lowest_daa_score:0,
+        ordered_mergeset:[],non_daa:[],eligible:[],daa_score:0,pmt:0,difficulty_samples:[],pmt_samples:[],
+        difficulty_evicted:0,pmt_evicted:0,target:kaspa.archive_windows.TargetStep{bits:1,fallback:true,removed:65535,measured_ms:0,expected_ms:0,average_be:[],target_be:[]}}
+}
+test "bounded merge depth pure red controls: direct ancestry kosherizing and genuine violation"{
+    // Inclusive bitset: 0 genesis, 1 A, 2 R, 3 B merges A/R,
+    // 4 diagnostic candidate. This is a helper drill, never a header,
+    // proof, or authority issuer; no nonce or header generated.
+    let past=[1u64,3,5,15,31]
+    let fs=[toy_frame(0,5,[],[]),toy_frame(1,0,[0],[]),toy_frame(2,0,[0],[]),
+        toy_frame(3,1,[1,2],[]),toy_frame(4,3,[3],[2])]
+    assert bounded_depth(fs,past,1,4,1)
+    fs[4]=toy_frame(4,1,[1],[2]);assert !bounded_depth(fs,past,1,4,1)
+    fs[4]=toy_frame(4,1,[1],[3]);assert bounded_depth(fs,past,1,4,1)
+}

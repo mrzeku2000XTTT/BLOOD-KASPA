@@ -1,0 +1,236 @@
+// Bounded orphan/draft dependency index, separate from rooted mempool.
+// A graph predecessor is never an accepted UTXO by virtue of being staged.
+namespace kaspa.rpc_transaction_admission
+
+pub const MAX_PENDING:u64=500
+pub const MAX_GRAPH_BYTES:u64=8388608
+pub struct Graph{
+    priv entries:std.BTreeMap<Vec<u8>,Draft>,
+    priv owners:std.BTreeMap<Vec<u8>,Vec<u8>>,priv bytes:u64
+}
+pub struct Dependency{
+    child:[u8;32],parent:[u8;32],input_index:u64,output_index:u32
+}
+pub struct GraphSummary{
+    entries:u64,canonical_bytes:u64,edges:Vec<Dependency>,order:Vec<Vec<u8>>,
+    live_admission_allowed:bool
+}
+@derive(Copy,Eq)
+pub enum Waiting{UnsignedDraft,PartialWitness,MissingExternalUtxo,MissingParentAcceptance,ReadyFixture,Rejected}
+pub struct EntryReport{
+    id:[u8;32],full_hash:[u8;32],reason:Waiting,missing_external:Vec<kaspa.utxo_availability.Key>,
+    missing_parent:Vec<kaspa.utxo_availability.Key>,rank:Option<kaspa.mempool_validation.Rank>,
+    rejected:Option<kaspa.mempool_validation.Rule>,live_admission_allowed:bool
+}
+pub struct FixtureEvaluation{
+    priv graph:Graph,priv pool:kaspa.mempool_validation.Pool,priv reports:Vec<EntryReport>,
+    priv anchor:kaspa.utxo_availability.Anchor
+}
+pub fn empty_graph()->Graph{Graph{entries:std.BTreeMap.new(),owners:std.BTreeMap.new(),bytes:0}}
+pub fn graph_count(g:Graph)->u64{g.entries.len()}
+pub fn graph_bytes(g:Graph)->u64{g.bytes}
+pub fn reports(e:FixtureEvaluation)->Vec<EntryReport>{e.reports.clone()}
+pub fn evaluated_pool(e:FixtureEvaluation)->kaspa.mempool_validation.Pool{e.pool.clone()}
+pub fn evaluated_graph(e:FixtureEvaluation)->Graph{e.graph.clone()}
+pub fn evaluated_anchor(e:FixtureEvaluation)->kaspa.utxo_availability.Anchor{e.anchor.clone()}
+pub fn ready_queue(e:FixtureEvaluation)->Vec<kaspa.mempool_validation.Rank>{kaspa.mempool_validation.ready_order(e.pool)}
+priv fn key(i:kaspa.txlab.Input)->Option<kaspa.utxo_availability.Key>{
+    if i.transaction_id.len()!=32{return .None}
+    let p:[u8;32]=[0u8;32];for j in 0..32{p[j]=i.transaction_id[j]}
+    .Some(kaspa.utxo_availability.Key{id:p,index:i.index})
+}
+priv fn as32(a:[u8])->Option<[u8;32]>{
+    if a.len()!=32{return .None};let r:[u8;32]=[0u8;32];for i in 0..32{r[i]=a[i]};.Some(r)
+}
+priv fn bytes32(a:[u8;32])->Vec<u8>{let r:Vec<u8>=[];r.push_bytes(a);move r}
+priv fn point_key(i:kaspa.txlab.Input)->Vec<u8>{
+    let r:Vec<u8>=[];r.push_bytes(i.transaction_id);r.push_u32_le(i.index);move r
+}
+// Every edge identifies exact input and producer output, not just matching
+// IDs; repeated parent references are counted as distinct edges but only
+// one predecessor for topological order. Lexical BTree order determinism.
+pub fn inspect_graph(g:Graph)->Result<GraphSummary,Error>{
+    let edges:Vec<Dependency>=[]
+    let successors:std.BTreeMap<Vec<u8>,Vec<Vec<u8>>>=std.BTreeMap.new()
+    let remaining:std.BTreeMap<Vec<u8>,u64>=std.BTreeMap.new()
+    for e in g.entries.entries_cloned(){
+        let d=e.1;let child=id(d);let seen:std.BTreeMap<Vec<u8>,bool>=std.BTreeMap.new()
+        let ps:Vec<Vec<u8>>=[]
+        for j in 0..d.tx.inputs.len(){
+            let i=d.tx.inputs[j]
+            if g.entries.get_cloned(i.transaction_id) is .Some(p){
+                if i.index.to_u64()>=p.tx.outputs.len(){return .Err(.ImpossibleOutpoint)}
+                if id(p)==child{return .Err(.DependencyCycle)}
+                edges.push(Dependency{child:child,parent:id(p),input_index:j,output_index:i.index})
+                if !seen.contains(i.transaction_id){
+                    seen.insert(i.transaction_id.clone(),true)
+                    ps.push(i.transaction_id.clone())
+                    let cs=successors.get_cloned(i.transaction_id).unwrap_or([])
+                    cs.push(e.0.clone())
+                    successors.insert(i.transaction_id.clone(),move cs)
+                }
+            }
+        }
+        remaining.insert(e.0.clone(),ps.len())
+    }
+    let order:Vec<Vec<u8>>=[]
+    let ready:std.BTreeMap<Vec<u8>,bool>=std.BTreeMap.new()
+    for e in remaining.entries_cloned(){if e.1==0{ready.insert(e.0.clone(),true)}}
+    while ready.len()>0{
+        let items=ready.entries_cloned()
+        let k=items[0].0.clone()
+        let _=ready.remove(k);order.push(k.clone())
+        if successors.get_cloned(k) is .Some(cs){
+            for c in cs{
+                let .Some(n)=remaining.get_cloned(c) else{return .Err(.DependencyCycle)}
+                if n==0{return .Err(.DependencyCycle)}
+                remaining.insert(c.clone(),n-1)
+                if n==1{ready.insert(c.clone(),true)}
+            }
+        }
+    }
+    if order.len()!=g.entries.len(){return .Err(.DependencyCycle)}
+    .Ok(GraphSummary{entries:g.entries.len(),canonical_bytes:g.bytes,edges:move edges,order:move order,live_admission_allowed:false})
+}
+pub fn stage(g:Graph,d:Draft)->Result<Graph,Error>{
+    let k=bytes32(id(d))
+    if g.entries.get_cloned(k) is .Some(old){
+        if full_hash(old)==full_hash(d){return .Err(.AlreadyStaged)}
+        return .Err(.WitnessVariant)
+    }
+    if g.entries.len()>=MAX_PENDING||d.raw.len()>MAX_GRAPH_BYTES-g.bytes{return .Err(.Bounds)}
+    for i in d.tx.inputs{if g.owners.contains(point_key(i)){return .Err(.InputConflict)}}
+    let next=g.clone();next.entries.insert(k.clone(),d.clone())
+    for i in d.tx.inputs{next.owners.insert(point_key(i),k.clone())};next.bytes+=d.raw.len()
+    let _=inspect_graph(next)?
+    .Ok(move next)
+}
+pub fn direct_children(g:Graph,parent:[u8;32])->Result<Vec<Vec<u8>>,Error>{
+    let p=bytes32(parent)
+    if !g.entries.contains(p){return .Err(.UnknownTransaction)}
+    let out:Vec<Vec<u8>>=[]
+    for e in g.entries.entries_cloned(){
+        for i in e.1.tx.inputs{
+            if i.transaction_id==p{out.push(e.0.clone());break}
+        }
+    };.Ok(move out)
+}
+// Non-cascading eviction models upstream orphan eviction (preserve redeemers
+// as orphans). Cascading invalid removal is explicit.
+pub fn remove(g:Graph,txid:[u8;32],cascade:bool)->Result<Graph,Error>{
+    let k=bytes32(txid)
+    if !g.entries.contains(k){return .Err(.UnknownTransaction)}
+    let todo:Vec<Vec<u8>>=[k.clone()];let seen:std.BTreeMap<Vec<u8>,bool>=std.BTreeMap.new()
+    seen.insert(k.clone(),true)
+    let at:u64=0
+    if cascade{
+        while at<todo.len(){
+            let .Some(p)=as32(todo[at]) else{return .Err(.Encoding)}
+            for c in direct_children(g,p)?{
+                if !seen.contains(c){seen.insert(c.clone(),true);todo.push(c.clone())}
+            };at+=1
+        }
+    }
+    let next=g.clone()
+    for v in todo{
+        let .Some(d)=next.entries.remove(v) else{return .Err(.UnknownTransaction)}
+        for i in d.tx.inputs{let _=next.owners.remove(point_key(i))}
+        next.bytes-=d.raw.len()
+    }
+    .Ok(move next)
+}
+// Rooted re-evaluation. Only the existing sealed fixture mempool validator
+// issues ReadyFixture entries; no caller rank/fee/UTXO flags are trusted.
+// This does not carry old ready statuses onto a new authenticated state.
+pub fn evaluate_fixture(g:Graph,b:kaspa.historical_indexed.Bound,s:kaspa.utxo_availability.FullState,
+    policy:kaspa.mempool_validation.Policy)->Result<FixtureEvaluation,Error>{
+    let created=kaspa.mempool_validation.new_fixture_pool(b,s,policy)
+    if created is .Err(e){return .Err(.Policy(e))}
+    let .Ok(initial)=created else{return .Err(.WrongAnchor)}
+    let pool=move initial;let summary=inspect_graph(g)?;let report_list:Vec<EntryReport>=[]
+    for k in summary.order{
+        let .Some(d)=g.entries.get_cloned(k) else{return .Err(.UnknownTransaction)}
+        let missing_external:Vec<kaspa.utxo_availability.Key>=[];let missing_parent:Vec<kaspa.utxo_availability.Key>=[]
+        for i in d.tx.inputs{
+            let .Some(p)=key(i) else{return .Err(.Encoding)}
+            let r=kaspa.utxo_availability.prove_presence(s,p)
+            if r is .Err(e){return .Err(.Availability(e))}
+            let .Ok(w)=r else{return .Err(.UnavailableInput)}
+            if !w.authenticated_membership{
+                if !w.authenticated_absence{return .Err(.UnavailableInput)}
+                if g.entries.contains(i.transaction_id){missing_parent.push(p)}else{missing_external.push(p)}
+            }
+        }
+        let rank:Option<kaspa.mempool_validation.Rank>=.None
+        let rejected:Option<kaspa.mempool_validation.Rule>=.None
+        let reason=Waiting.ReadyFixture
+        if d.witness==WitnessState.Unsigned{reason=Waiting.UnsignedDraft}
+        else if d.witness==WitnessState.Partial{reason=Waiting.PartialWitness}
+        else if missing_parent.len()!=0{reason=Waiting.MissingParentAcceptance}
+        else if missing_external.len()!=0{reason=Waiting.MissingExternalUtxo}
+        else{
+            let next=kaspa.mempool_validation.submit_fixture(pool,b,s,d.candidate,
+                kaspa.mempool_validation.Options{allow_orphan:false,rbf:.Forbidden})
+            if next is .Err(e){reason=Waiting.Rejected;rejected=.Some(e)}
+            else{
+                let .Ok(t)=next else{return .Err(.Encoding)}
+                let r=kaspa.mempool_validation.outcome(t)
+                if r.disposition!=kaspa.mempool_validation.Disposition.ReadyFixture||r.live_admission_allowed||r.rank.is_none(){return .Err(.UnavailableInput)}
+                rank=r.rank;pool=kaspa.mempool_validation.next_pool(t)
+            }
+        }
+        report_list.push(EntryReport{id:id(d),full_hash:full_hash(d),reason:reason,
+           missing_external:move missing_external,missing_parent:move missing_parent,rank:rank,rejected:rejected,live_admission_allowed:false})
+    }
+    .Ok(FixtureEvaluation{graph:g.clone(),pool:move pool,reports:move report_list,anchor:kaspa.utxo_availability.state_anchor(s)})
+}
+
+// Read-only fee/conservation and storage review even before a script is
+// present. Only the pinned historical Custom fixture rule profile is used,
+// never claimed as current TN10. Signatures and admission remain unverified.
+pub struct DraftEconomics {
+    id:[u8;32],row:u64,root:Vec<u8>,input_total:u64,output_total:u64,fee:u64,
+    computed_storage_mass:u64,declared_storage_mass:u64,storage_mass_matches:bool,
+    coinbase_maturity_verified:bool,sequence_finalized:bool,signatures_verified:bool,
+    live_admission_allowed:bool
+}
+pub fn review_fixture_economics(d:Draft,b:kaspa.historical_indexed.Bound,s:kaspa.utxo_availability.FullState)
+    ->Result<DraftEconomics,Error>{
+    let a=kaspa.utxo_availability.state_anchor(s)
+    if kaspa.utxo_availability.anchor_scope(a)!=kaspa.utxo_availability.Scope.ArchiveFixtureRoot||
+       kaspa.utxo_availability.row(a)!=kaspa.historical_indexed.at(b)||
+       kaspa.utxo_availability.expected_root(a)!=kaspa.historical_indexed.root(b){return .Err(.WrongAnchor)}
+    if d.tx.version!=0||d.tx.lock_time!=0||d.tx.payload.len()!=0||d.tx.gas!=0{return .Err(.UnsupportedFixtureRules)}
+    let keys:Vec<kaspa.utxo_availability.Key>=[]
+    for i in d.tx.inputs{let .Some(k)=key(i) else{return .Err(.Encoding)};keys.push(k)}
+    let r=kaspa.utxo_availability.prove_available(s,keys)
+    if r is .Err(e){return .Err(.Availability(e))}
+    let .Ok(p)=r else{return .Err(.UnavailableInput)}
+    if !p.fixture_authenticated||p.inputs.len()!=d.tx.inputs.len()||p.live_admission_allowed{return .Err(.UnavailableInput)}
+    let daa=kaspa.historical_indexed.daa(b)
+    let input:Vec<kaspa.mass.Cell>=[];let output:Vec<kaspa.mass.Cell>=[]
+    let tin:u64=0;let tout:u64=0
+    let mature=true;let sequence=true
+    for j in 0..p.inputs.len(){
+        let r=p.inputs[j]
+        if r.covenant_id.is_some()||r.daa_score>daa{return .Err(.UnsupportedFixtureRules)}
+        if r.coinbase&&daa-r.daa_score<200{mature=false}
+        let finality=kaspa.context_validation.relative_finalized(d.tx.inputs[j].sequence,r.daa_score,daa)
+        if !(finality is .Ok(true)){sequence=false}
+        if r.amount==0||r.amount>kaspa.mass.max_sompi()-tin{return .Err(.Amount)}
+        tin+=r.amount
+        let .Some(pl)=kaspa.mass.plurality(r.script.len(),false) else{return .Err(.Amount)}
+        input.push(kaspa.mass.Cell{amount:r.amount,plurality:pl})
+    }
+    for o in d.tx.outputs{
+        if o.value>tin-tout{return .Err(.Amount)}
+        tout+=o.value
+        let .Some(pl)=kaspa.mass.plurality(o.script.len(),false) else{return .Err(.Amount)}
+        output.push(kaspa.mass.Cell{amount:o.value,plurality:pl})
+    }
+    let .Some(m)=kaspa.mass.calculate(false,input,output,10000) else{return .Err(.Amount)}
+    .Ok(DraftEconomics{id:id(d),row:kaspa.historical_indexed.at(b),root:kaspa.historical_indexed.root(b),
+       input_total:tin,output_total:tout,fee:tin-tout,computed_storage_mass:m,declared_storage_mass:d.tx.storage_mass,
+       storage_mass_matches:m==d.tx.storage_mass,coinbase_maturity_verified:mature,sequence_finalized:sequence,
+       signatures_verified:false,live_admission_allowed:false})
+}

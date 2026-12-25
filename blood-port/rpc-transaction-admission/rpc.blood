@@ -1,0 +1,257 @@
+// Pinned v2.3.0 RpcTransaction protobuf message subset: no RPC client/send.
+// Strict bounded drafts, canonical Kaspa preimages kept distinct from wire.
+// Verbose metadata and covenant fields fail closed, never trusted as UTXOs.
+namespace kaspa.rpc_transaction_admission
+
+pub const MAX_WIRE:u64=262144
+pub const MAX_CANONICAL:u64=65536
+pub const MAX_SCRIPT:u64=8192
+pub const MAX_ITEMS:u64=128
+@derive(Copy,Eq)
+pub enum Error{Encoding,Bounds,UnsupportedVersion,UnsupportedSubnetwork,UnsupportedCovenant,
+    UnsupportedMetadata,CommitMismatch,MissingField,MassFieldMismatch,
+    Policy(kaspa.mempool_validation.Rule),WrongAnchor,UnavailableInput,AlreadyStaged,
+    WitnessVariant,InputConflict,ImpossibleOutpoint,DependencyCycle,UnknownTransaction,
+    Amount,UnsupportedFixtureRules,Availability(kaspa.utxo_availability.Error)}
+@derive(Copy,Eq)
+pub enum WitnessState{Unsigned,Partial,PresentUnverified}
+pub struct Draft{
+    priv tx:kaspa.txlab.Tx,priv candidate:kaspa.mempool_validation.Candidate,
+    priv raw:Vec<u8>,priv witness:WitnessState
+}
+pub struct DraftReview{
+    id:[u8;32],full_hash:[u8;32],version:u16,inputs:u64,outputs:u64,
+    output_total:u64,declared_storage_mass:u64,witness:WitnessState,
+    canonical_bytes:u64,fee_verified:bool,storage_mass_verified:bool,
+    signatures_verified:bool,live_admission_allowed:bool
+}
+pub fn id(d:Draft)->[u8;32]{kaspa.mempool_validation.candidate_id(d.candidate)}
+pub fn full_hash(d:Draft)->[u8;32]{kaspa.mempool_validation.candidate_full(d.candidate)}
+pub fn canonical(d:Draft)->Vec<u8>{d.raw.clone()}
+pub fn fields(d:Draft)->kaspa.txlab.Tx{d.tx.clone()}
+pub fn review(d:Draft)->DraftReview{
+    let total:u64=0;for o in d.tx.outputs{total+=o.value}
+    DraftReview{id:id(d),full_hash:full_hash(d),version:d.tx.version,
+       inputs:d.tx.inputs.len(),outputs:d.tx.outputs.len(),output_total:total,
+       declared_storage_mass:d.tx.storage_mass,witness:d.witness,canonical_bytes:d.raw.len(),
+       fee_verified:false,storage_mass_verified:false,signatures_verified:false,live_admission_allowed:false}
+}
+// Strict typed RpcTransaction fields after text/transport parsing. No
+// implicit conversion of incompatible u8 sigop/u16 budget, no signing.
+pub fn from_fields(tx:kaspa.txlab.Tx)->Result<Draft,Error>{
+    if tx.version>1{return .Err(.UnsupportedVersion)}
+    if tx.subnet.len()!=20{return .Err(.Encoding)}
+    if tx.subnet!=[0u8;20]{return .Err(.UnsupportedSubnetwork)}
+    if tx.inputs.len()>MAX_ITEMS||tx.outputs.len()>MAX_ITEMS||tx.payload.len()>MAX_CANONICAL{return .Err(.Bounds)}
+    let n:u64=0
+    for i in tx.inputs{
+        if i.transaction_id.len()!=32{return .Err(.Encoding)}
+        if i.signature_script.len()>MAX_SCRIPT{return .Err(.Bounds)}
+        if (tx.version==0&&i.budget!=0)||(tx.version==1&&i.sigops!=0){return .Err(.CommitMismatch)}
+        if i.signature_script.len()!=0{n+=1}
+    }
+    for o in tx.outputs{
+        if o.has_covenant{return .Err(.UnsupportedCovenant)}
+        if o.script.len()>MAX_SCRIPT{return .Err(.Bounds)}
+    }
+    let .Some(raw)=kaspa.txlab.preimage(tx,0) else{return .Err(.Encoding)}
+    if raw.len()>MAX_CANONICAL{return .Err(.Bounds)}
+    let c=kaspa.mempool_validation.prepare(raw)
+    if c is .Err(e){return .Err(.Policy(e))}
+    let .Ok(candidate)=c else{return .Err(.Encoding)}
+    let w=if n==0{WitnessState.Unsigned}else if n==tx.inputs.len(){WitnessState.PresentUnverified}else{WitnessState.Partial}
+    .Ok(Draft{tx:tx.clone(),candidate:move candidate,raw:move raw,witness:w})
+}
+pub fn from_canonical(raw:[u8])->Result<Draft,Error>{
+    if raw.len()>MAX_CANONICAL{return .Err(.Bounds)}
+    let .Some(tx)=kaspa.body.parse_full(raw) else{return .Err(.Encoding)}
+    let d=from_fields(tx)?
+    if d.raw!=raw{return .Err(.Encoding)}
+    .Ok(move d)
+}
+// Exact pinned serde mass alias rule, for a caller already holding typed
+// fields. Full human-readable JSON parsing is not this protobuf adapter.
+pub fn mass_alias(storage:Option<u64>,legacy:Option<u64>)->Result<u64,Error>{
+    match (storage,legacy){
+        (.Some(s),.Some(m))=>if s==m{.Ok(s)}else{.Err(.MassFieldMismatch)},
+        (.Some(s),.None)=>.Ok(s),
+        (.None,.Some(m))=>.Ok(m),
+        (.None,.None)=>.Err(.MissingField)
+    }
+}
+pub fn current_policy(c:kaspa.tn10_tx_evidence.Capture,row:u64,ordinal:u64,d:Draft,
+    p:kaspa.mempool_validation.Policy)->Result<kaspa.mempool_validation.CurrentPolicyReport,Error>{
+    let v=kaspa.mempool_validation.evaluate_current(c,row,ordinal,d.raw,p)
+    if v is .Err(e){return .Err(.Policy(e))}
+    let .Ok(report)=v else{return .Err(.Encoding)}
+    .Ok(move report)
+}
+
+@derive(Copy)
+priv struct Cursor{at:u64}
+@derive(Copy)
+priv struct Span{start:u64,end:u64}
+priv fn uint(data:[u8],mut c:Cursor)->Result<u64,Error>{
+    let value:u64=0
+    for i in 0..10{
+        if c.at>=data.len(){return .Err(.Encoding)}
+        let b=data[c.at].to_u64();c.at+=1
+        if i==9&&b>1{return .Err(.Encoding)}
+        if b<128{
+            if i>0&&b==0{return .Err(.Encoding)}
+            return .Ok(value|(b<<(7*i)))
+        }
+        value=value|((b&127)<<(7*i))
+    };.Err(.Encoding)
+}
+priv fn span(data:[u8],mut c:Cursor)->Result<Span,Error>{
+    let n=uint(data,mut c)?
+    if n>data.len()-c.at{return .Err(.Encoding)}
+    let s=Span{start:c.at,end:c.at+n};c.at+=n;.Ok(s)
+}
+priv fn field(data:[u8],mut c:Cursor)->Result<u64,Error>{
+    let k=uint(data,mut c)?
+    if k>>3==0||k>>3>536870911{return .Err(.Encoding)}
+    .Ok(k)
+}
+priv fn nibble(b:u8)->Result<u8,Error>{
+    if b>=48&&b<=57{return .Ok(b-48)}
+    if b>=97&&b<=102{return .Ok(b-87)}
+    if b>=65&&b<=70{return .Ok(b-55)}
+    .Err(.Encoding)
+}
+priv fn hex(data:[u8],max:u64)->Result<Vec<u8>,Error>{
+    if data.len()%2!=0{return .Err(.Encoding)}
+    if data.len()/2>max{return .Err(.Bounds)}
+    let out:Vec<u8>=[]
+    for i in 0..data.len()/2{out.push(nibble(data[2*i])?*16+nibble(data[2*i+1])?)}
+    .Ok(move out)
+}
+priv fn read_hex(data:[u8],mut c:Cursor,max:u64)->Result<Vec<u8>,Error>{
+    let s=span(data,mut c)?;hex(data[s.start..s.end],max)
+}
+priv fn seen_once(mut seen:u64,k:u64)->Result<(),Error>{
+    let f=k>>3;if f>63{return .Err(.Encoding)}
+    let bit=1u64<<f
+    if seen&bit!=0{return .Err(.Encoding)}
+    seen=seen|bit;.Ok(())
+}
+priv fn point(data:[u8],mut input:kaspa.txlab.Input)->Result<(),Error>{
+    let c=Cursor{at:0};let seen:u64=0
+    while c.at<data.len(){
+        let k=field(data,mut c)?;seen_once(mut seen,k)?
+        if k==10{
+            let bytes=read_hex(data,mut c,32)?
+            if bytes.len()!=32{return .Err(.Encoding)}
+            input.transaction_id=move bytes
+        }else if k==16{
+            let n=uint(data,mut c)?;if n>4294967295{return .Err(.Bounds)}
+            input.index=n.to_u32()
+        }else{return .Err(.Encoding)}
+    }
+    if seen&2==0{return .Err(.MissingField)};.Ok(())
+}
+priv fn input(data:[u8])->Result<kaspa.txlab.Input,Error>{
+    let c=Cursor{at:0};let seen:u64=0
+    let out=kaspa.txlab.Input{transaction_id:[],index:0,signature_script:[],sequence:0,sigops:0,budget:0}
+    while c.at<data.len(){
+        let k=field(data,mut c)?;seen_once(mut seen,k)?
+        match k{
+            10=>{let s=span(data,mut c)?;point(data[s.start..s.end],mut out)?},
+            18=>{out.signature_script=read_hex(data,mut c,MAX_SCRIPT)?},
+            24=>{out.sequence=uint(data,mut c)?},
+            34=>return .Err(.UnsupportedMetadata),
+            40=>{let n=uint(data,mut c)?;if n>255{return .Err(.Bounds)};out.sigops=n.to_u8()},
+            48=>{let n=uint(data,mut c)?;if n>65535{return .Err(.Bounds)};out.budget=n.to_u16()},
+            _=>return .Err(.Encoding)
+        }
+    }
+    if seen&2==0{return .Err(.MissingField)};.Ok(move out)
+}
+priv fn spk(data:[u8],mut o:kaspa.txlab.Output)->Result<(),Error>{
+    let c=Cursor{at:0};let seen:u64=0
+    while c.at<data.len(){
+        let k=field(data,mut c)?;seen_once(mut seen,k)?
+        if k==8{
+            let n=uint(data,mut c)?;if n>65535{return .Err(.Bounds)};o.script_version=n.to_u16()
+        }else if k==18{o.script=read_hex(data,mut c,MAX_SCRIPT)?}
+        else{return .Err(.Encoding)}
+    };.Ok(())
+}
+priv fn output(data:[u8])->Result<kaspa.txlab.Output,Error>{
+    let c=Cursor{at:0};let seen:u64=0
+    let out=kaspa.txlab.Output{value:0,script_version:0,script:[],has_covenant:false}
+    while c.at<data.len(){
+        let k=field(data,mut c)?;seen_once(mut seen,k)?
+        match k{
+            8=>{out.value=uint(data,mut c)?},
+            18=>{let s=span(data,mut c)?;spk(data[s.start..s.end],mut out)?},
+            26=>return .Err(.UnsupportedMetadata),
+            34=>return .Err(.UnsupportedCovenant),
+            _=>return .Err(.Encoding)
+        }
+    }
+    if seen&4==0{return .Err(.MissingField)};.Ok(move out)
+}
+// Strict known-field protobuf decode of standalone RpcTransaction message,
+// not P2P TransactionMessage, not gRPC envelope or server request.
+pub fn decode_wire(data:[u8])->Result<Draft,Error>{
+    if data.len()>MAX_WIRE{return .Err(.Bounds)}
+    let c=Cursor{at:0};let seen:u64=0
+    let tx=kaspa.txlab.Tx{version:0,inputs:[],outputs:[],lock_time:0,subnet:[],gas:0,payload:[],storage_mass:0}
+    while c.at<data.len(){
+        let k=field(data,mut c)?
+        if k!=18&&k!=26{seen_once(mut seen,k)?}
+        match k{
+            8=>{let n=uint(data,mut c)?;if n>65535{return .Err(.Bounds)};tx.version=n.to_u16()},
+            18=>{if tx.inputs.len()>=MAX_ITEMS{return .Err(.Bounds)};let s=span(data,mut c)?;tx.inputs.push(input(data[s.start..s.end])?)},
+            26=>{if tx.outputs.len()>=MAX_ITEMS{return .Err(.Bounds)};let s=span(data,mut c)?;tx.outputs.push(output(data[s.start..s.end])?)},
+            32=>{tx.lock_time=uint(data,mut c)?},
+            42=>{tx.subnet=read_hex(data,mut c,20)?;if tx.subnet.len()!=20{return .Err(.Encoding)}},
+            48=>{tx.gas=uint(data,mut c)?},
+            66=>{tx.payload=read_hex(data,mut c,MAX_CANONICAL)?},
+            74=>return .Err(.UnsupportedMetadata),
+            80=>{tx.storage_mass=uint(data,mut c)?},
+            _=>return .Err(.Encoding)
+        }
+    }
+    if seen&(1u64<<5)==0{return .Err(.MissingField)}
+    from_fields(tx)
+}
+
+priv fn var(mut out:Vec<u8>,n:u64){
+    let v=n
+    while v>=128{out.push((v&127).to_u8()|128);v=v>>7}
+    out.push(v.to_u8())
+}
+priv fn number(mut out:Vec<u8>,f:u64,n:u64){
+    if n==0{return};var(mut out,f<<3);var(mut out,n)
+}
+priv fn message(mut out:Vec<u8>,f:u64,data:[u8]){
+    var(mut out,(f<<3)|2);var(mut out,data.len());out.push_bytes(data)
+}
+priv fn hex_ascii(data:[u8])->Vec<u8>{
+    let out:Vec<u8>=[];let alphabet=b"0123456789abcdef"
+    for b in data{out.push(alphabet[(b>>4).to_u64()]);out.push(alphabet[(b&15).to_u64()])};move out
+}
+priv fn string_hex(mut out:Vec<u8>,field:u64,data:[u8]){
+    if data.len()!=0{message(mut out,field,hex_ascii(data))}
+}
+pub fn encode_wire(d:Draft)->Result<Vec<u8>,Error>{
+    let t=d.tx;let out:Vec<u8>=[]
+    number(mut out,1,t.version.to_u64())
+    for i in t.inputs{
+        let p:Vec<u8>=[];string_hex(mut p,1,i.transaction_id);number(mut p,2,i.index.to_u64())
+        let v:Vec<u8>=[];message(mut v,1,p);string_hex(mut v,2,i.signature_script)
+        number(mut v,3,i.sequence);number(mut v,5,i.sigops.to_u64());number(mut v,6,i.budget.to_u64())
+        message(mut out,2,v)
+    }
+    for o in t.outputs{
+        let s:Vec<u8>=[];number(mut s,1,o.script_version.to_u64());string_hex(mut s,2,o.script)
+        let v:Vec<u8>=[];number(mut v,1,o.value);message(mut v,2,s);message(mut out,3,v)
+    }
+    number(mut out,4,t.lock_time);string_hex(mut out,5,t.subnet);number(mut out,6,t.gas)
+    string_hex(mut out,8,t.payload);number(mut out,10,t.storage_mass)
+    if out.len()>MAX_WIRE{return .Err(.Bounds)}
+    .Ok(move out)
+}

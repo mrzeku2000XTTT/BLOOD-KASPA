@@ -1,0 +1,60 @@
+// Independent native requester, built as a separate executable/process.
+// Exact public fixture pairs and existing typed handshake codecs only.
+namespace kaspa.dual_node
+priv fn client_port(s:str)->Option<u16> {
+    if s.len()==0 || s.len()>5{return .None}
+    let n:u64=0
+    for i in 0..s.len(){let b=s.byte(i);if b<48 || b>57{return .None};n=n*10+(b-48).to_u64()}
+    if n<1024 || n>65535{return .None};.Some(n.to_u16())
+}
+priv fn receive(mut c:grpc.Channel,rx:grpc.CallReceiver)->Vec<u8> needs {std.sys.Net,std.sys.Poll,std.sys.Clock} fails {grpc.Status} {
+    let .Some(b)=grpc.Channel.recv(mut c,rx)? else{fail grpc.Status.internal("early EOF")};move b
+}
+priv fn exchange(mut c:grpc.Channel,p:u32,gzip:bool) -> bool needs {std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Stdio,std.sys.Process} fails {grpc.Status,std.sys.IoError} {
+    let opts=grpc.CallOptions.default().with_timeout_ms(12000)
+    if gzip{opts=opts.with_compression(.Gzip)}
+    let pair=grpc.Channel.bidi_stream(mut c,PEER_PATH,opts)?
+    let tx=pair.0;let rx=pair.1;let peer=Vec.filled(16,p.to_u8())
+    let .Some(v)=kaspa.peerhandshake.encode_version(kaspa.peerhandshake.VersionInfo {
+        protocol_version:p,services:0,timestamp_bits:std.i64.cast_unsigned(wall_ms()),address:.None,peer_id:peer.clone(),
+        user_agent:bytes("/BloodDualClient:0.0.22/"),disable_relay_tx:true,subnetwork_id:.None,network:kaspa.peerhandshake.tn10_name()}) else{return false}
+    grpc.Channel.send(mut c,tx,v)?
+    let got_v=false;let got_ack=false
+    for _ in 0..2 {
+        let .Some(h)=kaspa.peerhandshake.decode_message(receive(mut c,rx)?) else{return false}
+        if h is .Version(o) {
+            if got_v || o.peer_id!=local_id() || o.user_agent!=bytes("/BloodDualGenesisLab:0.0.22/") || o.protocol_version!=11 ||
+                !(kaspa.peerhandshake.gate(o,peer,[127,0,0,1],[]) is .Accepted(11)){return false}
+            got_v=true;grpc.Channel.send(mut c,tx,kaspa.peerhandshake.encode_verack())?
+        } else if h is .Verack {if got_ack{return false};got_ack=true} else{return false}
+    }
+    if !got_v || !got_ack || !(kaspa.peerhandshake.decode_message(receive(mut c,rx)?) is .Some(.Ready)){return false}
+    grpc.Channel.send(mut c,tx,kaspa.peerhandshake.encode_ready())?
+    if receive(mut c,rx)?!=ping(false,150){return false}
+    grpc.Channel.send(mut c,tx,ping(true,150))?
+    for v in p2p_pairs(){grpc.Channel.send(mut c,tx,v.request)?;if receive(mut c,rx)?!=v.response{return false}}
+    marker("CLIENT DATA PASS protocol=${p} PID ${std.sys.Process.pid()}\n")?
+    // Hold peer open while independently launched curl observes live registry.
+    // This is bounded; no wait on stdin or external contact.
+    std.sys.Clock.sleep(std.time.millis(2500))
+    grpc.Channel.half_close(mut c,tx)?
+    let end=grpc.Channel.recv(mut c,rx)?;grpc.Channel.release(mut c,rx)
+    end.is_none()
+}
+priv fn run_client(port:u16,p:u32,gzip:bool)->u8 needs {std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Stdio,std.sys.Random,http.HostLookup,std.sys.Process} fails {std.sys.IoError} {
+    let c:grpc.Channel=try {
+        let cfg=grpc.ChannelConfig.cleartext("127.0.0.1",port)?.with_private_ips()
+            .with_connect_timeout_ms(2000).with_default_timeout_ms(12000).with_envelope_limits(limits(MAX_PEER)).with_queue_limits(16,16384)
+        grpc.Channel.open(move cfg)?
+    }catch{e=>{std.sys.Stdio.eprintln("local client: $e");return 1}}
+    let ok=try {exchange(mut c,p,gzip)?}catch{_=>{std.sys.Stdio.eprintln("local client exchange failed");false}}
+    grpc.Channel.close(move c)
+    if !ok{return 1}
+    marker("CLIENT CLOSED PID ${std.sys.Process.pid()}\n")?;0
+}
+priv fn client_command()->u8 needs {std.sys.Env,std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Stdio,std.sys.Random,http.HostLookup,std.sys.Process} fails {std.sys.IoError} {
+    let .Some(s)=std.sys.Env.arg(1) else{return 3};let .Some(v)=std.sys.Env.arg(2) else{return 3};let .Some(m)=std.sys.Env.arg(3) else{return 3}
+    if std.sys.Env.arg(4).is_some() || (m!="identity" && m!="gzip"){return 3}
+    let .Some(port)=client_port(s) else{return 3};let p:u32=if v=="11"{11}else if v=="10"{10}else{return 3}
+    run_client(port,p,m=="gzip")?
+}

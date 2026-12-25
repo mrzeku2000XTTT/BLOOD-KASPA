@@ -180,3 +180,18 @@ Reference:
 <https://github.com/kaspanet/rusty-kaspa/blob/v2.3.0/crypto/muhash/src/lib.rs>,
 <https://github.com/kaspanet/rusty-kaspa/blob/v2.3.0/consensus/src/pipeline/virtual_processor/utxo_validation.rs>,
 <https://github.com/kaspanet/rusty-kaspa/blob/v2.3.0/consensus/src/processes/transaction_validator/tx_validation_in_utxo_context.rs>.
+
+### Explicit private-helper hardening
+
+All nonpublic authority helpers now use explicit `priv fn` (public API
+unchanged). Hardened production source SHA256
+`a2dadb9d23b5cb2ff008e9e87c683c4341915c6a38414af76f40a42d9f99d89e`.
+Independent caller compilation in
+`mempool-validation/test.sh --probe-visibility` refused qualified private
+current-anchor helper, attempted external Anchor/FullState constructors,
+and their sealed field access. Reran exact check/lint, VM2/2 and native4/4
+against the hardened dependencies; `visibility-reverification.log`.
+Original fixture checkpoints unchanged. The public report adapter is
+display/coordination only; because a standalone report is not an
+authenticated Capture, never treat its claimed signature facts as an
+authority token. Current authenticated-state/admission flags remain false.

@@ -36,3 +36,5 @@ Run generate.py then run_tests.py with verified Blood 0.0.22 binary, vm or nativ
 No mining, nonce searching, network sends, private keys, signing, transactions, actual funds, publication or prior module edits.
 
 Final verification: Blood check and lint (zero findings) pass in both lanes; VM 5/5 and native 8/8. Generated oracle tests and source receipt reproduce byte-for-byte.
+
+Authority hardening follow-up: Blood bare function names are externally callable unless explicitly private. All production internal helpers are now explicitly private; no public functional API or canonical fixture bytes changed. The privacy test lane verifies direct external access to internal helper(s) and opaque capability construction is refused (for modules that expose an opaque capability). Reproduce with run_tests.py and privacy.

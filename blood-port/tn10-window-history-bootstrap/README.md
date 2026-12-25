@@ -38,3 +38,5 @@ Run generate.py with Python 3 in this directory (uses existing sibling immutable
 No nonce search, live node, P2P traffic, private keys, signing, transactions, mining, source publishing or funds.
 
 Verified final results: Blood check passed; lint zero findings; VM 9/9; native 12/12. Independent generated fixtures reproduce byte-for-byte on a second generation.
+
+Authority hardening follow-up: Blood bare function names are externally callable unless explicitly private. All production internal helpers are now explicitly private; no public functional API or canonical fixture bytes changed. The privacy test lane verifies direct external access to internal helper(s) and opaque capability construction is refused (for modules that expose an opaque capability). Reproduce with run_tests.py and privacy.

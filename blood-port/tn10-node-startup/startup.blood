@@ -1,0 +1,286 @@
+// Local node lifecycle, exact configured genesis checkpoint and recovered
+// current candidate progress. No socket startup, accepted current status,
+// or active current UTXO writer. Lifecycle is one small atomic seal only.
+namespace kaspa.tn10_node_startup
+@derive(Copy,Eq)
+pub enum Error{Paths,Genesis,GenesisPin,Missing,Existing,Corrupt,Sync,RecoveryRequired,Stale,Binding,CommitUnknown,UnknownRow}
+@derive(Copy,Eq)
+pub enum Origin{Fresh,CleanRestart,UncleanRestart,ReadOnly}
+@derive(Copy,Eq)
+pub enum Ready{GenesisOnly,PartialWaitingRoutes,PartialStagedReplies}
+pub struct Paths{pub genesis:str,pub sync:str,pub catalog:str,pub lifecycle:str}
+pub struct Config{
+    priv capture:kaspa.checkpoint.Capture,priv authority:kaspa.tn10_local_authority.LocalAuthority
+}
+pub struct SyncRef{
+    priv revision:u64,priv generation:Vec<u8>,priv catalog:Vec<u8>,priv source:Vec<u8>,priv checkpoint:Vec<u8>,priv target:Vec<u8>,
+    priv high:u32,priv phase:u8,priv routes:u64,priv evidence:u64
+}
+pub struct Marker{
+    priv epoch:u64,priv clean:bool,priv genesis:Vec<u8>,priv root:Vec<u8>,priv capture:Vec<u8>,priv image:Vec<u8>,priv proof:Vec<u8>,priv sync:Option<SyncRef>
+}
+pub struct View{
+    priv marker:Marker,priv snapshot:kaspa.checkpoint.Session,priv config:Config,
+    priv sync:Option<kaspa.tn10_sync_progress.Recovered>,priv index:Option<kaspa.tn10_local_authority.AncestorIndex>,
+    priv origin:Origin,priv intent_reconciled:bool
+}
+pub struct Running{priv paths:Paths,priv view:View,priv bytes:Vec<u8>}
+pub struct Readiness{
+    pub origin:Origin,pub epoch:u64,pub clean_shutdown:bool,pub intent_reconciled:bool,pub phase:Ready,
+    pub genesis:kaspa.tn10_local_authority.LocalSummary,pub genesis_checkpoint_verified:bool,
+    pub progress:Option<kaspa.tn10_sync_progress.Status>,pub progress_generation:Option<Vec<u8>>,pub catalogue:Option<Vec<u8>>,
+    pub local_known_status_rows:u64,pub synced:bool,pub current_admission_allowed:bool,
+    pub current_active_utxo:bool,pub public_network_started:bool,pub historical_routes_replay_only:bool
+}
+pub struct CandidateQuery{
+    pub row:kaspa.tn10_node_pipeline.RowReport,pub ancestry:kaspa.tn10_local_authority.IndexedRow,
+    pub local_status:kaspa.tn10_local_authority.Status,pub write_blocked:kaspa.tn10_node_pipeline.WriteBlocked,
+    pub admitted_current:bool
+}
+pub const MARKER_LEN:u64=388
+priv fn cp(a:[u8])->Vec<u8>{let v:Vec<u8>=[];v.push_bytes(a);move v}
+priv fn put(mut a:Vec<u8>,x:[u8]){a.push_bytes(x)}
+priv fn le(mut a:Vec<u8>,n:u64,w:u64){for i in 0..w{a.push(((n>>(8*i))&255).to_u8())}}
+priv fn get(a:[u8],p:u64,w:u64)->u64{let n:u64=0;for i in 0..w{n=n|(a[p+i].to_u64()<<(8*i))};n}
+priv fn sha(a:[u8])->Vec<u8>{cp(std.crypto.sha256(a))}
+priv fn zero()->Vec<u8>{Vec.filled(32,0u8)}
+priv fn path(prefix:str,tag:str,digest:[u8])->Option<str>{
+    let s=std.bytes.Bytes.new()
+    for i in 0..prefix.len(){s.push_byte(prefix.byte(i))};s.push_byte(45)
+    for i in 0..tag.len(){s.push_byte(tag.byte(i))}
+    let digits="0123456789abcdef";for b in digest{s.push_byte(digits.byte((b>>4).to_u64()));s.push_byte(digits.byte((b&15).to_u64()))}
+    try {.Some(s.to_str()?)} catch {std.Malformed{..}=>.None}
+}
+pub fn paths_for_prefix(prefix:str)->Option<Paths>{
+    if prefix.len()==0{return .None}
+    .Some(Paths{genesis:path(prefix,"genesis",[])?,sync:path(prefix,"sync",[])?,catalog:path(prefix,"catalog",[])?,lifecycle:path(prefix,"lifecycle",[])?})
+}
+priv fn paths_valid(p:Paths)->bool{
+    let a=[p.genesis.clone(),p.sync.clone(),p.catalog.clone(),p.lifecycle.clone()]
+    for i in 0..a.len(){if a[i].len()==0{return false};for j in 0..i{if a[i]==a[j]{return false}}}
+    let .Some(s)=path(p.sync,"",[]) else{return false}
+    let .Some(c)=path(p.catalog,"",[]) else{return false}
+    !p.genesis.starts_with(s)&&!p.lifecycle.starts_with(s)&&!p.genesis.starts_with(c)&&!p.lifecycle.starts_with(c)&&!p.catalog.starts_with(s)&&!p.sync.starts_with(c)
+}
+// Actual isolated reference capture pin and genuine configured 251-level
+// genesis proof comparison, not an issuer for current predecessor status.
+pub fn configured(c:kaspa.checkpoint.Capture,expected_capture:[u8],expected_proof:[u8])->Result<Config,Error>{
+    let .Ok(a)=kaspa.tn10_local_authority.open_local(c,expected_capture) else{return .Err(.GenesisPin)}
+    if !(kaspa.tn10_local_authority.attest_genesis_pruning(mut a,expected_proof) is .Ok){return .Err(.GenesisPin)}
+    let s=kaspa.tn10_local_authority.local_summary(a)
+    if s.known_status_rows!=1||!s.local_genesis_body_known||!s.genesis_pruning_comparison_verified||s.proof_adoption_allowed||s.current_history_authenticated{return .Err(.Genesis)}
+    .Ok(Config{capture:c.clone(),authority:move a})
+}
+pub fn configured_summary(c:Config)->kaspa.tn10_local_authority.LocalSummary{kaspa.tn10_local_authority.local_summary(c.authority)}
+priv fn read(path:str,n:u64)->Result<Vec<u8>,Error> needs {std.sys.Fs}{
+    let .Ok(v)=try std.sys.Fs.read_regular_bounded_nofollow(path,n) else{return .Err(.Missing)}
+    .Ok(cp(v.view_of()))
+}
+priv fn exists(path:str)->Result<bool,Error> needs {std.sys.Fs}{
+    let s=try std.sys.Fs.lstat(path)
+    if s is .Ok{return .Ok(true)};if s is .Err(e){if e.kind is .NotFound{return .Ok(false)}}
+    .Err(.Corrupt)
+}
+priv fn stable(path:str,a:[u8])->Result<(),Error> needs {std.sys.Fs}{
+    if (try std.sys.Fs.write_durable(path,cp(a),std.os.SyncMode.Stable)) is .Err{return .Err(.CommitUnknown)}
+    let .Ok(v)=read(path,a.len()) else{return .Err(.CommitUnknown)}
+    if v!=a{return .Err(.CommitUnknown)};.Ok(())
+}
+priv fn genesis_check(path:str,c:Config)->Result<kaspa.checkpoint.Session,Error> needs {std.sys.Fs}{
+    let .Ok(s)=kaspa.checkpoint.reopen(path) else{return .Err(.Genesis)}
+    let sum=kaspa.checkpoint.summary(s);let local=configured_summary(c)
+    let .Some(image)=kaspa.checkpoint.image(s) else{return .Err(.Genesis)}
+    if sum.received_pairs!=0||sum.generation!=0||sum.pending.is_some()||sum.trusted_genesis!=local.genesis_id||sum.evidence_head!=local.genesis_id||sha(image)!=local.checkpoint_image_sha256{return .Err(.Genesis)}
+    if kaspa.tn10_local_authority.local_status(c.authority,local.genesis_id)!=.AuthenticatedLocalGenesisBody{return .Err(.Genesis)}
+    .Ok(move s)
+}
+priv fn reference(r:kaspa.tn10_sync_progress.Recovered)->Option<SyncRef>{
+    let .Ok(s)=kaspa.tn10_sync_progress.inspect(kaspa.tn10_sync_progress.progress(r)) else{return .None}
+    if s.current_admission_allowed||s.coordinator.active_current_utxo||!s.historical_routes_replay_only||s.partial.actual_history_authenticated||s.partial.can_import_current_cache{return .None}
+    .Some(SyncRef{revision:kaspa.tn10_sync_progress.generation_revision(r),generation:kaspa.tn10_sync_progress.generation_digest(r),catalog:kaspa.tn10_sync_progress.catalog_digest(r),source:s.source_pin.clone(),
+        checkpoint:s.checkpoint_pin.clone(),target:s.target.clone(),high:s.high_water,phase:if s.phase==.StagedReplies{2}else{1},routes:s.routes.len(),evidence:s.evidence_count})
+}
+priv fn ref_bytes(r:Option<SyncRef>)->Vec<u8>{
+    let a:Vec<u8>=[]
+    if r is .Some(x){
+        a.push(1);le(mut a,x.revision,8);put(mut a,x.generation);put(mut a,x.catalog);put(mut a,x.source);put(mut a,x.checkpoint);put(mut a,x.target)
+        le(mut a,x.high.to_u64(),4);a.push(x.phase);le(mut a,x.routes,2);le(mut a,x.evidence,2)
+    }else{a=Vec.filled(178,0u8)}
+    move a
+}
+priv fn parse_ref(a:[u8])->Option<Option<SyncRef>>{
+    if a.len()!=178{return .None}
+    if a[0]==0{if a!=Vec.filled(178,0u8){return .None};return .Some(.None)}
+    if a[0]!=1{return .None}
+    let rev=get(a,1,8);let phase=a[173];let count=get(a,176,2)
+    if rev>=64||get(a,169,4)==0||(phase!=1&&phase!=2)||count==0||count>64||get(a,174,2)>4096||a[9..41]==zero()||a[41..73]==zero(){return .None}
+    .Some(.Some(SyncRef{revision:rev,generation:cp(a[9..41]),catalog:cp(a[41..73]),source:cp(a[73..105]),checkpoint:cp(a[105..137]),target:cp(a[137..169]),high:get(a,169,4).to_u32(),phase:phase,routes:get(a,174,2),evidence:count}))
+}
+priv fn marker(c:Config,epoch:u64,clean:bool,r:Option<kaspa.tn10_sync_progress.Recovered>)->Option<Marker>{
+    let g=configured_summary(c)
+    let s:Option<SyncRef>=if r is .Some(x){.Some(reference(x)?)}else{.None}
+    .Some(Marker{epoch:epoch,clean:clean,genesis:g.genesis_id.clone(),root:g.empty_utxo_root.clone(),capture:g.capture_pin.clone(),image:g.checkpoint_image_sha256.clone(),proof:g.genesis_proof_pin.clone(),sync:move s})
+}
+priv fn bytes(m:Marker)->Vec<u8>{
+    let a=cp(b"KBNODE01");a.push(1);a.push(if m.clean{1}else{0});le(mut a,m.epoch,8)
+    put(mut a,m.genesis);put(mut a,m.root);put(mut a,m.capture);put(mut a,m.image);put(mut a,m.proof);put(mut a,ref_bytes(m.sync))
+    let h=sha(a);put(mut a,h);move a
+}
+priv fn parse(a:[u8])->Option<Marker>{
+    if a.len()!=MARKER_LEN||a[0..8]!=b"KBNODE01"||a[8]!=1||a[9]>1||get(a,10,8)==0||sha(a[0..356])!=a[356..388]{return .None}
+    let s=parse_ref(a[178..356])?
+    .Some(Marker{epoch:get(a,10,8),clean:a[9]==1,genesis:cp(a[18..50]),root:cp(a[50..82]),capture:cp(a[82..114]),image:cp(a[114..146]),proof:cp(a[146..178]),sync:s})
+}
+priv fn matches_genesis(m:Marker,c:Config)->bool{
+    let g=configured_summary(c)
+    m.genesis==g.genesis_id&&m.root==g.empty_utxo_root&&m.capture==g.capture_pin&&m.image==g.checkpoint_image_sha256&&m.proof==g.genesis_proof_pin
+}
+// Read only the existing sync generation format's digest/revision/parent
+// chain. No substitute journal or ancestry authority from raw disk.
+priv fn ancestor(prefix:str,tip:[u8],wanted:SyncRef)->Result<(),Error> needs {std.sys.Fs}{
+    let d=cp(tip);let prior:u64=64;let first=true
+    for _ in 0..64{
+        let .Some(f)=path(prefix,"generation-",d) else{return .Err(.Paths)}
+        let raw=read(f,kaspa.tn10_sync_progress.MAX_MANIFEST)?
+        if raw.len()<122||raw[0..8]!=b"KBSYNC01"||sha(raw)!=d||sha(raw[0..raw.len()-32])!=raw[raw.len()-32..raw.len()]{return .Err(.Corrupt)}
+        let rev=get(raw,8,8)
+        if rev>=prior||(!first&&rev!=prior-1)||rev<wanted.revision{return .Err(.Stale)}
+        if rev==wanted.revision{
+            if d==wanted.generation&&raw[48..80]==wanted.catalog{return .Ok(())}
+            return .Err(.Stale)
+        }
+        if rev==0{return .Err(.Stale)}
+        prior=rev;first=false;d=cp(raw[16..48])
+    }
+    .Err(.Stale)
+}
+priv fn transition(old:Marker,r:Option<kaspa.tn10_sync_progress.Recovered>,s:str)->Result<(),Error> needs {std.sys.Fs}{
+    let next:Option<SyncRef>=.None
+    if r is .Some(x){let .Some(a)=reference(x) else{return .Err(.Binding)};next=.Some(a)}
+    if old.clean{
+        if ref_bytes(old.sync)!=ref_bytes(next){return .Err(.Stale)}
+        return .Ok(())
+    }
+    if old.sync is .Some(a){
+        let .Some(b)=next else{return .Err(.Stale)}
+        if a.revision==b.revision{if ref_bytes(.Some(a.clone()))!=ref_bytes(.Some(b.clone())){return .Err(.Stale)}}
+        else{if b.revision<a.revision{return .Err(.Stale)};ancestor(s,b.generation,a)?}
+    }
+    .Ok(())
+}
+priv fn observe(p:Paths,sources:[kaspa.tn10_sync_progress.Source])->Result<Option<kaspa.tn10_sync_progress.Recovered>,Error> needs {std.sys.Fs}{
+    match kaspa.tn10_sync_progress.reopen(p.sync,p.catalog,sources){
+        .Ok(r)=>.Ok(.Some(r.clone())),
+        .Err(.Ahead)=>.Err(.RecoveryRequired),
+        .Err(.Missing)=>{
+            let .Some(a)=path(p.sync,"active",[]) else{return .Err(.Paths)}
+            let .Some(b)=path(p.catalog,"active.manifest",[]) else{return .Err(.Paths)}
+            let .Some(i)=path(p.sync,"intent",[]) else{return .Err(.Paths)}
+            if exists(a)?{return .Err(.Sync)}
+            if exists(i)?{return .Err(.RecoveryRequired)}
+            if exists(b)?{return .Err(.Sync)}
+            .Ok(.None)
+        },
+        .Err(_)=>.Err(.Sync)
+    }
+}
+priv fn preflight(p:Paths,m:Marker)->Result<(),Error> needs {std.sys.Fs}{
+    if m.clean{return .Err(.RecoveryRequired)}
+    if m.sync is .Some(a){
+        let .Some(f)=path(p.sync,"active",[]) else{return .Err(.Paths)}
+        let raw=read(f,72)?
+        if raw.len()!=72||raw[0..8]!=b"KBSYACT1"||sha(raw[0..40])!=raw[40..72]{return .Err(.Corrupt)}
+        ancestor(p.sync,raw[8..40],a)?
+    }
+    .Ok(())
+}
+priv fn view(m:Marker,g:kaspa.checkpoint.Session,c:Config,r:Option<kaspa.tn10_sync_progress.Recovered>,origin:Origin,reconciled:bool)->Result<View,Error>{
+    let idx:Option<kaspa.tn10_local_authority.AncestorIndex>=.None
+    if r is .Some(x){
+        let p=kaspa.tn10_sync_progress.progress(x);let .Ok(s)=kaspa.tn10_sync_progress.inspect(p) else{return .Err(.Binding)}
+        let .Ok(i)=kaspa.tn10_local_authority.prepare_index(c.authority,kaspa.tn10_sync_progress.current_bundle(p),kaspa.tn10_sync_progress.current_inputs(p),s.source_pin) else{return .Err(.Binding)}
+        idx=.Some(i)
+    }
+    .Ok(View{marker:m.clone(),snapshot:g.clone(),config:c.clone(),sync:r.clone(),index:move idx,origin:origin,intent_reconciled:reconciled})
+}
+pub fn initialize(p:Paths,c:Config,sources:[kaspa.tn10_sync_progress.Source])->Result<Running,Error> needs {std.sys.Fs}{
+    if !paths_valid(p){return .Err(.Paths)}
+    if exists(p.lifecycle)?{return .Err(.Existing)}
+    if !exists(p.genesis)?{let .Ok(_)=kaspa.checkpoint.create(p.genesis,c.capture) else{return .Err(.Genesis)}}
+    let g=genesis_check(p.genesis,c)?;let r=observe(p,sources)?
+    let .Some(m)=marker(c,1,false,r) else{return .Err(.Binding)}
+    let v=view(m,g,c,r,.Fresh,false)?
+    let b=bytes(m);stable(p.lifecycle,b)?
+    .Ok(Running{paths:p.clone(),view:move v,bytes:move b})
+}
+// Explicit startup: previous open marker means unclean process exit
+// under single-writer contract, not permission to seize a live service.
+pub fn startup(p:Paths,c:Config,sources:[kaspa.tn10_sync_progress.Source])->Result<Running,Error> needs {std.sys.Fs}{
+    if !paths_valid(p){return .Err(.Paths)}
+    let raw=read(p.lifecycle,MARKER_LEN)?;let .Some(m)=parse(raw) else{return .Err(.Corrupt)}
+    if !matches_genesis(m,c)||m.epoch==std.u64.MAX{return .Err(.GenesisPin)}
+    let g=genesis_check(p.genesis,c)?;let reconciled=false
+    let r:Option<kaspa.tn10_sync_progress.Recovered>=.None
+    match observe(p,sources){
+        .Ok(v)=>{r=v.clone()},
+        .Err(.RecoveryRequired)=>{
+            preflight(p,m)?
+            let .Ok(v)=kaspa.tn10_sync_progress.recover_pending(p.sync,p.catalog,sources) else{return .Err(.RecoveryRequired)}
+            r=.Some(v.clone());reconciled=true
+        },
+        .Err(e)=>{return .Err(e)}
+    }
+    transition(m,r,p.sync)?
+    let origin:Origin=if m.clean{.CleanRestart}else{.UncleanRestart}
+    let .Some(next)=marker(c,m.epoch+1,false,r) else{return .Err(.Binding)}
+    let v=view(next,g,c,r,origin,reconciled)?;let b=bytes(next);stable(p.lifecycle,b)?
+    .Ok(Running{paths:p.clone(),view:move v,bytes:move b})
+}
+pub fn read_only(p:Paths,c:Config,sources:[kaspa.tn10_sync_progress.Source])->Result<View,Error> needs {std.sys.Fs}{
+    if !paths_valid(p){return .Err(.Paths)}
+    let raw=read(p.lifecycle,MARKER_LEN)?;let .Some(m)=parse(raw) else{return .Err(.Corrupt)}
+    if !matches_genesis(m,c){return .Err(.GenesisPin)}
+    let g=genesis_check(p.genesis,c)?;let r=observe(p,sources)?
+    transition(m,r,p.sync)?
+    view(m,g,c,r,.ReadOnly,false)
+}
+pub fn shutdown(h:Running,sources:[kaspa.tn10_sync_progress.Source])->Result<View,Error> needs {std.sys.Fs}{
+    let p=h.paths;let q=h.view;let raw=read(p.lifecycle,MARKER_LEN)?
+    if raw!=h.bytes||q.marker.clean{return .Err(.Stale)}
+    let g=genesis_check(p.genesis,q.config)?;let r=observe(p,sources)?
+    transition(q.marker,r,p.sync)?
+    let .Some(m)=marker(q.config,q.marker.epoch,true,r) else{return .Err(.Binding)}
+    let v=view(m,g,q.config,r,q.origin,q.intent_reconciled)?;stable(p.lifecycle,bytes(m))?
+    .Ok(move v)
+}
+pub fn running_view(h:Running)->View{h.view.clone()}
+pub fn startup_digest(v:View)->Vec<u8>{sha(bytes(v.marker))}
+pub fn local_checkpoint(v:View)->kaspa.checkpoint.Session{v.snapshot.clone()}
+pub fn local_authority(v:View)->kaspa.tn10_local_authority.LocalAuthority{v.config.authority.clone()}
+// Exact opaque recovered state passed directly to existing checkpoint-query
+// module, whose read-only bind_recovered performs its own checks.
+pub fn query(v:View)->Option<kaspa.tn10_sync_progress.Recovered>{v.sync.clone()}
+pub fn readiness(v:View)->Result<Readiness,Error>{
+    let s:Option<kaspa.tn10_sync_progress.Status>=.None;let digest:Option<Vec<u8>>=.None;let catalog:Option<Vec<u8>>=.None;let phase:Ready=.GenesisOnly
+    if v.sync is .Some(r){
+        let .Ok(p)=kaspa.tn10_sync_progress.inspect(kaspa.tn10_sync_progress.progress(r)) else{return .Err(.Binding)}
+        phase=if p.phase==.StagedReplies{.PartialStagedReplies}else{.PartialWaitingRoutes}
+        s=.Some(p);digest=.Some(kaspa.tn10_sync_progress.generation_digest(r));catalog=.Some(kaspa.tn10_sync_progress.catalog_digest(r))
+    }
+    .Ok(Readiness{origin:v.origin,epoch:v.marker.epoch,clean_shutdown:v.marker.clean,intent_reconciled:v.intent_reconciled,phase:phase,genesis:configured_summary(v.config),genesis_checkpoint_verified:true,
+        progress:move s,progress_generation:move digest,catalogue:move catalog,local_known_status_rows:1,synced:false,current_admission_allowed:false,current_active_utxo:false,public_network_started:false,historical_routes_replay_only:true})
+}
+// Current graph index contains observed parent edges only; no authenticated
+// history is manufactured by local genesis or candidate lookup.
+pub fn candidate(v:View,id:[u8])->Result<CandidateQuery,Error>{
+    let .Some(r)=v.sync else{return .Err(.UnknownRow)}
+    let .Some(index)=v.index else{return .Err(.Binding)}
+    let c=kaspa.tn10_sync_progress.coordinator(kaspa.tn10_sync_progress.progress(r))
+    let .Some(row)=kaspa.tn10_node_evidence.row_for_id(c,id) else{return .Err(.UnknownRow)}
+    let .Some(info)=kaspa.tn10_node_evidence.report(c,row) else{return .Err(.UnknownRow)}
+    let .Some(a)=kaspa.tn10_local_authority.indexed_row(index,row) else{return .Err(.Binding)}
+    let .Ok(w)=kaspa.tn10_node_evidence.catalog_gate(c,kaspa.tn10_sync_progress.catalog_view(r),row) else{return .Err(.Binding)}
+    let state=kaspa.tn10_local_authority.local_status(v.config.authority,id)
+    if info.id!=a.id||w.id!=a.id||state!=.MissingAuthenticatedStatus||!w.barriers.contains(.DurableCurrentTn10Authority)||info.write_allowed||info.live_admission_allowed{return .Err(.Binding)}
+    .Ok(CandidateQuery{row:move info,ancestry:move a,local_status:state,write_blocked:move w,admitted_current:false})
+}

@@ -56,3 +56,18 @@ blood --db "$DB" test --engine vm --timeout 120
 blood --db "$DB" test --engine native --timeout 120
 blood --db "$DB" lint
 ~~~
+
+## Cross-package visibility hardening
+
+The original construction hashes in the source-reuse description above are
+historical. Both auth variants now mark raw prepared construction/reuse,
+anchor/identity-map/audit internals explicitly `priv fn`. The local authority
+struct's proof state fields and raw external authority, relation, and cached
+context validators are explicitly private as well. Public advisory reports
+still cannot authorize import. Current hardened auth.blood SHA256
+`29d0d7b39bd59a508b68a48e001c986cbe9502856194370c152572b7b8dd65ce`;
+authority.blood SHA256
+`107402c7f12cf46b972a0234bb56c9112700eaab4c970b14e69833fb25bb30fa`.
+Separate-package raw prepared/reuse/authority calls refused, full 17/17 VM +
+17/17 native revalidation, check/lint0. See
+`../archive-pruning-finality-authority/prior_privacy_audit.py`.

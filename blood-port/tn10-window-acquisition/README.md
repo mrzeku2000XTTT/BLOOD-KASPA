@@ -35,3 +35,7 @@ Run generate.py and run_tests.py with verified Blood 0.0.22 binary, vm or native
 No live sends, mining, nonce search, keys, signing, actual transactions/funds, publishing, or earlier source edits.
 
 Final verification: Blood check passed, lint zero findings, VM 3/3, native 5/5. All six persisted binary recovery fixtures, generated fixture/test fragments and source-receipt.json regenerate byte-for-byte.
+
+Authority hardening follow-up: Blood bare function names are externally callable unless explicitly private. All production internal helpers are now explicitly private; no public functional API or canonical fixture bytes changed. The privacy test lane verifies direct external access to internal helper(s) and opaque capability construction is refused (for modules that expose an opaque capability). Reproduce with run_tests.py and privacy.
+
+Clarification of fixture coverage: the independently reconstructed routed body set used here comes from the first ten original full-body REST records. The separate tn10-transaction-evidence package also retains exact canonical transaction-preimage sets for 237 of the same 251 current headers; this acquisition implementation does not assemble those into additional relay envelopes. Therefore the bounded tested route set does not extend to the later DAA/PMT sampling boundary, not a claim that all project body evidence stops at row10.

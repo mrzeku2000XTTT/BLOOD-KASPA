@@ -1,0 +1,197 @@
+// Durable offline phase replay combining the actual evidence coordinator
+// and partial-window acquisition. Historical routes are not live sockets.
+namespace kaspa.tn10_sync_progress
+pub const MAX_EVENTS:u64=64
+pub const MAX_SOURCE_ROWS:u64=32
+pub const MAX_TAPE:u64=8388608
+pub const MAX_MANIFEST:u64=9000000
+@derive(Copy,Eq)
+pub enum Error{Bounds,Authority,Binding,Coordinator,Acquisition,Route,Body,Storage,Corrupt,Missing,Existing,Stale,CommitUnknown,Ahead,Path}
+@derive(Copy,Eq)
+pub enum Phase{WaitingRoutes,StagedReplies}
+pub struct Source{
+    priv bundle:kaspa.tn10_bundle.VerifiedBundle,priv rows:Vec<kaspa.tn10_bundle.Input>,priv pin:Vec<u8>,priv wire:Vec<u8>
+}
+pub struct Event{priv tag:u8,priv data:Vec<u8>}
+pub struct Progress{
+    priv source:Source,priv target:Vec<u8>,priv batch:u64,
+    priv coordinator:kaspa.tn10_node_evidence.Coordinator,priv acquisition:kaspa.tn10_window_acquisition.Acquisition,
+    priv events:Vec<Event>,priv candidates:Vec<kaspa.node_candidates.Candidate>
+}
+pub struct Status{
+    pub source_pin:Vec<u8>,pub target:Vec<u8>,pub checkpoint_pin:Vec<u8>,pub checkpoint_wire:Vec<u8>,
+    pub partial:kaspa.tn10_window_acquisition.State,pub coordinator:kaspa.tn10_node_evidence.Summary,
+    pub routes:Vec<kaspa.tn10_relay_intake.Outstanding>,pub high_water:u32,pub phase:Phase,pub evidence_count:u64,
+    pub events:u64,pub next_fresh_route:Option<u32>,pub historical_routes_replay_only:bool,pub current_admission_allowed:bool
+}
+priv fn cp(a:[u8])->Vec<u8>{let v:Vec<u8>=[];v.push_bytes(a);move v}
+priv fn put(mut a:Vec<u8>,x:[u8]){a.push_bytes(x)}
+priv fn le(mut a:Vec<u8>,n:u64,w:u64){for i in 0..w{a.push(((n>>(8*i))&255).to_u8())}}
+priv fn get(a:[u8],p:u64,w:u64)->u64{let n:u64=0;for i in 0..w{n=n|(a[p+i].to_u64()<<(8*i))};n}
+priv fn sha(a:[u8])->Vec<u8>{cp(std.crypto.sha256(a))}
+priv fn zero()->Vec<u8>{Vec.filled(32,0u8)}
+priv fn all(n:u64)->Vec<u64>{let a:Vec<u64>=[];for i in 0..n{a.push(i)};move a}
+pub fn source(b:kaspa.tn10_bundle.VerifiedBundle,rows:Vec<kaspa.tn10_bundle.Input>,independent_pin:[u8])->Result<Source,Error>{
+    if rows.len()==0||rows.len()>MAX_SOURCE_ROWS||independent_pin.len()!=32||kaspa.tn10_bundle.count(b)!=rows.len(){return .Err(.Bounds)}
+    let .Some(pin)=kaspa.tn10_bundle.bundle_pin(rows) else{return .Err(.Binding)}
+    if pin!=independent_pin||pin!=kaspa.tn10_bundle.committed_pin(b){return .Err(.Authority)}
+    let .Some(c)=kaspa.tn10_bundle.context_at(b,0) else{return .Err(.Binding)}
+    let wire=cp(b"KBSRC001");put(mut wire,pin);le(mut wire,c.replay_clock_ms,8);le(mut wire,rows.len(),2)
+    for r in rows{
+        if r.id.len()!=32||r.preimage.len()==0||r.preimage.len()>16384{return .Err(.Bounds)}
+        put(mut wire,r.id);le(mut wire,r.preimage.len(),4);put(mut wire,r.preimage)
+    }
+    .Ok(Source{bundle:b.clone(),rows:rows.clone(),pin:move pin,wire:move wire})
+}
+priv fn same_route(a:kaspa.tn10_relay_intake.Outstanding,b:kaspa.tn10_relay_intake.Outstanding)->bool{a.request_id==b.request_id&&a.id==b.id&&a.state==b.state}
+priv fn same_routes(a:[kaspa.tn10_relay_intake.Outstanding],b:[kaspa.tn10_relay_intake.Outstanding])->bool{
+    if a.len()!=b.len(){return false};for i in 0..a.len(){if !same_route(a[i],b[i]){return false}};true
+}
+priv fn candidates(mut p:Progress)->Result<(),Error>{
+    let .Ok(cs)=kaspa.tn10_node_evidence.catalog_candidates(p.coordinator,all(p.source.rows.len()),true) else{return .Err(.Storage)}
+    for c in cs{
+        let .Some(v)=kaspa.node_candidates.item(c) else{return .Err(.Binding)}
+        if v.current_admission_allowed{return .Err(.Authority)}
+        let found=false
+        for old in p.candidates{let .Some(o)=kaspa.node_candidates.item(old) else{return .Err(.Binding)};if o.digest==v.digest{found=true}}
+        if !found{if p.candidates.len()>=64{return .Err(.Bounds)};p.candidates.push(c.clone())}
+    }
+    .Ok(())
+}
+pub fn inspect(p:Progress)->Result<Status,Error>{
+    let .Ok(a)=kaspa.tn10_window_acquisition.inspect(p.acquisition) else{return .Err(.Acquisition)}
+    let s=kaspa.tn10_node_evidence.summary(p.coordinator)
+    let routes=kaspa.tn10_window_acquisition.outstanding(p.acquisition)
+    if !same_routes(routes,kaspa.tn10_node_evidence.outstanding(p.coordinator))||a.source_pin!=s.pipeline.bundle_pin||a.source_pin!=p.source.pin||a.target_id!=p.target||
+        a.source_count!=s.pipeline.visible_headers||a.staged_count!=s.pending_relay||a.actual_history_authenticated||a.can_import_current_cache||a.live_admission||s.active_current_utxo||s.current_admission_allowed||s.stored_evidence_may_authorize_state||s.pipeline.writable_candidates!=0{return .Err(.Binding)}
+    let cp=kaspa.tn10_window_acquisition.verified_checkpoint(p.acquisition)
+    let wire=kaspa.tn10_window_checkpoint.serialize(cp)
+    if sha(wire)!=a.checkpoint_pin{return .Err(.Binding)}
+    let phase:Phase=if a.staged_count>0{.StagedReplies}else{.WaitingRoutes}
+    let fresh:Option<u32>=if a.route_high_water==std.u32.MAX{.None}else{.Some(a.route_high_water+1)}
+    .Ok(Status{source_pin:p.source.pin.clone(),target:p.target.clone(),checkpoint_pin:a.checkpoint_pin.clone(),checkpoint_wire:move wire,partial:a.clone(),coordinator:move s,
+        routes:move routes,high_water:a.route_high_water,phase:phase,evidence_count:p.candidates.len(),events:p.events.len(),next_fresh_route:fresh,historical_routes_replay_only:true,current_admission_allowed:false})
+}
+pub fn current_candidates(p:Progress)->Vec<kaspa.node_candidates.Candidate>{p.candidates.clone()}
+priv fn tape(p:Progress)->Vec<u8>{
+    let a=cp(b"KBSYNCT1");le(mut a,p.events.len(),2)
+    for e in p.events{a.push(e.tag);le(mut a,e.data.len(),4);put(mut a,e.data)}
+    move a
+}
+priv fn append_event(mut p:Progress,tag:u8,data:Vec<u8>)->Result<(),Error>{
+    if p.events.len()>=MAX_EVENTS{return .Err(.Bounds)}
+    p.events.push(Event{tag:tag,data:data.clone()})
+    if tape(p).len()>MAX_TAPE{return .Err(.Bounds)}
+    candidates(mut p)?
+    if !(inspect(p) is .Ok){return .Err(.Binding)}
+    .Ok(())
+}
+pub fn start(s:Source,target:[u8],batch:u64,route:u32)->Result<Progress,Error>{
+    if target.len()!=32||batch==0||batch>64||route==0{return .Err(.Bounds)}
+    let .Ok(c)=kaspa.tn10_node_evidence.start(s.bundle,s.rows,all(s.rows.len()),batch,route) else{return .Err(.Coordinator)}
+    let .Ok(a)=kaspa.tn10_window_acquisition.start(s.bundle,s.rows,s.pin,target,batch,route) else{return .Err(.Acquisition)}
+    let p=Progress{source:s.clone(),target:cp(target),batch:batch,coordinator:move c,acquisition:move a,events:[],candidates:[]}
+    let v:Vec<u8>=[];put(mut v,target);le(mut v,batch,8);le(mut v,route.to_u64(),4);put(mut v,s.wire)
+    append_event(mut p,1,v)?;.Ok(move p)
+}
+pub fn offer(mut p:Progress,row:u64,body:Vec<Vec<u8>>)->Result<(),Error>{
+    let q=p.clone()
+    let .Ok(e)=kaspa.tn10_node_evidence.offer(mut q.coordinator,row,body) else{return .Err(.Coordinator)}
+    if !(e.outcome is .Accepted(_)){return .Err(.Body)}
+    let raw:Vec<u8>=[];le(mut raw,row,8);le(mut raw,body.len(),2)
+    for b in body{le(mut raw,b.len(),4);put(mut raw,b)}
+    append_event(mut q,2,raw)?;p=move q;.Ok(())
+}
+pub fn receive(mut p:Progress,wire:[u8])->Result<(),Error>{
+    let q=p.clone()
+    let .Ok(c)=kaspa.tn10_node_evidence.receive(mut q.coordinator,wire) else{return .Err(.Coordinator)}
+    let .Ok(a)=kaspa.tn10_window_acquisition.receive(mut q.acquisition,wire) else{return .Err(.Acquisition)}
+    if a.id!=c.id||a.request_id!=c.request_id||a.response_sha256!=c.response_sha256||a.canonical_header!=c.canonical_header||a.live_admission_allowed||c.live_admission_allowed{return .Err(.Binding)}
+    append_event(mut q,3,cp(wire))?;p=move q;.Ok(())
+}
+pub fn expand(mut p:Progress,s:Source,next_route:u32)->Result<(),Error>{
+    let q=p.clone()
+    let .Ok(c)=kaspa.tn10_node_evidence.expand(mut q.coordinator,s.bundle,s.rows,s.pin,next_route) else{return .Err(.Coordinator)}
+    let .Ok(a)=kaspa.tn10_window_acquisition.extend(mut q.acquisition,s.bundle,s.rows,s.pin,next_route) else{return .Err(.Acquisition)}
+    if c.expansion.revealed!=a.revealed||c.expansion.expanded_pin!=a.current.source_pin||c.live_admission_allowed||a.live_admission_allowed{return .Err(.Binding)}
+    q.source=s.clone();let v:Vec<u8>=[];le(mut v,next_route.to_u64(),4);put(mut v,s.wire)
+    append_event(mut q,4,v)?;p=move q;.Ok(())
+}
+// A restart has no surviving socket. Explicitly retire old dry-run routes
+// only at a committed acquisition boundary; reconstruct the coordinator
+// with fresh routes and re-offer exact retained isolated bodies. Refuse
+// to lose any unresolved rejected body or pending routed evidence.
+pub fn retire(mut p:Progress,next_route:u32)->Result<(),Error>{
+    let .Ok(old)=inspect(p) else{return .Err(.Binding)}
+    if old.partial.staged_count!=0||next_route<=old.high_water||old.coordinator.pipeline.staged_bodies!=old.coordinator.pipeline.isolated_bodies{return .Err(.Route)}
+    let .Ok(saved)=kaspa.tn10_window_acquisition.save(p.acquisition) else{return .Err(.Acquisition)}
+    let .Ok(a)=kaspa.tn10_window_acquisition.resume(saved.wire,saved.pin,p.source.bundle,p.source.rows,p.source.pin,next_route) else{return .Err(.Acquisition)}
+    let .Ok(c)=kaspa.tn10_node_evidence.start(p.source.bundle,p.source.rows,all(p.source.rows.len()),p.batch,next_route) else{return .Err(.Coordinator)}
+    let n:u64=0
+    for row in 0..p.source.rows.len(){
+        for candidate in p.candidates{
+            let .Some(i)=kaspa.node_candidates.item(candidate) else{return .Err(.Binding)}
+            if i.kind==.BodyIsolated&&i.source_pin==p.source.pin&&i.row==row{
+                let .Ok(out)=kaspa.tn10_node_evidence.offer(mut c,row,i.body) else{return .Err(.Coordinator)}
+                if !(out.outcome is .Accepted(_)){return .Err(.Body)}
+                n+=1;break
+            }
+        }
+    }
+    if n!=old.coordinator.pipeline.isolated_bodies{return .Err(.Binding)}
+    let q=p.clone();q.acquisition=move a;q.coordinator=move c
+    let raw:Vec<u8>=[];le(mut raw,next_route.to_u64(),4)
+    append_event(mut q,5,raw)?;p=move q;.Ok(())
+}
+priv fn find_source(raw:[u8],sources:[Source])->Option<Source>{
+    if raw.len()<50||raw[0..8]!=b"KBSRC001"{return .None}
+    for s in sources{if s.pin==raw[8..40]&&s.wire==raw{return .Some(s.clone())}};.None
+}
+priv fn parse_body(v:[u8])->Option<Vec<Vec<u8>>>{
+    if v.len()<10{return .None}
+    let n=get(v,8,2);if n==0||n>128{return .None}
+    let p:u64=10;let out:Vec<Vec<u8>>=[]
+    for _ in 0..n{
+        if v.len()-p<4{return .None};let l=get(v,p,4);p+=4
+        if l==0||l>65536||l>v.len()-p{return .None};out.push(cp(v[p..p+l]));p+=l
+    }
+    if p!=v.len(){return .None};.Some(move out)
+}
+// Every restore replays actual source-bound coordinator/acquisition calls;
+// stored route/state booleans are never treated as permission or proof.
+pub fn replay(raw:[u8],sources:[Source])->Result<Progress,Error>{
+    if raw.len()<15||raw.len()>MAX_TAPE||raw[0..8]!=b"KBSYNCT1"{return .Err(.Corrupt)}
+    let n=get(raw,8,2);if n==0||n>MAX_EVENTS{return .Err(.Bounds)}
+    let pos:u64=10;let result:Option<Progress>=.None
+    for i in 0..n{
+        if raw.len()-pos<5{return .Err(.Corrupt)}
+        let tag=raw[pos];let len=get(raw,pos+1,4);pos+=5
+        if len>raw.len()-pos{return .Err(.Corrupt)}
+        let v=raw[pos..pos+len];pos+=len
+        if i==0{
+            if tag!=1||v.len()<94{return .Err(.Corrupt)}
+            let .Some(s)=find_source(v[44..v.len()],sources) else{return .Err(.Authority)}
+            let .Ok(p)=start(s,v[0..32],get(v,32,8),get(v,40,4).to_u32()) else{return .Err(.Binding)}
+            result=.Some(move p);continue
+        }
+        let .Some(p)=result else{return .Err(.Corrupt)}
+        match tag{
+            2=>{let .Some(body)=parse_body(v) else{return .Err(.Corrupt)};offer(mut p,get(v,0,8),body)?},
+            3=>{receive(mut p,v)?},
+            4=>{
+                if v.len()<54{return .Err(.Corrupt)}
+                let .Some(s)=find_source(v[4..v.len()],sources) else{return .Err(.Authority)}
+                expand(mut p,s,get(v,0,4).to_u32())?
+            },
+            5=>{if v.len()!=4{return .Err(.Corrupt)};retire(mut p,get(v,0,4).to_u32())?},
+            _=>{return .Err(.Corrupt)}
+        }
+        result=.Some(move p)
+    }
+    if pos!=raw.len(){return .Err(.Corrupt)}
+    let .Some(p)=result else{return .Err(.Corrupt)}
+    if tape(p)!=raw{return .Err(.Corrupt)};.Ok(move p)
+}
+pub fn coordinator(p:Progress)->kaspa.tn10_node_evidence.Coordinator{p.coordinator.clone()}
+pub fn current_inputs(p:Progress)->Vec<kaspa.tn10_bundle.Input>{p.source.rows.clone()}
+pub fn current_bundle(p:Progress)->kaspa.tn10_bundle.VerifiedBundle{p.source.bundle.clone()}

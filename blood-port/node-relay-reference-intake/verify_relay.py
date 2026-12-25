@@ -32,7 +32,7 @@ def verify_sources(write=False):
         for item in (source/"PACKAGE-SHA256.txt").read_text().splitlines():
             digest,rel=item.split("  ");assert sha(source/rel)==digest,rel
     assert sha(INTAKE/"intake.blood")=="be0b7dbee833babd465032c35aac4e182c6460f7dfab2792c68e0c9a00083d9f"
-    assert sha(INTAKE/"source-receipt.json")=="c5562ee480c52dd167f683f14f567c92df014f313ce6a3bb158197d22f54f690"
+    assert sha(INTAKE/"source-receipt.json")=="51da5c1579dea1d4f18904518c036a85eeeda702aafc5fe462684d0b17d834bd"
     frontier=load("prior_checkpoint_frontier",FRONTIER/"verify_frontier.py");frontier.source_checks();frontier.build_vectors()
     load("verified_grpc_runtime",GRPC/"verify_grpc.py").file_manifest()
     for item in (MS/"SNAPSHOTS.sha256").read_text().splitlines():

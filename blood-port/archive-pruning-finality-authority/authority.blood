@@ -1,0 +1,297 @@
+// Original retained Custom450 public archive only. Scope is offline skip-PoW
+// history and structural guard evidence, with no network consensus import.
+namespace kaspa.archive_pruning
+pub const MAX_ROWS:u64=1200
+pub const P:u64=450
+pub const F:u64=200
+pub const K:u64=20
+pub const ORIGIN:u64=65535
+pub struct Input{pub id:Vec<u8>,pub preimage:Vec<u8>}
+@derive(Copy,Eq)
+pub enum Error {Bounds,PinMismatch,BadIdentity,BadHeader,Topology,UnsupportedRed,WorkScore,DaaScore,WrongPoint,WrongSelectedParent,NotCandidate,MissingPointed,WrongPointed,Unpointed,MissingSegment,UnexpectedSegment,InvalidTrusted,WrongScope,FinalityViolation,NetworkProofUnavailable}
+pub struct Row{
+    pub id:Vec<u8>,pub selected:u64,pub direct:Vec<u64>,pub merges:Vec<u64>,pub score:u64,pub work:Vec<u8>,pub daa:u64,
+    pub sample:u64,pub point:u64
+}
+pub struct Authority{priv pin:Vec<u8>,priv rows:Vec<Row>,priv past:Vec<u64>,priv words:u64}
+pub struct History{priv pin:Vec<u8>,priv synced:u64,priv sink:u64,priv ordered:Vec<u64>,priv future:Vec<u64>}
+pub struct Segment{priv pin:Vec<u8>,priv point:u64,priv rows:Vec<u64>,priv selected_links:Vec<u64>,priv context_score:u64}
+pub struct KnownView{priv pin:Vec<u8>,priv cutoff:u64,priv sink:u64,priv point:u64,priv vf:u64,priv vff:u64}
+@derive(Copy)
+pub struct Finality{pub cutoff:u64,pub sink:u64,pub point:u64,pub vf:u64,pub vff:u64,pub last_known:u64,pub violation:bool,pub archive_only:bool}
+pub struct Review{priv source:Vec<u8>,priv point:u64,priv syncer_sink:u64,priv segment_digest:Vec<u8>,priv history_digest:Vec<u8>,priv local_sink:u64}
+pub struct Summary{pub source:Vec<u8>,pub point:u64,pub syncer_sink:u64,pub segment_digest:Vec<u8>,pub history_digest:Vec<u8>,pub local_sink:u64,pub skip_pow:bool,pub body_status_authenticated:bool,pub live_adoption_allowed:bool}
+fn unhex(v:[u8])->Vec<u8>{
+    let out:Vec<u8>=[];for j in 0..v.len()/2{
+        let a=v[2*j];let b=v[2*j+1];let x=if a<=57{a-48}else{a-87};let y=if b<=57{b-48}else{b-87};out.push((x<<4)|y)
+    };out
+}
+fn bytes(v:[u8])->Vec<u8>{let out:Vec<u8>=[];for x in v{out.push(x)};out}
+fn put64(mut v:Vec<u8>,x:u64){for j in 0..8{v.push(((x>>(j*8))&255).to_u8())}}
+fn put_bytes(mut v:Vec<u8>,x:[u8]){for b in x{v.push(b)}}
+fn put_rows(mut v:Vec<u8>,rows:[u64]){put64(mut v,rows.len());for r in rows{put64(mut v,r)}}
+fn digest(v:[u8])->Vec<u8>{bytes(std.crypto.sha256(v))}
+fn block_hash(v:[u8])->Vec<u8>{
+    try{std.crypto.blake2b_keyed([66u8,108,111,99,107,72,97,115,104],bytes(v),32)?}catch{
+        std.crypto.Blake2bError.InvalidKeyLength=>[],std.crypto.Blake2bError.InvalidOutputLength=>[]
+    }
+}
+fn genesis()->Vec<u8>{[76,180,141,11,32,115,184,2,54,1,69,161,90,209,171,220,1,216,155,92,47,228,114,38,48,171,155,95,233,223,196,242]}
+fn pinned_size(n:u64)->Option<Vec<u8>>{archive_source_pin(n)}
+fn input_pin(input:[Input])->Option<Vec<u8>>{
+    if input.len()==0||input.len()>MAX_ROWS{return .None}
+    let v:Vec<u8>=[75,66,80,70,65,85,48,49] // KBPFAU01
+    put64(mut v,input.len());let total:u64=0
+    for r in input{
+        if r.id.len()!=32||r.preimage.len()>16384||r.preimage.len()>4194304-total{return .None}
+        total+=r.preimage.len();put_bytes(mut v,r.id);put64(mut v,r.preimage.len());put_bytes(mut v,r.preimage)
+    }
+    .Some(digest(v))
+}
+fn row_of(rows:[Row],id:[u8])->Option<u64>{
+    if id.len()!=32{return .None}
+    for j in 0..rows.len(){if rows[j].id==id{return .Some(j)}}
+    .None
+}
+fn bit(past:[u64],words:u64,a:u64,d:u64)->bool{past[d*words+a/64]&(1u64<<(a%64))!=0}
+fn in_members(m:[u64],a:u64)->bool{m[a/64]&(1u64<<(a%64))!=0}
+fn key(rows:[Row],a:u64,b:u64)->std.Ordering{
+    for j in 0..24{if rows[a].work[j]<rows[b].work[j]{return .Less};if rows[a].work[j]>rows[b].work[j]{return .Greater}}
+    for j in 0..32{if rows[a].id[j]<rows[b].id[j]{return .Less};if rows[a].id[j]>rows[b].id[j]{return .Greater}}
+    .Equal
+}
+fn add_work(mut w:Vec<u8>,x:[u8])->bool{
+    let carry:u64=0
+    for ii in 0..24{let i=23-ii;let z=w[i].to_u64()+x[i].to_u64()+carry;w[i]=(z&255).to_u8();carry=z>>8}
+    carry==0
+}
+fn sample_and_point(rows:[Row],sp:u64,score:u64)->(u64,u64){
+    let prior=rows[sp].sample
+    let sample=if sp==0{0}else if rows[sp].score/F>rows[prior].score/F{sp}else{prior}
+    let self_sample=score/F>rows[sp].score/F
+    let steps:u64=1;let point=sample
+    while point!=0{
+        if score-rows[point].score>=P||(self_sample&&steps==(P+F-1)/F)||point==rows[sp].point{break}
+        point=rows[point].sample;steps+=1
+    }
+    (sample,point)
+}
+// Canonical original inputs, only independently pinned complete prefixes.
+// Exact all-blue subset of GHOSTDAG; red/oversize merge rejects.
+priv fn reconstruct(input:[Input],move pin:Vec<u8>)->Result<Authority,Error>{
+    let n=input.len();let words=(n+63)/64;let past=Vec.filled(n*words,0u64)
+    let rows:Vec<Row>=[];let works:Vec<Vec<u8>>=[]
+    // For an all-blue history, every ancestor is a blue member. Store its
+    // actual anticone count in this selected-parent context per insertion.
+    let counts:Vec<Vec<u64>>=[]
+    for j in 0..n{
+        let h=kaspa.header.parse_preimage(input[j].preimage)
+        let .Some(h)=move h else{return .Err(.BadHeader)}
+        if block_hash(input[j].preimage)!=input[j].id||row_of(rows,input[j].id).is_some(){return .Err(.BadIdentity)}
+        let .Some(own)=kaspa.blockwork.calc_work_be(h.bits) else{return .Err(.BadHeader)}
+        works.push(own)
+        past[j*words+j/64]=1u64<<(j%64)
+        if j==0{
+            if input[j].id!=genesis()||h.level_counts.len()!=0||h.blue_score!=0||h.daa_score!=0||h.blue_work_be!=Vec.filled(24,0u8){return .Err(.BadHeader)}
+            rows.push(Row{id:input[j].id.clone(),selected:ORIGIN,direct:[],merges:[],score:0,work:h.blue_work_be.clone(),daa:0,sample:0,point:0})
+            counts.push(Vec.filled(n,0u64));continue
+        }
+        if h.level_counts.len()==0||h.level_counts[0]==0||h.level_counts[0]>81||h.level_counts.len()>255{return .Err(.BadHeader)}
+        let direct:Vec<u64>=[]
+        for q in 0..h.level_counts[0]{
+            let .Some(p)=row_of(rows,h.parents[q*32..(q+1)*32]) else{return .Err(.Topology)}
+            for d in direct{if bit(past,words,p,d)||bit(past,words,d,p){return .Err(.Topology)}}
+            direct.push(p);for w in 0..words{past[j*words+w]=past[j*words+w]|past[p*words+w]}
+        }
+        // Check declared higher-level membership and local antichain. Exact
+        // proof-derived levels deliberately not asserted in skip-PoW corpus.
+        let pos=h.level_counts[0]
+        for lev in 1..h.level_counts.len(){
+            let c=h.level_counts[lev];let ps:Vec<u64>=[]
+            if c==0||c>81{return .Err(.Topology)}
+            for z in pos..pos+c{
+                let .Some(p)=row_of(rows,h.parents[z*32..(z+1)*32]) else{return .Err(.Topology)}
+                if !bit(past,words,p,j){return .Err(.Topology)}
+                for d in ps{if bit(past,words,p,d)||bit(past,words,d,p){return .Err(.Topology)}}
+                ps.push(p)
+            }
+            pos+=c
+        }
+        let sp=direct[0];for d in direct{if key(rows,d,sp) is .Greater{sp=d}}
+        if sp!=direct[0]{return .Err(.WrongSelectedParent)}
+        let merge:Vec<u64>=[]
+        for r in 0..j{if bit(past,words,r,j)&&!bit(past,words,r,sp){merge.push(r)}}
+        if merge.len()+1>K+1||merge.len()+1>64{return .Err(.UnsupportedRed)}
+        merge.sort_by{a,b=>key(rows,a,b)}
+        let members:Vec<u64>=[];for w in 0..words{members.push(past[sp*words+w])}
+        let ac=counts[sp].clone();ac[sp]=0
+        let w=rows[sp].work.clone();if !add_work(mut w,works[sp]){return .Err(.WorkScore)}
+        for c in merge{
+            let anti:u64=0
+            for r in 0..j{
+                if in_members(members,r)&&!bit(past,words,r,c)&&!bit(past,words,c,r){
+                    if ac[r]>=K{return .Err(.UnsupportedRed)}
+                    ac[r]+=1;anti+=1;if anti>K{return .Err(.UnsupportedRed)}
+                }
+            }
+            ac[c]=anti;members[c/64]=members[c/64]|(1u64<<(c%64))
+            if !add_work(mut w,works[c]){return .Err(.WorkScore)}
+        }
+        let score=rows[sp].score+1+merge.len()
+        if score!=h.blue_score||w!=h.blue_work_be{return .Err(.WorkScore)}
+        let min=if score>64{score-64}else{0};let increment:u64=0
+        if sp!=0{
+            if rows[sp].score>=min{increment+=1}
+            for c in merge{if rows[c].score>=min{increment+=1}}
+        }
+        let daa=rows[sp].daa+increment;if daa!=h.daa_score{return .Err(.DaaScore)}
+        let (sample,point)=sample_and_point(rows,sp,score)
+        if h.pruning_point!=rows[point].id{return .Err(.WrongPoint)}
+        let merges:Vec<u64>=[sp];for c in merge{merges.push(c)}
+        rows.push(Row{id:input[j].id.clone(),selected:sp,direct:move direct,merges:move merges,score:score,work:move w,daa:daa,sample:sample,point:point})
+        counts.push(move ac)
+    }
+    .Ok(Authority{pin:move pin,rows:move rows,past:move past,words:words})
+}
+pub fn open_original(input:[Input])->Result<Authority,Error>{
+    let .Some(expected)=pinned_size(input.len()) else{return .Err(.Bounds)}
+    let .Some(pin)=input_pin(input) else{return .Err(.Bounds)}
+    if pin!=expected{return .Err(.PinMismatch)}
+    reconstruct(input,move pin)
+}
+pub fn at(a:Authority,row:u64)->Option<Row>{if row>=a.rows.len(){return .None};.Some(a.rows[row].clone())}
+pub fn count(a:Authority)->u64{a.rows.len()}
+pub fn source(a:Authority)->Vec<u8>{a.pin.clone()}
+pub fn dag_ancestor(a:Authority,parent:u64,child:u64)->bool{
+    parent<a.rows.len()&&child<a.rows.len()&&bit(a.past,a.words,parent,child)
+}
+fn selected_ancestor(rows:[Row],parent:u64,child:u64)->bool{
+    if parent>=rows.len()||child>=rows.len(){return false}
+    let cur=child
+    while cur!=ORIGIN{if cur==parent{return true};cur=rows[cur].selected}
+    false
+}
+pub fn chain_ancestor(a:Authority,p:u64,c:u64)->bool{selected_ancestor(a.rows,p,c)}
+fn candidate(a:Authority,row:u64,sink:u64)->bool{
+    if row>=a.rows.len()||sink>=a.rows.len(){return false}
+    if row==0{return true}
+    selected_ancestor(a.rows,row,sink)&&a.rows[sink].score-a.rows[row].score>=P&&a.rows[row].score/F>a.rows[a.rows[row].selected].score/F
+}
+pub fn next_points(a:Authority,sink:u64,current:u64)->Result<Vec<u64>,Error>{
+    if sink>=count(a)||current>=count(a)||!selected_ancestor(a.rows,current,sink){return .Err(.NotCandidate)}
+    if current>0&&a.rows[current].score/F<=a.rows[a.rows[current].selected].score/F{return .Err(.NotCandidate)}
+    if a.rows[sink].score-a.rows[current].score<P||sink==0{return .Ok([])}
+    let cur=a.rows[sink].point;let rev:Vec<u64>=[]
+    if a.rows[cur].score<=a.rows[current].score{return .Ok([])}
+    while cur!=current{
+        if cur==0{return .Err(.NotCandidate)}
+        rev.push(cur);cur=a.rows[cur].sample
+    }
+    let out:Vec<u64>=[];for j in 0..rev.len(){out.push(rev[rev.len()-j-1])};.Ok(move out)
+}
+// Exact two-stage pointed-history queue, on already independently computed
+// canonical archive claims. Positive evidence is archive-only, not MLS.
+pub fn validate_history(a:Authority,synced:u64,sink:u64,history:[u64])->Result<History,Error>{
+    if !candidate(a,synced,sink)||history.len()==0||history.len()>a.rows.len(){return .Err(.NotCandidate)}
+    let newer:Vec<u64>=[];let cur=sink
+    while cur!=synced{
+        let p=a.rows[cur].point
+        if newer.len()==0||newer[newer.len()-1]!=p{newer.push(p)}
+        cur=a.rows[cur].selected
+        if cur==ORIGIN{return .Err(.NotCandidate)}
+    }
+    let i:u64=0;while i<newer.len()&&newer[i]!=synced{i+=1}
+    if i==newer.len(){return .Err(.MissingPointed)}
+    let gone:Vec<u64>=[];for j in 0..i{gone.push(newer[j])}
+    let queue:Vec<u64>=[];for j in i..newer.len(){queue.push(newer[j])}
+    let head:u64=0
+    for ri in 0..history.len(){
+        let idx=history.len()-1-ri;let pp=history[idx]
+        if pp>=count(a){return .Err(.WrongPointed)}
+        if head==queue.len(){return .Err(.MissingPointed)}
+        if queue[head]!=pp{return .Err(.WrongPointed)}
+        head+=1
+        if idx==0{
+            if head!=queue.len()||pp!=0{return .Err(.Unpointed)}
+        }else{
+            if head==queue.len(){return .Err(.MissingPointed)}
+            if queue[queue.len()-1]!=a.rows[pp].point{queue.push(a.rows[pp].point)}
+        }
+    }
+    let ordered:Vec<u64>=[];for x in history{ordered.push(x)}
+    .Ok(History{pin:a.pin.clone(),synced:synced,sink:sink,ordered:move ordered,future:move gone})
+}
+pub fn history_points(h:History)->Vec<u64>{h.ordered.clone()}
+pub fn future_points(h:History)->Vec<u64>{h.future.clone()}
+// Exact retained header chain segment rule: first parent chain, threshold
+// context from point.selected parent, include boundary row, no extra header-only.
+// Supplied trusted roster is restricted to known point/past headers, not anticone
+// body trust. No trusted set application or processing status change.
+pub fn validate_segment(a:Authority,h:History,trusted:[u64],header_only:[u64])->Result<Segment,Error>{
+    if h.pin!=a.pin||trusted.len()+header_only.len()>count(a){return .Err(.WrongScope)}
+    let avail=Vec.filled(count(a),0u8)
+    for r in trusted{if r>=count(a)||avail[r]!=0||!dag_ancestor(a,r,h.synced){return .Err(.InvalidTrusted)};avail[r]=1}
+    for r in header_only{if r>=count(a)||avail[r]!=0{return .Err(.UnexpectedSegment)};avail[r]=2}
+    if avail[h.synced]!=1{return .Err(.MissingSegment)}
+    let sp=if h.synced==0{0}else{a.rows[h.synced].selected}
+    if avail[sp]==0{return .Err(.MissingSegment)}
+    let context=a.rows[sp].score;let cur=h.synced;let rows:Vec<u64>=[];let links:Vec<u64>=[]
+    while true{
+        if avail[cur]==0{return .Err(.MissingSegment)}
+        rows.push(cur)
+        if (context>=F&&a.rows[cur].score<=context-F)||cur==0{break}
+        let row=a.rows[cur];if row.direct.len()==0||row.direct[0]!=row.selected{return .Err(.WrongSelectedParent)}
+        links.push(cur);links.push(row.selected);cur=row.selected
+    }
+    for x in header_only{if !rows.contains(x){return .Err(.UnexpectedSegment)}}
+    .Ok(Segment{pin:a.pin.clone(),point:h.synced,rows:move rows,selected_links:move links,context_score:context})
+}
+pub fn segment_rows(s:Segment)->Vec<u64>{s.rows.clone()}
+pub fn segment_links(s:Segment)->Vec<u64>{s.selected_links.clone()}
+pub fn segment_context(s:Segment)->u64{s.context_score}
+// Complete-retained equivalent of calc_finality_point for fixed P/F and a
+// selected-parent chain under a known local point. Strict score comparison;
+// returns ORIGIN when required point/depth impossible.
+fn depth(a:Authority,sp:u64,score:u64,point:u64)->u64{
+    if sp==ORIGIN{return ORIGIN}
+    if score<F{return 0}
+    if score<a.rows[point].score||score-a.rows[point].score<F||!selected_ancestor(a.rows,point,sp){return ORIGIN}
+    let req=score-F;let cur=sp
+    while cur!=point&&a.rows[cur].score>=req{cur=a.rows[cur].selected}
+    cur
+}
+// Archive-only local view. Singleton virtual POV is explicitly modeled as
+// score local sink + 1, not asserted to be the historical live virtual state.
+// Known prefix means archive header known, NOT BlockStatus::is_valid().
+pub fn local_view(a:Authority,cutoff:u64,sink:u64,point:u64)->Result<KnownView,Error>{
+    if cutoff==0||cutoff>count(a)||sink>=cutoff||point>=cutoff||!selected_ancestor(a.rows,point,sink){return .Err(.NotCandidate)}
+    if point>0&&a.rows[point].score/F<=a.rows[a.rows[point].selected].score/F{return .Err(.NotCandidate)}
+    let f=depth(a,sink,a.rows[sink].score+1,point)
+    let vf=if f==ORIGIN||!selected_ancestor(a.rows,point,f){point}else{f}
+    let vff=depth(a,a.rows[vf].selected,a.rows[vf].score,point)
+    .Ok(KnownView{pin:a.pin.clone(),cutoff:cutoff,sink:sink,point:point,vf:vf,vff:vff})
+}
+// Source: are_pruning_points_violating_finality, with explicit archive-only
+// known-header substitute. ORIGIN is universal historical chain root.
+pub fn finality(a:Authority,v:KnownView,history:[u64])->Result<Finality,Error>{
+    if a.pin!=v.pin||history.len()>count(a){return .Err(.WrongScope)}
+    let last=ORIGIN
+    for x in history{
+        if x>=count(a){return .Err(.Bounds)}
+        if x<v.cutoff{last=x}
+    }
+    let violation=last==ORIGIN||(v.vff!=ORIGIN&&!selected_ancestor(a.rows,v.vff,last))
+    .Ok(Finality{cutoff:v.cutoff,sink:v.sink,point:v.point,vf:v.vf,vff:v.vff,last_known:last,violation:violation,archive_only:true})
+}
+fn hash_rows(points:[u64])->Vec<u8>{let v:Vec<u8>=[];put_rows(mut v,points);digest(v)}
+pub fn review(a:Authority,h:History,s:Segment,v:KnownView)->Result<Review,Error>{
+    if h.pin!=a.pin||s.pin!=a.pin||v.pin!=a.pin||s.point!=h.synced{return .Err(.WrongScope)}
+    let .Ok(f)=finality(a,v,h.ordered) else{return .Err(.WrongScope)}
+    if f.violation{return .Err(.FinalityViolation)}
+    let b:Vec<u8>=[];put64(mut b,s.context_score);put_rows(mut b,s.rows);put_rows(mut b,s.selected_links)
+    .Ok(Review{source:a.pin.clone(),point:h.synced,syncer_sink:h.sink,segment_digest:digest(b),history_digest:hash_rows(h.ordered),local_sink:v.sink})
+}
+pub fn summary(r:Review)->Summary{Summary{source:r.source.clone(),point:r.point,syncer_sink:r.syncer_sink,segment_digest:r.segment_digest.clone(),history_digest:r.history_digest.clone(),local_sink:r.local_sink,skip_pow:true,body_status_authenticated:false,live_adoption_allowed:false}}
+// No issuer exists for network admission from archival skip-PoW evidence.
+pub struct NetworkAdoption{priv source:Vec<u8>}
+pub fn request_network_adoption(_r:Review)->Result<NetworkAdoption,Error>{.Err(.NetworkProofUnavailable)}

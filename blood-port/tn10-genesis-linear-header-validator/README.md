@@ -1,0 +1,44 @@
+# Configured TN10 genesis-rooted linear header context validator
+
+Blood 0.0.22, Rusty Kaspa v2.3.0 commit 2607c4629fe3eddad4e957247c6955358fc96e04. **Offline exact bounded current-service linear header-context verification** from the configured genesis. This is not the historical TN10 network replay, multi-parent DAG admission, body/transaction validation, state write, or live node.
+
+## What genuinely exists
+
+The independent original configured TN10 genesis header hash f896a3034873be1739fc4359236899fd3d65d2bc94f9780df0d0da3eb1cc4370 is backed by existing exact bootstrap and the original isolated official reference genesis capture. Genuine full-window genesis-only capability is required; root authority pin 296c8de068f95c44c816db490ef0cccd3341aea6dee73a4c8a8c5c35f6163a71.
+
+Audited all existing available actual TN10 public header projection (251), two prior public header batches (5 and 5, overlapping sources), original same-block source (10, overlapping), and prior isolated official reference genesis responses. **None contains an ordinary genuine canonical direct child of configured genesis.** The separately named synthetic progression is explicitly not mined and not consensus-admitted. The original actual captures and exact audit digests are recorded in source-receipt.json. No new network requests.
+
+Thus the positive scoped authority is the real configured genesis, and there is no positive ordinary current-network acceptance claim. The validator is implemented so an independently supplied genuine valid direct successor can be checked, rather than simulating or fabricating a passing PoW result.
+
+## Actual full direct-linear gate
+
+open_genesis verifies genuine typed genesis bootstrap, sealed genesis-only full-window proof, exact independently expected root commitment, representative replay clock and pinned reference configuration. Genesis special state has no ordinary measured PoW. Chain and HeaderContextAuthority are private-field capability structs. Internal helper functions are private, and no fake proof injection API exists.
+
+required_next derives exact complete *within this linear genesis-rooted replay* expectations:
+- Sole actual verified previous tip, inherited compressed higher-level singleton parents: include direct parent through its measured level, then inherit prior already checked level parents, omit trailing implicit genesis levels. Genesis itself is configured at max level 250; first child has explicit level0 [genesis].
+- GHOSTDAG direct blue score = parent score + 1, cumulative Uint192 work = parent work + exact work calculated from parent compact bits. No red blocks or unexplained ancestor.
+- Genesis selected parent does not enter DAA/PMT samples and leaves DAA 0. Every later direct selected parent is eligible (blue-score distance 1), index increments DAA 1, sample rate 40 DAA/100 PMT, capacity661/27, minimum retarget150. Retain highest work keys; direct linear work is strictly increasing. Retarget uses already verified pinned target formula; PMT uses upper centered up-to-11 timestamps, ties half-up, fallback selected-parent time only for exact genuinely empty derived cache.
+- Representative replay time uses current reference limits 132 s timestamp tolerance. Pinned no-skip PoW, version2, max level250, max direct parents16, K124/mergeset248, fixed 100ms service params and threshold.
+- Bounded 30,000 linear ordinary links is below merge/finality/pruning depths (min current merge depth36,000) and supports genuine *complete* cache sampling through full capacity. Processing pruning point, merge-depth root and finality point remain genesis in this narrow unpruned linear scope. Require declared pruning marker genesis; no virtual-state/pruning transition claimed. Stop at cap or any unsupported topology. Actual historical Crescendo activation DAA 88,657,000 is outside this bounded scope.
+
+advance parses canonical exact header identity, checks actual declared-target PoW through existing no-skip isolation verifier, then compares every complete derived header context field, including proof-measured parent level inheritance, bits, DAA, score/work, PMT strict inequality, expected pruning marker, topology. Only then can it construct the next private Chain and HeaderContextAuthority with a rolling canonical evidence pin. No caller-specified numeric record, assumed parent status, complete flag, forged PoW or hash search. State is returned only on success, not mutated on failure. check_context_only is a diagnostic rule precheck and has no authority output.
+
+Actual genesis first child required expectation: blue score 1, blue work 0x20000 (exact compact-target work of genesis), DAA0, bits 511705087 (0x1e7fffff), PMT 1633687894966, no retained DAA/PMT samples, sole explicit level0 parent genesis. Root scenario commitment for reference clock 1798150300000: 22da23bb64fb83d1215accb4075771108751ba7f68177f02f50710d9a6ed424a.
+
+## Evidence, not fictional acceptance
+
+- Actual captured current row8, 7c5de0d41b43cad54969d76a1cca09430ea838dfb6a02251f570d5451cf7e577, passes its fixed declared-target proof, actual level15; fails MissingDirectParent against genuine genesis-rooted linear authority.
+- Actual current row0, 8fd74661768b785833da64364a6091a2415d3c925c97a544f0c88ee9e0a33860, passes fixed declared-target proof, actual level17; fails RequiresNonLinearHistory because three parents require full DAG context.
+- One predetermined fixed nonce0, explicitly unmined synthetic first-child-shaped negative matches the deterministic context precheck but is independently measured by the Nettle oracle and Blood as INVALID declared-target PoW. No candidate search. It cannot produce authority; root remains unchanged.
+- Deterministic unmined mutations of canonical context reject wrong version/future time/DAA/bits/blue score/work/old PMT/pruning marker/higher level/identity. Pure numerical helper controls reach first DAA sample, minimum150 retarget, full661 eviction, full27 centered PMT eviction and inherited level compression. They are purely arithmetic synthetic tests; no Chain or authority forged.
+- Private state and context token construction by a separate consumer package fail compiler privacy checks.
+
+A verified scoped header-context token is not a real-network predecessor admission token: historical activation and actual complete network history are not authenticated by running the today's pinned reference service on a genesis-rooted isolated scenario. No body/transaction/UTXO/header status write; all historical network acceptance, body acceptance and live flags remain false. Real official captured direct successor and genuine complete predecessor evidence are needed to prove the ordinary positive path.
+
+Pinned source: [header isolation](https://github.com/kaspanet/rusty-kaspa/blob/2607c4629fe3eddad4e957247c6955358fc96e04/consensus/src/pipeline/header_processor/pre_ghostdag_validation.rs), [pre-PoW context](https://github.com/kaspanet/rusty-kaspa/blob/2607c4629fe3eddad4e957247c6955358fc96e04/consensus/src/pipeline/header_processor/pre_pow_validation.rs), [post-PoW context](https://github.com/kaspanet/rusty-kaspa/blob/2607c4629fe3eddad4e957247c6955358fc96e04/consensus/src/pipeline/header_processor/post_pow_validation.rs), [parents builder](https://github.com/kaspanet/rusty-kaspa/blob/2607c4629fe3eddad4e957247c6955358fc96e04/consensus/src/processes/parents_builder.rs), [sample window](https://github.com/kaspanet/rusty-kaspa/blob/2607c4629fe3eddad4e957247c6955358fc96e04/consensus/src/processes/window.rs), [pruning](https://github.com/kaspanet/rusty-kaspa/blob/2607c4629fe3eddad4e957247c6955358fc96e04/consensus/src/processes/pruning.rs), [TN10 params](https://github.com/kaspanet/rusty-kaspa/blob/2607c4629fe3eddad4e957247c6955358fc96e04/consensus/core/src/config/params.rs).
+
+Run generate.py and run_tests.py with verified Blood 0.0.22 binary, vm / native / privacy. Native LLVM/clang19. Generated source receipt and actual fixed preimages/negative vectors regenerate byte-for-byte. Prior package sources untouched; only temporary manifest/source-copy deduplication. No live calls, mining/nonce searching, signing/private keys, actual funds, publication or source changes elsewhere.
+
+Bounded official REST follow-up (public-rest-availability.json): documented public GET for the configured genesis returned HTTP404 Block not found; exact blueScore=1 GET timed out at eight seconds. No further requests, no P2P, and no new ordinary header established. Availability result is distinct from immutable historical fixture receipt and does not independently prove pruning.
+
+Final verification: Blood check/lint zero findings, VM7/7 and native7/7; four separate-package compile-negative capability/helper attacks refused, including same-namespace impersonation. See privacy-regression-receipt.json for the separately revalidated prior helper-visibility fixes and downstream results.

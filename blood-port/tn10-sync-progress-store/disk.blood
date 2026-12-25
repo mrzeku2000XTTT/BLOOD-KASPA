@@ -1,0 +1,225 @@
+namespace kaspa.tn10_sync_progress
+pub struct Manifest{
+    priv revision:u64,priv previous:Vec<u8>,priv catalog:Vec<u8>,priv count:u64,priv tape:Vec<u8>,priv evidence:Vec<u8>
+}
+pub struct Recovered{
+    priv manifest:Manifest,priv bytes:Vec<u8>,priv run:Progress,priv catalog:kaspa.node_candidates.View
+}
+pub struct Plan{
+    priv before:Vec<u8>,priv old_catalog:Vec<u8>,priv manifest:Manifest,priv bytes:Vec<u8>,priv run:Progress,
+    priv candidate_plan:Option<kaspa.node_candidates.Plan>
+}
+pub struct Intent{priv old:Vec<u8>,priv new:Vec<u8>,priv old_cat:Vec<u8>,priv new_cat:Vec<u8>}
+pub fn progress(r:Recovered)->Progress{r.run.clone()}
+pub fn generation_digest(r:Recovered)->Vec<u8>{sha(r.bytes)}
+pub fn generation_revision(r:Recovered)->u64{r.manifest.revision}
+pub fn catalog_digest(r:Recovered)->Vec<u8>{r.manifest.catalog.clone()}
+pub fn catalog_view(r:Recovered)->kaspa.node_candidates.View{r.catalog.clone()}
+pub fn plan_digest(p:Plan)->Vec<u8>{sha(p.bytes)}
+// Exact phase witness from both sealed APIs. Explicit original checkpoint
+// bytes plus current route state and partial observations; no authority flags.
+priv fn evidence(p:Progress)->Option<Vec<u8>>{
+    let .Ok(s)=inspect(p) else{return .None}
+    let b=cp(b"KBSYEV01");put(mut b,s.source_pin);put(mut b,s.target);put(mut b,s.checkpoint_pin)
+    le(mut b,s.high_water.to_u64(),4);le(mut b,s.partial.staged_count,2);le(mut b,s.partial.source_row,2);le(mut b,s.partial.source_count,2)
+    le(mut b,s.partial.suffix_links,2);put(mut b,s.partial.anchor_id)
+    le(mut b,s.partial.daa_capacity_deficit,8);le(mut b,s.partial.daa_minimum_deficit,8);le(mut b,s.partial.pmt_capacity_deficit,8)
+    le(mut b,s.coordinator.pipeline.isolated_bodies,2);le(mut b,s.coordinator.pipeline.staged_bodies,2);le(mut b,s.coordinator.pipeline.input_references,8)
+    le(mut b,s.routes.len(),2)
+    for r in s.routes{le(mut b,r.request_id.to_u64(),4);put(mut b,r.id);b.push(if r.state==.Staged{1}else{0})}
+    le(mut b,s.checkpoint_wire.len(),4);put(mut b,s.checkpoint_wire)
+    .Some(move b)
+}
+priv fn bytes(m:Manifest)->Vec<u8>{
+    let b=cp(b"KBSYNC01");le(mut b,m.revision,8);put(mut b,m.previous);put(mut b,m.catalog);le(mut b,m.count,2);le(mut b,m.tape.len(),4);le(mut b,m.evidence.len(),4);put(mut b,m.tape);put(mut b,m.evidence)
+    let h=sha(b);put(mut b,h);move b
+}
+priv fn parse(b:[u8])->Option<Manifest>{
+    if b.len()<122||b.len()>MAX_MANIFEST||b[0..8]!=b"KBSYNC01"{return .None}
+    let end=b.len()-32;if sha(b[0..end])!=b[end..b.len()]{return .None}
+    let rev=get(b,8,8);let prev=cp(b[16..48]);let c=cp(b[48..80]);let count=get(b,80,2);let n=get(b,82,4);let e=get(b,86,4)
+    if (rev==0)!=(prev==zero())||c==zero()||count==0||count>64||n<10||n>MAX_TAPE||n>end-90||e!=end-90-n{return .None}
+    .Some(Manifest{revision:rev,previous:move prev,catalog:move c,count:count,tape:cp(b[90..90+n]),evidence:cp(b[90+n..end])})
+}
+priv fn make_manifest(p:Progress,rev:u64,prior:[u8],cat:[u8])->Option<Manifest>{
+    let ev=evidence(p)?;let t=tape(p)
+    let m=Manifest{revision:rev,previous:cp(prior),catalog:cp(cat),count:p.candidates.len(),tape:move t,evidence:move ev}
+    if parse(bytes(m)).is_none(){return .None};.Some(move m)
+}
+priv fn extends(a:Progress,b:Progress)->bool{
+    if b.events.len()<=a.events.len(){return false}
+    for i in 0..a.events.len(){if a.events[i].tag!=b.events[i].tag||a.events[i].data!=b.events[i].data{return false}}
+    true
+}
+pub fn initial(p:Progress)->Result<Plan,Error>{
+    let .Ok(cat)=kaspa.node_candidates.initial(p.candidates,.None) else{return .Err(.Storage)}
+    let .Some(m)=make_manifest(p,0,zero(),kaspa.node_candidates.plan_digest(cat)) else{return .Err(.Bounds)}
+    .Ok(Plan{before:zero(),old_catalog:zero(),manifest:m.clone(),bytes:bytes(m),run:p.clone(),candidate_plan:.Some(move cat)})
+}
+pub fn prepare(old:Recovered,next:Progress)->Result<Plan,Error>{
+    if !extends(old.run,next)||old.manifest.revision==std.u64.MAX{return .Err(.Stale)}
+    let cat=old.manifest.catalog.clone();let plan:Option<kaspa.node_candidates.Plan>=.None
+    if next.candidates.len()<old.run.candidates.len(){return .Err(.Binding)}
+    if next.candidates.len()>old.run.candidates.len(){
+        let .Ok(p)=kaspa.node_candidates.prepare(old.catalog,next.candidates,.None) else{return .Err(.Storage)}
+        cat=kaspa.node_candidates.plan_digest(p);plan=.Some(p)
+    }
+    let .Some(m)=make_manifest(next,old.manifest.revision+1,sha(old.bytes),cat) else{return .Err(.Bounds)}
+    .Ok(Plan{before:sha(old.bytes),old_catalog:old.manifest.catalog.clone(),manifest:m.clone(),bytes:bytes(m),run:next.clone(),candidate_plan:move plan})
+}
+priv fn path(prefix:str,tag:str,digest:[u8])->Option<str>{
+    let s=std.bytes.Bytes.new()
+    for i in 0..prefix.len(){s.push_byte(prefix.byte(i))};s.push_byte(45)
+    for i in 0..tag.len(){s.push_byte(tag.byte(i))}
+    let digits="0123456789abcdef";for b in digest{s.push_byte(digits.byte((b>>4).to_u64()));s.push_byte(digits.byte((b&15).to_u64()))}
+    try {.Some(s.to_str()?)} catch {std.Malformed{..}=>.None}
+}
+priv fn read(p:str,n:u64)->Result<Vec<u8>,Error> needs {std.sys.Fs}{
+    let .Ok(v)=try std.sys.Fs.read_regular_bounded_nofollow(p,n) else{return .Err(.Missing)}
+    .Ok(cp(v.view_of()))
+}
+priv fn stable(p:str,a:[u8])->Result<(),Error> needs {std.sys.Fs}{
+    if (try std.sys.Fs.write_durable(p,cp(a),std.os.SyncMode.Stable)) is .Err{return .Err(.CommitUnknown)}
+    let .Ok(b)=read(p,a.len()) else{return .Err(.CommitUnknown)}
+    if b!=a{return .Err(.CommitUnknown)};.Ok(())
+}
+priv fn immutable(p:str,a:[u8])->Result<(),Error> needs {std.sys.Fs}{
+    let st=try std.sys.Fs.lstat(p)
+    if st is .Ok{let .Ok(b)=read(p,a.len()) else{return .Err(.Existing)};if a!=b{return .Err(.Existing)}}
+    if st is .Err(e){if !(e.kind is .NotFound){return .Err(.Missing)}}
+    stable(p,a)
+}
+priv fn active_bytes(d:[u8])->Vec<u8>{let a=cp(b"KBSYACT1");put(mut a,d);let h=sha(a);put(mut a,h);move a}
+priv fn active(prefix:str)->Result<Option<Vec<u8>>,Error> needs {std.sys.Fs}{
+    let .Some(f)=path(prefix,"active",[]) else{return .Err(.Path)}
+    let st=try std.sys.Fs.lstat(f)
+    if st is .Err(e){if e.kind is .NotFound{return .Ok(.None)}else{return .Err(.Missing)}}
+    let a=read(f,72)?
+    if a.len()!=72||a[0..8]!=b"KBSYACT1"||sha(a[0..40])!=a[40..72]||a[8..40]==zero(){return .Err(.Corrupt)}
+    .Ok(.Some(cp(a[8..40])))
+}
+priv fn intent_bytes(i:Intent)->Vec<u8>{
+    let a=cp(b"KBSYINT1");put(mut a,i.old);put(mut a,i.new);put(mut a,i.old_cat);put(mut a,i.new_cat);let h=sha(a);put(mut a,h);move a
+}
+priv fn parse_intent(a:[u8])->Option<Intent>{
+    if a.len()!=168||a[0..8]!=b"KBSYINT1"||sha(a[0..136])!=a[136..168]{return .None}
+    let old=cp(a[8..40]);let new=cp(a[40..72]);let oc=cp(a[72..104]);let nc=cp(a[104..136])
+    if new==zero()||nc==zero()||old==new||(old==zero())!=(oc==zero()){return .None}
+    .Some(Intent{old:move old,new:move new,old_cat:move oc,new_cat:move nc})
+}
+priv fn load_gen(prefix:str,d:[u8],sources:[Source])->Result<(Manifest,Vec<u8>,Progress),Error> needs {std.sys.Fs}{
+    let .Some(f)=path(prefix,"generation-",d) else{return .Err(.Path)}
+    let a=read(f,MAX_MANIFEST)?
+    if sha(a)!=d{return .Err(.Corrupt)}
+    let .Some(m)=parse(a) else{return .Err(.Corrupt)}
+    if m.revision>0{
+        let .Some(f0)=path(prefix,"generation-",m.previous) else{return .Err(.Path)}
+        let prev=read(f0,MAX_MANIFEST)?
+        let .Some(old)=parse(prev) else{return .Err(.Corrupt)}
+        if sha(prev)!=m.previous||old.revision!=m.revision-1{return .Err(.Corrupt)}
+        // The tape's first two bytes of count can change. Compare
+        // explicit event count and the complete old event suffix bytes.
+        let n=get(old.tape,8,2);let now=get(m.tape,8,2)
+        if old.tape.len()<10||m.tape.len()<=old.tape.len()||now<=n||m.tape[10..old.tape.len()]!=old.tape[10..old.tape.len()]{return .Err(.Corrupt)}
+    }
+    let p=replay(m.tape,sources)?
+    if p.candidates.len()!=m.count||evidence(p)!=.Some(m.evidence.clone()){return .Err(.Binding)}
+    .Ok((move m,move a,move p))
+}
+priv fn bind_catalog(cat:str,m:Manifest,p:Progress)->Result<kaspa.node_candidates.View,Error> needs {std.sys.Fs}{
+    let .Ok(v)=kaspa.node_candidates.reopen(cat,p.candidates,.None) else{return .Err(.Ahead)}
+    let s=kaspa.node_candidates.status(v)
+    if s.digest!=m.catalog||!s.source_rebound||s.staged_evidence!=m.count||s.active_current_utxo||s.admitted_current_blocks!=0{return .Err(.Ahead)}
+    .Ok(move v)
+}
+pub fn reopen(prefix:str,catalog:str,sources:[Source])->Result<Recovered,Error> needs {std.sys.Fs}{
+    let .Some(d)=active(prefix)? else{return .Err(.Missing)}
+    let (m,a,p)=load_gen(prefix,d,sources)?
+    let v=bind_catalog(catalog,m,p)?
+    .Ok(Recovered{manifest:move m,bytes:move a,run:move p,catalog:move v})
+}
+priv fn now_cat(cat:str)->Result<Vec<u8>,Error> needs {std.sys.Fs}{
+    let r=kaspa.node_candidates.audit(cat)
+    if r is .Err(e){if e==.Missing{return .Ok(zero())};return .Err(.Storage)}
+    let .Ok(v)=r else{return .Err(.Storage)}
+    .Ok(kaspa.node_candidates.status(v).digest)
+}
+// Persist immutable next generation and intent BEFORE moving candidate
+// pointer. An interrupted candidate commit can then be reconciled
+// against the two independently replayed exact catalogue identities.
+priv fn stage_intent(prefix:str,catalog:str,p:Plan)->Result<(),Error> needs {std.sys.Fs}{
+    if prefix==catalog{return .Err(.Path)}
+    let old=active(prefix)?
+    if old!=(if p.before==zero(){.None}else{.Some(p.before.clone())}){return .Err(.Stale)}
+    let c=now_cat(catalog)?
+    if c!=p.old_catalog&&c!=p.manifest.catalog{return .Err(.Ahead)}
+    let d=sha(p.bytes)
+    let .Some(f)=path(prefix,"generation-",d) else{return .Err(.Path)}
+    immutable(f,p.bytes)?
+    let i=Intent{old:p.before.clone(),new:d,old_cat:p.old_catalog.clone(),new_cat:p.manifest.catalog.clone()}
+    let .Some(f0)=path(prefix,"intent",[]) else{return .Err(.Path)}
+    stable(f0,intent_bytes(i))
+}
+priv fn publish_candidates(cat:str,p:Plan)->Result<kaspa.node_candidates.View,Error> needs {std.sys.Fs}{
+    let c=now_cat(cat)?
+    if c==p.manifest.catalog{return bind_catalog(cat,p.manifest,p.run)}
+    if c!=p.old_catalog{return .Err(.Ahead)}
+    let .Some(plan)=p.candidate_plan else{return .Err(.Storage)}
+    let r=if p.before==zero(){kaspa.node_candidates.initialize(cat,plan)}else{kaspa.node_candidates.commit(cat,plan)}
+    let .Ok(v)=r else{return .Err(.Storage)}
+    if kaspa.node_candidates.status(v).digest!=p.manifest.catalog{return .Err(.CommitUnknown)}
+    bind_catalog(cat,p.manifest,p.run)
+}
+priv fn finish(prefix:str,cat:str,p:Plan)->Result<Recovered,Error> needs {std.sys.Fs}{
+    let v=bind_catalog(cat,p.manifest,p.run)?
+    let .Some(f)=path(prefix,"active",[]) else{return .Err(.Path)}
+    stable(f,active_bytes(sha(p.bytes)))?
+    .Ok(Recovered{manifest:p.manifest.clone(),bytes:p.bytes.clone(),run:p.run.clone(),catalog:move v})
+}
+pub fn commit(prefix:str,cat:str,p:Plan)->Result<Recovered,Error> needs {std.sys.Fs}{
+    if prefix==cat{return .Err(.Path)}
+    if active(prefix)?==.Some(sha(p.bytes)){
+        let v=bind_catalog(cat,p.manifest,p.run)?
+        return .Ok(Recovered{manifest:p.manifest.clone(),bytes:p.bytes.clone(),run:p.run.clone(),catalog:move v})
+    }
+    stage_intent(prefix,cat,p)?
+    let _=publish_candidates(cat,p)?
+    finish(prefix,cat,p)
+}
+pub fn initialize(prefix:str,cat:str,p:Progress)->Result<Recovered,Error> needs {std.sys.Fs}{
+    let q=initial(p)?;commit(prefix,cat,q)
+}
+// Cross-pointer crash recovery. Never quietly adopt candidate-ahead or
+// source-stale state: exact immutable intent plus both replayed source
+// generations and real candidate-catalogue identities must agree.
+pub fn recover_pending(prefix:str,cat:str,sources:[Source])->Result<Recovered,Error> needs {std.sys.Fs}{
+    if prefix==cat{return .Err(.Path)}
+    let .Some(f)=path(prefix,"intent",[]) else{return .Err(.Path)}
+    let raw=read(f,168)?;let .Some(i)=parse_intent(raw) else{return .Err(.Corrupt)}
+    let curr=active(prefix)?
+    if curr==.Some(i.new.clone()){return reopen(prefix,cat,sources)}
+    if curr!=(if i.old==zero(){.None}else{.Some(i.old.clone())}){return .Err(.Stale)}
+    let (m,a,p)=load_gen(prefix,i.new,sources)?
+    if m.previous!=i.old||m.catalog!=i.new_cat{return .Err(.Binding)}
+    if i.old!=zero(){
+        let (old,_,op)=load_gen(prefix,i.old,sources)?
+        if old.catalog!=i.old_cat||!extends(op,p){return .Err(.Binding)}
+    }
+    let cur_cat=now_cat(cat)?
+    if cur_cat==i.new_cat{
+        let v=bind_catalog(cat,m,p)?
+        let .Some(f0)=path(prefix,"active",[]) else{return .Err(.Path)}
+        stable(f0,active_bytes(i.new))?
+        return .Ok(Recovered{manifest:move m,bytes:move a,run:move p,catalog:move v})
+    }
+    if cur_cat!=i.old_cat{return .Err(.Ahead)}
+    let q:Plan=if i.old==zero(){initial(p)?}else{
+        let (old,ob,op)=load_gen(prefix,i.old,sources)?
+        if old.catalog!=i.old_cat{return .Err(.Binding)}
+        let cv=bind_catalog(cat,old,op)?
+        prepare(Recovered{manifest:move old,bytes:move ob,run:move op,catalog:move cv},p)?
+    }
+    if q.bytes!=a||q.old_catalog!=i.old_cat{return .Err(.Binding)}
+    let _=publish_candidates(cat,q)?
+    finish(prefix,cat,q)
+}

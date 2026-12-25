@@ -40,3 +40,14 @@ ok: check
 ok: 0 lint findings
 ok listed=0 picked=2 executed=2 passed=2 failed=0 skipped=0 refused=0
 ```
+
+## Explicit cross-package authority privacy audit
+
+All non-public production helpers were changed to explicit `priv fn` (public API and exact fixture bytes unchanged), since Blood 0.0.22 bare functions are externally reachable. Typecheck/lint0 and all positive regressions were rerun. VM2/2, native4/4; cross-package archive_shards.seal refused unbound_name with external probe.
+
+Post-fix production source SHA-256:
+
+```
+df87124d5be8aea028a8d255bccca82e8f29724fb9d2577f84d1801d84df42af  shards.blood
+5539355488cee39a9c87f946cd4cc2c342d650dae0605a1d5bd994bec85c9870  disk.blood
+```

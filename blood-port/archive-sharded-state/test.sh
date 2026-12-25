@@ -87,4 +87,11 @@ engine="${1:-vm}"
 (cd "$scratch"; "${BLOOD:-blood}" check; "${BLOOD:-blood}" lint shards
   if [[ "$engine" == vm ]]; then "${BLOOD:-blood}" test shards --engine vm -k "vm " --timeout 180
   elif [[ "$engine" == native ]]; then "${BLOOD:-blood}" test shards --engine native --release --timeout 600 --show-output
+  elif [[ "$engine" == privacy ]]; then
+    mkdir "$scratch/attack"
+    cp "$here/privacy-probe.blood.external" "$scratch/attack/probe.blood"
+    printf 'Package {name:"kaspa_shards_privacy_probe",src:".",caps:[.Fs],deps:[Dep{name:"kaspa_utxo_state"},Dep{name:"kaspa_archive_sharded_state",caps:[.Fs]}]}\n' > "$scratch/attack/package.blood"
+    sed -i 's/"shards"\]/"shards","attack"\]/' "$scratch/workspace.blood"
+    if "${BLOOD:-blood}" check > "$scratch/privacy.log" 2>&1; then echo "ERROR: cross-package authority bypass compiled" >&2;exit 1;fi
+    cat "$scratch/privacy.log";grep -E "rejected unbound_name|private|not exported" "$scratch/privacy.log" | grep -F seal >/dev/null
   elif [[ "$engine" != check ]]; then exit 2; fi)

@@ -184,3 +184,13 @@ Pinned upstream semantics:
 <https://github.com/kaspanet/rusty-kaspa/blob/2607c4629fe3eddad4e957247c6955358fc96e04/consensus/core/src/hashing/sighash.rs>,
 <https://github.com/kaspanet/rusty-kaspa/blob/2607c4629fe3eddad4e957247c6955358fc96e04/consensus/core/src/hashing/tx.rs>,
 <https://github.com/kaspanet/rusty-kaspa/blob/2607c4629fe3eddad4e957247c6955358fc96e04/consensus/core/src/mass/mod.rs>.
+
+### Explicit private-helper hardening
+
+All nonpublic trust/diagnostic helpers now use explicit `priv fn` rather
+than bare `fn` (public API unchanged). Hardened production source SHA256
+`68e01ac374febcf623c6cf2dc5211f5577c87a098a636fe9177c3e30475bfc46`.
+The independent caller test in `mempool-validation/test.sh --probe-visibility`
+refused the qualified private body checker and sealed Capture field access.
+Reran exact check/lint, VM7/7 and native15/15 on the hardened source;
+`visibility-reverification.log`, original fixtures/checkpoints unchanged.

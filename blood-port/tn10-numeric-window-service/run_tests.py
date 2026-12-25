@@ -10,7 +10,7 @@ NAMES=[
  "coinbase-reward","genesis-bootstrap","tn10-header-bundle-context","pruning-proof-authentication",
  "tn10-window-history-bootstrap","tn10-window-checkpoint","tn10-frontier-scheduler","peer-sync-messages","peer-message-stream/deps/grpc-record",
 ]
-engine=sys.argv[2];exe=str(Path(sys.argv[1]).resolve());assert engine in ("check","vm","native")
+engine=sys.argv[2];exe=str(Path(sys.argv[1]).resolve());assert engine in ("check","vm","native","privacy")
 with tempfile.TemporaryDirectory(prefix="blood-tn10-numeric-",dir=os.environ.get("TMPDIR") or HERE.parent.parent.parent) as d:
  dst=Path(d);tmp=dst/"tmp";tmp.mkdir();env=dict(os.environ,TMPDIR=str(tmp),BLOOD_OFFLINE="1",BLOOD_TOOLCHAIN_AUTO="0",BLOOD_NO_VERDICT_CACHE="1")
  members=[]
@@ -39,9 +39,22 @@ with tempfile.TemporaryDirectory(prefix="blood-tn10-numeric-",dir=os.environ.get
  (envpkg/"package.blood").write_text('Package {name:"kaspa_peer_message_stream", src:".", caps:[], deps:[Dep {name:"kaspa_grpc_record"}]}\n')
  sub=dst/"adapter";sub.mkdir();members.append("adapter")
  for p in HERE.glob("*.blood"):
-  if engine=="vm" and p.name in ("native_full_tests.blood","native_authority_tests.blood"):print("VM omits native-scale repeated full-capacity numeric service benchmark",flush=True);continue
+  if engine in ("vm","privacy") and p.name in ("native_full_tests.blood","native_authority_tests.blood"):print("VM omits native-scale repeated full-capacity numeric service benchmark",flush=True);continue
   shutil.copyfile(p,sub/p.name)
+ if engine=="privacy":
+  rogue=dst/"untrusted-consumer";rogue.mkdir();members.append("untrusted-consumer")
+  (rogue/"package.blood").write_text('Package {name:"untrusted_consumer", src:".", caps:[], deps:[Dep {name:"kaspa_tn10_numeric_window_service"},Dep {name:"kaspa_tn10_header_bundle_context"}]}\n')
+  attempts=[('helper', 'namespace unrelated.forgery\npub fn expose_merge(c:kaspa.tn10_numeric_window.NumericCache)->u64{\n    let ignored=kaspa.tn10_numeric_window.merge_daa(c,[])\n    0\n}\n', 'unbound_name: kaspa.tn10_numeric_window.merge_daa'), ('literal', 'namespace unrelated.forgery\npub fn forge_numeric_cache(p:kaspa.daa_consensus.TrustedRecord)->kaspa.tn10_numeric_window.NumericCache{\n    kaspa.tn10_numeric_window.NumericCache{owner:p.clone(),daa:[],median:[],target_sum:std.bigint.BigInt.zero()}\n}\n', 'privacy_violation: priv struct literal')]
  (dst/"workspace.blood").write_text("Workspace {members: ["+",".join('"'+x+'"' for x in members)+"] , toolchain: \"0.0.22\"}\n")
+ if engine=="privacy":
+  for kind,code,witness in attempts:
+   (rogue/"forgery.blood").write_text(code)
+   result=subprocess.run([exe,"check"],cwd=dst,env=env,capture_output=True,text=True)
+   out=result.stdout+result.stderr
+   print(out)
+   assert result.returncode!=0 and witness in out,(kind,out)
+  print("verified",len(attempts),"external privacy refusals")
+  sys.exit(0)
  subprocess.run([exe,"check"],cwd=dst,env=env,check=True)
  subprocess.run([exe,"lint","adapter"],cwd=dst,env=env,check=True)
  if engine!="check":subprocess.run([exe,"test","adapter","--engine",engine,"--timeout","180","--slowest","5"],cwd=dst,env=env,check=True)

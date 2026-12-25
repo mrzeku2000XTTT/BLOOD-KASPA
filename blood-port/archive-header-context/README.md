@@ -193,3 +193,16 @@ Pinned primary implementation references:
 [score, work, PMT and merge limits](https://github.com/kaspanet/rusty-kaspa/blob/2607c4629fe3eddad4e957247c6955358fc96e04/consensus/src/pipeline/header_processor/post_pow_validation.rs),
 [difficulty numerics](https://github.com/kaspanet/rusty-kaspa/blob/2607c4629fe3eddad4e957247c6955358fc96e04/consensus/src/processes/difficulty.rs),
 [PMT aggregation](https://github.com/kaspanet/rusty-kaspa/blob/2607c4629fe3eddad4e957247c6955358fc96e04/consensus/src/processes/past_median_time.rs).
+
+## Cross-package authority privacy hardening
+
+Explicit `priv` on all `VerifiedArchive` stored fields and `priv fn` on raw
+`on_chain` helper. Before hardening an independently declared consumer package
+compiled a forged all-empty `VerifiedArchive` literal because bare Blood fields
+are not private. After hardening, three distinct compiler-negative cases
+(refused foreign literal, same-namespace impersonation, direct raw chain
+helper) pass in each byte-identical copy. Same validated public constructors
+and readonly lookup APIs; no profile or algorithm change. Current authority
+source SHA256 `5bdb5604754d4f91bb61eb7b1ce5b44464a1654e34fcd307464b981bb59396f5`.
+Full previous VM/native suites revalidated, zero lint findings; see
+`../archive-pruning-finality-authority/prior_privacy_audit.py`.

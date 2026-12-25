@@ -11,7 +11,7 @@ NAMES=[
 ]
 exe=str(Path(sys.argv[1]).resolve())
 engine=sys.argv[2] if len(sys.argv)>2 else "vm"
-assert engine in ("vm","native","check")
+assert engine in ("vm","native","check","privacy")
 with tempfile.TemporaryDirectory(prefix="blood-genesis-prefix-",dir=os.environ.get("TMPDIR") or HERE.parent.parent.parent) as name:
     dest=Path(name)
     tmp=dest/"tmp";tmp.mkdir()
@@ -51,11 +51,23 @@ with tempfile.TemporaryDirectory(prefix="blood-genesis-prefix-",dir=os.environ.g
     adapter=dest/"adapter";adapter.mkdir();members.append("adapter")
     for file in HERE.glob("*.blood"):
         if not file.is_file():continue
-        if engine=="vm" and file.name=="native_full_tests.blood":
+        if engine in ("vm","privacy") and file.name=="native_full_tests.blood":
             print("VM excludes only 212-header monolithic replay: separate proof and sampled arithmetic tests plus an extended prefix state test",flush=True)
             continue
         shutil.copyfile(file,adapter/file.name)
+    if engine=="privacy":
+        rogue=dest/"untrusted-consumer";rogue.mkdir();members.append("untrusted-consumer")
+        (rogue/"package.blood").write_text('Package {name:"untrusted_history", src:".", caps:[], deps:[Dep {name:"kaspa_genesis_coinbase_archive_extended"},Dep {name:"kaspa_genesis_bootstrap"}]}\n')
+        attempts=[('oracle', 'namespace untrusted.history\npub fn inject_oracle(s:kaspa.genesis_bootstrap.Bootstrap,a:Vec<kaspa.genesis_coinbase_archive.SourceBlock>)->Result<kaspa.genesis_coinbase_archive.Prefix,kaspa.genesis_coinbase_archive.Error>{\n    kaspa.genesis_coinbase_archive.replay_internal(s,a,[],false)\n}\n', 'unbound_name: kaspa.genesis_coinbase_archive.replay_internal'), ('fixture', 'namespace untrusted.history\npub fn forge_digest()->kaspa.genesis_coinbase_archive.ProofFixture{\n    kaspa.genesis_coinbase_archive.ProofFixture{digest:[],target_pass:true}\n}\n', 'privacy_violation: priv struct literal')]
     (dest/"workspace.blood").write_text("Workspace { members: ["+",".join('"'+p+'"' for p in members)+"] , toolchain: \"0.0.22\" }\n")
+    if engine=="privacy":
+        for kind,code,witness in attempts:
+            (rogue/"forgery.blood").write_text(code)
+            r=subprocess.run([exe,"check"],cwd=dest,env=env,capture_output=True,text=True)
+            out=r.stdout+r.stderr;print(out)
+            assert r.returncode!=0 and witness in out,(kind,out)
+        print("verified",len(attempts),"external privacy refusals")
+        sys.exit(0)
     subprocess.run([exe,"check"],cwd=dest,env=env,check=True)
     subprocess.run([exe,"lint","adapter"],cwd=dest,env=env,check=True)
     if engine!="check":

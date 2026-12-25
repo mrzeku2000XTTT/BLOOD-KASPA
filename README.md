@@ -4,6 +4,18 @@ An experimental independent implementation of the Kaspa protocol in Blood, track
 
 **Experimental, not a synced node or production wallet.** The current v0.10 development code implements bounded consensus, state, storage and native protocol components in Blood. Genuine local reference-network tests are verified; public peers, full synchronization, mainnet operation, key custody and transaction signing are not enabled. The goal is the entire Kaspa implementation in Blood, with Rusty Kaspa used only as an independent reference, following [Kaspa's KIP-1 migration approach](https://github.com/kaspanet/kips/blob/master/kip-0001.md).
 
+## Latest development checkpoint
+
+The Blood-native node now has durable startup and restart recovery, an offline read-only evidence query, and a bounded mempool policy/state implementation. The existing reference-peer handshake works in both directions on isolated loopback. No public synchronization, non-genesis current consensus admission or production wallet operation is enabled.
+
+- [Startup and recovery](blood-port/tn10-node-startup/README.md): actual native process-kill/restart checks preserve authenticated genesis and partial synchronization evidence.
+- [Durable synchronization progress](blood-port/tn10-sync-progress-store/README.md): exact immutable generations and crash recovery, with candidate data kept separate from accepted state.
+- [Read-only node query](blood-port/tn10-node-checkpoint-query/README.md): 14 separate-process checks, 251 headers, 42 missing references, and no active state writes.
+- [Mempool validation](blood-port/mempool-validation/README.md): native/VM policy, conflict and orphan handling using historical transaction evidence; no live admission.
+- [Archive pruning finality](blood-port/archive-pruning-finality-authority/README.md) and [body-state authority](blood-port/archive-pruning-body-authority/README.md): 1,200 actual historical header records and an independently reconstructed 198-output snapshot for archival pruning point 206. Later header-only points remain blocked for snapshot preparation.
+- [Genesis-rooted header validation](blood-port/tn10-genesis-linear-header-validator/README.md): rejects real current headers when ancestry is unavailable; no ordinary current block acceptance is claimed.
+- [Authority-boundary regression audit](blood-port/tn10-node-checkpoint-query/PRIVACY-AUDIT.md): explicit compiler-enforced private helpers and constructors, external rejection probes, and repeated native/VM tests. These are bounded checks, not a general security audit or production readiness certification.
+
 ## Build and test
 Use the Blood 0.0.22 toolchain and a supported native compiler (Linux verification used Clang 19.1.7). From `blood-port/core-workspace`:
 

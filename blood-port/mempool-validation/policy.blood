@@ -1,0 +1,120 @@
+// Current pinned 10 BPS mempool policy, kept separate from consensus rules.
+// No claims that a fee policy result establishes admission.
+namespace kaspa.mempool_validation
+
+pub const COMPUTE_LIMIT:u64=500000
+pub const STORAGE_LIMIT:u64=500000
+pub const TRANSIENT_LIMIT:u64=1000000
+pub const GAS_LIMIT:u64=1000000000
+pub const RELAY_FEE:u64=100000
+pub const ORPHAN_MASS_LIMIT:u64=500000
+pub const MAX_READY:u64=1024
+pub const MAX_ORPHANS:u64=500
+pub const MAX_POOL_BYTES:u64=8388608
+@derive(Copy,Eq)
+pub enum Rule{
+    Bounds,Encoding,IdentityMismatch,RejectCoinbase,ConsensusIsolation(kaspa.validation.Rule),
+    RejectGas,RejectComputeMass,RejectTransientMass,RejectStorageMass,
+    RejectOutputScriptVersion(u64),RejectOutputScriptClass(u64),RejectInputScriptClass(u64),
+    RejectSignatureCount(u64,u64),RejectInsufficientComputeFee(u64,u64),RejectInsufficientTransientFee(u64,u64),
+    UnsupportedPolicy,UnsupportedContext,MissingAvailability,WrongAnchor,InvalidSignature(u64),MassMismatch(u64,u64),
+    Amount,CoinbaseMaturity,SequenceLock,RejectAlreadyAccepted,RejectDuplicate,RejectDuplicateOrphan,
+    RejectConflict,RejectRbfNoDoubleSpend,RejectRbfTooManyOwners,RejectRbfFeeRate,
+    RejectDisallowedOrphan,RejectBadOrphanMass,RejectDoubleSpendOrphan,RejectOrphanPoolFull,
+    RejectPoolFull,ImpossibleOutpoint,AwaitingParentContext,UnknownOrphan,
+    CurrentEvidence(kaspa.tn10_tx_evidence.Error)
+}
+@derive(Copy,Eq)
+pub enum ScriptClass{NonStandard,PubKey,PubKeyEcdsa,ScriptHash}
+@derive(Copy)
+pub struct Policy{accept_non_standard:bool,relay_fee:u64,ready_limit:u64,orphan_limit:u64,byte_limit:u64}
+pub fn strict_policy()->Policy{
+    Policy{accept_non_standard:false,relay_fee:RELAY_FEE,ready_limit:MAX_READY,orphan_limit:MAX_ORPHANS,byte_limit:MAX_POOL_BYTES}
+}
+pub fn permissive_policy()->Policy{
+    let p=strict_policy();p.accept_non_standard=true;p
+}
+priv fn valid_policy(p:Policy)->bool{
+    p.ready_limit<=MAX_READY&&p.orphan_limit<=MAX_ORPHANS&&p.byte_limit<=MAX_POOL_BYTES
+}
+pub fn script_class(version:u16,script:[u8])->ScriptClass{
+    if version!=0{return .NonStandard}
+    if script.len()==34&&script[0]==32&&script[33]==0xac{return .PubKey}
+    if script.len()==35&&script[0]==33&&script[34]==0xab{return .PubKeyEcdsa}
+    if script.len()==35&&script[0]==0xaa&&script[1]==32&&script[34]==0x87{return .ScriptHash}
+    .NonStandard
+}
+// Reference p2sh_sig_scanner returns zero for malformed script, but
+// local parser/resource exhaustion is not treated as a successful count.
+pub fn p2sh_sigops(witness:[u8],spk_version:u16,spk:[u8])->Result<u64,Rule>{
+    if script_class(spk_version,spk)!=ScriptClass.ScriptHash{return .Ok(0)}
+    let w=kaspa.script.parse(witness)
+    if w is .Err(.LabLimit){return .Err(.UnsupportedPolicy)}
+    let .Ok(ops)=w else{return .Ok(0)}
+    if ops.len()==0{return .Ok(0)}
+    let r=kaspa.script.parse(ops[ops.len()-1].data)
+    if r is .Err(.LabLimit){return .Err(.UnsupportedPolicy)}
+    let .Ok(redeem)=r else{return .Ok(0)}
+    let sigops:u64=0;let prior:Option<u64>=.None
+    for op in redeem{
+        let count=prior;prior=.None
+        if op.code==0xac||op.code==0xad||op.code==0xab||op.code==0xd7||op.code==0xd8{sigops+=1}
+        else if op.code==0xae||op.code==0xaf||op.code==0xa9{
+            if count is .Some(n){sigops+=n}else{sigops+=20}
+        }else if op.code>=0x51&&op.code<=0x60{prior=.Some((op.code-0x51).to_u64()+1)}
+        else if op.code<=0x4e{
+            if kaspa.script.decode_number(op.data) is .Ok(v){if v>=1&&v<=20{prior=.Some(v.to_u64())}}
+        }
+    }
+    .Ok(sigops)
+}
+pub fn normalized_transient(transient:u64)->u64{transient/2+(transient&1)}
+pub fn fee_mass(compute:u64,transient:u64)->u64{
+    let t=normalized_transient(transient);if compute>t{compute}else{t}
+}
+pub fn normalized_mass(compute:u64,transient:u64,storage:u64)->u64{
+    let n=fee_mass(compute,transient);if storage>n{storage}else{n}
+}
+pub fn minimum_fee(mass:u64,relay:u64)->u64{
+    let product=if mass!=0&&relay>std.u64.MAX/mass{std.u64.MAX}else{mass*relay}
+    let v=product/1000
+    if v==0{v=relay}
+    if v>kaspa.mass.max_sompi(){kaspa.mass.max_sompi()}else{v}
+}
+pub fn noncontextual_limits(gas:u64,compute:u64,transient:u64)->Result<(),Rule>{
+    if gas>GAS_LIMIT{return .Err(.RejectGas)}
+    if compute>COMPUTE_LIMIT{return .Err(.RejectComputeMass)}
+    if transient>TRANSIENT_LIMIT{return .Err(.RejectTransientMass)}
+    .Ok(())
+}
+pub fn contextual_storage_limit(storage:u64)->Result<(),Rule>{
+    if storage>STORAGE_LIMIT{.Err(.RejectStorageMass)}else{.Ok(())}
+}
+pub fn standard_relay(fee:u64,compute:u64,transient:u64,p:Policy)->Result<(),Rule>{
+    if p.accept_non_standard{return .Ok(())}
+    let minimum=minimum_fee(fee_mass(compute,transient),p.relay_fee)
+    if fee>=minimum{return .Ok(())}
+    if compute>=normalized_transient(transient){.Err(.RejectInsufficientComputeFee(fee,minimum))}
+    else{.Err(.RejectInsufficientTransientFee(fee,minimum))}
+}
+@derive(Copy,Eq)
+pub struct Rank{fee:u64,mass:u64,id:[u8;32]}
+// Exact wide ratio ordering; reference caches f64 (fee/mass)^3. Exact
+// rational order avoids rounding near ties, intentionally not a claim of
+// bit-for-bit reference floating-point weight selection.
+pub fn rate_cmp(a:Rank,b:Rank)->std.Ordering{
+    if a.mass==0||b.mass==0{
+        if a.mass==b.mass{return .Equal};if a.mass==0{return .Less};return .Greater
+    }
+    let x=std.u64.mul_wide(a.fee,b.mass);let y=std.u64.mul_wide(b.fee,a.mass)
+    if x.hi!=y.hi{return if x.hi>y.hi{.Greater}else{.Less}}
+    if x.lo!=y.lo{return if x.lo>y.lo{.Greater}else{.Less}}
+    .Equal
+}
+pub fn rank_cmp(a:Rank,b:Rank)->std.Ordering{
+    let rate=rate_cmp(a,b);if rate!=std.Ordering.Equal{return rate}
+    if a.fee!=b.fee{return if a.fee>b.fee{.Greater}else{.Less}}
+    for i in 0..32{
+        if a.id[i]!=b.id[i]{return if a.id[i]>b.id[i]{.Greater}else{.Less}}
+    };.Equal
+}

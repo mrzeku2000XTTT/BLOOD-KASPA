@@ -37,3 +37,14 @@ SIGKILL after 2/5 staged shards: old active pointer intact, 66 shard objects
 Fresh process resumed remaining immutable writes and activated exact row5000 manifest
 Second fresh process rebuilt all 6820 disk records and verified original root
 ```
+
+## Explicit cross-package authority privacy audit
+
+All non-public production helpers were changed to explicit `priv fn` (public API and exact fixture bytes unchanged), since Blood 0.0.22 bare functions are externally reachable. Typecheck/lint0 and all positive regressions were rerun. VM2/2, native3/3, real SIGKILL/restart passed; archive_indexed_disk.seal refused unbound_name in tn10-sync-progress-store privacy probe.
+
+Post-fix production source SHA-256:
+
+```
+03bd886fa98b73596cbf5b398593c277228a54179edbec5829adca436298ca38  index.blood
+07435717afd074dc1a0d80b0551142bf82b9952c4863899782fa16eb8a70f6e8  disk.blood
+```

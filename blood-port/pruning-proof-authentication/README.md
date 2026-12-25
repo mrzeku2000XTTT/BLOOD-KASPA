@@ -66,3 +66,15 @@ blood --db "$DB" test --engine vm --timeout 120
 blood --db "$DB" test --engine native --timeout 120
 blood --db "$DB" lint
 ~~~
+
+## Cross-package visibility hardening
+
+Raw `Prepared` construction/reuse, anchor check, seeded identity map and DAA
+audit are explicitly `priv fn` (unmarked Blood `fn` is callable by qualified
+external consumers). Only public validated `bundle_pin` and
+`authenticate_compare` remain the intended top-level proof paths. The returned
+receipt is still advisory, not a live adoption capability. Source SHA256
+`07d5d7a3477a212ee277583adda7a9900a5ea3cefaa7a9d1af5cfc4adc5502f9`.
+Separate-package denial of both raw prepared construction and reuse, and full
+21/21 VM + 21/21 native revalidation with check/lint0, verified in
+`../archive-pruning-finality-authority/prior_privacy_audit.py`.

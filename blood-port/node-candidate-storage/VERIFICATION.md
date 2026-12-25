@@ -37,3 +37,15 @@ the 6,814-row checkpoint's unchanged active digest. This is proof
 at an explicit interrupted staging boundary, not arbitrary hardware
 power-loss certification. No active current TN10 UTXO writes,
 accepted current status, live peers, keys, or funds.
+
+## Explicit cross-package authority privacy audit
+
+All non-public production helpers were changed to explicit `priv fn` (public API and exact fixture bytes unchanged), since Blood 0.0.22 bare functions are externally reachable. Typecheck/lint0 and all positive regressions were rerun. VM3/3, native5/5, real SIGKILL/restart passed; node_candidates.decode and rebind refused unbound_name in tn10-sync-progress-store privacy probe.
+
+Post-fix production source SHA-256:
+
+```
+bd2bccf81a7c36ee5426241e0fab8b9f3d809973c8cc21480a46e8ba1fb41a46  evidence.blood
+b5a9167854becba8bf7eae6777d670a15d51d6576dd27b35dbf1e7b5154a8cea  catalog.blood
+d715a20593bece39365516fa36dee9fc98807732c600858408e49b42114bb974  disk.blood
+```

@@ -1,0 +1,144 @@
+// Actual original archive body/state evidence composed with larger pruning
+// authority. Not network proof validation or live state adoption.
+namespace kaspa.archive_pruning_body
+@derive(Copy,Eq)
+pub enum Error {Scope,MissingBodyAuthority,Identity(u64),MissingHistory,UnavailableState,SnapshotMismatch,Pruning(kaspa.archive_pruning.Error),NetworkProofUnavailable}
+@derive(Copy,Eq)
+pub enum Status {ExactArchiveCoinbaseBodyState,ExactArchiveOrdinaryReplay,HeaderOnly,Unknown}
+pub struct Authority{priv headers:kaspa.archive_pruning.Authority,priv prefix:kaspa.genesis_coinbase_archive.Prefix,priv body:kaspa.archive_history.History}
+pub struct Candidate{priv source:Vec<u8>,priv history:kaspa.archive_pruning.History,priv point:u64,priv sink:u64,priv finality:kaspa.archive_pruning.Finality,
+    priv status:Status,priv requested:Vec<u64>}
+pub struct Report{pub source:Vec<u8>,pub point:u64,pub sink:u64,pub status:Status,pub last_known_body_point:u64,pub local_finality_point:u64,pub local_double_finality_point:u64,
+    pub archive_finality_violation:bool,pub snapshot_available:bool,pub live_status_authenticated:bool,pub network_adoption_allowed:bool}
+pub struct Snapshot{priv source:Vec<u8>,priv point:u64,priv sink:u64,priv id:Vec<u8>,priv root:Vec<u8>,priv sequence:Vec<u8>,priv rows:Vec<kaspa.utxostate.Record>,
+    priv committed:kaspa.utxocommitment.Committed,priv digest:Vec<u8>,priv checked_segment:Vec<u64>}
+pub struct SnapshotSummary{pub source:Vec<u8>,pub point:u64,pub sink:u64,pub id:Vec<u8>,pub root:Vec<u8>,pub sequence:Vec<u8>,pub count:u64,pub digest:Vec<u8>,
+    pub segment:Vec<u64>,pub skip_pow:bool,pub network_adoption_allowed:bool}
+pub struct NetworkAdoption{priv source:Vec<u8>}
+fn bytes(v:[u8])->Vec<u8>{let b:Vec<u8>=[];for x in v{b.push(x)};b}
+fn put64(mut b:Vec<u8>,x:u64){for j in 0..8{b.push(((x>>(8*j))&255).to_u8())}}
+fn append(mut b:Vec<u8>,v:[u8]){for x in v{b.push(x)}}
+fn digest(v:[u8])->Vec<u8>{bytes(std.crypto.sha256(v))}
+// Independent, canonical actual body/headers and state proof identity through
+// 320. No caller status vector, no partial prefix as a full known history.
+pub fn bind(headers:kaspa.archive_pruning.Authority,prefix:kaspa.genesis_coinbase_archive.Prefix,body:kaspa.archive_history.History)->Result<Authority,Error>{
+    if kaspa.archive_pruning.count(headers)!=1200||kaspa.archive_history.count(body)!=321||kaspa.archive_history.proof_scope(body)!=.CustomArchiveSkipPowOnly{return .Err(.Scope)}
+    let f=kaspa.genesis_coinbase_archive.frames(prefix)
+    if f.len()!=211{return .Err(.Scope)}
+    for row in 0..321{
+        let .Some(h)=kaspa.archive_pruning.at(headers,row) else{return .Err(.Identity(row))}
+        let .Some(b)=kaspa.archive_history.block(body,row) else{return .Err(.Identity(row))}
+        if b.id!=h.id||b.blue!=h.score||b.blue_work_be!=h.work||b.daa!=h.daa||b.direct_parents.len()!=h.direct.len(){return .Err(.Identity(row))}
+        if row==0{if b.selected_row.is_some(){return .Err(.Identity(row))}}
+        else{if b.selected_row!=.Some(h.selected){return .Err(.Identity(row))}}
+        for j in 0..h.direct.len(){
+            let .Some(p)=kaspa.archive_pruning.at(headers,h.direct[j]) else{return .Err(.Identity(row))}
+            if p.id!=b.direct_parents[j]{return .Err(.Identity(row))}
+        }
+        if row>0&&row<=211{
+            let x=f[row-1]
+            if x.row!=row||x.id!=h.id||x.selected_parent!=h.selected||x.blue_score!=h.score||x.blue_work!=h.work||x.daa_score!=h.daa||
+                x.ordinary_unvalidated_count!=0||x.pow_meets_target||x.utxo_root!=b.utxo_root||x.sequence.sequence_commit!=b.sequence||
+                b.transaction_ids.len()!=1||b.transaction_ids[0]!=x.coinbase_id{return .Err(.Identity(row))}
+        }
+    }
+    .Ok(Authority{headers:headers.clone(),prefix:prefix.clone(),body:body.clone()})
+}
+pub fn status(a:Authority,row:u64)->Status{
+    if row<=211{return .ExactArchiveCoinbaseBodyState}
+    if row<=320{return .ExactArchiveOrdinaryReplay}
+    if row<kaspa.archive_pruning.count(a.headers){return .HeaderOnly}
+    .Unknown
+}
+// Cheap preflight deliberately cannot mint body evidence from headers only.
+pub fn preflight(headers:kaspa.archive_pruning.Authority,point:u64)->Result<(),Error>{
+    if point>=kaspa.archive_pruning.count(headers){return .Err(.Scope)}
+    .Err(.MissingBodyAuthority)
+}
+pub fn assess(a:Authority,synced:u64,sink:u64,history:[u64])->Result<Candidate,Error>{
+    let q=kaspa.archive_pruning.validate_history(a.headers,synced,sink,history)
+    if q is .Err(e){return .Err(.Pruning(e))}
+    let .Ok(h)=q else{return .Err(.MissingHistory)}
+    // Here cutoff means actual fully replayed archive body prefix, not simply
+    // header visibility. Singleton virtual and no live status remain explicit.
+    let .Ok(v)=kaspa.archive_pruning.local_view(a.headers,321,320,0) else{return .Err(.Scope)}
+    let .Ok(f)=kaspa.archive_pruning.finality(a.headers,v,history) else{return .Err(.MissingHistory)}
+    let ids:Vec<u64>=[];for x in history{ids.push(x)}
+    .Ok(Candidate{source:kaspa.archive_pruning.source(a.headers),history:move h,point:synced,sink:sink,finality:f,status:status(a,synced),requested:move ids})
+}
+pub fn report(c:Candidate)->Report{
+    Report{source:c.source.clone(),point:c.point,sink:c.sink,status:c.status,
+        last_known_body_point:c.finality.last_known,local_finality_point:c.finality.vf,local_double_finality_point:c.finality.vff,
+        archive_finality_violation:c.finality.violation,snapshot_available:c.status==.ExactArchiveCoinbaseBodyState&&!c.finality.violation,
+        live_status_authenticated:false,network_adoption_allowed:false}
+}
+priv fn expected_segment(a:Authority,point:u64)->Option<Vec<u64>>{
+    let h=kaspa.archive_pruning.at(a.headers,point)?
+    if point==0{return .Some([])}
+    let sp=kaspa.archive_pruning.at(a.headers,h.selected)?;let ctx=sp.score;let cur=point;let rr:Vec<u64>=[]
+    while cur!=0{
+        let z=kaspa.archive_pruning.at(a.headers,cur)?
+        if ctx>=200&&z.score<=ctx-200{break}
+        cur=z.selected;rr.push(cur)
+    }
+    .Some(move rr)
+}
+// Derive the complete old coinbase-only accepted-past typed UTXO roster
+// from actual sealed prefix state and canonical source body at each selected parent.
+// Original coinbase reward from accepted past, never the candidate's own body.
+priv fn rows_for(a:Authority,point:u64,committed:kaspa.utxocommitment.Committed)->Option<Vec<kaspa.utxostate.Record>>{
+    let f=kaspa.genesis_coinbase_archive.frames(a.prefix);let current=point
+    let out:Vec<kaspa.utxostate.Record>=[];let state=kaspa.utxocommitment.current(committed)
+    while current!=0{
+        let r=f[current-1];let parent=r.selected_parent
+        if parent>=current{return .None}
+        let b=kaspa.archive_history.block(a.body,parent)?
+        let body=kaspa.peerblockbody.decode_body(b.body_wire)?
+        if body.transactions.len()!=1{return .None}
+        let tx=body.transactions[0]
+        if tx.id!=r.accepted_coinbase_id||tx.tx.outputs.len()!=r.accepted_output_count{return .None}
+        for j in 0..tx.tx.outputs.len(){
+            let o=tx.tx.outputs[j]
+            let rec=kaspa.utxostate.get(state,tx.id,j.to_u32())?
+            if o.has_covenant||rec.amount!=o.value||rec.script!=o.script||rec.script_version!=o.script_version||rec.daa_score!=r.daa_score||
+                !rec.coinbase||rec.covenant_id.is_some(){return .None}
+            out.push(rec)
+        }
+        current=parent
+    }
+    if out.len()!=kaspa.utxostate.count(state){return .None}
+    .Some(move out)
+}
+priv fn snapshot_digest(source:[u8],point:u64,id:[u8],root:[u8],sequence:[u8],rows:[kaspa.utxostate.Record])->Option<Vec<u8>>{
+    let out:Vec<u8>=[75,66,80,66,79,68,48,49] // KBPBOD01
+    append(mut out,source);put64(mut out,point);append(mut out,id);append(mut out,root);append(mut out,sequence);put64(mut out,rows.len())
+    for r in rows{let raw=kaspa.utxocommitment.utxo_bytes(r)?;put64(mut out,raw.len());append(mut out,raw)}
+    .Some(digest(out))
+}
+pub fn prepare_snapshot(a:Authority,c:Candidate)->Result<Snapshot,Error>{
+    if c.source!=kaspa.archive_pruning.source(a.headers)||c.status!=status(a,c.point)||c.finality.violation{return .Err(.Scope)}
+    if c.status!=.ExactArchiveCoinbaseBodyState{return .Err(.UnavailableState)}
+    let .Some(segment)=expected_segment(a,c.point) else{return .Err(.MissingHistory)}
+    let q=kaspa.archive_pruning.validate_segment(a.headers,c.history,[c.point],segment)
+    if q is .Err(e){return .Err(.Pruning(e))}
+    let .Ok(seg)=q else{return .Err(.MissingHistory)}
+    let rr=kaspa.archive_pruning.segment_rows(seg)
+    for row in rr{if status(a,row)!=.ExactArchiveCoinbaseBodyState{return .Err(.UnavailableState)}}
+    let .Some(committed)=kaspa.genesis_coinbase_archive.committed_at(a.prefix,c.point) else{return .Err(.UnavailableState)}
+    let .Some(b)=kaspa.archive_history.block(a.body,c.point) else{return .Err(.UnavailableState)}
+    let .Some(root)=kaspa.utxocommitment.root(committed) else{return .Err(.SnapshotMismatch)}
+    if root!=b.utxo_root{return .Err(.SnapshotMismatch)}
+    let .Some(rows)=rows_for(a,c.point,committed) else{return .Err(.SnapshotMismatch)}
+    let .Ok(rebuilt)=kaspa.utxocommitment.from_rows(rows) else{return .Err(.SnapshotMismatch)}
+    if kaspa.utxocommitment.root(rebuilt)!=.Some(root.clone())||!kaspa.utxostate.equal(kaspa.utxocommitment.current(rebuilt),kaspa.utxocommitment.current(committed)){return .Err(.SnapshotMismatch)}
+    let .Some(pin)=snapshot_digest(c.source,c.point,b.id,root,b.sequence,rows) else{return .Err(.SnapshotMismatch)}
+    .Ok(Snapshot{source:c.source.clone(),point:c.point,sink:c.sink,id:b.id.clone(),root:move root,sequence:b.sequence.clone(),rows:move rows,
+        committed:move committed,digest:move pin,checked_segment:move rr})
+}
+pub fn summary(s:Snapshot)->SnapshotSummary{
+    SnapshotSummary{source:s.source.clone(),point:s.point,sink:s.sink,id:s.id.clone(),root:s.root.clone(),sequence:s.sequence.clone(),count:s.rows.len(),digest:s.digest.clone(),
+        segment:s.checked_segment.clone(),skip_pow:true,network_adoption_allowed:false}
+}
+pub fn rows(s:Snapshot)->Vec<kaspa.utxostate.Record>{s.rows.clone()}
+pub fn committed(s:Snapshot)->kaspa.utxocommitment.Committed{s.committed.clone()}
+pub fn request_network_adoption(_s:Snapshot)->Result<NetworkAdoption,Error>{.Err(.NetworkProofUnavailable)}

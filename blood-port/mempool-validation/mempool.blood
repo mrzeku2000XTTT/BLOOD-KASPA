@@ -1,0 +1,303 @@
+// Bounded fixture-authenticated local mempool model. The current captured
+// TN10 transaction path is read-only policy diagnostics and stays blocked.
+namespace kaspa.mempool_validation
+
+pub struct Candidate{
+    priv id:[u8;32],priv full:[u8;32],priv tx:kaspa.validation.Tx,
+    priv raw:Vec<u8>,priv compute:u64,priv transient:u64
+}
+@derive(Copy,Eq)
+pub enum Rbf{Forbidden,Allowed,Mandatory}
+@derive(Copy)
+pub struct Options{allow_orphan:bool,rbf:Rbf}
+@derive(Copy,Eq)
+pub enum Disposition {ReadyFixture,OrphanFixture}
+priv struct Ready{candidate:Candidate,rank:Rank}
+priv struct Orphan{candidate:Candidate,missing:Vec<kaspa.utxo_availability.Key>}
+pub struct Pool{
+    priv root:Vec<u8>,priv anchor_row:u64,priv anchor_id:[u8;32],priv policy:Policy,
+    priv ready:std.BTreeMap<Vec<u8>,Ready>,priv orphans:std.BTreeMap<Vec<u8>,Orphan>,
+    priv owners:std.BTreeMap<Vec<u8>,Vec<u8>>,priv orphan_owners:std.BTreeMap<Vec<u8>,Vec<u8>>,
+    priv accepted:std.BTreeMap<Vec<u8>,bool>,priv bytes:u64
+}
+pub struct Outcome{
+    id:[u8;32],disposition:Disposition,rank:Option<Rank>,missing:Vec<kaspa.utxo_availability.Key>,
+    replaced:Vec<Vec<u8>>,live_admission_allowed:bool
+}
+pub struct Transition{priv pool:Pool,priv result:Outcome}
+pub fn next_pool(t:Transition)->Pool{t.pool.clone()}
+pub fn outcome(t:Transition)->Outcome{t.result.clone()}
+pub fn ready_count(p:Pool)->u64{p.ready.len()}
+pub fn orphan_count(p:Pool)->u64{p.orphans.len()}
+pub fn accepted_count(p:Pool)->u64{p.accepted.len()}
+pub fn pool_bytes(p:Pool)->u64{p.bytes}
+pub fn candidate_id(c:Candidate)->[u8;32]{c.id}
+pub fn candidate_full(c:Candidate)->[u8;32]{c.full}
+priv fn vb(a:[u8])->Vec<u8>{let r:Vec<u8>=[];r.push_bytes(a);move r}
+priv fn a32(a:[u8])->Option<[u8;32]>{
+    if a.len()!=32{return .None};let r:[u8;32]=[0u8;32];for i in 0..32{r[i]=a[i]};.Some(r)
+}
+priv fn a20(a:[u8])->Option<[u8;20]>{
+    if a.len()!=20{return .None};let r:[u8;20]=[0u8;20];for i in 0..20{r[i]=a[i]};.Some(r)
+}
+priv fn hash32(tag:[u8],a:[u8])->Option<[u8;32]>{
+    let out:[u8;32]=[0u8;32];let r=try std.crypto.blake2b_keyed_into(tag,a,mut out)
+    if r is .Err{return .None};.Some(out)
+}
+priv fn key(i:kaspa.validation.Input)->kaspa.utxo_availability.Key{kaspa.utxo_availability.Key{id:i.transaction_id,index:i.index}}
+priv fn key_bytes(i:kaspa.validation.Input)->Vec<u8>{let r:Vec<u8>=[];r.push_bytes(i.transaction_id);r.push_u32_le(i.index);move r}
+priv fn typed(t:kaspa.txlab.Tx)->Option<kaspa.validation.Tx>{
+    let sub=a20(t.subnet)?
+    let ins:Vec<kaspa.validation.Input>=[];let outs:Vec<kaspa.validation.Output>=[]
+    for i in t.inputs{
+        let id=a32(i.transaction_id)?
+        let commit:kaspa.validation.Commit=if t.version==0{.Sigops(i.sigops)}else{.Budget(i.budget)}
+        ins.push(kaspa.validation.Input{transaction_id:id,index:i.index,signature_script:i.signature_script.clone(),sequence:i.sequence,commit:commit})
+    }
+    for o in t.outputs{
+        if o.has_covenant{return .None}
+        outs.push(kaspa.validation.Output{value:o.value,script_version:o.script_version,script:o.script.clone(),covenant:.None})
+    }
+    .Some(kaspa.validation.Tx{version:t.version,inputs:move ins,outputs:move outs,lock_time:t.lock_time,subnet:sub,gas:t.gas,payload:t.payload.clone(),storage_mass:t.storage_mass})
+}
+// Exact canonical public bytes only; no unsigned construction, signing or
+// serialized caller-provided identity. Isolation is distinct from policy.
+pub fn prepare(raw:[u8])->Result<Candidate,Rule>{
+    let .Some(t)=kaspa.body.parse_full(raw) else{return .Err(.Encoding)}
+    let .Some(round)=kaspa.txlab.preimage(t,0) else{return .Err(.Encoding)}
+    if round!=raw{return .Err(.Encoding)}
+    let cb:[u8;20]=[0u8;20];cb[0]=1
+    if t.subnet==cb{return .Err(.RejectCoinbase)}
+    let id=if t.version==0{kaspa.txhash.txid_v0(t)}else{kaspa.txhash3.txid_v1(t)}
+    let .Some(bytes)=id else{return .Err(.Encoding)}
+    let .Some(i)=a32(bytes) else{return .Err(.Encoding)}
+    let .Some(f)=hash32(b"TransactionHash",raw) else{return .Err(.Encoding)}
+    let .Some(tx)=typed(t) else{return .Err(.Encoding)}
+    let lim=kaspa.validation.default_limits()
+    let validation=kaspa.validation.validate(tx,lim)
+    if validation is .Err(e){return .Err(.ConsensusIsolation(e))}
+    let .Ok(m)=kaspa.validation.noncontextual_masses(tx,lim,1,10) else{return .Err(.Encoding)}
+    noncontextual_limits(tx.gas,m.compute_mass,m.transient_mass)?
+    .Ok(Candidate{id:i,full:f,tx:move tx,raw:vb(raw),compute:m.compute_mass,transient:m.transient_mass})
+}
+priv fn output_standard(c:Candidate,p:Policy)->Result<(),Rule>{
+    if p.accept_non_standard{return .Ok(())}
+    for i in 0..c.tx.outputs.len(){
+        let o=c.tx.outputs[i]
+        if o.script_version>0{return .Err(.RejectOutputScriptVersion(i))}
+        if script_class(o.script_version,o.script)==ScriptClass.NonStandard{return .Err(.RejectOutputScriptClass(i))}
+    };.Ok(())
+}
+priv fn input_standard(c:Candidate,rows:[kaspa.utxostate.Record],p:Policy)->Result<(),Rule>{
+    if p.accept_non_standard{return .Ok(())}
+    if rows.len()!=c.tx.inputs.len(){return .Err(.MissingAvailability)}
+    for j in 0..rows.len(){
+        let r=rows[j]
+        match script_class(r.script_version,r.script){
+            .NonStandard=>return .Err(.RejectInputScriptClass(j)),
+            .ScriptHash=>{let n=p2sh_sigops(c.tx.inputs[j].signature_script,r.script_version,r.script)?;if n>15{return .Err(.RejectSignatureCount(j,n))}},
+            _=>{}
+        }
+    };.Ok(())
+}
+priv fn anchor_ok(b:kaspa.historical_indexed.Bound,s:kaspa.utxo_availability.FullState)->bool{
+    let a=kaspa.utxo_availability.state_anchor(s)
+    kaspa.utxo_availability.anchor_scope(a)==kaspa.utxo_availability.Scope.ArchiveFixtureRoot&&
+    kaspa.utxo_availability.row(a)==kaspa.historical_indexed.at(b)&&
+    kaspa.utxo_availability.expected_root(a)==kaspa.historical_indexed.root(b)
+}
+pub fn new_fixture_pool(b:kaspa.historical_indexed.Bound,s:kaspa.utxo_availability.FullState,policy:Policy)->Result<Pool,Rule>{
+    if !valid_policy(policy){return .Err(.Bounds)}
+    if !anchor_ok(b,s){return .Err(.WrongAnchor)}
+    .Ok(Pool{root:kaspa.historical_indexed.root(b),anchor_row:kaspa.historical_indexed.at(b),anchor_id:kaspa.historical_indexed.block_id(b),
+       policy:policy,ready:std.BTreeMap.new(),orphans:std.BTreeMap.new(),owners:std.BTreeMap.new(),
+       orphan_owners:std.BTreeMap.new(),accepted:std.BTreeMap.new(),bytes:0})
+}
+// Import actual verified accepted IDs from the same private archive child
+// proof. This is a fixture replay registry, not discovery of live acceptance.
+pub fn register_archive_accepted(p:Pool,proof:kaspa.historical_indexed.ChildProof)->Result<Pool,Rule>{
+    let b=kaspa.historical_indexed.child_bound(proof)
+    if kaspa.historical_indexed.root(b)!=p.root||kaspa.historical_indexed.at(b)!=p.anchor_row||kaspa.historical_indexed.block_id(b)!=p.anchor_id{return .Err(.WrongAnchor)}
+    let next=p.clone()
+    for i in 0..kaspa.historical_indexed.source_count(proof){
+        let .Some(sr)=kaspa.historical_indexed.source_receipt(proof,i) else{return .Err(.WrongAnchor)}
+        for t in sr.accepted{
+            let k=vb(t.id)
+            if next.ready.contains(k)||next.orphans.contains(k){return .Err(.RejectDuplicate)}
+            next.accepted.insert(move k,true)
+        }
+    };.Ok(move next)
+}
+priv fn owners(p:Pool,c:Candidate)->Vec<Vec<u8>>{
+    let ids:Vec<Vec<u8>>=[]
+    let seen:std.BTreeMap<Vec<u8>,bool>=std.BTreeMap.new()
+    for i in c.tx.inputs{
+        if p.owners.get_cloned(key_bytes(i)) is .Some(id){
+            if !seen.contains(id){seen.insert(id.clone(),true);ids.push(id.clone())}
+        }
+    }
+    move ids
+}
+// Actual fixture context, all inputs authenticated by the new opaque
+// availability package. Known pinned Custom reference profile, not TN10.
+// No reliance on tx-produced previous outputs without full accepted root.
+priv fn validate_fixture(c:Candidate,b:kaspa.historical_indexed.Bound,s:kaspa.utxo_availability.FullState,p:Policy)->Result<Rank,Rule>{
+    if !anchor_ok(b,s){return .Err(.WrongAnchor)}
+    let tx=c.tx
+    if tx.version!=0||tx.subnet!=[0u8;20]||tx.gas!=0||tx.payload.len()!=0||tx.lock_time!=0||tx.inputs.len()==0{return .Err(.UnsupportedContext)}
+    let keys:Vec<kaspa.utxo_availability.Key>=[]
+    for i in tx.inputs{keys.push(key(i))}
+    let .Ok(proof)=kaspa.utxo_availability.prove_available(s,keys) else{return .Err(.MissingAvailability)}
+    let daa=kaspa.historical_indexed.daa(b)
+    let inputs:Vec<kaspa.script_crypto.PopulatedInput>=[];let outputs:Vec<kaspa.script_crypto.Output>=[]
+    let ic:Vec<kaspa.mass.Cell>=[];let oc:Vec<kaspa.mass.Cell>=[];let tin:u64=0;let tout:u64=0
+    for j in 0..tx.inputs.len(){
+        let i=tx.inputs[j];let r=proof.inputs[j]
+        if r.covenant_id.is_some()||r.script_version!=0||!(i.commit is .Sigops(1))||r.daa_score>daa{return .Err(.UnsupportedContext)}
+        if r.coinbase&&daa-r.daa_score<200{return .Err(.CoinbaseMaturity)}
+        let .Ok(ready)=kaspa.context_validation.relative_finalized(i.sequence,r.daa_score,daa) else{return .Err(.SequenceLock)}
+        if !ready{return .Err(.SequenceLock)}
+        if r.amount==0||r.amount>kaspa.mass.max_sompi()-tin{return .Err(.Amount)};tin+=r.amount
+        let .Some(pl)=kaspa.mass.plurality(r.script.len(),false) else{return .Err(.Amount)};ic.push(kaspa.mass.Cell{amount:r.amount,plurality:pl})
+        inputs.push(kaspa.script_crypto.PopulatedInput{txid:i.transaction_id,index:i.index,sequence:i.sequence,commit:.Sigops(1),
+          utxo_value:r.amount,utxo_script_version:r.script_version,utxo_script:r.script.clone()})
+    }
+    for o in tx.outputs{
+        if o.covenant.is_some()||o.value==0||o.value>tin-tout{return .Err(.Amount)};tout+=o.value
+        let .Some(pl)=kaspa.mass.plurality(o.script.len(),false) else{return .Err(.Amount)};oc.push(kaspa.mass.Cell{amount:o.value,plurality:pl})
+        outputs.push(kaspa.script_crypto.Output{value:o.value,script_version:o.script_version,script:o.script.clone(),covenant:.None})
+    }
+    let .Some(m)=kaspa.mass.calculate(false,ic,oc,10000) else{return .Err(.Amount)}
+    if m!=tx.storage_mass{return .Err(.MassMismatch(m,tx.storage_mass))}
+    let ctx=kaspa.script_crypto.DigestTx{version:0,inputs:move inputs,outputs:move outputs,lock_time:0,subnet:tx.subnet,gas:0,payload:[]}
+    for j in 0..tx.inputs.len(){
+        let r=proof.inputs[j];let cl=script_class(r.script_version,r.script);let w=tx.inputs[j].signature_script
+        if (cl!=ScriptClass.PubKey&&cl!=ScriptClass.PubKeyEcdsa)||w.len()!=66||w[0]!=65||!kaspa.script_crypto.valid_type(w[65]){return .Err(.UnsupportedContext)}
+        let dig=if cl==ScriptClass.PubKey{kaspa.script_crypto.schnorr_digest(ctx,j,w[65])}else{kaspa.script_crypto.ecdsa_digest(ctx,j,w[65])}
+        let .Ok(d)=dig else{return .Err(.InvalidSignature(j))}
+        let status=try{
+            if cl==ScriptClass.PubKey{kaspa.sigverify.verify_schnorr(r.script[1..33],d,w[1..65])?}
+            else{kaspa.sigverify.verify_ecdsa(r.script[1..34],d,w[1..65])?}
+        }catch{std.DivByZero{..}=>return .Err(.InvalidSignature(j))}
+        if !(status is .Valid){return .Err(.InvalidSignature(j))}
+    }
+    contextual_storage_limit(m)?
+    input_standard(c,proof.inputs,p)?
+    let fee=tin-tout;standard_relay(fee,c.compute,c.transient,p)?
+    .Ok(Rank{fee:fee,mass:normalized_mass(c.compute,c.transient,m),id:c.id})
+}
+// Immutable old fixture pool -> new local pool only after all required
+// identity, membership, scripts, policy and replacement validations.
+pub fn submit_fixture(p:Pool,b:kaspa.historical_indexed.Bound,s:kaspa.utxo_availability.FullState,c:Candidate,o:Options)->Result<Transition,Rule>{
+    if !anchor_ok(b,s)||p.root!=kaspa.historical_indexed.root(b)||p.anchor_row!=kaspa.historical_indexed.at(b)||p.anchor_id!=kaspa.historical_indexed.block_id(b){return .Err(.WrongAnchor)}
+    let id=vb(c.id)
+    if p.accepted.contains(id){return .Err(.RejectAlreadyAccepted)}
+    if p.ready.contains(id){return .Err(.RejectDuplicate)}
+    output_standard(c,p.policy)?
+    let conflicts=owners(p,c)
+    if o.rbf==Rbf.Forbidden&&conflicts.len()>0{return .Err(.RejectConflict)}
+    if o.rbf==Rbf.Mandatory{
+        if conflicts.len()==0{return .Err(.RejectRbfNoDoubleSpend)}
+        if conflicts.len()!=1{return .Err(.RejectRbfTooManyOwners)}
+    }
+    let missing:Vec<kaspa.utxo_availability.Key>=[]
+    for i in c.tx.inputs{
+        let k=key(i)
+        let .Ok(proof)=kaspa.utxo_availability.prove_presence(s,k) else{return .Err(.MissingAvailability)}
+        if !proof.authenticated_membership{
+            if !proof.authenticated_absence{return .Err(.MissingAvailability)}
+            if p.ready.get_cloned(vb(i.transaction_id)) is .Some(parent){
+                if i.index.to_u64()>=parent.candidate.tx.outputs.len(){return .Err(.ImpossibleOutpoint)}
+                // Explicitly not a confirmed UTXO. General mempool-parent
+                // provisional UNACCEPTED_DAA semantics remain unsupported.
+                return .Err(.AwaitingParentContext)
+            }
+            missing.push(k)
+        }
+    }
+    if missing.len()>0{
+        if !o.allow_orphan{return .Err(.RejectDisallowedOrphan)}
+        if p.orphans.contains(id){return .Err(.RejectDuplicateOrphan)}
+        if fee_mass(c.compute,c.transient)>ORPHAN_MASS_LIMIT{return .Err(.RejectBadOrphanMass)}
+        for i in c.tx.inputs{if p.orphan_owners.contains(key_bytes(i)){return .Err(.RejectDoubleSpendOrphan)}}
+        if p.orphans.len()>=p.policy.orphan_limit{return .Err(.RejectOrphanPoolFull)}
+        if c.raw.len()>p.policy.byte_limit-p.bytes{return .Err(.RejectPoolFull)}
+        let next=p.clone()
+        for i in c.tx.inputs{next.orphan_owners.insert(key_bytes(i),id.clone())}
+        next.orphans.insert(id.clone(),Orphan{candidate:c.clone(),missing:missing.clone()});next.bytes+=c.raw.len()
+        return .Ok(Transition{pool:move next,result:Outcome{id:c.id,disposition:.OrphanFixture,rank:.None,
+           missing:move missing,replaced:[],live_admission_allowed:false}})
+    }
+    let rank=validate_fixture(c,b,s,p.policy)?
+    for owner in conflicts{
+        let .Some(ready)=p.ready.get_cloned(owner) else{return .Err(.RejectConflict)}
+        if rate_cmp(rank,ready.rank)!=std.Ordering.Greater{return .Err(.RejectRbfFeeRate)}
+    }
+    // Preflight capacity and replacement before taking a working clone.
+    let available=p.bytes
+    for owner in conflicts{
+        let .Some(ready)=p.ready.get_cloned(owner) else{return .Err(.RejectConflict)}
+        if ready.candidate.raw.len()>available{return .Err(.RejectPoolFull)}
+        available-=ready.candidate.raw.len()
+    }
+    if p.orphans.get_cloned(id) is .Some(orphan){if orphan.candidate.raw.len()>available{return .Err(.RejectPoolFull)};available-=orphan.candidate.raw.len()}
+    if p.ready.len()-conflicts.len()>=p.policy.ready_limit||c.raw.len()>p.policy.byte_limit-available{return .Err(.RejectPoolFull)}
+    let next=p.clone()
+    for owner in conflicts{
+        let .Some(ready)=next.ready.remove(owner) else{return .Err(.RejectConflict)}
+        for i in ready.candidate.tx.inputs{let _=next.owners.remove(key_bytes(i))}
+    }
+    if next.orphans.remove(id) is .Some(orphan){for i in orphan.candidate.tx.inputs{let _=next.orphan_owners.remove(key_bytes(i))}}
+    for i in c.tx.inputs{next.owners.insert(key_bytes(i),id.clone())}
+    next.ready.insert(id.clone(),Ready{candidate:c.clone(),rank:rank});next.bytes=available+c.raw.len()
+    .Ok(Transition{pool:move next,result:Outcome{id:c.id,disposition:.ReadyFixture,rank:.Some(rank),missing:[],replaced:conflicts.clone(),live_admission_allowed:false}})
+}
+// Explicit later-root recheck of a genuinely earlier missing input. Does
+// not silently carry unverified orphans or ready entries onto a new state.
+pub fn retry_orphan(old:Pool,next:Pool,b:kaspa.historical_indexed.Bound,s:kaspa.utxo_availability.FullState,
+    id:[u8;32],opts:Options)->Result<Transition,Rule>{
+    let .Some(o)=old.orphans.get_cloned(vb(id)) else{return .Err(.UnknownOrphan)}
+    submit_fixture(next,b,s,o.candidate,opts)
+}
+pub fn orphan_missing(p:Pool,id:[u8;32])->Option<Vec<kaspa.utxo_availability.Key>>{
+    let .Some(o)=p.orphans.get_cloned(vb(id)) else{return .None};.Some(o.missing.clone())
+}
+pub fn ready_order(p:Pool)->Vec<Rank>{
+    let out:Vec<Rank>=[]
+    for e in p.ready.entries_cloned(){out.push(e.1.rank)}
+    out.sort_by{a,b=>rank_cmp(b,a)};move out
+}
+pub struct CurrentPolicyReport{
+    id:[u8;32],full:[u8;32],compute:u64,transient:u64,declared_storage:u64,
+    fee_policy_checked:bool,minimum_relay_fee:u64,fee_policy_passed:bool,
+    rank:Option<Rank>,availability:kaspa.utxo_availability.CurrentGate,live_admission_allowed:bool
+}
+// Current actual capture policy evaluation uses original signed producer
+// evidence and its exact raw preimage. Does not admit or even orphan-store:
+// missing authenticated state is not proof of missing UTXO.
+pub fn evaluate_current(capture:kaspa.tn10_tx_evidence.Capture,row:u64,ordinal:u64,raw:[u8],p:Policy)->Result<CurrentPolicyReport,Rule>{
+    if !valid_policy(p){return .Err(.Bounds)}
+    let c=prepare(raw)?;output_standard(c,p)?
+    let r=kaspa.tn10_tx_evidence.diagnose(capture,row,ordinal)
+    if r is .Err(e){return .Err(.CurrentEvidence(e))}
+    let .Ok(report)=r else{return .Err(.UnsupportedContext)}
+    if report.id!=c.id||report.full_hash!=c.full{return .Err(.IdentityMismatch)}
+    let .Ok(a)=kaspa.utxo_availability.current_gate_from_report(report,.None) else{return .Err(.MissingAvailability)}
+    let checked=false;let passed=false;let rank:Option<Rank>=.None
+    let minimum=minimum_fee(fee_mass(c.compute,c.transient),p.relay_fee)
+    if report.economics is .Some(e){
+        if e.computed_storage!=e.declared_storage||e.declared_storage!=c.tx.storage_mass{return .Err(.MassMismatch(e.computed_storage,c.tx.storage_mass))}
+        contextual_storage_limit(e.computed_storage)?
+        if !p.accept_non_standard{
+            for j in 0..report.signatures.len(){
+                // Captured evidence currently exact canonical v0 P2PK
+                // only, and source script version is exactly zero.
+                if script_class(0,report.signatures[j].script)==ScriptClass.NonStandard{return .Err(.RejectInputScriptClass(j))}
+            }
+        }
+        checked=true;passed=standard_relay(e.fee,c.compute,c.transient,p) is .Ok(_)
+        rank=.Some(Rank{fee:e.fee,mass:normalized_mass(c.compute,c.transient,e.computed_storage),id:c.id})
+    }
+    .Ok(CurrentPolicyReport{id:c.id,full:c.full,compute:c.compute,transient:c.transient,declared_storage:c.tx.storage_mass,
+      fee_policy_checked:checked,minimum_relay_fee:minimum,fee_policy_passed:passed,rank:rank,availability:move a,live_admission_allowed:false})
+}

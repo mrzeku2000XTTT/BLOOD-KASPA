@@ -9,7 +9,7 @@ NAMES=[
  "peer-block-body-transport/deps/peer-header/deps/header-parser",
  "coinbase-reward","genesis-bootstrap","tn10-header-bundle-context","pruning-proof-authentication",
 ]
-engine=sys.argv[2];exe=str(Path(sys.argv[1]).resolve());assert engine in ("check","vm","native")
+engine=sys.argv[2];exe=str(Path(sys.argv[1]).resolve());assert engine in ("check","vm","native","privacy")
 with tempfile.TemporaryDirectory(prefix="blood-tn10-history-",dir=os.environ.get("TMPDIR") or HERE.parent.parent.parent) as d:
  dst=Path(d);tmp=dst/"tmp";tmp.mkdir();env=dict(os.environ,TMPDIR=str(tmp),BLOOD_OFFLINE="1",BLOOD_TOOLCHAIN_AUTO="0",BLOOD_NO_VERDICT_CACHE="1")
  members=[]
@@ -34,9 +34,22 @@ with tempfile.TemporaryDirectory(prefix="blood-tn10-history-",dir=os.environ.get
  p.write_text(s.replace('  toolchain: "0.0.22"\n',''))
  sub=dst/"adapter";sub.mkdir();members.append("adapter")
  for p in HERE.glob("*.blood"):
-  if engine=="vm" and p.name in ("native_full_tests.blood","native_authority_tests.blood"):print("VM omits native-only 251-row metadata audit and full MLS genesis proof receipt",flush=True);continue
+  if engine in ("vm","privacy") and p.name in ("native_full_tests.blood","native_authority_tests.blood"):print("VM omits native-only 251-row metadata audit and full MLS genesis proof receipt",flush=True);continue
   shutil.copyfile(p,sub/p.name)
+ if engine=="privacy":
+  rogue=dst/"untrusted-consumer";rogue.mkdir();members.append("untrusted-consumer")
+  (rogue/"package.blood").write_text('Package {name:"untrusted_consumer", src:".", caps:[], deps:[Dep {name:"kaspa_tn10_window_history_bootstrap"}]}\n')
+  attempts=[('helper', 'namespace unrelated.forgery\npub fn expose_empty_suffix()->kaspa.tn10_window_history.Suffix{\n    kaspa.tn10_window_history.empty_row(0,[])\n}\n', 'unbound_name: kaspa.tn10_window_history.empty_row')]
  (dst/"workspace.blood").write_text("Workspace {members: ["+",".join('"'+x+'"' for x in members)+"] , toolchain: \"0.0.22\"}\n")
+ if engine=="privacy":
+  for kind,code,witness in attempts:
+   (rogue/"forgery.blood").write_text(code)
+   result=subprocess.run([exe,"check"],cwd=dst,env=env,capture_output=True,text=True)
+   out=result.stdout+result.stderr
+   print(out)
+   assert result.returncode!=0 and witness in out,(kind,out)
+  print("verified",len(attempts),"external privacy refusals")
+  sys.exit(0)
  subprocess.run([exe,"check"],cwd=dst,env=env,check=True)
  subprocess.run([exe,"lint","adapter"],cwd=dst,env=env,check=True)
  if engine!="check":subprocess.run([exe,"test","adapter","--engine",engine,"--timeout","180"],cwd=dst,env=env,check=True)

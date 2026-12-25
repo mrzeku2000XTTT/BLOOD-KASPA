@@ -11,7 +11,7 @@ NAMES=[
 ]
 exe=str(Path(sys.argv[1]).resolve())
 engine=sys.argv[2] if len(sys.argv)>2 else "vm"
-assert engine in ("vm","native","check")
+assert engine in ("vm","native","check","privacy")
 with tempfile.TemporaryDirectory(prefix="blood-first-child-",dir=os.environ.get("TMPDIR") or HERE.parent.parent.parent) as name:
     dest=Path(name)
     tmp=dest/"tmp";tmp.mkdir()
@@ -40,7 +40,19 @@ with tempfile.TemporaryDirectory(prefix="blood-first-child-",dir=os.environ.get(
         assert (HERE.parent/"coinbase-reward"/f).read_bytes()==(HERE.parent/"coinbase-context-validation"/f).read_bytes()
     adapter=dest/"adapter";adapter.mkdir();members.append("adapter")
     for file in HERE.glob("*.blood"):shutil.copyfile(file,adapter/file.name)
+    if engine=="privacy":
+        rogue=dest/"untrusted-consumer";rogue.mkdir();members.append("untrusted-consumer")
+        (rogue/"package.blood").write_text('Package {name:"untrusted_history", src:".", caps:[], deps:[Dep {name:"kaspa_genesis_to_first_child"},Dep {name:"kaspa_genesis_bootstrap"}]}\n')
+        attempts=[('override', 'namespace untrusted.history\npub fn inject_rules(s:kaspa.genesis_bootstrap.Bootstrap,r:kaspa.first_child.RuleSnapshot)->Result<kaspa.first_child.Witness,kaspa.first_child.Error>{\n    kaspa.first_child.check(s,[],[],[],r)\n}\n', 'unbound_name: kaspa.first_child.check')]
     (dest/"workspace.blood").write_text("Workspace { members: ["+",".join('"'+p+'"' for p in members)+"] , toolchain: \"0.0.22\" }\n")
+    if engine=="privacy":
+        for kind,code,witness in attempts:
+            (rogue/"forgery.blood").write_text(code)
+            r=subprocess.run([exe,"check"],cwd=dest,env=env,capture_output=True,text=True)
+            out=r.stdout+r.stderr;print(out)
+            assert r.returncode!=0 and witness in out,(kind,out)
+        print("verified",len(attempts),"external privacy refusals")
+        sys.exit(0)
     subprocess.run([exe,"check"],cwd=dest,env=env,check=True)
     subprocess.run([exe,"lint","adapter"],cwd=dest,env=env,check=True)
     if engine!="check":

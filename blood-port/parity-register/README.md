@@ -72,6 +72,7 @@ On every relevant assignment: map exact source feature and network-specific acti
 - Prepared, not scored: applying each changed shard's remove/add batch to its revision-0 rows and sealing the result reproduces that shard's revision-1 image. A revision-0 shard replays as itself. Image VM 77 passed with 3 host refusals, native 80/80. The map batch is not applied. This is not the append commit. See `../next-tn10-nonzero-append-image/README.md`.
 - Prepared, not scored: the same replay reproduces the revision-2 forward and reverse map images. Native 81/81. The VM refuses that one test because its byte cap is spent. This is not the append commit. See `../next-tn10-nonzero-append-image/README.md`.
 - Prepared, not scored: the store-name stage reads both map objects, shard 19, and shard 0 back with the nofollow reader and replays those bytes to the same images. Native 81/81. The VM still refuses that host test. This is not the append commit. See `../next-tn10-nonzero-append-image/README.md`.
+- Prepared, not scored: that same read-back now replays shards 22, 26, 28, 30, 42, and 44 to their revision-1 images as well. All seven changed shards and shard 0 replay from the staged files. Native 81/81. The VM still refuses that host test. This is not the append commit. See `../next-tn10-nonzero-append-image/README.md`.
 - Main remains owner-controlled. No real funds or mainnet testing without separate scope.
 
 This register does not change the protocol or assign completion to Rust-backed wrappers. Read it alongside `../NORTH_STAR.md`.

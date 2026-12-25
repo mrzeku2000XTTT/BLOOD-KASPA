@@ -1,0 +1,156 @@
+namespace kaspa.pruningadvance
+priv fn persist_source(snapshot:str,trusted:str)->bool needs {std.sys.Fs} {
+    // Independently generated golden local artifacts. Actual runtime
+    // stable write here, then the production path replays prior verifier;
+    // no real chain DB or UTXO keys.
+    if (try std.sys.Fs.write_durable(trusted,f_artifact(),std.os.SyncMode.Stable)) is .Err{return false}
+    (try std.sys.Fs.write_durable(snapshot,f_bundle(),std.os.SyncMode.Stable)) is .Ok
+}
+
+test "host actual durable snapshot synthetic full block state transition WAL reopen checkpoint" {
+    provide {std.sys.Host} {
+        let dir=std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let snap=dir.join("verified.snap")?;let trusted=dir.join("trusted.bin")?
+        let cp=dir.join("adv.cp")?;let wal=dir.join("adv.wal")?
+        assert persist_source(snap,trusted)
+        let .Ok(s)=source(snap,trusted) else{assert false;return}
+        let .Ok(a)=open_anchor(s) else{assert false;return}
+        assert anchor_count(a)==3 && anchor_root(a)==f_root() && anchor_point(a)==f_pp_hash()
+        let .Ok(p)=prepare(s,candidate(false),auth()) else{assert false;return}
+        assert before_image(p)==f_before_image() && after_image(p)==f_after_image() && fee(p)==100000
+        let .Ok(o)=initialize(s,cp,wal,candidate(false),auth()) else{assert false;return}
+        assert observed_status(o)==.Before && observed_root(o)==f_root() && observed_image(o)==f_before_image()
+        assert reopen(s,cp,wal,candidate(false),auth()) is .Err(.IncompleteTail)
+        let .Ok(v)=commit(s,cp,wal,candidate(false),auth()) else{assert false;return}
+        assert advanced_image(v)==f_after_image() && advanced_root(v)==f_target_root() && advanced_target(v)==f_target_id()
+        assert std.sys.Fs.read(cp)?.view_of()==f_before_image()
+        let old=std.sys.Fs.read(wal)?
+        let .Ok(fresh)=source(snap,trusted) else{assert false;return}
+        let .Ok(r)=reopen(fresh,cp,wal,candidate(false),auth()) else{assert false;return}
+        assert advanced_image(r)==f_after_image()
+        let .Ok(retry)=commit(fresh,cp,wal,candidate(false),auth()) else{assert false;return}
+        assert advanced_root(retry)==f_target_root() && std.sys.Fs.read(wal)?==old
+        // Actual physical witness: spent synthetic A absent, new coinbase
+        // and synthetic spend output present, 2 retained UTXOs exact.
+        let .Ok(after)=kaspa.persist.decode(advanced_image(r)) else{assert false;return}
+        assert kaspa.persist.revision(after)==1 && kaspa.persist.count(after)==10
+        let now=kaspa.blockstate.next_witness(p.plan)
+        assert kaspa.replay.matches(after,[row_keep_b(),row_keep_c(),row_new_cb(),row_new_spend()],now.metadata)
+        let .Ok(saved)=checkpoint(fresh,cp,wal,candidate(false),auth()) else{assert false;return}
+        assert advanced_image(saved)==f_after_image()
+        assert std.sys.Fs.read(cp)?.view_of()==f_after_image()
+        assert std.sys.Fs.read(wal)?.len()==kaspa.journal.HEADER_BYTES
+        assert reopen(fresh,cp,wal,candidate(false),auth()) is .Ok
+        assert std.sys.Fs.read(snap)?.view_of()==f_bundle() && std.sys.Fs.read(trusted)?.view_of()==f_artifact()
+    }
+}
+test "host actual rehashed wrong successor commitment and authority refuse before any storage setup" {
+    provide {std.sys.Host} {
+        let dir=std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let snap=dir.join("verified.snap")?;let trusted=dir.join("trusted.bin")?
+        let cp=dir.join("adv.cp")?;let wal=dir.join("adv.wal")?
+        assert persist_source(snap,trusted)
+        let .Ok(s)=source(snap,trusted) else{assert false;return}
+        let wrong=auth();wrong.target=f_wrong_id();wrong.target_root=f_wrong_root();wrong.intent_digest=f_wrong_digest()
+        assert intent_digest(f_bundle_digest(),candidate(true))==.Some(f_wrong_digest())
+        assert initialize(s,cp,wal,candidate(true),wrong) is .Err(.Root)
+        let absent=auth();absent.independently_accepted_order_and_scripts=false
+        assert initialize(s,cp,wal,candidate(false),absent) is .Err(.Authority)
+        let no=auth();no.synthetic_lab_only=false
+        assert initialize(s,cp,wal,candidate(false),no) is .Err(.Authority)
+        let differs=candidate(false);differs.sources[0]=f_side_block()
+        assert initialize(s,cp,wal,differs,auth()) is .Err(.Identity)
+        let shadow=auth();shadow.intent_digest[0]=shadow.intent_digest[0]^1
+        assert initialize(s,cp,wal,candidate(false),shadow) is .Err(.Intent)
+        let root=auth();root.predecessor_root=f_target_root()
+        assert initialize(s,cp,wal,candidate(false),root) is .Err(.Identity)
+        let image=auth();image.next_image_digest[0]=image.next_image_digest[0]^1
+        assert initialize(s,cp,wal,candidate(false),image) is .Err(.Image)
+        assert (try std.sys.Fs.lstat(cp)) is .Err && (try std.sys.Fs.lstat(wal)) is .Err
+        assert std.sys.Fs.read(snap)?.view_of()==f_bundle() && std.sys.Fs.read(trusted)?.view_of()==f_artifact()
+    }
+}
+test "host prior snapshot not replaceable partial initial pair and missing source refuse without activation" {
+    provide {std.sys.Host} {
+        let dir=std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let snap=dir.join("verified.snap")?;let trusted=dir.join("trusted.bin")?
+        let cp=dir.join("adv.cp")?;let wal=dir.join("adv.wal")?
+        assert persist_source(snap,trusted)
+        let .Ok(s)=source(snap,trusted) else{assert false;return}
+        assert initialize(s,snap,wal,candidate(false),auth()) is .Err(.Paths)
+        std.sys.Fs.write(cp,f_before_image())?
+        assert inspect(s,cp,wal,candidate(false),auth()) is .Err(.MissingPair)
+        assert initialize(s,cp,wal,candidate(false),auth()) is .Err(.ExistingPair)
+        assert commit(s,cp,wal,candidate(false),auth()) is .Err
+        assert std.sys.Fs.read(cp)?.view_of()==f_before_image() && (try std.sys.Fs.lstat(wal)) is .Err
+        let cp2=dir.join("adv2.cp")?;let wal2=dir.join("adv2.wal")?
+        assert initialize(s,cp2,wal2,candidate(false),auth()) is .Ok
+        assert commit(s,cp2,wal2,candidate(false),auth()) is .Ok
+        let pre=std.sys.Fs.read(wal2)?
+        std.sys.Fs.write(snap,b"corrupt original snapshot evidence")?
+        assert reopen(s,cp2,wal2,candidate(false),auth()) is .Err(.Source)
+        assert std.sys.Fs.read(wal2)?==pre && std.sys.Fs.read(cp2)?.view_of()==f_before_image()
+    }
+}
+test "host actual journal prefix cut and complete old vs successor witness, no silent repair" {
+    provide {std.sys.Host} {
+        let dir=std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let snap=dir.join("verified.snap")?;let trusted=dir.join("trusted.bin")?
+        let cp=dir.join("adv.cp")?;let wal=dir.join("adv.wal")?
+        assert persist_source(snap,trusted)
+        let .Ok(s)=source(snap,trusted) else{assert false;return}
+        let .Ok(p)=prepare(s,candidate(false),auth()) else{assert false;return}
+        assert initialize(s,cp,wal,candidate(false),auth()) is .Ok
+        assert commit(s,cp,wal,candidate(false),auth()) is .Ok
+        let raw=std.sys.Fs.read(wal)?
+        let .Ok(base)=kaspa.persist.decode(f_before_image()) else{assert false;return}
+        for i in 0..32 {
+            let n=kaspa.journal.HEADER_BYTES+i*(raw.len()-kaspa.journal.HEADER_BYTES)/32
+            let .Ok(obs)=classify(p,base,raw[0..n]) else{assert false;return}
+            assert observed_root(obs)==f_root() && observed_image(obs)==f_before_image() && observed_status(obs)!=.After
+        }
+        let .Ok(done)=classify(p,base,raw) else{assert false;return}
+        assert observed_status(done)==.After && observed_root(done)==f_target_root()
+        // Simulated torn append on disk, read-only inspect shows old root.
+        let partial:Vec<u8>=[]
+        for i in 0..raw.len()-1 {partial.push(raw[i])}
+        std.sys.Fs.write(wal,partial)?
+        let .Ok(obs)=inspect(s,cp,wal,candidate(false),auth()) else{assert false;return}
+        assert observed_root(obs)==f_root() && observed_status(obs)!=.After
+        assert reopen(s,cp,wal,candidate(false),auth()) is .Err(.IncompleteTail)
+        assert commit(s,cp,wal,candidate(false),auth()) is .Err(.IncompleteTail)
+        assert checkpoint(s,cp,wal,candidate(false),auth()) is .Err(.IncompleteTail)
+        assert std.sys.Fs.read(wal)?==partial
+    }
+}
+priv layer AdvanceCrash: std.sim.CutSweepTarget needs {std.sys.Fs} {
+    fn setup() fails {std.sys.IoError} {
+        if !persist_source("/verified.snap","/trusted.bin"){fail std.sys.io(std.sys.IoKind.Invalid,"base")}
+        let .Ok(s)=source("/verified.snap","/trusted.bin") else{fail std.sys.io(std.sys.IoKind.Invalid,"source")}
+        if !(initialize(s,"/adv.cp","/adv.wal",candidate(false),auth()) is .Ok){fail std.sys.io(std.sys.IoKind.Invalid,"setup")}
+    }
+    fn run() fails {std.sys.IoError} {
+        let .Ok(s)=source("/verified.snap","/trusted.bin") else{fail std.sys.io(std.sys.IoKind.Invalid,"source")}
+        if !(commit(s,"/adv.cp","/adv.wal",candidate(false),auth()) is .Ok){fail std.sys.io(std.sys.IoKind.Other {code:91},"cut")}
+    }
+    fn verify()->bool fails {std.sys.IoError} {
+        let .Ok(s)=source("/verified.snap","/trusted.bin") else{return false}
+        let .Ok(o)=inspect(s,"/adv.cp","/adv.wal",candidate(false),auth()) else{return false}
+        if observed_status(o)==.After {return observed_root(o)==f_target_root() && observed_image(o)==f_after_image()}
+        if observed_status(o)==.Before || observed_status(o)==.BeforeMatchingTail || observed_status(o)==.BeforeForeignTail {
+            return observed_root(o)==f_root() && observed_image(o)==f_before_image()
+        }
+        false
+    }
+}
+test "host simulated actual anchored proof-to-transaction WAL crash cut sweep" {
+    provide {std.sim.SimDisk,std.sys.SimFs,AdvanceCrash} {
+        let s=std.sim.sim_fs_cut_sweep()?
+        dbg(s.edges());dbg(s.checks());dbg(s.first_bad())
+        assert s.baseline() && s.checks()>0 && s.passed()
+    }
+}

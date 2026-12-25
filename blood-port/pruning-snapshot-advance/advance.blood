@@ -1,0 +1,234 @@
+// Actual durable pruning evidence -> actual selected-parent state review
+// -> committed UTXO/MuHash and journal. Synthetic lab only.
+namespace kaspa.pruningadvance
+
+pub struct Source {
+    pub snapshot_path:str,pub trusted_path:str,pub seed:kaspa.trustedstaging.Bridge,
+    pub attestation:kaspa.trustedstaging.Attestation,pub snapshot_authority:kaspa.pruningsnapshot.Authority
+}
+pub struct Anchor {
+    priv digest:Vec<u8>,priv point:Vec<u8>,priv root:Vec<u8>,priv predecessor_wire:Vec<u8>,
+    priv canonical:Vec<u8>,priv records:Vec<kaspa.utxostate.Record>
+}
+pub struct Plan {
+    priv anchor:Anchor,priv old:kaspa.journalstate.Witness,priv review:kaspa.blockstate.Review,
+    priv plan:kaspa.blockstate.Plan,priv intent:Vec<u8>,priv target:Vec<u8>,priv root:Vec<u8>
+}
+@derive(Copy,Eq)
+pub enum Status {Before,BeforeMatchingTail,BeforeForeignTail,After,AfterTail}
+pub struct Observation {
+    priv status:Status,priv root:Vec<u8>,priv image:Vec<u8>
+}
+pub struct Advanced {
+    priv evidence:Observation,priv target:Vec<u8>,priv intent:Vec<u8>
+}
+pub fn anchor_point(a:Anchor)->Vec<u8>{a.point.clone()}
+pub fn anchor_root(a:Anchor)->Vec<u8>{a.root.clone()}
+pub fn anchor_count(a:Anchor)->u64{a.records.len()}
+pub fn anchor_digest(a:Anchor)->Vec<u8>{a.digest.clone()}
+pub fn before_image(p:Plan)->Vec<u8>{kaspa.blockstate.before_image(p.plan)}
+pub fn after_image(p:Plan)->Vec<u8>{kaspa.blockstate.after_image(p.plan)}
+pub fn fee(p:Plan)->u64{kaspa.blockstate.fees(p.plan)}
+pub fn observed_status(o:Observation)->Status{o.status}
+pub fn observed_root(o:Observation)->Vec<u8>{o.root.clone()}
+pub fn observed_image(o:Observation)->Vec<u8>{o.image.clone()}
+pub fn advanced_root(a:Advanced)->Vec<u8>{a.evidence.root.clone()}
+pub fn advanced_image(a:Advanced)->Vec<u8>{a.evidence.image.clone()}
+pub fn advanced_target(a:Advanced)->Vec<u8>{a.target.clone()}
+
+pub fn open_anchor(s:Source)->Result<Anchor,Error> needs {std.sys.Fs} {
+    // Actual final persisted evidence reopens and performs *full* trusted
+    // staging + later header/body + UTXO replay every time.
+    let .Ok(p)=kaspa.pruningsnapshot.reopen(s.snapshot_path,s.seed,s.trusted_path,s.attestation,s.snapshot_authority) else {
+        return .Err(.Source)
+    }
+    let raw=kaspa.pruningsnapshot.persisted_snapshot(p)
+    let bytes=kaspa.pruningsnapshot.persisted_bytes(p)
+    let a=s.snapshot_authority
+    if bytes.len()<32 || bytes[bytes.len()-32..bytes.len()]!=a.bundle_digest ||
+        kaspa.pruningsnapshot.persisted_root(p)!=a.root || raw.len()<25 {return .Err(.Identity)}
+    let n=get(raw,9,4)
+    if n>raw.len()-25 || n>kaspa.pruningimport.MAX_HEADER_WIRE {return .Err(.Identity)}
+    let wire=cp(raw[21..21+n])
+    let .Some(h)=kaspa.peerheader.decode_header(wire) else {return .Err(.Identity)}
+    if h.hash!=a.point || h.header.utxo_commitment!=a.root || h.header.bits!=LAB_TARGET {return .Err(.Identity)}
+    let pin=kaspa.pruningimport.Pin {header_wire:move wire,expected_hash:a.point.clone(),expected_commitment:a.root.clone(),
+        externally_authenticated:s.attestation.expected_proof_binding==a.proof_digest && s.attestation.expected_point==a.point}
+    let .Ok(v)=kaspa.pruningimport.inspect_artifact(raw,pin) else {return .Err(.Root)}
+    let rows=kaspa.pruningimport.rows(v)
+    let .Ok(full)=kaspa.utxocommitment.from_rows(rows) else {return .Err(.Root)}
+    if kaspa.utxocommitment.root(full)!=.Some(a.root.clone()) || rows.len()!=kaspa.pruningsnapshot.persisted_count(p) {
+        return .Err(.Root)
+    }
+    let .Some(b)=kaspa.trustedstaging.binding(s.seed) else {return .Err(.Source)}
+    let .Ok(stage)=kaspa.trustedstaging.reopen(s.trusted_path,b,a.trusted_digest) else {return .Err(.Source)}
+    let blocks=kaspa.trustedwire.review_blocks(kaspa.trustedstaging.stage_review(stage))
+    let matched:Option<Vec<u8>>=.None
+    for x in blocks {
+        if x.header.witness.hash==h.hash {
+            if !x.full || x.header.witness.canonical!=h.canonical || matched.is_some(){return .Err(.Identity)}
+            matched=.Some(x.block_wire.clone())
+        }
+    }
+    let .Some(pp)=matched else {return .Err(.Source)}
+    .Ok(Anchor {digest:a.bundle_digest.clone(),point:a.point.clone(),root:a.root.clone(),predecessor_wire:move pp,
+        canonical:h.canonical.clone(),records:move rows})
+}
+
+priv fn pref(k:u8,data:[u8])->Vec<u8>{let b:Vec<u8>=[k];put(mut b,data);move b}
+priv fn idx(n:u64)->Vec<u8>{let out:Vec<u8>=[];le(mut out,n,8);move out}
+priv fn chain(n:u64,id:[u8])->Vec<kaspa.persist.Row>{
+    [kaspa.persist.Row {key:pref(20,idx(n)),value:cp(id)},kaspa.persist.Row {key:pref(21,id),value:idx(n)}]
+}
+priv fn marker(anchor:[u8],id:[u8],root:[u8])->Vec<u8>{
+    let m=cp(anchor);put(mut m,id);put(mut m,root);move m
+}
+// Local anchor-relative selected-chain indexes 0/1, not real chain index.
+priv fn old_meta(anchor:Anchor)->Vec<kaspa.persist.Row>{
+    let r=chain(0,anchor.point)
+    r.push(kaspa.persist.Row {key:[22],value:idx(0)})
+    r.push(kaspa.persist.Row {key:[28,1],value:marker(anchor.digest,anchor.point,anchor.root)})
+    move r
+}
+priv fn next_meta(anchor:Anchor,a:Authority)->Vec<kaspa.persist.Row>{
+    let r=chain(0,anchor.point)
+    for v in chain(1,a.target){r.push(v.clone())}
+    r.push(kaspa.persist.Row {key:[22],value:idx(1)})
+    r.push(kaspa.persist.Row {key:[28,1],value:marker(anchor.digest,a.target,a.target_root)})
+    move r
+}
+priv fn prep(anchor:Anchor,c:Candidate,a:Authority)->Result<Plan,Error>{
+    if !auth_ok(a) || !c.context.complete {return .Err(.Authority)}
+    if a.snapshot_digest!=anchor.digest || a.predecessor!=anchor.point || a.predecessor_root!=anchor.root ||
+        c.context.target_hash!=a.target || c.context.predecessor_hash!=anchor.point ||
+        c.context.predecessor_root!=anchor.root || c.context.pruning!=anchor.point ||
+        c.context.next_marker!=marker(anchor.digest,a.target,a.target_root) {return .Err(.Identity)}
+    if c.sources.len()==0 || c.sources[0]!=anchor.predecessor_wire {return .Err(.Identity)}
+    if intent_digest(anchor.digest,c)!=.Some(a.intent_digest.clone()) {return .Err(.Intent)}
+    let .Some(t)=kaspa.peerblockbody.decode_block(c.target) else {return .Err(.Transition)}
+    if t.header.hash!=a.target || t.header.header.utxo_commitment!=a.target_root ||
+        t.header.header.bits!=LAB_TARGET {return .Err(.Root)}
+    // All blocks are artificial declared target lab fixtures; require
+    // canonical exact preimage and original known predecessor full wire.
+    for i in 0..c.sources.len() {
+        let .Some(x)=kaspa.peerblockbody.decode_block(c.sources[i]) else {return .Err(.Transition)}
+        if x.header.header.bits!=LAB_TARGET {return .Err(.Authority)}
+        if i==0 && (x.header.hash!=anchor.point || x.header.canonical!=anchor.canonical ||
+                   x.header.header.utxo_commitment!=anchor.root) {return .Err(.Identity)}
+    }
+    let .Ok(r)=kaspa.blockstate.review(c.target,c.sources,c.accepted,c.context) else {return .Err(.Context)}
+    if kaspa.blockstate.target_hash(r)!=a.target || kaspa.blockstate.predecessor_root(r)!=a.predecessor_root ||
+        kaspa.blockstate.claimed_root(r)!=a.target_root {return .Err(.Root)}
+    let w=kaspa.journalstate.Witness {records:anchor.records.clone(),metadata:old_meta(anchor)}
+    let .Ok(base)=kaspa.replay.open_initial(w.records,w.metadata) else {return .Err(.Image)}
+    let result=kaspa.blockstate.prepare(base,0,w,next_meta(anchor,a),r)
+    if result is .Err(e) {
+        if e is .AfterRootMismatch || e is .BeforeRootMismatch {return .Err(.Root)}
+        return .Err(.Transition)
+    }
+    let .Ok(p)=result else {return .Err(.Transition)}
+    if hash(kaspa.blockstate.before_image(p))!=a.initial_image_digest ||
+        hash(kaspa.blockstate.after_image(p))!=a.next_image_digest {return .Err(.Image)}
+    .Ok(Plan {anchor:anchor.clone(),old:move w,review:move r,plan:move p,intent:a.intent_digest.clone(),
+        target:a.target.clone(),root:a.target_root.clone()})
+}
+pub fn prepare(s:Source,c:Candidate,a:Authority)->Result<Plan,Error> needs {std.sys.Fs}{
+    if !auth_ok(a){return .Err(.Authority)}
+    let .Ok(anchor)=open_anchor(s) else {return .Err(.Source)}
+    prep(anchor,c,a)
+}
+priv fn map(e:kaspa.blockstate.Error)->Error{
+    match e {
+        .IncompleteTail=>.IncompleteTail,.Diverged=>.Diverged,.CommitUnknown=>.CommitUnknown,
+        .BeforeRootMismatch|.AfterRootMismatch=>.Root,_=>.Journal
+    }
+}
+priv fn observe(p:Plan,o:kaspa.committedreplay.Outcome)->Result<Observation,Error>{
+    let status:Status=match o.status {
+        .BeforeClean=>.Before,.BeforeMatchingTail=>.BeforeMatchingTail,.BeforeForeignTail=>.BeforeForeignTail,
+        .AfterClean=>.After,.AfterTail=>.AfterTail,.Diverged=>{return .Err(.Diverged)}
+    }
+    let after=status==.After || status==.AfterTail
+    let expected=if after {after_image(p)}else{before_image(p)}
+    let root=if after {p.root.clone()}else{p.anchor.root.clone()}
+    let image=kaspa.persist.encode(o.snapshot)
+    if image!=expected || o.root!=root || kaspa.persist.revision(o.snapshot)!=(if after {1}else{0}){return .Err(.Image)}
+    .Ok(Observation {status:status,root:move root,image:move image})
+}
+pub fn classify(p:Plan,checkpoint:kaspa.persist.Snapshot,wal:[u8])->Result<Observation,Error>{
+    let r=kaspa.blockstate.classify(p.plan,checkpoint,wal)
+    if r is .Err(e){return .Err(map(e))}
+    let .Ok(o)=r else{return .Err(.Journal)}
+    observe(p,o)
+}
+priv fn paths(s:Source,cp:str,wal:str)->bool{
+    cp!=wal && cp!=s.snapshot_path && cp!=s.trusted_path && wal!=s.snapshot_path && wal!=s.trusted_path
+}
+pub fn initialize(s:Source,cp:str,wal:str,c:Candidate,a:Authority)->Result<Observation,Error> needs {std.sys.Fs}{
+    if !paths(s,cp,wal){return .Err(.Paths)}
+    let r=prepare(s,c,a)
+    if r is .Err(e){return .Err(e)}
+    let .Ok(p)=r else{return .Err(.Source)}
+    let cstat=try std.sys.Fs.lstat(cp);let wstat=try std.sys.Fs.lstat(wal)
+    if cstat is .Ok || wstat is .Ok{return .Err(.ExistingPair)}
+    if cstat is .Err(e){if !(e.kind is .NotFound){return .Err(.Journal)}}
+    if wstat is .Err(e){if !(e.kind is .NotFound){return .Err(.Journal)}}
+    let .Ok(base)=kaspa.blockstate.create(cp,wal,p.old,p.review) else{return .Err(.CommitUnknown)}
+    if kaspa.persist.encode(base)!=before_image(p){return .Err(.CommitUnknown)}
+    let .Ok(v)=kaspa.blockstate.inspect(cp,wal,p.plan) else{return .Err(.CommitUnknown)}
+    let .Ok(o)=observe(p,v) else{return .Err(.CommitUnknown)}
+    if o.status!=.Before{return .Err(.CommitUnknown)}
+    .Ok(move o)
+}
+pub fn inspect(s:Source,cp:str,wal:str,c:Candidate,a:Authority)->Result<Observation,Error> needs {std.sys.Fs}{
+    if !paths(s,cp,wal){return .Err(.Paths)}
+    let r=prepare(s,c,a)
+    if r is .Err(e){return .Err(e)}
+    let .Ok(p)=r else{return .Err(.Source)}
+    let cstat=try std.sys.Fs.lstat(cp);let wstat=try std.sys.Fs.lstat(wal)
+    if cstat is .Err || wstat is .Err{return .Err(.MissingPair)}
+    let v=kaspa.blockstate.inspect(cp,wal,p.plan)
+    if v is .Err(e){return .Err(map(e))}
+    let .Ok(o)=v else{return .Err(.Journal)}
+    observe(p,o)
+}
+priv fn advanced(p:Plan,o:Observation)->Result<Advanced,Error>{
+    if o.status!=.After{return .Err(.IncompleteTail)}
+    .Ok(Advanced {evidence:o.clone(),target:p.target.clone(),intent:p.intent.clone()})
+}
+pub fn commit(s:Source,cp:str,wal:str,c:Candidate,a:Authority)->Result<Advanced,Error> needs {std.sys.Fs}{
+    if !paths(s,cp,wal){return .Err(.Paths)}
+    let r=prepare(s,c,a)
+    if r is .Err(e){return .Err(e)}
+    let .Ok(p)=r else{return .Err(.Source)}
+    let v=kaspa.blockstate.commit(cp,wal,p.plan)
+    if v is .Err(e){return .Err(map(e))}
+    let .Ok(o)=v else{return .Err(.Journal)}
+    let .Ok(checked)=observe(p,o) else{return .Err(.CommitUnknown)}
+    advanced(p,checked)
+}
+pub fn reopen(s:Source,cp:str,wal:str,c:Candidate,a:Authority)->Result<Advanced,Error> needs {std.sys.Fs}{
+    if !paths(s,cp,wal){return .Err(.Paths)}
+    let r=prepare(s,c,a)
+    if r is .Err(e){return .Err(e)}
+    let .Ok(p)=r else{return .Err(.Source)}
+    let v=kaspa.blockstate.inspect(cp,wal,p.plan)
+    if v is .Err(e){return .Err(map(e))}
+    let .Ok(o)=v else{return .Err(.Journal)}
+    let .Ok(checked)=observe(p,o) else{return .Err(.Image)}
+    advanced(p,checked)
+}
+pub fn checkpoint(s:Source,cp:str,wal:str,c:Candidate,a:Authority)->Result<Advanced,Error> needs {std.sys.Fs}{
+    if !paths(s,cp,wal){return .Err(.Paths)}
+    let r=prepare(s,c,a)
+    if r is .Err(e){return .Err(e)}
+    let .Ok(p)=r else{return .Err(.Source)}
+    let .Ok(pre)=kaspa.blockstate.inspect(cp,wal,p.plan) else{return .Err(.Journal)}
+    let .Ok(checked)=observe(p,pre) else{return .Err(.Image)}
+    if checked.status!=.After{return .Err(.IncompleteTail)}
+    let result=kaspa.blockstate.checkpoint(cp,wal,p.plan)
+    if result is .Err(e){return .Err(map(e))}
+    let .Ok(o)=result else{return .Err(.CommitUnknown)}
+    let .Ok(after)=observe(p,o) else{return .Err(.CommitUnknown)}
+    advanced(p,after)
+}

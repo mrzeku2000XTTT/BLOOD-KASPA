@@ -1,0 +1,141 @@
+// Actual numeric header context from independently committed canonical
+// archive history. Never live admission: sources explicitly skip PoW.
+namespace kaspa.archive_header_context
+
+@derive(Copy,Eq)
+pub enum Status{GenesisAnchor,ArchivedSkipPowContextPass}
+@derive(Copy,Eq)
+pub enum Error{
+    Authority(kaspa.archive_authority.Error),
+    RecordUnavailable(u64),
+    Isolation(u64,kaspa.block_validation.Outcome),
+    UnsupportedPruning(u64),
+    NumericWindow(u64),
+    UnexpectedDifficulty(u64,u32,u32),
+    TimeTooOld(u64,u64,u64),
+    BadCandidate,
+    FixedProofUnavailable
+}
+pub struct Report{
+    pub row:u64,pub status:Status,pub header_id:Vec<u8>,pub selected_parent:u64,
+    pub own_record:kaspa.archive_authority.Record,
+    pub selected_record:kaspa.archive_authority.Record,
+    pub ordered_mergeset:Vec<u64>,pub non_daa:Vec<u64>,
+    pub difficulty_window:Vec<u64>,pub median_window:Vec<u64>,
+    pub numeric_target:kaspa.archive_windows.TargetStep,pub past_median_time:u64,
+    pub replay_clock_ms:u64,pub historical_wallclock_verified:bool,
+    pub pow_skipped_by_archive:bool,pub live_admission_allowed:bool
+}
+pub struct CheckedArchive{
+    priv authority:kaspa.archive_authority.VerifiedArchive,
+    priv reports:Vec<Report>
+}
+pub struct FixedProof{
+    pub row:u64,pub header_id:Vec<u8>,pub pow_le:Vec<u8>,pub pre_pow:Vec<u8>,
+    pub meets_declared_target:bool,pub block_level:u8,
+    pub live_admission_allowed:bool
+}
+fn archive_rules(profile:kaspa.archive_authority.Profile)->kaspa.archive_windows.Rules{
+    if profile is .CustomPruning{return kaspa.archive_windows.custom_1bps()}
+    let max=Vec.filled(32,255u8);max[0]=127
+    kaspa.archive_windows.Rules{difficulty_capacity:661,difficulty_min:150,difficulty_interval:2,
+        pmt_capacity:27,pmt_interval:10,target_time_ms:1000,max_target_be:move max,k:124}
+}
+fn ascending(desc:[u64])->Vec<u64>{
+    let out:Vec<u64>=[]
+    for j in 0..desc.len(){out.push(desc[desc.len()-j-1])}
+    out
+}
+fn meta(r:kaspa.archive_authority.Record)->kaspa.archive_windows.Meta{
+    kaspa.archive_windows.Meta{id:r.id.clone(),bits:r.bits,timestamp:r.timestamp_ms,
+        blue_score:r.blue_score,blue_work_be:r.work_be.clone(),daa_score:r.daa_score}
+}
+// Derive every numeric check from verified canonical state, no user-provided
+// sample records, DAA expected bits, expected timestamps, or parent pointers.
+// Replay clock is a supplied scenario value, NOT verified historical wallclock.
+// The public entry point retaining exact authority errors.
+pub fn open_checked_archive(profile:kaspa.archive_authority.Profile,
+    input:Vec<kaspa.archive_authority.HeaderInput>,expected:[u8],replay_clock_ms:u64)->Result<CheckedArchive,Error>{
+    let res=kaspa.archive_authority.open_archive(profile,input,expected)
+    if res is .Err(e){return .Err(.Authority(e))}
+    let .Ok(a)=res else{return .Err(.BadCandidate)}
+    prepare_verified(move a,input,replay_clock_ms)
+}
+fn prepare_verified(move a:kaspa.archive_authority.VerifiedArchive,
+    input:[kaspa.archive_authority.HeaderInput],clock:u64)->Result<CheckedArchive,Error>{
+    let n=kaspa.archive_authority.row_count(a)
+    let profile=kaspa.archive_authority.archive_profile(a)
+    let r=archive_rules(profile)
+    let mm:Vec<kaspa.archive_windows.Meta>=[]
+    for row in 0..n{
+        let .Some(c)=kaspa.archive_authority.context_at(a,row) else{return .Err(.RecordUnavailable(row))}
+        mm.push(meta(c.record))
+    }
+    let .Some(g)=kaspa.archive_authority.context_at(a,0) else{return .Err(.RecordUnavailable(0))}
+    // Actual supplied profiles remain in the genesis-pruning-point period.
+    // No attempt to derive a new current processing pruning point; refuse
+    // changed pruning pointers rather than conflate a declaration with state.
+    let .Some(base_target)=kaspa.archive_windows.sampled_target(r,mm,[],0) else{return .Err(.NumericWindow(0))}
+    let reports:Vec<Report>=[Report{row:0,status:.GenesisAnchor,header_id:g.record.id.clone(),
+        selected_parent:n,own_record:g.record.clone(),selected_record:g.record.clone(),ordered_mergeset:[],non_daa:[],
+        difficulty_window:[],median_window:[],numeric_target:move base_target,past_median_time:g.record.timestamp_ms,
+        replay_clock_ms:clock,historical_wallclock_verified:false,pow_skipped_by_archive:true,live_admission_allowed:false}]
+    for row in 1..n{
+        let .Ok(c)=kaspa.archive_authority.context_for(a,input[row]) else{return .Err(.RecordUnavailable(row))}
+        let .Some(h)=kaspa.header.parse_preimage(input[row].preimage) else{return .Err(.RecordUnavailable(row))}
+        if kaspa.block_validation.archive_metadata(h,clock,profile is .CustomPruning) is .Some(e){
+            return .Err(.Isolation(row,e))
+        }
+        if h.pruning_point!=g.record.id||(profile is .CustomPruning && h.blue_score>=450){return .Err(.UnsupportedPruning(row))}
+        let has=for parent in c.direct_parents{
+            if kaspa.archive_authority.is_dag_ancestor(a,g.record.id,mm[parent].id)==.Some(true){break true}
+        }else{false}
+        if !has{return .Err(.UnsupportedPruning(row))}
+        let sp=c.selected_parent
+        let .Some(sc)=kaspa.archive_authority.context_at(a,sp) else{return .Err(.RecordUnavailable(sp))}
+        let dw=ascending(c.difficulty_cache)
+        let pw=ascending(c.median_cache)
+        // Shared numeric functions consume ascending (work,raw hash) arrays.
+        // Our authority exposes descending order; conversion is exact reverse.
+        let .Some(t)=kaspa.archive_windows.sampled_target(r,mm,dw,sp) else{return .Err(.NumericWindow(row))}
+        if t.bits!=h.bits{return .Err(.UnexpectedDifficulty(row,t.bits,h.bits))}
+        let .Some(pmt)=kaspa.archive_windows.sampled_pmt(r,mm,pw,sp) else{return .Err(.NumericWindow(row))}
+        if h.timestamp<=pmt{return .Err(.TimeTooOld(row,h.timestamp,pmt))}
+        reports.push(Report{row:row,status:.ArchivedSkipPowContextPass,header_id:c.record.id.clone(),
+            selected_parent:sp,own_record:c.record.clone(),selected_record:sc.record.clone(),
+            ordered_mergeset:c.ordered_mergeset.clone(),non_daa:c.non_daa.clone(),
+            difficulty_window:c.difficulty_cache.clone(),median_window:c.median_cache.clone(),
+            numeric_target:move t,past_median_time:pmt,replay_clock_ms:clock,
+            historical_wallclock_verified:false,pow_skipped_by_archive:true,live_admission_allowed:false})
+    }
+    .Ok(CheckedArchive{authority:move a,reports:move reports})
+}
+pub fn checked_count(a:CheckedArchive)->u64{a.reports.len()}
+pub fn committed_pin(a:CheckedArchive)->Vec<u8>{kaspa.archive_authority.committed_pin(a.authority)}
+pub fn report_at(a:CheckedArchive,row:u64)->Option<Report>{
+    if row>=a.reports.len(){return .None}
+    .Some(a.reports[row].clone())
+}
+pub fn report_for(a:CheckedArchive,h:kaspa.archive_authority.HeaderInput)->Result<Report,Error>{
+    let res=kaspa.archive_authority.context_for(a.authority,h)
+    if res is .Err(e){return .Err(.Authority(e))}
+    let .Ok(c)=res else{return .Err(.BadCandidate)}
+    .Ok(a.reports[c.row].clone())
+}
+pub fn verify_claim(a:CheckedArchive,c:kaspa.archive_authority.ContextClaim)->Result<Report,Error>{
+    let res=kaspa.archive_authority.verify_claim(a.authority,c)
+    if res is .Err(e){return .Err(.Authority(e))}
+    let .Ok(x)=res else{return .Err(.BadCandidate)}
+    .Ok(a.reports[x.row].clone())
+}
+// Optional unchanged-nonce diagnostic for a single verified archived header.
+// Actual proof outcome is measured, never required/overridden as live pass.
+pub fn fixed_proof(a:CheckedArchive,source:kaspa.archive_authority.HeaderInput)->Result<FixedProof,Error>{
+    let .Ok(r)=report_for(a,source) else{return .Err(.BadCandidate)}
+    if r.status is .GenesisAnchor{return .Err(.FixedProofUnavailable)}
+    let .Some(h)=kaspa.header.parse_preimage(source.preimage) else{return .Err(.BadCandidate)}
+    let .Some(proof)=kaspa.pow_validation.check_claimed_header(h,source.id) else{return .Err(.FixedProofUnavailable)}
+    let .Some(level)=kaspa.block_validation.archive_fixed_level(proof.pow_le) else{return .Err(.FixedProofUnavailable)}
+    .Ok(FixedProof{row:r.row,header_id:r.header_id.clone(),pow_le:proof.pow_le.clone(),
+        pre_pow:proof.pre_pow.clone(),meets_declared_target:proof.passed,block_level:level,live_admission_allowed:false})
+}

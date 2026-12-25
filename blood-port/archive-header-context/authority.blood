@@ -1,0 +1,290 @@
+// Independently pinned canonical historical archives, NOT peer/proof admission.
+// Every ancestry/cache relation derives from actual complete header metadata.
+namespace kaspa.archive_authority
+
+pub const MAX_ROWS:u64=512
+pub const MAX_PREIMAGE:u64=16384
+pub const MAX_BYTES:u64=2097152
+@derive(Copy,Eq)
+pub enum Profile { CustomPruning, GoReference }
+@derive(Copy) struct Params {k:u64,difficulty_cap:u64,median_cap:u64,merge_cap:u64}
+fn params(profile:Profile)->Params {
+    if profile is .CustomPruning {Params{k:20,difficulty_cap:32,median_cap:27,merge_cap:64}}
+    else {Params{k:124,difficulty_cap:661,median_cap:27,merge_cap:1240}}
+}
+pub struct HeaderInput {pub id:Vec<u8>,pub preimage:Vec<u8>}
+pub struct Record {
+    pub id:Vec<u8>,pub work_be:Vec<u8>,pub blue_score:u64,pub daa_score:u64,pub timestamp_ms:u64,pub bits:u32
+}
+pub struct Context {
+    pub row:u64,pub selected_parent:u64,pub direct_parents:Vec<u64>,
+    pub blues:Vec<u64>,pub reds:Vec<u64>,pub ordered_mergeset:Vec<u64>,
+    pub non_daa:Vec<u64>,pub eligible:Vec<u64>,
+    pub difficulty_samples:Vec<u64>,pub median_samples:Vec<u64>,
+    pub difficulty_cache:Vec<u64>,pub median_cache:Vec<u64>,
+    pub parent_difficulty_cache:Vec<u64>,pub parent_median_cache:Vec<u64>,
+    pub record:Record
+}
+pub struct VerifiedArchive {
+    // Private construction; raw header tuples, derived contexts, ancestry.
+    pin:Vec<u8>,profile:Profile,input:Vec<HeaderInput>,contexts:Vec<Context>,past:Vec<u64>,words:u64
+}
+@derive(Copy,Eq)
+pub enum Error {
+    Bounds, PinMissing, PinMismatch, BadIdentity, BadHeader, WrongGenesis,
+    BadTopology, InvalidIndirectParent, InvalidPruningReference, Coloring,
+    BlueMismatch, DaaMismatch, InvalidWindow, MissingHeader, ClaimedContextMismatch,
+    RelayNotDescendant
+}
+pub struct ContextClaim {
+    pub candidate:HeaderInput,pub selected_parent:u64,pub ordered_mergeset:Vec<u64>,
+    pub parent_difficulty_cache:Vec<u64>,pub parent_median_cache:Vec<u64>,
+    pub difficulty_cache:Vec<u64>,pub median_cache:Vec<u64>
+}
+pub struct AnchorReceipt {
+    pub anchor_row:u64,pub relay_row:u64,pub anchor_record:Record,pub relay_record:Record,
+    pub archive_pin:Vec<u8>,pub adoption_allowed:bool
+}
+fn genesis()->Vec<u8> {
+    [76,180,141,11,32,115,184,2,54,1,69,161,90,209,171,220,1,216,155,92,47,228,114,38,48,171,155,95,233,223,196,242]
+}
+fn append64(mut b:Vec<u8>,x:u64) {
+    for j in 0..8 {b.push(((x>>(8*j))&255).to_u8())}
+}
+fn bytes(a:[u8])->Vec<u8> {
+    let b:Vec<u8>=[]
+    for x in a{b.push(x)}
+    b
+}
+fn reverse(a:[u8])->Vec<u8>{
+    let b:Vec<u8>=[]
+    for j in 0..a.len(){b.push(a[a.len()-j-1])}
+    b
+}
+// Canonical order and raw bytes, policy code and exact counts are bound.
+// This is a commitment, not issuer authentication; expected comes externally.
+pub fn snapshot_pin(profile:Profile,input:[HeaderInput])->Option<Vec<u8>> {
+    if input.len()==0||input.len()>MAX_ROWS{return .None}
+    let out:Vec<u8>=[75,66,65,82,67,72,48,49] // KBARCH01
+    out.push(if profile is .CustomPruning {1u8}else{2u8})
+    append64(mut out,input.len())
+    let total:u64=0
+    for h in input {
+        if h.id.len()!=32||h.preimage.len()<182||h.preimage.len()>MAX_PREIMAGE
+            ||h.preimage.len()>MAX_BYTES-total{return .None}
+        total+=h.preimage.len()
+        for x in h.id {out.push(x)}
+        append64(mut out,h.preimage.len())
+        for x in h.preimage {out.push(x)}
+    }
+    .Some(bytes(std.crypto.sha256(out)))
+}
+fn digest(data:[u8])->Vec<u8> {
+    try { std.crypto.blake2b_keyed([66u8,108,111,99,107,72,97,115,104],bytes(data),32)? } catch {
+        std.crypto.Blake2bError.InvalidKeyLength=>[],
+        std.crypto.Blake2bError.InvalidOutputLength=>[]
+    }
+}
+fn lookup(input:[HeaderInput],id:[u8])->Option<u64> {
+    if id.len()!=32{return .None}
+    for j in 0..input.len(){if input[j].id==id{return .Some(j)}}
+    .None
+}
+fn ancestor(past:[u64],words:u64,a:u64,b:u64)->bool {
+    past[b*words+a/64]&(1u64<<(a%64))!=0
+}
+fn rank(headers:[kaspa.header.Header],input:[HeaderInput],a:u64,b:u64)->std.Ordering {
+    for j in 0..24{
+        if headers[a].blue_work_be[j]<headers[b].blue_work_be[j]{return .Less}
+        if headers[a].blue_work_be[j]>headers[b].blue_work_be[j]{return .Greater}
+    }
+    for j in 0..32{
+        if input[a].id[j]<input[b].id[j]{return .Less}
+        if input[a].id[j]>input[b].id[j]{return .Greater}
+    }
+    .Equal
+}
+fn update_cache(parent:[u64],samples:[u64],headers:[kaspa.header.Header],input:[HeaderInput],cap:u64)->Option<Vec<u64>>{
+    let v:Vec<u64>=[]
+    // Inputs are already independently derived. Order descending (work,hash).
+    for j in parent{v.push(j)}
+    for j in samples{v.push(j)}
+    v.sort_by {a,b=>rank(headers,input,b,a)}
+    for j in 1..v.len(){if v[j]==v[j-1]{return .None}}
+    let out:Vec<u64>=[]
+    let n=if v.len()>cap {cap}else{v.len()}
+    for j in 0..n{out.push(v[j])}
+    .Some(move out)
+}
+fn make_record(input:[HeaderInput],headers:[kaspa.header.Header],row:u64)->Record{
+    let h=headers[row]
+    Record{id:input[row].id.clone(),work_be:h.blue_work_be.clone(),blue_score:h.blue_score,
+        daa_score:h.daa_score,timestamp_ms:h.timestamp,bits:h.bits}
+}
+// Opens a complete genesis-rooted bounded snapshot with actual canonical
+// headers. No user-supplied graph rows, caches, DAA counts or GHOSTDAG witness.
+pub fn open_archive(profile:Profile,input:Vec<HeaderInput>,expected:[u8])->Result<VerifiedArchive,Error>{
+    if expected.len()!=32{return .Err(.PinMissing)}
+    let .Some(pin)=snapshot_pin(profile,input) else{return .Err(.Bounds)}
+    if pin!=expected{return .Err(.PinMismatch)}
+    let n=input.len()
+    let words=(n+63)/64
+    let past=Vec.filled(n*words,0u64)
+    let headers:Vec<kaspa.header.Header>=[]
+    let keys:Vec<kaspa.ghostdag_archive.BlockKey>=[]
+    let offsets:Vec<u64>=[0]
+    let edges:Vec<u64>=[]
+    for row in 0..n{
+        let r=input[row]
+        let .Some(h)=kaspa.header.parse_preimage(r.preimage) else{return .Err(.BadHeader)}
+        if digest(r.preimage)!=r.id||lookup(input[0..row],r.id).is_some(){return .Err(.BadIdentity)}
+        if r.id==Vec.filled(32,0u8)||r.id==Vec.filled(32,254u8){return .Err(.BadIdentity)}
+        if row==0{
+            if r.id!=genesis()||h.level_counts.len()!=0||h.blue_score!=0||h.daa_score!=0||
+                h.blue_work_be!=Vec.filled(24,0u8){return .Err(.WrongGenesis)}
+        }else{
+            if h.level_counts.len()==0||h.level_counts[0]==0||h.level_counts[0]>81{return .Err(.BadTopology)}
+        }
+        // Profile has max 255 levels and <=81 distinct parents per level.
+        // All references must be earlier known DAG ancestors. This checks
+        // structural membership, not exact proof-derived parent levels.
+        let .Some(own)=kaspa.blockwork.calc_work_be(h.bits) else{return .Err(.BadHeader)}
+        past[row*words+row/64]=1u64<<(row%64)
+        if row>0{
+            for j in 0..h.level_counts[0]{
+                let .Some(p)=lookup(input[0..row],h.parents[j*32..(j+1)*32]) else{return .Err(.BadTopology)}
+                for u in offsets[row]..edges.len(){
+                    let q=edges[u]
+                    if ancestor(past,words,p,q)||ancestor(past,words,q,p){return .Err(.BadTopology)}
+                }
+                edges.push(p)
+                for w in 0..words{past[row*words+w]=past[row*words+w]|past[p*words+w]}
+            }
+            let cur=h.level_counts[0]
+            for lev in 1..h.level_counts.len(){
+                let count=h.level_counts[lev]
+                if count==0||count>81{return .Err(.InvalidIndirectParent)}
+                let lv:Vec<u64>=[]
+                for q in cur..cur+count{
+                    let .Some(p)=lookup(input[0..row],h.parents[q*32..(q+1)*32]) else{return .Err(.InvalidIndirectParent)}
+                    if !ancestor(past,words,p,row){return .Err(.InvalidIndirectParent)}
+                    for z in lv{if ancestor(past,words,z,p)||ancestor(past,words,p,z){return .Err(.InvalidIndirectParent)}}
+                    lv.push(p)
+                }
+                cur+=count
+            }
+            let .Some(pp)=lookup(input[0..row],h.pruning_point) else{return .Err(.InvalidPruningReference)}
+            if !ancestor(past,words,pp,row){return .Err(.InvalidPruningReference)}
+        }
+        offsets.push(edges.len())
+        keys.push(kaspa.ghostdag_archive.BlockKey{hash:r.id.clone(),own_work_le:reverse(own)})
+        headers.push(move h)
+    }
+    let p=params(profile)
+    let .Some(colors)=kaspa.ghostdag_archive.color_dag(keys,offsets,edges,p.k) else{return .Err(.Coloring)}
+    let contexts:Vec<Context>=[Context{row:0,selected_parent:n,direct_parents:[],blues:[],reds:[],ordered_mergeset:[],
+        non_daa:[],eligible:[],difficulty_samples:[],median_samples:[],difficulty_cache:[],median_cache:[],
+        parent_difficulty_cache:[],parent_median_cache:[],record:make_record(input,headers,0)}]
+    for row in 1..n {
+        let c=colors[row];let h=headers[row];let sp=c.selected_parent
+        if c.blue_score!=h.blue_score||reverse(c.blue_work_le)!=h.blue_work_be{return .Err(.BlueMismatch)}
+        if c.blues.len()==0||c.blues[0]!=sp||c.blues.len()+c.reds.len()>p.merge_cap{return .Err(.Coloring)}
+        // Independently reconstructed all merge members; selected parent
+        // first, remaining blue/red together descending (work, raw hash).
+        let other:Vec<u64>=[]
+        for j in 1..c.blues.len(){other.push(c.blues[j])}
+        for j in c.reds{other.push(j)}
+        other.sort_by {a,b=>rank(headers,input,b,a)}
+        let order:Vec<u64>=[sp]
+        for j in other {order.push(j)}
+        let threshold=if c.blue_score>p.difficulty_cap*2{c.blue_score-p.difficulty_cap*2}else{0}
+        let eligible:Vec<u64>=[];let non:Vec<u64>=[]
+        let ds:Vec<u64>=[];let ms:Vec<u64>=[]
+        let daa=contexts[sp].record.daa_score
+        if sp==0&&order.len()!=1{return .Err(.BadTopology)}
+        for j in order{
+            if sp==0||headers[j].blue_score<threshold{non.push(j);continue}
+            if daa==18446744073709551615u64{return .Err(.DaaMismatch)}
+            daa+=1
+            eligible.push(j)
+            if daa%2==0{ds.push(j)}
+            if daa%10==0{ms.push(j)}
+        }
+        if daa!=h.daa_score{return .Err(.DaaMismatch)}
+        let pd=contexts[sp].difficulty_cache.clone()
+        let pm=contexts[sp].median_cache.clone()
+        let .Some(dw)=update_cache(pd,ds,headers,input,p.difficulty_cap) else{return .Err(.InvalidWindow)}
+        let .Some(mw)=update_cache(pm,ms,headers,input,p.median_cap) else{return .Err(.InvalidWindow)}
+        for j in dw{if j>=row||!ancestor(past,words,j,row){return .Err(.InvalidWindow)}}
+        for j in mw{if j>=row||!ancestor(past,words,j,row){return .Err(.InvalidWindow)}}
+        let direct:Vec<u64>=[]
+        for j in offsets[row]..offsets[row+1]{direct.push(edges[j])}
+        contexts.push(Context{row:row,selected_parent:sp,direct_parents:move direct,blues:c.blues.clone(),reds:c.reds.clone(),
+            ordered_mergeset:move order,non_daa:move non,eligible:move eligible,difficulty_samples:move ds,median_samples:move ms,
+            difficulty_cache:move dw,median_cache:move mw,parent_difficulty_cache:move pd,parent_median_cache:move pm,
+            record:make_record(input,headers,row)})
+    }
+    .Ok(VerifiedArchive{pin:move pin,profile:profile,input:input.clone(),contexts:move contexts,past:move past,words:words})
+}
+pub fn committed_pin(a:VerifiedArchive)->Vec<u8>{a.pin.clone()}
+pub fn archive_profile(a:VerifiedArchive)->Profile{a.profile}
+pub fn row_count(a:VerifiedArchive)->u64{a.contexts.len()}
+pub fn context_at(a:VerifiedArchive,row:u64)->Option<Context>{
+    if row>=a.contexts.len(){return .None}
+    .Some(a.contexts[row].clone())
+}
+pub fn context_for(a:VerifiedArchive,h:HeaderInput)->Result<Context,Error>{
+    let .Some(row)=lookup(a.input,h.id) else{return .Err(.MissingHeader)}
+    if a.input[row].preimage!=h.preimage{return .Err(.BadIdentity)}
+    .Ok(a.contexts[row].clone())
+}
+// Compare proof/header proposed context to the derived exact ordered lists.
+// This must not be treated as proof validity; only archived metadata binding.
+pub fn verify_claim(a:VerifiedArchive,c:ContextClaim)->Result<Context,Error>{
+    let .Ok(x)=context_for(a,c.candidate) else{return .Err(.MissingHeader)}
+    if x.selected_parent!=c.selected_parent||x.ordered_mergeset!=c.ordered_mergeset||
+        x.parent_difficulty_cache!=c.parent_difficulty_cache||x.parent_median_cache!=c.parent_median_cache||
+        x.difficulty_cache!=c.difficulty_cache||x.median_cache!=c.median_cache{return .Err(.ClaimedContextMismatch)}
+    .Ok(move x)
+}
+pub fn is_dag_ancestor(a:VerifiedArchive,x:[u8],y:[u8])->Option<bool>{
+    let .Some(i)=lookup(a.input,x) else{return .None}
+    let .Some(j)=lookup(a.input,y) else{return .None}
+    .Some(ancestor(a.past,a.words,i,j))
+}
+fn on_chain(a:VerifiedArchive,anchor:u64,tip:u64)->bool{
+    let row=tip
+    while true{
+        if row==anchor{return true}
+        if row==0{return false}
+        row=a.contexts[row].selected_parent
+    }
+    false
+}
+pub fn is_selected_ancestor(a:VerifiedArchive,x:[u8],y:[u8])->Option<bool>{
+    let .Some(i)=lookup(a.input,x) else{return .None}
+    let .Some(j)=lookup(a.input,y) else{return .None}
+    .Some(on_chain(a,i,j))
+}
+// Binds an archived anchor and relay, without accepting work asserted by
+// caller or permitting proof adoption. Selected-chain ancestry is deliberate.
+pub fn bind_anchor(a:VerifiedArchive,anchor:HeaderInput,relay:HeaderInput)->Result<AnchorReceipt,Error>{
+    let .Ok(x)=context_for(a,anchor) else{return .Err(.MissingHeader)}
+    let .Ok(y)=context_for(a,relay) else{return .Err(.MissingHeader)}
+    if !on_chain(a,x.row,y.row){return .Err(.RelayNotDescendant)}
+    .Ok(AnchorReceipt{anchor_row:x.row,relay_row:y.row,anchor_record:x.record.clone(),relay_record:y.record.clone(),
+        archive_pin:a.pin.clone(),adoption_allowed:false})
+}
+
+// A proof-side anchor may additionally be bound to the containing canonical
+// header's actual pruningPoint rather than a separate caller-selected hash.
+// Both linkages are selected-chain ancestry; not a pruning schedule check.
+pub fn bind_pruning_reference(a:VerifiedArchive,containing:HeaderInput,relay:HeaderInput)->Result<AnchorReceipt,Error>{
+    let .Ok(c)=context_for(a,containing) else{return .Err(.MissingHeader)}
+    let .Ok(r)=context_for(a,relay) else{return .Err(.MissingHeader)}
+    let .Some(h)=kaspa.header.parse_preimage(containing.preimage) else{return .Err(.BadHeader)}
+    let .Some(pp)=lookup(a.input,h.pruning_point) else{return .Err(.InvalidPruningReference)}
+    if !on_chain(a,pp,c.row)||!on_chain(a,c.row,r.row){return .Err(.RelayNotDescendant)}
+    .Ok(AnchorReceipt{anchor_row:pp,relay_row:r.row,anchor_record:a.contexts[pp].record.clone(),
+        relay_record:r.record.clone(),archive_pin:a.pin.clone(),adoption_allowed:false})
+}

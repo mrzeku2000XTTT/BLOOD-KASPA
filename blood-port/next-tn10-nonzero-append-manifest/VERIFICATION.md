@@ -6,8 +6,10 @@ Environment: `BLOOD_OFFLINE=1`, `BLOOD_TOOLCHAIN_AUTO=0`, `BLOOD_NO_VERDICT_CACH
 
 ```
 blood test --engine vm
-ok listed=0 picked=11 executed=11 passed=11 failed=0 skipped=0 refused=0
+listed=0 picked=12 executed=11 passed=11 failed=0 skipped=0 refused=1
 ```
+
+Exit code 2. The cold temp-dir test is refused: host effects require native execution. The other eleven tests passed.
 
 ```
 blood check
@@ -23,7 +25,7 @@ Native engine, with `vcvars64.bat` and `BLOOD_CC=C:\Program Files\LLVM\bin\clang
 
 ```
 blood test --engine native
-ok listed=0 picked=11 executed=11 passed=11 failed=0 skipped=0 refused=0
+ok listed=0 picked=12 executed=12 passed=12 failed=0 skipped=0 refused=0
 ```
 
-Pass count: 11 passed, 0 failed, on both engines. Lint findings: none. The manifest digest is `fa3581e4d54bf30e6ead827c9b0f7a48afb7876b393a5e09b637abfda8bbe0e1`.
+Native pass count: 12 passed, 0 failed. The extra test writes the manifest into a temp directory and reads it back. Lint findings: none. The manifest digest is `fa3581e4d54bf30e6ead827c9b0f7a48afb7876b393a5e09b637abfda8bbe0e1`.

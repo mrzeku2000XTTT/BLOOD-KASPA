@@ -1,6 +1,6 @@
 # Nonzero append state manifest
 
-Blood encodes the row 695 KBBIDX64 state manifest. This is not a disk writer and not score 27. The original fixture skips proof of work. There is no current authority.
+Blood encodes the row 695 KBBIDX64 state manifest. A native test writes that manifest into a temp directory and reads it back. The VM refuses that host-effect test. This is not the append commit and not score 27. The original fixture skips proof of work. There is no current authority.
 
 `generate.py` reads the public Custom450 archive, checks the published revision-0 shard objects against the 26 receipt, and writes `manifest.blood`. The manifest binds revision 2, row 695, 1,172 UTXO rows, parent manifest `2ebb13b4…`, the seven revision-1 shard objects, and the 57 reused revision-0 objects. Its digest is `fa3581e4d54bf30e6ead827c9b0f7a48afb7876b393a5e09b637abfda8bbe0e1`.
 

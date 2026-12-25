@@ -1,0 +1,282 @@
+// Replay only exact archived genesis-rooted direct prefixes. Public immutable
+// header digest evaluation for stored block level; no mining/nonce search,
+// real state mutation, transaction construction, or network admission.
+namespace kaspa.genesis_prefix
+
+pub struct SourceBlock {
+    pub id:Vec<u8>,
+    pub header_preimage:Vec<u8>,
+    pub body_wire:Vec<u8>
+}
+pub struct Frame {
+    pub source_row:u64,
+    pub id:Vec<u8>,
+    pub selected_parent:Vec<u8>,
+    pub blue_score:u64,
+    pub blue_work:Vec<u8>,
+    pub daa_score:u64,
+    pub bits:u32,
+    pub timestamp:u64,
+    pub past_median_time:u64,
+    pub header_parent_levels:u64,
+    pub evaluated_pow_le:Vec<u8>,
+    pub pow_meets_claimed_target:bool,
+    pub block_level:u64,
+    pub coinbase_id:Vec<u8>,
+    pub coinbase_full_hash:Vec<u8>,
+    pub subsidy:u64,
+    pub payout_count:u64,
+    pub accepted_parent_id:Vec<u8>,
+    pub accepted_parent_coinbase:Vec<u8>,
+    pub accepted_parent_index:u64,
+    pub sequence_commit:Vec<u8>,
+    pub utxo_commitment:Vec<u8>,
+    pub utxo_count:u64,
+    pub virtual_blue_score:u64,
+    pub virtual_blue_work:Vec<u8>,
+    pub virtual_daa_score:u64,
+    pub virtual_bits:u32,
+    pub virtual_past_median_time:u64,
+    pub virtual_daa_window_len:u64,
+    pub virtual_pmt_window_len:u64,
+    pub virtual_reward_subsidy:u64,
+    pub virtual_reward_fees:u64,
+    pub virtual_reward_script_version:u16,
+    pub virtual_reward_script:Vec<u8>,
+    pub virtual_sequence:kaspa.first_child.SequenceNext,
+    pub virtual_root:Vec<u8>,
+    pub virtual_utxo_count:u64
+}
+pub struct Prefix {
+    priv rules:kaspa.first_child.RuleSnapshot,
+    priv frames:Vec<Frame>,
+    priv block_state:kaspa.utxocommitment.Committed,
+    priv virtual_state:kaspa.utxocommitment.Committed
+}
+pub fn rules(p:Prefix)->kaspa.first_child.RuleSnapshot {p.rules.clone()}
+pub fn frames(p:Prefix)->Vec<Frame> {p.frames.clone()}
+pub fn block_state(p:Prefix)->kaspa.utxocommitment.Committed {p.block_state.clone()}
+pub fn virtual_state(p:Prefix)->kaspa.utxocommitment.Committed {p.virtual_state.clone()}
+@derive(Copy)
+pub enum Error {
+    WrongNetwork, NeedsCheckpointImport, UnsupportedPrefix, WrongArchiveIdentity,
+    FirstChild(kaspa.first_child.Error), BadHeaderHash, BadPowDigest,
+    UnsupportedBranch, WrongParentLevels, WrongVersion, WrongScore, WrongBits,
+    WrongTimestamp, WrongPruning, WrongSequence, WrongState, BadBody,
+    WrongCoinbase, WrongSubsidy, WrongPayout, Arithmetic
+}
+@derive(Copy)
+struct Level {bits:u64,level:u64}
+fn proof_level(proof:Vec<u8>,max_level:u64)->Option<Level> {
+    if proof.len()!=32 {return .None}
+    let bits:u64=0
+    for i in 0..32 {
+        let x=proof[31-i].to_u64()
+        if x!=0 {
+            let n:u64=0
+            while x>0 {x=x>>1;n+=1}
+            bits=8*(31-i)+n
+            break
+        }
+    }
+    .Some(Level{bits:bits,level:if bits>max_level {0} else {max_level-bits}})
+}
+fn add_work(a:Vec<u8>,b:Vec<u8>)->Option<Vec<u8>> {
+    if a.len()!=24 || b.len()!=24 {return .None}
+    let out:Vec<u8>=Vec.filled(24,0u8)
+    let carry:u64=0
+    for i in 0..24 {
+        let j=23-i
+        let n=a[j].to_u64()+b[j].to_u64()+carry
+        out[j]=(n&255).to_u8()
+        carry=n>>8
+    }
+    if carry!=0 {return .None}
+    .Some(move out)
+}
+fn append(mut a:Vec<u8>,b:Vec<u8>) {for v in b {a.push(v)}}
+fn le(mut a:Vec<u8>,x:u64) {for i in 0..8 {a.push(((x>>(i*8))&255).to_u8())}}
+fn d3(data:Vec<u8>,tag:Vec<u8>)->Vec<u8> {
+    let k:[u8;32]=[0u8;32]
+    for i in 0..tag.len() {k[i]=tag[i]}
+    let a=std.hash.blake3_keyed(k,data)
+    let out:Vec<u8>=[]
+    for b in a {out.push(b)}
+    out
+}
+fn next_sequence(g:kaspa.genesis_bootstrap.Metadata,prev:Frame,h:kaspa.header.Header,id:Vec<u8>,cb:kaspa.peerblockbody.TxWitness,virtual_blue:u64,virtual_daa:u64)->Option<kaspa.first_child.SequenceNext> {
+    // Sole active lane: prior virtual update becomes current persisted
+    // tip, no expiry within this <=2-block prefix and shallow shortcut.
+    let .Some(ctx)=kaspa.seqcommit.mergeset_context_hash(h.timestamp,virtual_daa,virtual_blue) else {return .None}
+    let .Some(al)=kaspa.seqcommit.activity_leaf(cb.id,cb.tx.version,0) else {return .None}
+    let .Some(lane)=kaspa.seqcommit.lane_key(cb.tx.subnet) else {return .None}
+    if lane!=prev.virtual_sequence.lane_key {return .None}
+    let .Some(tip)=kaspa.seqcommit.lane_tip_next(prev.virtual_sequence.next_lane_tip,lane,al,ctx) else {return .None}
+    let active_pre=tip.clone()
+    le(mut active_pre,virtual_blue)
+    let active=d3(active_pre,[83,101,113,67,111,109,109,105,116,65,99,116,105,118,101,76,101,97,102])
+    if active==Vec.filled(32,0u8) {return .None}
+    let node=lane.clone()
+    append(mut node,active)
+    let root=d3(node,[83,101,113,67,111,109,109,105,116,65,99,116,105,118,101,67,111,108,108,97,112,115,101,100,78,111,100,101])
+    let .Some(ph)=kaspa.txhash3.payload_digest(cb.tx.payload) else {return .None}
+    let mpl=id.clone()
+    let start:u64=0
+    while start<h.blue_work_be.len() && h.blue_work_be[start]==0 {start+=1}
+    le(mut mpl,h.blue_work_be.len()-start)
+    for i in start..h.blue_work_be.len() {mpl.push(h.blue_work_be[i])}
+    append(mut mpl,ph)
+    let payload=d3(mpl,[83,101,113,67,111,109,109,105,116,77,105,110,101,114,80,97,121,108,111,97,100,76,101,97,102])
+    let .Some(act)=kaspa.seqcommit.activity_root_hash(g.genesis_header_accepted_root,root) else {return .None}
+    let .Some(pd)=kaspa.seqcommit.payload_and_context_digest(ctx,payload) else {return .None}
+    let .Some(sr)=kaspa.seqcommit.seq_state_root(act,pd) else {return .None}
+    let .Some(sc)=kaspa.seqcommit.seq_commit(h.accepted_id_merkle_root,sr) else {return .None}
+    .Some(kaspa.first_child.SequenceNext{context_hash:move ctx,activity_leaf:move al,lane_key:move lane,
+        previous_lane_tip:prev.virtual_sequence.next_lane_tip.clone(),next_lane_tip:move tip,active_leaf:move active,
+        lanes_root:move root,miner_payload_leaf:move payload,activity_root:move act,payload_and_context:move pd,state_root:move sr,virtual_seq_commit:move sc})
+}
+fn second_hash(profile:kaspa.first_child.Profile)->Vec<u8> {
+    if profile is .Goref5000 {
+        return [34,97,133,109,166,224,175,124,156,20,0,82,154,245,72,164,80,227,198,16,84,26,81,63,234,90,94,69,211,240,208,3]
+    }
+    if profile is .GorefCustomPruning {
+        return [110,1,205,204,32,185,177,254,22,136,241,115,196,80,187,86,234,76,61,105,121,160,234,48,101,223,25,157,98,221,121,8]
+    }
+    []
+}
+fn init_first(seed:kaspa.genesis_bootstrap.Bootstrap,profile:kaspa.first_child.Profile,source:SourceBlock)->Result<Prefix,Error> {
+    if source.header_preimage.len()>65536 || source.body_wire.len()>65536 {return .Err(.UnsupportedPrefix)}
+    if !kaspa.header.matches_preimage_hash(source.header_preimage,source.id) {return .Err(.BadHeaderHash)}
+    let first=kaspa.first_child.verify_archive(seed,profile,source.header_preimage,source.body_wire)
+    if first is .Err(e) {return .Err(.FirstChild(e))}
+    let .Ok(w)=first else {return .Err(.WrongArchiveIdentity)}
+    let e=kaspa.first_child.evidence(w)
+    if source.id!=e.child_hash || !e.rules.skip_pow_configured {return .Err(.WrongArchiveIdentity)}
+    let .Some(h)=kaspa.header.parse_preimage(source.header_preimage) else {return .Err(.BadHeaderHash)}
+    // Evaluate only the original immutable archived header's proof digest
+    // because the original skip-PoW code still computes its block level.
+    let .Some(proof)=kaspa.pow_validation.check_claimed_header(h,source.id) else {return .Err(.BadPowDigest)}
+    let .Some(level)=proof_level(proof.pow_le,e.rules.max_block_level) else {return .Err(.BadPowDigest)}
+    let f=Frame{source_row:1,id:e.child_hash.clone(),selected_parent:e.child_selected_parent.clone(),
+        blue_score:e.child_blue_score,blue_work:e.child_blue_work.clone(),daa_score:e.child_daa_score,bits:e.child_bits,
+        timestamp:e.child_timestamp,past_median_time:e.child_past_median_time,header_parent_levels:h.level_counts.len(),
+        evaluated_pow_le:move proof.pow_le,pow_meets_claimed_target:proof.passed,block_level:level.level,
+        coinbase_id:e.child_coinbase_id.clone(),coinbase_full_hash:e.child_coinbase_full_hash.clone(),
+        subsidy:e.child_coinbase_subsidy,payout_count:e.child_coinbase_outputs,accepted_parent_id:e.child_accepted_block.clone(),
+        accepted_parent_coinbase:e.child_accepted_txid.clone(),accepted_parent_index:0,
+        sequence_commit:e.child_sequence_commit.clone(),utxo_commitment:e.child_utxo_commitment.clone(),utxo_count:e.child_utxo_count,
+        virtual_blue_score:e.virtual_blue_score,virtual_blue_work:e.virtual_blue_work.clone(),virtual_daa_score:e.virtual_daa_score,
+        virtual_bits:e.virtual_bits,virtual_past_median_time:e.virtual_past_median_time,virtual_daa_window_len:e.virtual_daa_window_len,
+        virtual_pmt_window_len:e.virtual_pmt_window_len,virtual_reward_subsidy:e.virtual_reward_subsidy,
+        virtual_reward_fees:e.virtual_reward_total_fees,virtual_reward_script_version:e.virtual_reward_script_version,
+        virtual_reward_script:e.virtual_reward_script.clone(),virtual_sequence:e.next_sequence.clone(),virtual_root:e.virtual_utxo_commitment.clone(),
+        virtual_utxo_count:e.virtual_utxo_count}
+    let state=kaspa.first_child.checked_empty_state(w)
+    .Ok(Prefix{rules:e.rules.clone(),frames:[move f],block_state:state.clone(),virtual_state:move state})
+}
+
+// Private second-step verifier; public entry is additionally pinned to exact
+// archived identity. Tests mutate independently rehashed controls here so
+// the real rules are exercised rather than only identity matching.
+fn step_second(seed:kaspa.genesis_bootstrap.Bootstrap,p:Prefix,source:SourceBlock)->Result<Prefix,Error> {
+    let g=kaspa.genesis_bootstrap.metadata(seed)
+    if p.frames.len()!=1 || source.header_preimage.len()>65536 || source.body_wire.len()>65536 {return .Err(.UnsupportedPrefix)}
+    let prev=p.frames[0]
+    let r=p.rules
+    let .Some(h)=kaspa.header.parse_preimage(source.header_preimage) else {return .Err(.BadHeaderHash)}
+    if !kaspa.header.matches_preimage_hash(source.header_preimage,source.id) {return .Err(.BadHeaderHash)}
+    if h.level_counts.len()==0 || h.level_counts[0]!=1 || h.parents[0..32]!=prev.id {return .Err(.UnsupportedBranch)}
+    // Sole direct parent occupies each level up to its immutable measured
+    // block level; the prior parent had only genesis ancestors and the
+    // parent builder omits higher arrays that reduce to singleton genesis.
+    if h.level_counts.len()!=prev.block_level+1 {return .Err(.WrongParentLevels)}
+    for i in 0..h.level_counts.len() {
+        if h.level_counts[i]!=1 || h.parents[32*i..32*i+32]!=prev.id {return .Err(.WrongParentLevels)}
+    }
+    let constants=kaspa.consensus_params.core_constants()
+    if h.version!=constants.block_version {return .Err(.WrongVersion)}
+    if h.blue_score!=prev.virtual_blue_score || h.blue_work_be!=prev.virtual_blue_work ||
+        h.daa_score!=prev.virtual_daa_score {return .Err(.WrongScore)}
+    if h.bits!=prev.virtual_bits {return .Err(.WrongBits)}
+    if h.timestamp<=prev.virtual_past_median_time {return .Err(.WrongTimestamp)}
+    if h.pruning_point!=g.genesis_hash {return .Err(.WrongPruning)}
+    if h.accepted_id_merkle_root!=prev.virtual_sequence.virtual_seq_commit {return .Err(.WrongSequence)}
+    let .Some(old_root)=kaspa.utxocommitment.root(p.virtual_state) else {return .Err(.Arithmetic)}
+    let old_count=kaspa.utxostate.count(kaspa.utxocommitment.current(p.virtual_state))
+    if h.utxo_commitment!=old_root || h.utxo_commitment!=prev.virtual_root || old_count!=prev.virtual_utxo_count {return .Err(.WrongState)}
+    let .Some(body)=kaspa.peerblockbody.decode_body(source.body_wire) else {return .Err(.BadBody)}
+    if body.hash_merkle_root!=h.hash_merkle_root || body.transactions.len()!=1 {return .Err(.BadBody)}
+    let cb=body.transactions[0]
+    let subnet:Vec<u8>=Vec.filled(20,0u8);subnet[0]=1
+    if cb.tx.version!=constants.tx_version_toccata || cb.tx.inputs.len()!=0 || cb.tx.outputs.len()!=1 ||
+        cb.tx.lock_time!=0 || cb.tx.gas!=0 || cb.tx.storage_mass!=0 || cb.tx.subnet!=subnet {return .Err(.WrongCoinbase)}
+    let .Valid(payload)=kaspa.coinbase_reward.deserialize_payload(.Devnet,cb.tx.payload) else {return .Err(.WrongCoinbase)}
+    // Actual archive custom 1 BPS always-active/deflation DAA0; month0
+    // remains 44e9 for these bounded scores. No default-net subsidy claim.
+    if h.daa_score>=2629800 || payload.blue_score!=h.blue_score || payload.subsidy!=44000000000 {
+        return .Err(.WrongSubsidy)
+    }
+    let output=cb.tx.outputs[0]
+    // Exact one eligible blue parent, fees0; compare to parent's derived
+    // source-payload reward/script, not current payload's miner choice.
+    if output.value!=prev.virtual_reward_subsidy || prev.virtual_reward_fees!=0 ||
+       output.script_version!=prev.virtual_reward_script_version || output.script!=prev.virtual_reward_script ||
+       output.has_covenant {return .Err(.WrongPayout)}
+    let .Some(proof)=kaspa.pow_validation.check_claimed_header(h,source.id) else {return .Err(.BadPowDigest)}
+    let .Some(level)=proof_level(proof.pow_le,r.max_block_level) else {return .Err(.BadPowDigest)}
+    let virtual_daa=h.daa_score+1
+    let virtual_blue=h.blue_score+1
+    let .Some(virtual_work)=add_work(h.blue_work_be,g.virtual_blue_work) else {return .Err(.Arithmetic)}
+    // At the next virtual state, the child coinbase output (actual parsed
+    // ID, ordinal, amount and script) becomes an offline logical UTXO.
+    let row=kaspa.utxostate.Record{tx_id:cb.id.clone(),index:0,amount:output.value,
+        script_version:output.script_version,script:output.script.clone(),daa_score:virtual_daa,coinbase:true,covenant_id:.None}
+    let diff=kaspa.utxostate.Diff{add:[move row],remove:[]}
+    let .Ok(next_state)=kaspa.utxocommitment.apply(p.virtual_state,diff) else {return .Err(.WrongState)}
+    let .Ok(back)=kaspa.utxocommitment.revert(next_state,diff) else {return .Err(.WrongState)}
+    if !kaspa.utxostate.equal(kaspa.utxocommitment.current(back),kaspa.utxocommitment.current(p.virtual_state)) {
+        return .Err(.WrongState)
+    }
+    let .Some(back_root)=kaspa.utxocommitment.root(back) else {return .Err(.Arithmetic)}
+    let .Some(next_root)=kaspa.utxocommitment.root(next_state) else {return .Err(.Arithmetic)}
+    if back_root!=old_root {return .Err(.WrongState)}
+    let .Some(seq)=next_sequence(g,prev,h,source.id,cb,virtual_blue,virtual_daa) else {return .Err(.WrongSequence)}
+    let vdaa_len=prev.virtual_daa_window_len+if virtual_daa%r.daa_sample_rate==0 {1} else {0}
+    let vpmt_len=prev.virtual_pmt_window_len+if virtual_daa%r.pmt_sample_rate==0 {1} else {0}
+    // Exact archive <=2-block class: still below minimum DAA samples, PMT
+    // zero (or one current sample would equal same timestamp).
+    if vdaa_len>=r.daa_min_size || vpmt_len>1 {return .Err(.UnsupportedPrefix)}
+    let frame=Frame{source_row:if r.profile is .Goref5000 {2} else {5},id:source.id.clone(),selected_parent:prev.id.clone(),
+        blue_score:h.blue_score,blue_work:h.blue_work_be.clone(),daa_score:h.daa_score,bits:h.bits,
+        timestamp:h.timestamp,past_median_time:prev.virtual_past_median_time,header_parent_levels:h.level_counts.len(),
+        evaluated_pow_le:move proof.pow_le,pow_meets_claimed_target:proof.passed,block_level:level.level,
+        coinbase_id:cb.id.clone(),coinbase_full_hash:cb.full_hash.clone(),subsidy:payload.subsidy,payout_count:1,
+        accepted_parent_id:prev.id.clone(),accepted_parent_coinbase:prev.coinbase_id.clone(),accepted_parent_index:0,
+        sequence_commit:h.accepted_id_merkle_root.clone(),utxo_commitment:move old_root,utxo_count:old_count,
+        virtual_blue_score:virtual_blue,virtual_blue_work:move virtual_work,virtual_daa_score:virtual_daa,
+        virtual_bits:h.bits,virtual_past_median_time:h.timestamp,virtual_daa_window_len:vdaa_len,virtual_pmt_window_len:vpmt_len,
+        virtual_reward_subsidy:payload.subsidy,virtual_reward_fees:0,virtual_reward_script_version:payload.script_version,
+        virtual_reward_script:payload.script_public_key.clone(),virtual_sequence:move seq,virtual_root:move next_root,
+        virtual_utxo_count:kaspa.utxostate.count(kaspa.utxocommitment.current(next_state))}
+    let fs=p.frames.clone()
+    fs.push(move frame)
+    .Ok(Prefix{rules:r.clone(),frames:move fs,block_state:p.virtual_state.clone(),virtual_state:move next_state})
+}
+
+pub fn replay_archive_prefix(seed:kaspa.genesis_bootstrap.Bootstrap,profile:kaspa.first_child.Profile,
+    sources:Vec<SourceBlock>)->Result<Prefix,Error> {
+    let g=kaspa.genesis_bootstrap.metadata(seed)
+    if g.trust is .CheckpointHeaderOnlyNeedsImport {return .Err(.NeedsCheckpointImport)}
+    if !(g.network is .Devnet) {return .Err(.WrongNetwork)}
+    if sources.len()==0 || sources.len()>2 || profile is .ConfiguredDefault {return .Err(.UnsupportedPrefix)}
+    let first=init_first(seed,profile,sources[0])
+    if first is .Err(e) {return .Err(e)}
+    let .Ok(p)=first else {return .Err(.WrongArchiveIdentity)}
+    if sources.len()==1 {return .Ok(move p)}
+    let expected=second_hash(profile)
+    if expected.len()==0 {return .Err(.UnsupportedBranch)}
+    // Only the actual direct chain rows, not arbitrary caller-generated
+    // skip-PoW inputs. The private step then independently checks metadata.
+    if sources[1].id!=expected {return .Err(.WrongArchiveIdentity)}
+    step_second(seed,p,sources[1])
+}

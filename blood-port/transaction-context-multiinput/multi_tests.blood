@@ -1,0 +1,99 @@
+namespace kaspa.multi_context
+fn hex_bytes(s:str)->Vec<u8>{
+    let b:Vec<u8>=[]
+    for i in 0..s.len()/2{
+        let a=s.byte(2*i);let c=s.byte(2*i+1)
+        b.push((if a>=97{a-87}else{a-48})*16+(if c>=97{c-87}else{c-48}))
+    }
+    move b
+}
+fn same(a:[u8],b:[u8])->bool{
+    if a.len()!=b.len(){return false}
+    for i in 0..a.len(){if a[i]!=b[i]{return false}}
+    true
+}
+test "outpoint lookup follows transaction order not view order" {
+    let t=mixed_tx();let v=mixed_view();let h=mixed_header()
+    let rev:Vec<kaspa.context_validation.UtxoEntry>=[v[2].clone(),v[1].clone(),v[0].clone()]
+    let .Ok(c)=check_context_rules(t,rev,h) else {assert false;return}
+    assert c.entry_indices[0]==2 && c.entry_indices[1]==1 && c.entry_indices[2]==0
+    let .Ok(a)=prepare_input(t,v,h,0) else {assert false;return}
+    let .Ok(b)=prepare_input(t,rev,h,0) else {assert false;return}
+    assert same(a.digest,b.digest)
+    assert same(a.key,b.key)
+}
+test "missing later and spent exact outpoint fail closed" {
+    let t=mixed_tx();let v=mixed_view();let h=mixed_header()
+    assert check_context_rules(t,v[0..2],h) is .Err(.MissingOutpoint(2))
+    v[1].unspent=false
+    assert check_context_rules(t,v,h) is .Err(.MissingOutpoint(1))
+    v[1].unspent=true;v[2].index+=1
+    assert check_context_rules(t,v,h) is .Err(.MissingOutpoint(2))
+}
+test "ambiguous matched entry and duplicate transaction input reject" {
+    let t=mixed_tx();let v=mixed_view();let h=mixed_header()
+    v.push(v[1].clone())
+    assert check_context_rules(t,v,h) is .Err(.AmbiguousOutpoint(1))
+    t.inputs[2].transaction_id=t.inputs[0].transaction_id;t.inputs[2].index=t.inputs[0].index
+    assert check_context_rules(t,v,h) is .Err(.Isolation(.TxDuplicateInputs))
+}
+test "absolute lock checks every input including later not finalized" {
+    let t=mixed_tx();let v=mixed_view();let h=mixed_header()
+    t.lock_time=h.header_daa_score;t.inputs[0].sequence=std.u64.MAX
+    assert check_context_rules(t,v,h) is .Err(.NotFinalized(1))
+    t.inputs[1].sequence=std.u64.MAX
+    assert check_context_rules(t,v,h) is .Err(.NotFinalized(2))
+    t.inputs[2].sequence=std.u64.MAX
+    assert check_context_rules(t,v,h) is .Ok(_)
+}
+test "coinbase maturity all inputs before amount checks" {
+    let t=mixed_tx();let v=mixed_view();let h=mixed_header()
+    v[0].amount=0;v[2].is_coinbase=true
+    h.pov_daa_score=v[2].block_daa_score+999
+    assert check_context_rules(t,v,h) is .Err(.ImmatureCoinbase(2))
+    h.pov_daa_score+=1
+    assert check_context_rules(t,v,h) is .Err(.InputAmountZero(0))
+}
+test "aggregate input overflow and MAX_SOMPI cap distinguished" {
+    let t=mixed_tx();let v=mixed_view();let h=mixed_header()
+    v[1].amount=std.u64.MAX
+    assert check_context_rules(t,v,h) is .Err(.InputAmountOverflow(1))
+    v[1].amount=2900000000000000000u64
+    assert check_context_rules(t,v,h) is .Err(.InputAmountTooHigh(1))
+}
+test "output overspend, mass mismatch, sequence rule order" {
+    let t=mixed_tx();let v=mixed_view();let h=mixed_header()
+    t.outputs[1].value=49000
+    assert check_context_rules(t,v,h) is .Err(.SpendTooHigh(61000,60000))
+    t.outputs[1].value=43000
+    let expected=t.storage_mass
+    t.storage_mass+=1;t.inputs[2].sequence=1000000
+    let .Err(e)=check_context_rules(t,v,h) else {assert false;return}
+    assert e==Rule.WrongMass(expected,expected+1)
+    t.storage_mass=expected
+    assert check_context_rules(t,v,h) is .Err(.SequenceLock(2))
+    t.inputs[2].sequence=0x8000000000000000
+    assert check_context_rules(t,v,h) is .Ok(_)
+}
+test "indexed invalid witness mode and signature key in later input" {
+    let t=mixed_tx();let v=mixed_view();let h=mixed_header()
+    assert prepare_input(t,v,h,3) is .Err(.InvalidInputIndex(3))
+    t.inputs[2].signature_script=[]
+    assert prepare_input(t,v,h,2) is .Err(.NoncanonicalWitness(2))
+    t=mixed_tx();t.inputs[1].signature_script[65]=0
+    assert verify_one_input(t,v,h,1) is .Err(.InvalidHashType(1,0))
+    t=mixed_tx();v[1].script[1]=0xff
+    assert verify_one_input(t,v,h,1) is .Err(.InvalidKey(1))
+}
+test "full proof fails closed on first known-invalid signature" {
+    assert validate_standard(mixed_tx(),mixed_view(),mixed_header()) is .Err(.InvalidSignature(0))
+}
+test "unsupported later version commitment and script fail closed" {
+    let t=mixed_tx();let v=mixed_view();let h=mixed_header()
+    v[2].script_version=1
+    assert check_context_rules(t,v,h) is .Err(.UnsupportedInputScriptVersion(2,1))
+    v[2].script_version=0;v[2].covenant_id=.Some([9u8;32])
+    assert check_context_rules(t,v,h) is .Err(.UnsupportedInputCovenant(2))
+    v[2].covenant_id=.None;t.inputs[1].commit=.Sigops(0)
+    assert check_context_rules(t,v,h) is .Err(.UnsupportedCommit(1))
+}

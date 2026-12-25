@@ -1,0 +1,247 @@
+// Exact bounded MuHash3072 over public data, pinned Rusty Kaspa v2.3.0.
+// Field p=2^3072-1103717. No wallet, signatures, network, or secrets.
+namespace kaspa.utxocommitment
+
+pub const ELEMENT_BYTES:u64=384
+pub const MAX_ELEMENT_BYTES:u64=65631 // max UTXO preimage = 63+64KiB+32, see row cap below
+pub const MAX_INVERSE_STEPS:u64=24576
+pub struct MuHash {
+    priv numerator:std.bigint.BigInt,
+    priv denominator:std.bigint.BigInt
+}
+pub struct Committed {
+    priv state:kaspa.utxostate.State,
+    priv accumulator:MuHash
+}
+@derive(Copy)
+pub enum Error {
+    InvalidElement, InvalidField, StateRejected, Arithmetic
+}
+
+priv fn prime()->std.bigint.BigInt {
+    std.bigint.BigInt.sub(std.bigint.BigInt.one().shl(3072),std.bigint.BigInt.from_u64(1103717))
+}
+priv fn mask()->std.bigint.BigInt {
+    std.bigint.BigInt.sub(std.bigint.BigInt.one().shl(3072),std.bigint.BigInt.one())
+}
+
+priv fn from_le(bytes:[u8])->std.bigint.BigInt {
+    let out=std.bigint.BigInt.zero()
+    // Public fixed-width element and state formats little endian.
+    for i in 0..bytes.len()/8 {
+        let limb:u64=0
+        let start=bytes.len()-8*(i+1)
+        for j in 0..8 {limb=limb|(bytes[start+j].to_u64()<<(8*j))}
+        out=std.bigint.BigInt.add(out.shl(64),std.bigint.BigInt.from_u64(limb))
+    }
+    out
+}
+priv fn to_le(n:std.bigint.BigInt)->Vec<u8> {
+    let out:Vec<u8>=[]
+    let rest=n.clone()
+    for _ in 0..48 {
+        let limb=rest.to_u64_wrapping()
+        for i in 0..8 {out.push(((limb>>(8*i))&255).to_u8())}
+        rest=rest.shr(64)
+    }
+    move out
+}
+
+// Exact pseudo-Mersenne reduction. A product of two canonical residues
+// is <2^6144. Fold high bits using 2^3072 ≡ 1103717 (mod p). At most
+// three folds are needed under that input bound, then one subtraction.
+priv fn reduce(n:std.bigint.BigInt)->std.bigint.BigInt {
+    let x=n.clone()
+    let lowmask=mask()
+    let delta=std.bigint.BigInt.from_u64(1103717)
+    while x.bit_len()>3072 {
+        let hi=x.shr(3072)
+        let lo=std.bigint.BigInt.bit_and(x,lowmask)
+        x=std.bigint.BigInt.add(lo,std.bigint.BigInt.mul(hi,delta))
+    }
+    let p=prime()
+    if x>=p {x=std.bigint.BigInt.sub(x,p)}
+    x
+}
+priv fn product(a:std.bigint.BigInt,b:std.bigint.BigInt)->std.bigint.BigInt {
+    reduce(std.bigint.BigInt.mul(a,b))
+}
+priv fn even(a:std.bigint.BigInt)->bool {a.to_u64_wrapping()&1==0}
+priv fn halve(a:std.bigint.BigInt,p:std.bigint.BigInt)->std.bigint.BigInt {
+    if even(a) {a.shr(1)} else {std.bigint.BigInt.add(a,p).shr(1)}
+}
+priv fn difference(a:std.bigint.BigInt,b:std.bigint.BigInt,p:std.bigint.BigInt)->std.bigint.BigInt {
+    if a>=b {std.bigint.BigInt.sub(a,b)}
+    else {std.bigint.BigInt.sub(std.bigint.BigInt.add(a,p),b)}
+}
+
+// Binary modular inverse, using nonnegative exact BigInt coefficients in
+// [0,p). No divisions or secret-dependent key operations. Data is public.
+// Upstream U3072::inverse explicitly returns zero for a zero field value.
+priv fn inverse(a:std.bigint.BigInt)->Option<std.bigint.BigInt> {
+    if a.is_zero() {return .Some(std.bigint.BigInt.zero())}
+    let one=std.bigint.BigInt.one()
+    if a==one {return .Some(one)}
+    let p=prime()
+    let u=a.clone()
+    let v=p.clone()
+    let x=one.clone()
+    let y=std.bigint.BigInt.zero()
+    let steps:u64=0
+    while u!=one && v!=one {
+        if steps>=MAX_INVERSE_STEPS || u.is_zero() || v.is_zero() {return .None}
+        steps+=1
+        if even(u) {
+            u=u.shr(1)
+            x=halve(x,p)
+        } else if even(v) {
+            v=v.shr(1)
+            y=halve(y,p)
+        } else if u>=v {
+            u=std.bigint.BigInt.sub(u,v)
+            x=difference(x,y,p)
+        } else {
+            v=std.bigint.BigInt.sub(v,u)
+            y=difference(y,x,p)
+        }
+    }
+    let result=if u==one {x.clone()} else {y.clone()}
+    if product(a,result)!=one {return .None}
+    .Some(move result)
+}
+
+priv fn hash32(domain:[u8],data:[u8])->Option<Vec<u8>> {
+    let out:[u8;32]=[0u8;32]
+    let result=try std.crypto.blake2b_keyed_into(domain,data,mut out)
+    if result is .Err {return .None}
+    let bytes:Vec<u8>=[]
+    for i in 0..32 {bytes.push(out[i])}
+    .Some(move bytes)
+}
+
+// Rand ChaCha20Rng::from_seed produces ChaCha20 stream bytes with all-zero
+// stream ID and block counter 0. At block indices 0..5 its state equals
+// the IETF block primitive's counter and zero 96-bit nonce.
+pub fn element_bytes(data:[u8])->Option<Vec<u8>> {
+    if data.len()>MAX_ELEMENT_BYTES {return .None}
+    let .Some(seed)=hash32(b"MuHashElement",data) else {return .None}
+    let key:[u8;32]=[0u8;32]
+    for i in 0..32 {key[i]=seed[i]}
+    let nonce:[u8;12]=[0u8;12]
+    let out:Vec<u8>=[]
+    for counter in 0..6 {
+        let block:[u8;64]=[0u8;64]
+        std.crypto.chacha20_block(key,counter.to_u32(),nonce,mut block)
+        for i in 0..64 {out.push(block[i])}
+    }
+    .Some(move out)
+}
+
+pub fn empty()->MuHash {
+    MuHash {numerator:std.bigint.BigInt.one(),denominator:std.bigint.BigInt.one()}
+}
+pub fn insert(m:MuHash,data:[u8])->Option<MuHash> {
+    let .Some(raw)=element_bytes(data) else {return .None}
+    .Some(MuHash {numerator:product(m.numerator,reduce(from_le(raw))),denominator:m.denominator.clone()})
+}
+pub fn remove(m:MuHash,data:[u8])->Option<MuHash> {
+    let .Some(raw)=element_bytes(data) else {return .None}
+    .Some(MuHash {numerator:m.numerator.clone(),denominator:product(m.denominator,reduce(from_le(raw)))})
+}
+pub fn combine(a:MuHash,b:MuHash)->MuHash {
+    MuHash {numerator:product(a.numerator,b.numerator),denominator:product(a.denominator,b.denominator)}
+}
+pub fn serialize(m:MuHash)->Option<Vec<u8>> {
+    let .Some(i)=inverse(m.denominator) else {return .None}
+    .Some(to_le(product(m.numerator,i)))
+}
+pub fn deserialize(bytes:[u8])->Option<MuHash> {
+    if bytes.len()!=ELEMENT_BYTES {return .None}
+    let n=from_le(bytes)
+    if n>=prime() {return .None}
+    .Some(MuHash {numerator:move n,denominator:std.bigint.BigInt.one()})
+}
+pub fn finalize(m:MuHash)->Option<Vec<u8>> {
+    let .Some(bytes)=serialize(m) else {return .None}
+    hash32(b"MuHashFinalize",bytes)
+}
+
+priv fn le(mut bytes:Vec<u8>,n:u64,width:u64) {
+    for i in 0..width {bytes.push(((n>>(8*i))&255).to_u8())}
+}
+
+// Actual consensus preimage, not DB bincode! Raw hash, full LE u32 index,
+// LE DAA, LE amount, bool byte, script version, LE u64 script length,
+// script bytes, OPTIONAL raw covenant ID with no tag.
+pub fn utxo_bytes(r:kaspa.utxostate.Record)->Option<Vec<u8>> {
+    if r.tx_id.len()!=32 || r.script.len()>kaspa.utxostate.MAX_SCRIPT_BYTES {return .None}
+    if r.covenant_id is .Some(value) {if value.len()!=32 {return .None}}
+    let bytes=r.tx_id.clone()
+    le(mut bytes,r.index.to_u64(),4)
+    le(mut bytes,r.daa_score,8)
+    le(mut bytes,r.amount,8)
+    bytes.push(if r.coinbase {1} else {0})
+    le(mut bytes,r.script_version.to_u64(),2)
+    le(mut bytes,r.script.len(),8)
+    for b in r.script {bytes.push(b)}
+    if r.covenant_id is .Some(cid) {for b in cid {bytes.push(b)}}
+    if bytes.len()>MAX_ELEMENT_BYTES {return .None}
+    .Some(move bytes)
+}
+
+pub fn insert_utxo(m:MuHash,row:kaspa.utxostate.Record)->Option<MuHash> {
+    let .Some(bytes)=utxo_bytes(row) else {return .None}
+    insert(m,bytes)
+}
+pub fn remove_utxo(m:MuHash,row:kaspa.utxostate.Record)->Option<MuHash> {
+    let .Some(bytes)=utxo_bytes(row) else {return .None}
+    remove(m,bytes)
+}
+
+// Use only for a validated diff; raw MuHash is a multiset, so it cannot
+// independently establish presence, uniqueness, or spending authorization.
+pub fn update(m:MuHash,d:kaspa.utxostate.Diff,reverse:bool)->Option<MuHash> {
+    if d.remove.len()>kaspa.utxostate.MAX_SIDE_ROWS || d.add.len()>kaspa.utxostate.MAX_SIDE_ROWS {return .None}
+    let removals=if reverse {d.add.clone()} else {d.remove.clone()}
+    let add=if reverse {d.remove.clone()} else {d.add.clone()}
+    let out=m.clone()
+    let payload:u64=0
+    for r in removals {
+        let .Some(bytes)=utxo_bytes(r) else {return .None}
+        if bytes.len()>kaspa.utxostate.MAX_STATE_PAYLOAD-payload {return .None}
+        payload+=bytes.len()
+        let .Some(next)=remove(out,bytes) else {return .None}
+        out=move next
+    }
+    for r in add {
+        let .Some(bytes)=utxo_bytes(r) else {return .None}
+        if bytes.len()>kaspa.utxostate.MAX_STATE_PAYLOAD-payload {return .None}
+        payload+=bytes.len()
+        let .Some(next)=insert(out,bytes) else {return .None}
+        out=move next
+    }
+    .Some(move out)
+}
+
+pub fn from_rows(rows:[kaspa.utxostate.Record])->Result<Committed,Error> {
+    let .Ok(s)=kaspa.utxostate.from_rows(rows) else {return .Err(.StateRejected)}
+    let m=empty()
+    for row in rows {
+        let .Some(next)=insert_utxo(m,row) else {return .Err(.InvalidElement)}
+        m=move next
+    }
+    .Ok(Committed {state:move s,accumulator:move m})
+}
+pub fn current(c:Committed)->kaspa.utxostate.State {c.state.clone()}
+pub fn accumulator(c:Committed)->MuHash {c.accumulator.clone()}
+pub fn root(c:Committed)->Option<Vec<u8>> {finalize(c.accumulator)}
+pub fn apply(c:Committed,d:kaspa.utxostate.Diff)->Result<Committed,Error> {
+    let .Ok(s)=kaspa.utxostate.apply(c.state,d) else {return .Err(.StateRejected)}
+    let .Some(m)=update(c.accumulator,d,false) else {return .Err(.InvalidElement)}
+    .Ok(Committed {state:move s,accumulator:move m})
+}
+pub fn revert(c:Committed,d:kaspa.utxostate.Diff)->Result<Committed,Error> {
+    let .Ok(s)=kaspa.utxostate.revert(c.state,d) else {return .Err(.StateRejected)}
+    let .Some(m)=update(c.accumulator,d,true) else {return .Err(.InvalidElement)}
+    .Ok(Committed {state:move s,accumulator:move m})
+}

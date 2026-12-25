@@ -1,0 +1,363 @@
+// Selected-parent tree, bounded in-memory staging. Algorithms correspond to
+// pinned tree.rs and reindex.rs; DAG/FCS mutation and deletion are separate.
+namespace kaspa.reachabilityintegrated
+
+pub struct Tree {
+    priv parents:Vec<u64>,
+    priv heights:Vec<u64>,
+    priv intervals:Vec<Interval>,
+    priv root:u64,
+    priv depth:u64,
+    priv slack:u64,
+    priv normal:u64,
+    priv before:u64,
+    priv after:u64,
+    priv root_reclaim:u64,
+    priv shifts:u64,
+    priv moved:u64
+}
+@derive(Copy)
+pub struct Stats {
+    normal:u64,before:u64,after:u64,root_reclaim:u64,shifts:u64,moved:u64
+}
+pub fn initialize(iv:Interval,depth:u64,slack:u64)->Option<Tree> {
+    if !valid(iv)||length(iv)==0||length(iv)>MAX_CAPACITY||depth==0||depth>MAX_VERTICES||slack==0||slack>MAX_CAPACITY {return .None}
+    .Some(Tree {parents:[ROOT_PARENT],heights:[0],intervals:[iv],root:0,depth:depth,slack:slack,
+        normal:0,before:0,after:0,root_reclaim:0,shifts:0,moved:0})
+}
+pub fn count(t:Tree)->u64 {t.parents.len()}
+pub fn reindex_root(t:Tree)->u64 {t.root}
+pub fn stats(t:Tree)->Stats {
+    Stats {normal:t.normal,before:t.before,after:t.after,root_reclaim:t.root_reclaim,shifts:t.shifts,moved:t.moved}
+}
+pub fn row_interval(t:Tree,row:u64)->Option<Interval> {
+    if row>=count(t){return .None}
+    .Some(t.intervals[row])
+}
+pub fn row_height(t:Tree,row:u64)->Option<u64> {
+    if row>=count(t){return .None}
+    .Some(t.heights[row])
+}
+fn clone_tree(t:Tree)->Tree {
+    Tree {parents:t.parents.clone(),heights:t.heights.clone(),intervals:t.intervals.clone(),
+        root:t.root,depth:t.depth,slack:t.slack,normal:t.normal,before:t.before,after:t.after,
+        root_reclaim:t.root_reclaim,shifts:t.shifts,moved:t.moved}
+}
+fn children(t:Tree,p:u64)->Vec<u64> {
+    let out:Vec<u64>=[]
+    for row in p+1..count(t) {if t.parents[row]==p {out.push(row)}}
+    move out
+}
+fn chain_links(t:Tree,a:u64,b:u64)->bool {
+    let x=b
+    while true {
+        if x==a{return true}
+        if x==0{return false}
+        x=t.parents[x]
+    }
+    false
+}
+fn next_link(t:Tree,a:u64,b:u64)->Option<u64> {
+    if a==b{return .None}
+    let x=b
+    while x!=0 {
+        if t.parents[x]==a{return .Some(x)}
+        x=t.parents[x]
+    }
+    .None
+}
+pub fn is_chain_ancestor(t:Tree,a:u64,b:u64)->Option<bool> {
+    if a>=count(t)||b>=count(t){return .None}
+    .Some(contains_raw(t.intervals[a],t.intervals[b]))
+}
+pub fn validate(t:Tree)->bool {
+    let n=count(t)
+    if n==0||n>MAX_VERTICES||t.root>=n{return false}
+    for row in 0..n {
+        let iv=t.intervals[row]
+        if !valid(iv)||length(iv)==0 {return false}
+        let cs=children(t,row)
+        for j in 0..cs.len() {
+            let c=t.intervals[cs[j]]
+            if !strict_raw(iv,c){return false}
+            if j>0&&t.intervals[cs[j-1]].end+1!=c.start{return false}
+        }
+    }
+    true
+}
+pub fn verify_all(t:Tree)->bool {
+    if !validate(t){return false}
+    for a in 0..count(t) {
+        for b in 0..count(t) {
+            if contains_raw(t.intervals[a],t.intervals[b])!=chain_links(t,a,b){return false}
+        }
+    }
+    true
+}
+fn counts(t:Tree)->Vec<u64> {
+    let out:Vec<u64>=[]
+    for row in 0..count(t){out.push(1)}
+    for j in 0..count(t)-1 {
+        let row=count(t)-1-j
+        out[t.parents[row]]+=out[row]
+    }
+    move out
+}
+fn propagate(mut t:Tree,root:u64,sizes:[u64])->bool {
+    if !valid(t.intervals[root])||length(t.intervals[root])<sizes[root]{return false}
+    for row in root..count(t) {
+        if !chain_links(t,root,row){continue}
+        let cs=children(t,row)
+        if cs.len()==0{continue}
+        let iv=t.intervals[row]
+        let ns:Vec<u64>=[]
+        for c in cs{ns.push(sizes[c])}
+        let .Some(parts)=split_exponential(Interval {start:iv.start,end:iv.end-1},ns) else {return false}
+        for j in 0..cs.len(){t.intervals[cs[j]]=parts[j]}
+    }
+    true
+}
+fn remaining(t:Tree,row:u64,before:bool)->Option<u64> {
+    let cs=children(t,row)
+    let iv=t.intervals[row]
+    if !valid(iv)||length(iv)==0{return .None}
+    if cs.len()==0{return .Some(length(iv)-1)}
+    if before {
+        let first=t.intervals[cs[0]].start
+        if first<iv.start{return .None}
+        return .Some(first-iv.start)
+    }
+    let last=t.intervals[cs[cs.len()-1]].end
+    if last>=iv.end{return .None}
+    .Some(iv.end-1-last)
+}
+fn add(a:u64,b:u64)->Option<u64> {
+    if b>std.u64.MAX-a{return .None}
+    .Some(a+b)
+}
+fn sub(a:u64,b:u64)->Option<u64> {
+    if b>a{return .None}
+    .Some(a-b)
+}
+// Reclaim uses mirrored interval operations. before=true shrinks from
+// the start, shifts earlier siblings forward, and expands allocation end.
+fn shrink(mut t:Tree,row:u64,d:u64,before:bool)->bool {
+    let iv=t.intervals[row]
+    if d>length(iv){return false}
+    if before {
+        let .Some(a)=add(iv.start,d) else {return false}
+        t.intervals[row]=Interval {start:a,end:iv.end}
+    } else {
+        let .Some(b)=sub(iv.end,d) else {return false}
+        t.intervals[row]=Interval {start:iv.start,end:b}
+    }
+    valid(t.intervals[row])
+}
+fn offset_sibling(mut t:Tree,sibling:u64,allocation:u64,d:u64,before:bool,sizes:[u64])->bool {
+    let iv=t.intervals[sibling]
+    let a=iv.start
+    let b=iv.end
+    if before {
+        let .Some(new_b)=add(b,d) else {return false}
+        b=new_b
+        if sibling!=allocation {
+            let .Some(new_a)=add(a,d) else {return false}
+            a=new_a
+        }
+    } else {
+        let .Some(new_a)=sub(a,d) else {return false}
+        a=new_a
+        if sibling!=allocation {
+            let .Some(new_b)=sub(b,d) else {return false}
+            b=new_b
+        }
+    }
+    t.intervals[sibling]=Interval {start:a,end:b}
+    if !propagate(mut t,sibling,sizes){return false}
+    if sibling!=allocation{t.shifts+=1}
+    true
+}
+fn offset_siblings(mut t:Tree,current:u64,allocation:u64,d:u64,before:bool,sizes:[u64])->bool {
+    let cs=children(t,t.parents[current])
+    let pivot=cs.len()
+    for j in 0..cs.len(){if cs[j]==current{pivot=j;break}}
+    if pivot==cs.len(){return false}
+    if before {
+        for j in 0..pivot {
+            let row=cs[pivot-1-j]
+            if !offset_sibling(mut t,row,allocation,d,true,sizes){return false}
+            if row==allocation{break}
+        }
+    } else {
+        for j in pivot+1..cs.len() {
+            let row=cs[j]
+            if !offset_sibling(mut t,row,allocation,d,false,sizes){return false}
+            if row==allocation{break}
+        }
+    }
+    true
+}
+fn reclaim(mut t:Tree,allocation:u64,common:u64,required:u64,sizes:[u64])->bool {
+    let .Some(chosen)=next_link(t,common,t.root) else {return false}
+    let before=t.intervals[allocation].start<t.intervals[chosen].start
+    let total:u64=0
+    let path_len:u64=0
+    let path_slack:u64=0
+    let cur=chosen
+    while true {
+        if cur==t.root {
+            // All operands are bounded; subtraction explicitly rejects
+            // a pathological shortened-capacity case instead of wrapping.
+            let .Some(d)=sub(required+t.slack*path_len,total) else {return false}
+            if !shrink(mut t,cur,d,before)||!propagate(mut t,cur,sizes)
+                ||!offset_siblings(mut t,cur,allocation,d,before,sizes){return false}
+            path_slack=t.slack
+            t.root_reclaim+=1
+            break
+        }
+        let .Some(free)=remaining(t,cur,before) else {return false}
+        total+=free
+        if total>=required {
+            let d=free-(total-required)
+            if !shrink(mut t,cur,d,before)||!offset_siblings(mut t,cur,allocation,d,before,sizes){return false}
+            break
+        }
+        let .Some(next)=next_link(t,cur,t.root) else {return false}
+        cur=next
+        path_len+=1
+    }
+    while true {
+        cur=t.parents[cur]
+        if cur==common{break}
+        let .Some(free)=remaining(t,cur,before) else {return false}
+        let .Some(d)=sub(free,path_slack) else {return false}
+        if !shrink(mut t,cur,d,before)||!offset_siblings(mut t,cur,allocation,d,before,sizes){return false}
+    }
+    if before {t.before+=1} else {t.after+=1}
+    true
+}
+fn reallocate(mut t:Tree,row:u64)->bool {
+    let sizes=counts(t)
+    let current=row
+    while length(t.intervals[current])<sizes[current] {
+        if current==0||current==t.root{return false}
+        let p=t.parents[current]
+        if p!=t.root&&chain_links(t,p,t.root) {
+            return reclaim(mut t,current,p,sizes[current],sizes)
+        }
+        current=p
+    }
+    if !propagate(mut t,current,sizes){return false}
+    t.normal+=1
+    true
+}
+pub fn append(mut t:Tree,p:u64)->Option<u64> {
+    let n=count(t)
+    if n>=MAX_VERTICES||p>=n{return .None}
+    let stage=clone_tree(t)
+    let iv=stage.intervals[p]
+    let a=iv.start
+    for c in children(stage,p){a=stage.intervals[c].end+1}
+    let free=Interval {start:a,end:iv.end-1}
+    if !valid(free){return .None}
+    stage.parents.push(p)
+    stage.heights.push(stage.heights[p]+1)
+    if length(free)==0 {
+        stage.intervals.push(free)
+        if !reallocate(mut stage,n){return .None}
+    } else {
+        let .Some((left,_))=split_half(free) else {return .None}
+        stage.intervals.push(left)
+    }
+    if !validate(stage){return .None}
+    t=move stage
+    .Some(n)
+}
+
+// Height-window and reorg hysteresis of find_next_reindex_root. A hint
+// equal to the current root gives no unchecked next child (BadQuery).
+pub fn next_root(t:Tree,hint:u64)->Option<(u64,u64)> {
+    if hint>=count(t){return .None}
+    let ancestor=t.root
+    let next=t.root
+    let h=t.heights[hint]
+    if !chain_links(t,t.root,hint) {
+        let old_height=t.heights[t.root]
+        if h<old_height||h-old_height<t.slack{return .Some((t.root,t.root))}
+        let common=hint
+        while !chain_links(t,common,t.root) {
+            if common==0{return .None}
+            common=t.parents[common]
+        }
+        ancestor=common
+        next=common
+    }
+    while true {
+        let .Some(child)=next_link(t,next,hint) else {return .None}
+        let c=t.heights[child]
+        if h<c{return .None}
+        if h-c<t.depth{break}
+        next=child
+    }
+    .Some((ancestor,next))
+}
+fn concentrate(mut t:Tree,p:u64,child:u64,final_root:bool,sizes:[u64])->bool {
+    let cs=children(t,p)
+    let pivot=cs.len()
+    for j in 0..cs.len(){if cs[j]==child{pivot=j;break}}
+    if pivot==cs.len(){return false}
+    let before:u64=0
+    let after:u64=0
+    for j in 0..pivot{before+=sizes[cs[j]]}
+    for j in pivot+1..cs.len(){after+=sizes[cs[j]]}
+    let parent=t.intervals[p]
+    let .Some(a)=add(parent.start,t.slack) else {return false}
+    let .Some(b)=sub(parent.end,t.slack+1) else {return false}
+    let .Some(new_a)=add(a,before) else {return false}
+    let .Some(new_b)=sub(b,after) else {return false}
+    let allocation=Interval {start:new_a,end:new_b}
+    if !valid(allocation)||length(allocation)<sizes[child]{return false}
+    let pos=a
+    for j in 0..pivot {
+        let sibling=cs[j]
+        let size=sizes[sibling]
+        let .Some(end)=add(pos,size-1) else {return false}
+        t.intervals[sibling]=Interval {start:pos,end:end}
+        if !propagate(mut t,sibling,sizes){return false}
+        pos=end+1
+    }
+    pos=new_b+1
+    for j in pivot+1..cs.len() {
+        let sibling=cs[j]
+        let size=sizes[sibling]
+        let .Some(end)=add(pos,size-1) else {return false}
+        t.intervals[sibling]=Interval {start:pos,end:end}
+        if !propagate(mut t,sibling,sizes){return false}
+        pos=end+1
+    }
+    if final_root&&!contains_raw(allocation,t.intervals[child]) {
+        let .Some(na)=add(new_a,t.slack) else {return false}
+        let .Some(nb)=sub(new_b,t.slack) else {return false}
+        t.intervals[child]=Interval {start:na,end:nb}
+        if !propagate(mut t,child,sizes){return false}
+    }
+    t.intervals[child]=allocation
+    true
+}
+pub fn hint(mut t:Tree,hint:u64)->Option<u64> {
+    let .Some((start,next))=next_root(t,hint) else {return .None}
+    if next==t.root{return .Some(next)}
+    let stage=clone_tree(t)
+    let sizes=counts(stage)
+    let a=start
+    while a!=next {
+        let .Some(child)=next_link(stage,a,next) else {return .None}
+        if !concentrate(mut stage,a,child,child==next,sizes){return .None}
+        a=child
+    }
+    stage.root=next
+    stage.moved+=1
+    if !validate(stage){return .None}
+    t=move stage
+    .Some(next)
+}

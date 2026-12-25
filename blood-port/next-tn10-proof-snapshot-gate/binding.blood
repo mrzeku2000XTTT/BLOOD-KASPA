@@ -1,0 +1,119 @@
+// Canonical proof-to-snapshot CONTENT binding. A receipt from transport,
+// even a successfully correlated peer response, is not consensus authority.
+// No network, filesystem, request emission, or active-state issuer.
+namespace kaspa.tn10_proof_snapshot
+
+pub const MAX_REVIEW_REFS:u64=4096
+pub const MAX_REVIEW_UNIQUE:u64=128
+@derive(Copy,Eq)
+pub enum Error{Bounds,Proof,Identity,Generation,Header,Manifest,Plan,Replay}
+@derive(Copy,Eq)
+pub enum Barrier{LocalPointAlreadyKnown,DifferentCurrentPoint,MissingCanonicalAuthority,MissingConsensusProofAuthority}
+pub struct ProofContent{
+ priv point:Vec<u8>,priv root:Vec<u8>,priv canonical:Vec<u8>,priv digest:Vec<u8>,priv header_pin:Vec<u8>
+}
+pub struct ScopeInput{
+ pub generation:Vec<u8>,pub source:Vec<u8>,pub lifecycle:Vec<u8>,pub target:Vec<u8>,
+ pub declared:Vec<u8>,pub local:Vec<u8>,pub candidate:Vec<u8>
+}
+pub struct BoundContent{priv proof:ProofContent,priv scope:ScopeInput,priv pin:Vec<u8>}
+pub struct Diagnostic{
+ pub point:Vec<u8>,pub root:Vec<u8>,pub canonical_header_pin:Vec<u8>,pub proof_digest:Vec<u8>,pub scope_pin:Vec<u8>,
+ pub active_generation:Vec<u8>,pub current_declared_point:Vec<u8>,pub barrier:Barrier,
+ pub proof_point_matches_current:bool,pub source_header_content_matched:bool,pub content_only:bool,pub current_proof_authorized:bool,
+ pub next_smt_request_allowed:bool,pub next_utxo_request_allowed:bool,pub state_import_allowed:bool
+}
+pub struct PlanReview{priv binding:BoundContent,priv stage:kaspa.tn10_pruning_stage.Report}
+
+priv fn cp(a:[u8])->Vec<u8>{let v:Vec<u8>=[];v.push_bytes(a);move v}
+priv fn sha(a:[u8])->Vec<u8>{cp(std.crypto.sha256(a))}
+priv fn put(mut v:Vec<u8>,a:[u8]){v.push_bytes(a)}
+priv fn le(mut v:Vec<u8>,n:u64){v.push_u64_le(n)}
+
+// The actual sealed decoder supplies point, rows and canonical headers.
+// Get commitment ONLY from the final level-zero header (upstream anchor).
+// Bind ordered references, not protobuf field ordering or TCP identity.
+pub fn observe(q:kaspa.pruningwire.ProofReview)->Result<ProofContent,Error>{
+ let refs=kaspa.pruningwire.proof_refs(q);let chunks=kaspa.pruningwire.proof_chunks(q)
+ if refs==0||refs>MAX_REVIEW_REFS||chunks==0||chunks>refs||kaspa.pruningwire.proof_import_allowed(q){return .Err(.Bounds)}
+ let point=kaspa.pruningwire.proof_point(q);let hs=kaspa.pruningwire.proof_headers(q)
+ let levels=kaspa.pruningwire.proof_levels(q)
+ if point.len()!=32||hs.len()==0||hs.len()>MAX_REVIEW_UNIQUE||levels.len()!=kaspa.pruningwire.LEVELS||levels[0].len()==0{return .Err(.Proof)}
+ let j=levels[0][levels[0].len()-1]
+ if j>=hs.len(){return .Err(.Proof)}
+ let h=hs[j]
+ if h.hash!=point||h.header.utxo_commitment.len()!=32||h.canonical.len()==0{return .Err(.Identity)}
+ let root=h.header.utxo_commitment.clone()
+ let hp=sha(h.canonical)
+ let b=cp(b"KBPPSPF1");put(mut b,point);put(mut b,root);le(mut b,chunks);le(mut b,refs);le(mut b,hs.len())
+ for w in hs{
+   if w.hash.len()!=32||w.canonical.len()==0{return .Err(.Identity)}
+   put(mut b,w.hash);put(mut b,sha(w.canonical))
+ }
+ le(mut b,levels.len())
+ let seen:u64=0
+ for row in levels{
+   if row.len()==0||row.len()>refs-seen{return .Err(.Proof)}
+   le(mut b,row.len());seen+=row.len()
+   for k in row{if k>=hs.len(){return .Err(.Proof)};le(mut b,k)}
+ }
+ if seen!=refs{return .Err(.Proof)}
+ .Ok(ProofContent{point:move point,root:move root,canonical:h.canonical.clone(),digest:sha(b),header_pin:move hp})
+}
+pub fn point(p:ProofContent)->Vec<u8>{p.point.clone()}
+pub fn root(p:ProofContent)->Vec<u8>{p.root.clone()}
+pub fn canonical_matches(p:ProofContent,id:[u8],preimage:[u8])->bool{p.point==id&&p.canonical==preimage}
+
+// This scope is a deterministic content receipt, NEVER an authority
+// attestation. The native adapter derives its fields from the same
+// independently reopened node View, not command-line assertion values.
+pub fn bind(p:ProofContent,s:ScopeInput)->Result<BoundContent,Error>{
+ let b=cp(b"KBPPSCP1")
+ for v in [s.generation.clone(),s.source.clone(),s.lifecycle.clone(),s.target.clone(),s.declared.clone(),s.local.clone(),s.candidate.clone()]{
+  if v.len()!=32{return .Err(.Bounds)};put(mut b,v)
+ }
+ put(mut b,p.digest)
+ .Ok(BoundContent{proof:p.clone(),scope:s.clone(),pin:sha(b)})
+}
+pub fn scope_pin(p:BoundContent)->Vec<u8>{p.pin.clone()}
+pub fn report(p:BoundContent,source_preimage:Option<Vec<u8>>)->Diagnostic{
+ // Compare actual canonical bytes; this cannot authenticate the source.
+ // Runtime adapter obtains them from an independently verified seal.
+ let same=source_preimage==.Some(p.proof.canonical.clone())
+ let barrier=if p.proof.point==p.scope.local{Barrier.LocalPointAlreadyKnown}
+  else if p.proof.point!=p.scope.declared{Barrier.DifferentCurrentPoint}
+  else if !same{Barrier.MissingCanonicalAuthority}
+  else{Barrier.MissingConsensusProofAuthority}
+ Diagnostic{point:p.proof.point.clone(),root:p.proof.root.clone(),canonical_header_pin:p.proof.header_pin.clone(),
+ proof_digest:p.proof.digest.clone(),scope_pin:p.pin.clone(),active_generation:p.scope.generation.clone(),
+ current_declared_point:p.scope.declared.clone(),barrier:barrier,proof_point_matches_current:p.proof.point==p.scope.declared,
+ source_header_content_matched:same,content_only:true,current_proof_authorized:false,next_smt_request_allowed:false,next_utxo_request_allowed:false,state_import_allowed:false}
+}
+// The staging manifest must bind the ENTIRE proof scope, not only a raw
+// generation or a caller-selected UTXO root. Exact canonical equivalence
+// allows legal re-encoding of the same header; the manifest pins raw wire.
+pub fn check_manifest(b:BoundContent,m:kaspa.tn10_pruning_stage.Manifest,expected_pin:[u8])->Result<Vec<u8>,Error>{
+ if m.source_generation!=b.pin{return .Err(.Generation)}
+ if m.point!=b.proof.point||m.root!=b.proof.root{return .Err(.Identity)}
+ let .Some(h)=kaspa.peerheader.decode_header(m.header_wire) else{return .Err(.Header)}
+ if h.hash!=b.proof.point||h.canonical!=b.proof.canonical||h.header.utxo_commitment!=b.proof.root{return .Err(.Header)}
+ let .Some(pin)=kaspa.tn10_pruning_stage.manifest_pin(m) else{return .Err(.Manifest)}
+ if pin!=expected_pin{return .Err(.Manifest)}
+ .Ok(move pin)
+}
+// Reinspect the complete sealed stage and exact WAL replay. This is a
+// local diagnostic useful before a future real authority issuer exists.
+pub fn verify_plan(b:BoundContent,m:kaspa.tn10_pruning_stage.Manifest,expected_pin:[u8],plan:kaspa.tn10_pruning_stage.LocalPlan)->Result<PlanReview,Error>{
+ let p=check_manifest(b,m,expected_pin)?
+ let r=kaspa.tn10_pruning_stage.report(plan)
+ if r.point!=b.proof.point||r.root!=b.proof.root||r.source!=b.pin||r.manifest!=p||
+   r.rows!=m.rows||r.chunks!=m.chunk_pins.len()||kaspa.tn10_pruning_stage.current_adoption_allowed(plan){return .Err(.Plan)}
+ let .Ok(rr)=kaspa.tn10_pruning_stage.review_replay(plan,kaspa.tn10_pruning_stage.checkpoint(plan),
+    kaspa.tn10_pruning_stage.journal(plan),r.generation) else{return .Err(.Replay)}
+ if rr.manifest!=r.manifest||rr.image_sha!=r.image_sha||rr.artifact_sha!=r.artifact_sha{return .Err(.Replay)}
+ .Ok(PlanReview{binding:b.clone(),stage:move rr})
+}
+pub fn plan_stage_report(p:PlanReview)->kaspa.tn10_pruning_stage.Report{p.stage.clone()}
+pub fn plan_scope_pin(p:PlanReview)->Vec<u8>{p.binding.pin.clone()}
+pub fn current_request_allowed(_b:BoundContent)->bool{false}
+pub fn current_adoption_allowed(_p:PlanReview)->bool{false}

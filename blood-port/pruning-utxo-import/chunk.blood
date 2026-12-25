@@ -1,0 +1,223 @@
+// Pinned protocol/p2p/proto/p2p.proto: nested pruning UTXO chunk bytes,
+// strict protobuf subset; no gRPC, message stream, or peer connection.
+namespace kaspa.pruningimport
+
+pub const MAX_CHUNK_ROWS:u64=1000
+pub const MAX_CHUNK_WIRE:u64=2097152
+
+@derive(Copy)
+priv struct Var {value:u64,next:u64}
+@derive(Copy)
+priv struct Span {start:u64,end:u64}
+priv struct Point {id:Vec<u8>,index:u32}
+priv struct Script {version:u16,bytes:Vec<u8>}
+priv struct Entry {
+    amount:u64,script:Script,daa:u64,coinbase:bool,covenant:Option<Vec<u8>>
+}
+
+priv fn var(input:[u8],at:u64)->Option<Var> {
+    let pos=at
+    let value:u64=0
+    for i in 0..10 {
+        if pos>=input.len() {return .None}
+        let b=input[pos].to_u64()
+        pos+=1
+        if i==9 && b>1 {return .None}
+        value=value|((b&127)<<(7*i))
+        if b<128 {
+            if i>0 && b==0 {return .None}
+            return .Some(Var {value:value,next:pos})
+        }
+    }
+    .None
+}
+priv fn span(input:[u8],at:u64)->Option<Span> {
+    let .Some(n)=var(input,at) else {return .None}
+    if n.value>input.len()-n.next {return .None}
+    .Some(Span {start:n.next,end:n.next+n.value})
+}
+priv fn cp(input:[u8])->Vec<u8> {
+    let out:Vec<u8>=[]
+    for i in 0..input.len() {out.push(input[i])}
+    move out
+}
+priv fn nested_hash(input:[u8])->Option<Vec<u8>> {
+    if input.len()!=34 || input[0]!=10 || input[1]!=32 {return .None}
+    .Some(cp(input[2..34]))
+}
+priv fn point(input:[u8])->Option<Point> {
+    let p:u64=0
+    let flags:u64=0
+    let out=Point {id:[],index:0}
+    while p<input.len() {
+        let .Some(key)=var(input,p) else {return .None}
+        p=key.next
+        if key.value==10 {
+            if flags&1!=0 {return .None}
+            flags=flags|1
+            let .Some(s)=span(input,p) else {return .None}
+            p=s.end
+            let .Some(id)=nested_hash(input[s.start..s.end]) else {return .None}
+            out.id=move id
+        } else if key.value==16 {
+            if flags&2!=0 {return .None}
+            flags=flags|2
+            let .Some(n)=var(input,p) else {return .None}
+            p=n.next
+            if n.value>4294967295 {return .None}
+            out.index=n.value.to_u32()
+        } else {return .None}
+    }
+    if flags&1==0 {return .None}
+    .Some(move out)
+}
+priv fn script(input:[u8])->Option<Script> {
+    let p:u64=0
+    let flags:u64=0
+    let out=Script {version:0,bytes:[]}
+    while p<input.len() {
+        let .Some(key)=var(input,p) else {return .None}
+        p=key.next
+        if key.value==10 {
+            if flags&1!=0 {return .None}
+            flags=flags|1
+            let .Some(s)=span(input,p) else {return .None}
+            p=s.end
+            if s.end-s.start>kaspa.utxostate.MAX_SCRIPT_BYTES {return .None}
+            out.bytes=cp(input[s.start..s.end])
+        } else if key.value==16 {
+            if flags&2!=0 {return .None}
+            flags=flags|2
+            let .Some(n)=var(input,p) else {return .None}
+            p=n.next
+            if n.value>65535 {return .None}
+            out.version=n.value.to_u16()
+        } else {return .None}
+    }
+    .Some(move out)
+}
+priv fn entry(input:[u8])->Option<Entry> {
+    let p:u64=0
+    let flags:u64=0
+    let out=Entry {amount:0,script:Script {version:0,bytes:[]},daa:0,coinbase:false,covenant:.None}
+    while p<input.len() {
+        let .Some(key)=var(input,p) else {return .None}
+        p=key.next
+        let field=key.value>>3
+        if field==0 || field>5 {return .None}
+        let flag=1u64<<field
+        if flags&flag!=0 {return .None}
+        flags=flags|flag
+        if key.value==8 || key.value==24 || key.value==32 {
+            let .Some(n)=var(input,p) else {return .None}
+            p=n.next
+            if key.value==8 {out.amount=n.value}
+            else if key.value==24 {out.daa=n.value}
+            else {
+                if n.value>1 {return .None}
+                out.coinbase=n.value==1
+            }
+        } else if key.value==18 || key.value==42 {
+            let .Some(s)=span(input,p) else {return .None}
+            p=s.end
+            if key.value==18 {
+                let .Some(spk)=script(input[s.start..s.end]) else {return .None}
+                out.script=move spk
+            } else {
+                let .Some(cid)=nested_hash(input[s.start..s.end]) else {return .None}
+                out.covenant=.Some(move cid)
+            }
+        } else {return .None}
+    }
+    if flags&4==0 {return .None} // nested ScriptPublicKey required, even empty
+    .Some(move out)
+}
+priv fn pair(input:[u8])->Option<kaspa.utxostate.Record> {
+    let p:u64=0
+    let op:Option<Point>=.None
+    let e:Option<Entry>=.None
+    while p<input.len() {
+        let .Some(key)=var(input,p) else {return .None}
+        if key.value!=10 && key.value!=18 {return .None}
+        let .Some(s)=span(input,key.next) else {return .None}
+        p=s.end
+        if key.value==10 {
+            if op.is_some() {return .None}
+            let .Some(v)=point(input[s.start..s.end]) else {return .None}
+            op=.Some(move v)
+        } else {
+            if e.is_some() {return .None}
+            let .Some(v)=entry(input[s.start..s.end]) else {return .None}
+            e=.Some(move v)
+        }
+    }
+    let .Some(o)=op else {return .None}
+    let .Some(v)=e else {return .None}
+    .Some(kaspa.utxostate.Record {tx_id:o.id.clone(),index:o.index,amount:v.amount,script_version:v.script.version,
+        script:v.script.bytes.clone(),daa_score:v.daa,coinbase:v.coinbase,covenant_id:v.covenant.clone()})
+}
+pub fn decode_chunk(input:[u8])->Option<Vec<kaspa.utxostate.Record>> {
+    if input.len()>MAX_CHUNK_WIRE {return .None}
+    let p:u64=0
+    let rows:Vec<kaspa.utxostate.Record>=[]
+    while p<input.len() {
+        if rows.len()>=MAX_CHUNK_ROWS {return .None}
+        let .Some(key)=var(input,p) else {return .None}
+        if key.value!=10 {return .None}
+        let .Some(s)=span(input,key.next) else {return .None}
+        p=s.end
+        let .Some(v)=pair(input[s.start..s.end]) else {return .None}
+        rows.push(move v)
+    }
+    .Some(move rows)
+}
+
+priv fn put_var(mut bytes:Vec<u8>,n:u64) {
+    let v=n
+    while v>=128 {bytes.push(((v&127)|128).to_u8());v=v>>7}
+    bytes.push(v.to_u8())
+}
+priv fn scalar(mut bytes:Vec<u8>,tag:u8,n:u64) {
+    if n==0 {return}
+    bytes.push(tag)
+    put_var(mut bytes,n)
+}
+priv fn blob(mut out:Vec<u8>,tag:u8,data:[u8]) {
+    out.push(tag);put_var(mut out,data.len())
+    for i in 0..data.len() {out.push(data[i])}
+}
+priv fn hash_message(data:[u8])->Vec<u8> {
+    let out:Vec<u8>=[10,32]
+    for i in 0..32 {out.push(data[i])}
+    move out
+}
+priv fn encode_pair(r:kaspa.utxostate.Record)->Option<Vec<u8>> {
+    if r.tx_id.len()!=32 || r.script.len()>kaspa.utxostate.MAX_SCRIPT_BYTES {return .None}
+    if r.covenant_id is .Some(cid) {if cid.len()!=32 {return .None}}
+    let op:Vec<u8>=[]
+    blob(mut op,10,hash_message(r.tx_id))
+    scalar(mut op,16,r.index.to_u64())
+    let spk:Vec<u8>=[]
+    if r.script.len()!=0 {blob(mut spk,10,r.script)}
+    scalar(mut spk,16,r.script_version.to_u64())
+    let en:Vec<u8>=[]
+    scalar(mut en,8,r.amount)
+    blob(mut en,18,spk)
+    scalar(mut en,24,r.daa_score)
+    if r.coinbase {scalar(mut en,32,1)}
+    if r.covenant_id is .Some(cid) {blob(mut en,42,hash_message(cid))}
+    let result:Vec<u8>=[]
+    blob(mut result,10,op);blob(mut result,18,en)
+    .Some(move result)
+}
+pub fn encode_chunk(rows:[kaspa.utxostate.Record])->Option<Vec<u8>> {
+    if rows.len()>MAX_CHUNK_ROWS {return .None}
+    let bytes:Vec<u8>=[]
+    for r in rows {
+        let .Some(p)=encode_pair(r) else {return .None}
+        if p.len()>MAX_CHUNK_WIRE-bytes.len() {return .None}
+        blob(mut bytes,10,p)
+        if bytes.len()>MAX_CHUNK_WIRE {return .None}
+    }
+    .Some(move bytes)
+}

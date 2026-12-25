@@ -1,0 +1,170 @@
+namespace kaspa.pruningimport
+
+priv fn pin(auth:bool)->Pin {
+    Pin {header_wire:header_wire(),expected_hash:header_id(),expected_commitment:expected_root(),externally_authenticated:auth}
+}
+priv fn mismatch()->Pin {
+    Pin {header_wire:bad_header_wire(),expected_hash:bad_header_id(),expected_commitment:bad_root(),externally_authenticated:true}
+}
+priv fn same(a:kaspa.utxostate.Record,b:kaspa.utxostate.Record)->bool {
+    a.tx_id==b.tx_id && a.index==b.index && a.amount==b.amount && a.daa_score==b.daa_score &&
+    a.script==b.script && a.script_version==b.script_version && a.coinbase==b.coinbase && a.covenant_id==b.covenant_id
+}
+priv fn staged(p:Pin)->Result<Stage,Error> {
+    let s=begin(p)
+    if s is .Err(e) {return .Err(e)}
+    let .Ok(base)=s else {return .Err(.InvalidPin)}
+    let next=append(base,p.expected_hash,0,chunk_a())
+    if next is .Err(e) {return .Err(e)}
+    let .Ok(a)=next else {return .Err(.StateRejected)}
+    append(a,p.expected_hash,1,chunk_bc())
+}
+priv fn verified(p:Pin)->Result<Verified,Error> {
+    let s=staged(p)
+    if s is .Err(e) {return .Err(e)}
+    let .Ok(st)=s else {return .Err(.StateRejected)}
+    finish(st,p.expected_hash,2,[])
+}
+
+test "pure actual protoc pruning chunk field mapping and exact canonical encoder" {
+    let .Some(records)=decode_chunk(chunk_abc()) else {assert false;return}
+    assert records.len()==3
+    assert same(records[0],row_a()) && same(records[1],row_b()) && same(records[2],row_c())
+    assert encode_chunk(records)==.Some(chunk_abc())
+    let .Some(wide)=decode_chunk(chunk_max()) else {assert false;return}
+    assert wide.len()==1 && same(wide[0],row_max())
+    assert encode_chunk(wide)==.Some(chunk_max())
+    assert encode_chunk([])==.Some([])
+    let .Some(empty)=decode_chunk([]) else {assert false;return}
+    assert empty.len()==0
+}
+test "pure malformed protoc required nested fields width and covenants refuse" {
+    assert decode_chunk(bad_0()).is_none()
+    assert decode_chunk(bad_1()).is_none()
+    assert decode_chunk(bad_2()).is_none()
+    assert decode_chunk(bad_3()).is_none()
+    assert decode_chunk(bad_4()).is_none()
+    assert decode_chunk(bad_5()).is_none()
+    assert decode_chunk(bad_6()).is_none()
+    assert decode_chunk([138,0,0]).is_none()
+    assert decode_chunk([10,128]).is_none()
+    assert decode_chunk([10,5,10,3,10,1,0]).is_none()
+    // Unknown field and duplicate singular protobuf fields refuse.
+    assert decode_chunk([16,1]).is_none()
+    let a=chunk_a()
+    assert decode_chunk(a[0..a.len()-1]).is_none()
+    assert encode_chunk([row_max()])==.Some(chunk_max())
+}
+test "pure incremental stage root exact complete canonical snapshot and byte artifact oracle" {
+    let .Ok(v)=verified(pin(true)) else {assert false;return}
+    assert verified_count(v)==3
+    assert root(v)==expected_root()
+    assert pinned_hash(v)==header_id()
+    assert kaspa.persist.encode(snapshot(v))==snapshot_fixture()
+    assert artifact(v)==artifact_fixture()
+    let .Ok(reopened)=inspect_artifact(artifact_fixture(),pin(true)) else {assert false;return}
+    assert root(reopened)==expected_root()
+    assert artifact(reopened)==artifact_fixture()
+}
+test "pure reordering and repartitioning produce identical canonical artifact" {
+    let .Ok(s)=begin(pin(true)) else {assert false;return}
+    let .Ok(added)=append(s,header_id(),0,chunk_cba()) else {assert false;return}
+    let .Ok(v)=finish(added,header_id(),1,[]) else {assert false;return}
+    assert artifact(v)==artifact_fixture()
+}
+test "pure duplicate same chunk and across chunk boundaries no partial state" {
+    let .Ok(s)=begin(pin(true)) else {assert false;return}
+    assert append(s,header_id(),0,chunk_dup()) is .Err(.StateRejected)
+    assert count(s)==0 && chunk_count(s)==0
+    let .Ok(one)=append(s,header_id(),0,chunk_a()) else {assert false;return}
+    assert append(one,header_id(),1,chunk_a()) is .Err(.StateRejected)
+    assert count(one)==1 && chunk_count(one)==1
+    assert append(one,header_id(),2,chunk_bc()) is .Err(.WrongChunk)
+    assert append(one,bad_header_id(),1,chunk_bc()) is .Err(.WrongPoint)
+    assert finish(one,header_id(),1,[]) is .Err(.RootMismatch)
+    assert finish(one,header_id(),2,[]) is .Err(.Incomplete)
+}
+test "pure correct header hash wrong commitment or incomplete Done refuse" {
+    let wrong=pin(true)
+    wrong.expected_hash[0]=wrong.expected_hash[0]^1
+    assert begin(wrong) is .Err(.InvalidPin)
+    let root_mismatch=pin(true)
+    root_mismatch.expected_commitment[0]=root_mismatch.expected_commitment[0]^1
+    assert begin(root_mismatch) is .Err(.InvalidPin)
+    let .Ok(s)=staged(mismatch()) else {assert false;return}
+    assert finish(s,bad_header_id(),2,[]) is .Err(.RootMismatch)
+    let .Ok(good)=staged(pin(true)) else {assert false;return}
+    assert finish(good,header_id(),2,[8,0]) is .Err(.Incomplete)
+    assert finish(good,bad_header_id(),2,[]) is .Err(.WrongPoint)
+    assert finish(good,header_id(),1,[]) is .Err(.Incomplete)
+}
+test "pure genuine static public genesis empty set and unauthenticated review only" {
+    let p=Pin {header_wire:genesis_wire(),expected_hash:genesis_hash(),expected_commitment:empty_root_fixture(),externally_authenticated:false}
+    let .Ok(s)=begin(p) else {assert false;return}
+    assert finish(s,genesis_hash(),0,[]) is .Err(.Incomplete)
+    let .Ok(empty)=append(s,genesis_hash(),0,[]) else {assert false;return}
+    assert append(empty,genesis_hash(),1,[]) is .Err(.WrongChunk)
+    let .Ok(v)=finish(empty,genesis_hash(),1,[]) else {assert false;return}
+    assert verified_count(v)==0
+    assert root(v)==empty_root_fixture()
+    assert !externally_authenticated(v)
+}
+test "pure corrupted artifact not rescued by outer CRC or unauthenticated proof claim" {
+    let image=artifact_fixture()
+    image[image.len()-1]=image[image.len()-1]^1
+    assert inspect_artifact(image,pin(true)) is .Err(.Corrupt)
+    let body=artifact_fixture()
+    // Alter the embedded snapshot while restoring outer CRC, leaving
+    // the inner snapshot CRC invalid. Must refuse, never adopt.
+    let end=body.len()-4
+    body[end-1]=body[end-1]^1
+    let crc=std.hash.crc32(body[0..end]).to_u64()
+    for i in 0..4 {body[end+i]=((crc>>(8*i))&255).to_u8()}
+    assert inspect_artifact(body,pin(true)) is .Err(.Corrupt)
+    let .Ok(v)=inspect_artifact(artifact_fixture(),pin(false)) else {assert false;return}
+    assert !externally_authenticated(v) && root(v)==expected_root()
+}
+
+test "pure stage row bound before merge and explicit empty last chunk" {
+    let .Ok(s)=begin(pin(true)) else {assert false;return}
+    let over:Vec<kaspa.utxostate.Record>=[]
+    for i in 0..kaspa.persist.MAX_ROWS+1 {
+        let p=row_a()
+        p.index=i.to_u32()
+        over.push(move p)
+    }
+    let .Some(wire)=encode_chunk(over) else {assert false;return}
+    assert append(s,header_id(),0,wire) is .Err(.Bounds)
+    assert count(s)==0
+    let .Ok(normal)=staged(pin(true)) else {assert false;return}
+    let .Ok(last)=append(normal,header_id(),2,[]) else {assert false;return}
+    let .Ok(v)=finish(last,header_id(),3,[]) else {assert false;return}
+    assert artifact(v)==artifact_fixture()
+}
+
+test "pure strict duplicate singular and nonboolean wire fields refused" {
+    let a=chunk_a()
+    let .Some(outer)=span(a,1) else {assert false;return}
+    let p=a[outer.start..outer.end]
+    let .Some(op)=span(p,1) else {assert false;return}
+    let duplicate=cp(p)
+    extend(mut duplicate,p[0..op.end])
+    let duplicate_wire:Vec<u8>=[]
+    blob(mut duplicate_wire,10,duplicate)
+    assert decode_chunk(duplicate_wire).is_none()
+    let .Some(c)=encode_chunk([row_c()]) else {assert false;return}
+    let .Some(outer_c)=span(c,1) else {assert false;return}
+    let pair_c=c[outer_c.start..outer_c.end]
+    let .Some(op_c)=span(pair_c,1) else {assert false;return}
+    let .Some(e)=span(pair_c,op_c.end+1) else {assert false;return}
+    let bad_entry=cp(pair_c[e.start..e.end])
+    bad_entry.push(32);bad_entry.push(2)
+    let bad_pair=cp(pair_c[0..op_c.end])
+    blob(mut bad_pair,18,bad_entry)
+    let bad_wire:Vec<u8>=[]
+    blob(mut bad_wire,10,bad_pair)
+    assert decode_chunk(bad_wire).is_none()
+}
+test "pure CRC-valid forged missing rows still fail authenticated header root" {
+    assert inspect_artifact(forged_missing_artifact(),pin(true)) is .Err(.RootMismatch)
+}

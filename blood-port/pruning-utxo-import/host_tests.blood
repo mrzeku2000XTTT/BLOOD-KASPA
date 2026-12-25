@@ -1,0 +1,73 @@
+namespace kaspa.pruningimport
+
+test "host actual new durable import exact readback idempotence and untrusted refusal" {
+    provide {std.sys.Host} {
+        let dir=std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path=dir.join("pruning.snap")?
+        let other=dir.join("foreign.snap")?
+        let .Ok(u)=verified(pin(false)) else {assert false;return}
+        assert publish(path,u) is .Err(.Unauthenticated)
+        assert (try std.sys.Fs.lstat(path)) is .Err
+        let .Ok(v)=verified(pin(true)) else {assert false;return}
+        let .Ok(saved)=publish(path,v) else {assert false;return}
+        assert root(saved)==expected_root()
+        assert verified_count(saved)==3
+        assert std.sys.Fs.read(path)?==artifact_fixture()
+        let .Ok(again)=publish(path,v) else {assert false;return}
+        assert artifact(again)==artifact_fixture()
+        let .Ok(recovered)=reopen(path,pin(true)) else {assert false;return}
+        assert artifact(recovered)==artifact_fixture()
+        let .Ok(review)=reopen(path,pin(false)) else {assert false;return}
+        assert !externally_authenticated(review)
+        assert publish(path,review) is .Err(.Unauthenticated)
+        assert reopen(path,mismatch()) is .Err(.InvalidPin)
+        std.sys.Fs.write(other,b"foreign bytes")?
+        assert publish(other,v) is .Err(.ExistingDifferent)
+        assert std.sys.Fs.read(other)?==b"foreign bytes"
+        let bad=std.sys.Fs.read(path)?
+        bad[bad.len()-1]=bad[bad.len()-1]^1
+        std.sys.Fs.write(path,bad)?
+        assert reopen(path,pin(true)) is .Err(.Corrupt)
+        assert publish(path,v) is .Err(.ExistingDifferent)
+        assert std.sys.Fs.read(path)?==bad
+    }
+}
+
+priv layer ImportCut: std.sim.CutSweepTarget needs {std.sys.Fs} {
+    fn setup() fails {std.sys.IoError} {}
+    fn run() fails {std.sys.IoError} {
+        let .Ok(v)=verified(pin(true)) else {fail std.sys.io(std.sys.IoKind.Invalid,"stage")}
+        if !(publish("/pruning",v) is .Ok) {fail std.sys.io(std.sys.IoKind.Other {code:91},"cut")}
+    }
+    fn verify()->bool fails {std.sys.IoError} {
+        let status=try std.sys.Fs.lstat("/pruning")
+        if status is .Err(e) {return e.kind is .NotFound}
+        let .Ok(s)=reopen("/pruning",pin(true)) else {return false}
+        verified_count(s)==3 && root(s)==expected_root() && artifact(s)==artifact_fixture()
+    }
+}
+test "host actual atomic pruning import simulated crash cut sweep" {
+    provide {std.sim.SimDisk,std.sys.SimFs,ImportCut} {
+        let s=std.sim.sim_fs_cut_sweep()?
+        dbg(s.edges());dbg(s.checks());dbg(s.first_bad())
+        assert s.baseline()
+        assert s.passed()
+    }
+}
+test "host simulated storage exhaustion never publishes a partial artifact" {
+    provide {std.sim.SimDisk,std.sys.SimFs} {
+        let .Ok(v)=verified(pin(true)) else {assert false;return}
+        std.sim.Disk.faults(std.sim.SimFsFaults {eio_at:0,space:16})
+        assert publish("/pruning",v) is .Err(.CommitUnknown)
+        std.sim.Disk.faults(std.sim.SimFsFaults {eio_at:0,space:0})
+        std.sim.Disk.crash(8)
+        let status=try std.sys.Fs.lstat("/pruning")
+        if status is .Err(e) {
+            assert e.kind is .NotFound
+        } else {
+            let .Ok(s)=reopen("/pruning",pin(true)) else {assert false;return}
+            assert artifact(s)==artifact_fixture()
+        }
+    }
+}

@@ -1,0 +1,111 @@
+// Separate native-process diagnostic wrapper using the earlier verified official
+// Blood gRPC implementation and Kaspa transcript functions. Local IPv4 only.
+namespace kaspa.grpcprobe
+
+priv fn port_arg(s:str)->Option<u16> {
+    if s.len()==0 || s.len()>5 { return .None }
+    let n:u64=0
+    for i in 0..s.len() {
+        let c=s.byte(i)
+        if c<48 || c>57 { return .None }
+        n=n*10+(c-48).to_u64()
+    }
+    if n<1024 || n>65535 { return .None }
+    .Some(n.to_u16())
+}
+priv fn mode_arg(s:str)->Option<u8> {
+    if s=="valid" { return .Some(0) }
+    if s=="wrong-network" { return .Some(1) }
+    if s=="oversized" { return .Some(2) }
+    if s=="wrong-path" { return .Some(3) }
+    .None
+}
+priv fn marker(s:str) needs {std.sys.Stdio} fails {std.sys.IoError} {
+    std.sys.Stdio.write_out(s)?
+}
+priv fn wait_for_connection(listener:std.os.Fd)->bool needs {std.sys.Poll} fails {std.sys.IoError} {
+    let p=std.sys.Poll.open()?
+    let result=try {
+        std.sys.Poll.register_fd(mut p,listener.borrow(),std.sys.Token {raw:1},std.sys.Interest.of(.Readable))?
+        let events:Vec<std.sys.PollEvent>=[]
+        let count=std.sys.Poll.wait(mut p,mut events,.Some(4000000000))?
+        count>0 && events.len()>0 && events[0].readable
+    }
+    std.sys.Poll.close(mut p)?
+    match result {
+        .Ok(ready) => ready,
+        .Err(err) => fail err
+    }
+}
+priv fn run_server_process()->u8 needs {std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Process,std.sys.Stdio} fails {std.sys.IoError} {
+    // No bind-address or externally supplied port; OS supplies a local port.
+    let listener=std.sys.Net.listen(std.sys.SocketAddr.localhost(0),std.sys.ListenOptions {backlog:1,reuse_addr:false})?
+    defer std.sys.Net.close_quiet(move listener)
+    let port=std.sys.Net.local_port(listener)?
+    let pid=std.sys.Process.pid()
+    if port<1024 { return 1 }
+    marker("READY 127.0.0.1 ${port} PID ${pid}\n")?
+    if !wait_for_connection(listener)? {
+        marker("SERVER ACCEPT_TIMEOUT PID ${pid}\n")?
+        return 2
+    }
+    // Nonblocking accept, so the readiness guard cannot turn into a blocking wait.
+    let peer=std.sys.Net.accept_nonblocking(listener)?
+    let cfg=http.H2Config {mode:.Streaming,max_streams:1,max_body:4096,max_send_body:4096,max_buffered:8192,max_send_buffered:8192}
+    let sock:http.H2Socket=try { http.H2Socket.accept(move peer,cfg)? } catch { e=>{std.sys.Stdio.eprintln("h2 accept: $e");return 1} }
+    let conn=grpc.ServerConnection.new_with_limits(move sock,PeerService {},limits())
+    let started=std.sys.Clock.now()
+    while !conn.is_closed() && std.sys.Clock.now()-started<8000000000 {
+        conn.poll(std.sys.Clock.now()+2000000)
+    }
+    let closed=conn.is_closed()
+    conn.close()
+    if !closed {
+        marker("SERVER STREAM_TIMEOUT PID ${pid}\n")?
+        return 2
+    }
+    marker("SERVER CLOSED PID ${pid}\n")?
+    0
+}
+priv fn run_client_process(port:u16,mode:u8,name:str)->u8 needs {std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Random,http.HostLookup,std.sys.Process,std.sys.Stdio} fails {std.sys.IoError} {
+    // The pre-existing client fixes the actual host to literal 127.0.0.1 and h2c.
+    if !client(port,mode) { return 1 }
+    let pid=std.sys.Process.pid()
+    marker("CLIENT PASS ${name} PID ${pid}\n")?
+    0
+}
+priv fn command()->u8 needs {std.sys.Env,std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Random,http.HostLookup,std.sys.Process,std.sys.Stdio} fails {std.sys.IoError} {
+    let .Some(op)=std.sys.Env.arg(0) else {
+        std.sys.Stdio.eprintln("usage: peer-lab server | client <local-ephemeral-port> <valid|wrong-network|oversized|wrong-path>")
+        return 3
+    }
+    if op=="server" && std.sys.Env.arg(1).is_none() { return run_server_process()? }
+    if op=="client" {
+        let .Some(p)=std.sys.Env.arg(1) else { return 3 }
+        let .Some(m)=std.sys.Env.arg(2) else { return 3 }
+        if std.sys.Env.arg(3).is_some() { return 3 }
+        let .Some(port)=port_arg(p) else { return 3 }
+        let .Some(mode)=mode_arg(m) else { return 3 }
+        return run_client_process(port,mode,m)?
+    }
+    3
+}
+pub fn main()->u8 needs {std.sys.Env} {
+    provide {http.LiteralLookup,std.sys.SystemStdio,std.sys.SystemProcess,std.sys.Net.Live,std.sys.Poll.Live,std.sys.Clock.Live,std.sys.Random.Live} {
+        try { command()? } catch { e=>{std.sys.Stdio.eprintln("local diagnostic: $e"); 1} }
+    }
+}
+test "separate-process CLI accepts only valid numeric loopback port and fixed mode" {
+    assert port_arg("0").is_none()
+    assert port_arg("80").is_none()
+    assert port_arg("65536").is_none()
+    assert port_arg("127.0.0.1").is_none()
+    assert port_arg("abc").is_none()
+    assert port_arg("1024")==.Some(1024)
+    assert port_arg("65535")==.Some(65535)
+    assert mode_arg("valid")==.Some(0)
+    assert mode_arg("wrong-network")==.Some(1)
+    assert mode_arg("oversized")==.Some(2)
+    assert mode_arg("wrong-path")==.Some(3)
+    assert mode_arg("arbitrary").is_none()
+}

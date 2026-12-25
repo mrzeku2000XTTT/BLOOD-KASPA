@@ -1,0 +1,230 @@
+// Import into a *new* bounded lab artifact only; no live DB or sync.
+// Caller must independently authenticate the pruning-point proof/claim.
+namespace kaspa.pruningimport
+
+pub const MAX_HEADER_WIRE:u64=262144
+pub const MAX_CHUNKS:u64=64
+pub const MAX_ARTIFACT_BYTES:u64=4194304
+
+@derive(Copy)
+pub enum Error {
+    Unauthenticated, InvalidPin, WrongPoint, WrongChunk, Bounds, MalformedChunk,
+    StateRejected, RootMismatch, Incomplete, Corrupt, ExistingDifferent,
+    ReadFailed, CommitUnknown
+}
+pub struct Pin {
+    pub header_wire:Vec<u8>,
+    pub expected_hash:Vec<u8>,
+    pub expected_commitment:Vec<u8>,
+    // External trusted caller attestation; not a proof validator or
+    // capability token. Unauthenticated pins may be inspected, not published.
+    pub externally_authenticated:bool
+}
+pub struct Stage {
+    priv pin:Pin,
+    priv state:kaspa.utxocommitment.Committed,
+    priv rows:Vec<kaspa.utxostate.Record>,
+    priv chunks:u64,
+    priv received_bytes:u64,
+    priv empty_seen:bool
+}
+pub struct Verified {
+    priv pin:Pin,
+    priv rows:Vec<kaspa.utxostate.Record>,
+    priv image:kaspa.persist.Snapshot,
+    priv canonical_chunk:Vec<u8>,
+    priv root:Vec<u8>
+}
+
+pub fn count(s:Stage)->u64 {s.rows.len()}
+pub fn chunk_count(s:Stage)->u64 {s.chunks}
+pub fn verified_count(v:Verified)->u64 {v.rows.len()}
+pub fn root(v:Verified)->Vec<u8> {v.root.clone()}
+pub fn pinned_hash(v:Verified)->Vec<u8> {v.pin.expected_hash.clone()}
+pub fn externally_authenticated(v:Verified)->bool {v.pin.externally_authenticated}
+pub fn snapshot(v:Verified)->kaspa.persist.Snapshot {v.image.clone()}
+pub fn rows(v:Verified)->Vec<kaspa.utxostate.Record> {v.rows.clone()}
+
+pub fn begin(pin:Pin)->Result<Stage,Error> {
+    if pin.header_wire.len()>MAX_HEADER_WIRE || pin.expected_hash.len()!=32 || pin.expected_commitment.len()!=32 {
+        return .Err(.InvalidPin)
+    }
+    let .Some(h)=kaspa.peerheader.decode_header(pin.header_wire) else {return .Err(.InvalidPin)}
+    if h.hash!=pin.expected_hash || h.header.utxo_commitment!=pin.expected_commitment {
+        return .Err(.InvalidPin)
+    }
+    let .Ok(st)=kaspa.utxocommitment.from_rows([]) else {return .Err(.StateRejected)}
+    .Ok(Stage {pin:pin.clone(),state:move st,rows:[],chunks:0,received_bytes:0,empty_seen:false})
+}
+
+// Chunk protocol does not carry the pruning hash or ordinal. These are
+// explicit *local session context*: caller must track source association,
+// order, and Done/UnexpectedPruningPoint from the authenticated transport.
+pub fn append(stage:Stage,requested_hash:[u8],local_index:u64,wire:[u8])->Result<Stage,Error> {
+    if requested_hash!=stage.pin.expected_hash {return .Err(.WrongPoint)}
+    if local_index!=stage.chunks || stage.empty_seen {return .Err(.WrongChunk)}
+    if stage.chunks>=MAX_CHUNKS || wire.len()>MAX_CHUNK_WIRE ||
+       wire.len()>MAX_ARTIFACT_BYTES-stage.received_bytes {return .Err(.Bounds)}
+    let .Some(chunk)=decode_chunk(wire) else {return .Err(.MalformedChunk)}
+    if chunk.len()>kaspa.persist.MAX_ROWS-stage.rows.len() {return .Err(.Bounds)}
+    // Actual logical-state insert rejects duplicate outpoints *including
+    // duplicates within this chunk or across previous chunks* before state
+    // or incremental multiset changes become visible.
+    let delta=kaspa.utxostate.Diff {remove:[],add:chunk.clone()}
+    let .Ok(next)=kaspa.utxocommitment.apply(stage.state,delta) else {return .Err(.StateRejected)}
+    let all=stage.rows.clone()
+    for r in chunk {all.push(r.clone())}
+    .Ok(Stage {pin:stage.pin.clone(),state:move next,rows:move all,chunks:stage.chunks+1,
+        received_bytes:stage.received_bytes+wire.len(),empty_seen:chunk.len()==0})
+}
+
+priv fn storage_key(r:kaspa.utxostate.Record)->Option<Vec<u8>> {
+    let .Some(raw)=kaspa.utxokey.encode_key(r.tx_id,r.index) else {return .None}
+    let key:Vec<u8>=[27]
+    for b in raw {key.push(b)}
+    .Some(move key)
+}
+priv fn storage_row(r:kaspa.utxostate.Record)->Option<kaspa.persist.Row> {
+    let .Some(k)=storage_key(r) else {return .None}
+    let .Some(v)=kaspa.utxovalue.encode_entry(kaspa.utxovalue.Entry {
+        amount:r.amount,version:r.script_version,script:r.script.clone(),
+        block_daa_score:r.daa_score,is_coinbase:r.coinbase,covenant_id:r.covenant_id.clone()},false) else {return .None}
+    .Some(kaspa.persist.Row {key:move k,value:move v})
+}
+priv fn lex_less(a:[u8],b:[u8])->bool {
+    let n=if a.len()<b.len() {a.len()} else {b.len()}
+    for i in 0..n {
+        if a[i]<b[i] {return true}
+        if a[i]>b[i] {return false}
+    }
+    a.len()<b.len()
+}
+priv struct Canonical {
+    records:Vec<kaspa.utxostate.Record>,
+    image:kaspa.persist.Snapshot
+}
+priv fn canonical(records:[kaspa.utxostate.Record])->Result<Canonical,Error> {
+    let rows:Vec<kaspa.persist.Row>=[]
+    let order:Vec<kaspa.utxostate.Record>=[]
+    for r in records {
+        let .Some(p)=storage_row(r) else {return .Err(.StateRejected)}
+        rows.push(move p)
+        order.push(r.clone())
+        let j=rows.len()-1
+        while j>0 && lex_less(rows[j].key,rows[j-1].key) {
+            rows.swap(j,j-1);order.swap(j,j-1);j-=1
+        }
+    }
+    // Existing snapshot validates exact canonical physical key shape, row
+    // sizes, uniqueness and whole image bound. No invented Rust PP DB store.
+    let .Ok(image)=kaspa.persist.initial(rows) else {return .Err(.Bounds)}
+    .Ok(Canonical {records:move order,image:move image})
+}
+
+// Done message is the *nested* proto3 body (empty). Merely ending the local
+// input list is not evidence the stream completed; require explicit Done,
+// exact observed chunk count and identical session pin.
+pub fn finish(stage:Stage,requested_hash:[u8],observed_chunks:u64,done_payload:[u8])->Result<Verified,Error> {
+    if requested_hash!=stage.pin.expected_hash {return .Err(.WrongPoint)}
+    if stage.chunks==0 || observed_chunks!=stage.chunks || done_payload.len()!=0 {return .Err(.Incomplete)}
+    let .Some(actual)=kaspa.utxocommitment.root(stage.state) else {return .Err(.StateRejected)}
+    if actual!=stage.pin.expected_commitment {return .Err(.RootMismatch)}
+    let .Ok(c)=canonical(stage.rows) else {return .Err(.Bounds)}
+    let .Ok(rebuilt)=kaspa.utxocommitment.from_rows(c.records) else {return .Err(.StateRejected)}
+    if !kaspa.utxostate.equal(kaspa.utxocommitment.current(rebuilt),kaspa.utxocommitment.current(stage.state)) {
+        return .Err(.StateRejected)
+    }
+    let .Some(full)=kaspa.utxocommitment.root(rebuilt) else {return .Err(.StateRejected)}
+    if full!=actual {return .Err(.RootMismatch)}
+    let .Some(wire)=encode_chunk(c.records) else {return .Err(.Bounds)}
+    .Ok(Verified {pin:stage.pin.clone(),rows:c.records.clone(),image:c.image.clone(),
+        canonical_chunk:move wire,root:move actual})
+}
+
+priv fn le(mut out:Vec<u8>,n:u64,w:u64) {
+    for i in 0..w {out.push(((n>>(8*i))&255).to_u8())}
+}
+priv fn read_le(data:[u8],at:u64,w:u64)->u64 {
+    let value:u64=0
+    for i in 0..w {value=value|(data[at+i].to_u64()<<(8*i))}
+    value
+}
+priv fn extend(mut out:Vec<u8>,data:[u8]) {
+    for i in 0..data.len() {out.push(data[i])}
+}
+
+// Local single-file artifact with both exact canonical wire witness and
+// actual prior sorted physical image. One outer CRC detects accidents,
+// not malicious modification or authenticity. The independently pinned
+// header and MuHash are rechecked on every reopen.
+pub fn artifact(v:Verified)->Vec<u8> {
+    let out=cp(b"KBPPRN01")
+    out.push(1)
+    let image=kaspa.persist.encode(v.image)
+    le(mut out,v.pin.header_wire.len(),4)
+    le(mut out,v.canonical_chunk.len(),4)
+    le(mut out,image.len(),4)
+    extend(mut out,v.pin.header_wire)
+    extend(mut out,v.canonical_chunk)
+    extend(mut out,image)
+    le(mut out,std.hash.crc32(out).to_u64(),4)
+    move out
+}
+
+pub fn inspect_artifact(data:[u8],pin:Pin)->Result<Verified,Error> {
+    if data.len()<25 || data.len()>MAX_ARTIFACT_BYTES || data[0..8]!=b"KBPPRN01" || data[8]!=1 {
+        return .Err(.Corrupt)
+    }
+    let end=data.len()-4
+    if read_le(data,end,4).to_u32()!=std.hash.crc32(data[0..end]) {return .Err(.Corrupt)}
+    let h=read_le(data,9,4);let c=read_le(data,13,4);let s=read_le(data,17,4)
+    if h>MAX_HEADER_WIRE || c>MAX_CHUNK_WIRE || s>kaspa.persist.MAX_IMAGE_BYTES ||
+       h>end-21 || c>end-21-h || s!=end-21-h-c {return .Err(.Corrupt)}
+    if data[21..21+h]!=pin.header_wire {return .Err(.InvalidPin)}
+    let embedded=data[21+h+c..end]
+    let .Ok(decoded)=kaspa.persist.decode(embedded) else {return .Err(.Corrupt)}
+    let start=begin(pin)
+    if start is .Err(e) {return .Err(e)}
+    let .Ok(stage)=start else {return .Err(.InvalidPin)}
+    let .Ok(loaded)=append(stage,pin.expected_hash,0,data[21+h..21+h+c]) else {return .Err(.Corrupt)}
+    let result=finish(loaded,pin.expected_hash,1,[])
+    if result is .Err(e) {return .Err(e)}
+    let .Ok(v)=result else {return .Err(.Corrupt)}
+    // Verify BOTH nested image and whole canonical artifact, including
+    // exact row order and the outer header/witness. Never repair a mismatch.
+    if kaspa.persist.encode(decoded)!=kaspa.persist.encode(v.image) || artifact(v)!=data {return .Err(.Corrupt)}
+    .Ok(move v)
+}
+
+pub fn reopen(path:str,pin:Pin)->Result<Verified,Error> needs {std.sys.Fs} {
+    let .Ok(input)=try std.sys.Fs.read_regular_bounded_nofollow(path,MAX_ARTIFACT_BYTES) else {
+        return .Err(.ReadFailed)
+    }
+    inspect_artifact(input.view_of(),pin)
+}
+
+// Create-only, private canonical path with one writer. No live DB overwrite.
+// Exact already-existing artifact is idempotent; any different existing file
+// including symlink/corruption refuses. Stable write uses atomic replacement
+// within the trusted directory and syncs it; uncertain write outcome explicit.
+pub fn publish(path:str,v:Verified)->Result<Verified,Error> needs {std.sys.Fs} {
+    if !v.pin.externally_authenticated {return .Err(.Unauthenticated)}
+    let image=artifact(v)
+    if image.len()>MAX_ARTIFACT_BYTES {return .Err(.Bounds)}
+    let status=try std.sys.Fs.lstat(path)
+    if status is .Ok {
+        let .Ok(existing)=try std.sys.Fs.read_regular_bounded_nofollow(path,MAX_ARTIFACT_BYTES) else {
+            return .Err(.ExistingDifferent)
+        }
+        if existing.view_of()!=image {return .Err(.ExistingDifferent)}
+        let .Ok(checked)=reopen(path,v.pin) else {return .Err(.ExistingDifferent)}
+        .Ok(move checked)
+    } else {
+        if status is .Err(e) {if !(e.kind is .NotFound) {return .Err(.ReadFailed)}}
+        if (try std.sys.Fs.write_durable(path,image,std.os.SyncMode.Stable)) is .Err {
+            return .Err(.CommitUnknown)
+        }
+        let .Ok(checked)=reopen(path,v.pin) else {return .Err(.CommitUnknown)}
+        .Ok(move checked)
+    }
+}

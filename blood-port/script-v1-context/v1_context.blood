@@ -1,0 +1,235 @@
+// Pinned v2.3.0 Toccata v1 native standard-input subset. Caller supplies a trusted
+// populated UTXO view and header context; this code cannot authenticate them.
+namespace kaspa.v1_context
+
+@derive(Copy,Eq)
+pub enum Rule {
+    Isolation(kaspa.validation.Rule), ActivationNotEstablished, UnsupportedTxVersion(u16),
+    UnsupportedInputCount(u64),UnsupportedOutputCount(u64),
+    UnsupportedSubnetwork,UnsupportedGas,UnsupportedPayload,UnsupportedCommit(u64),
+    UnsupportedOutputScriptVersion(u64,u16),UnsupportedOutputCovenant(u64),ViewLimit,MissingOutpoint(u64),
+    AmbiguousOutpoint(u64),UnsupportedInputCovenant(u64),UnsupportedInputScript(u64),
+    UnsupportedInputScriptVersion(u64,u16),NotFinalized(u64),ContextRange(u64),
+    ImmatureCoinbase(u64),InputAmountZero(u64),InputAmountOverflow(u64),InputAmountTooHigh(u64),
+    SpendTooHigh(u64,u64),MassIncomputable,WrongMass(u64,u64),SequenceLock(u64),
+    InvalidInputIndex(u64),NoncanonicalWitness(u64),InvalidHashType(u64,u8),DigestFailure(u64),
+    InvalidKey(u64),InvalidSignatureEncoding(u64),InvalidSignature(u64),ArithmeticFailure(u64),
+    ExceededBudget(u64,u64,u64)
+}
+@derive(Copy)
+pub struct V1Context { header:kaspa.context_validation.HeaderContext, post_toccata:bool }
+pub struct CheckedRules {
+    entry_indices:Vec<u64>,total_in:u64,total_out:u64,fee:u64,storage_mass:u64,
+    compute_mass:u64,transient_mass:u64,budget_total:u64
+}
+pub struct Prepared {
+    index:u64,algorithm:kaspa.script_signature_context.Algorithm,hash_type:u8,
+    digest:Vec<u8>,key:Vec<u8>,signature:Vec<u8>,budget:u16,allowed_script_units:u64
+}
+pub struct VerifiedInput {
+    index:u64,algorithm:kaspa.script_signature_context.Algorithm,hash_type:u8,digest:Vec<u8>,
+    used_sigops:u8,used_script_units:u64,allowed_script_units:u64,budget:u16
+}
+pub struct VerifiedSubset {
+    total_in:u64,total_out:u64,fee:u64,storage_mass:u64,compute_mass:u64,transient_mass:u64,budget_total:u64,
+    used_sigops:u64,used_script_units:u64,allowed_script_units:u64,inputs:Vec<VerifiedInput>
+}
+const ONE_SIGOP_UNITS:u64=100001
+const SIGOP_COST:u64=100000
+// Pinned v1 budget: 100 grams per unit × 100 script units/gram, plus 9,999 free.
+pub fn budget_allowance(n:u16)->u64 {n.to_u64()*10000+9999}
+
+fn same_outpoint(input:kaspa.validation.Input,e:kaspa.context_validation.UtxoEntry)->bool {
+    if input.index!=e.index{return false}
+    for j in 0..32 {if input.transaction_id[j]!=e.transaction_id[j]{return false}}
+    true
+}
+fn find_entry(input:kaspa.validation.Input,idx:u64,view:[kaspa.context_validation.UtxoEntry])->Result<u64,Rule> {
+    let found:Option<u64>=.None
+    for i in 0..view.len() {
+        if same_outpoint(input,view[i]){
+            if found is .Some(_){return .Err(.AmbiguousOutpoint(idx))}
+            found=.Some(i)
+        }
+    }
+    let .Some(i)=found else {return .Err(.MissingOutpoint(idx))}
+    if !view[i].unspent{return .Err(.MissingOutpoint(idx))}
+    .Ok(i)
+}
+fn check_scope(tx:kaspa.validation.Tx)->Result<(),Rule>{
+    if tx.version!=1{return .Err(.UnsupportedTxVersion(tx.version))}
+    if tx.inputs.len()==0||tx.inputs.len()>128{return .Err(.UnsupportedInputCount(tx.inputs.len()))}
+    if tx.outputs.len()==0||tx.outputs.len()>128{return .Err(.UnsupportedOutputCount(tx.outputs.len()))}
+    for b in tx.subnet {if b!=0{return .Err(.UnsupportedSubnetwork)}}
+    if tx.gas!=0{return .Err(.UnsupportedGas)}
+    if tx.payload.len()>65536{return .Err(.UnsupportedPayload)}
+    for i in 0..tx.inputs.len(){if !(tx.inputs[i].commit is .Budget(_)){return .Err(.UnsupportedCommit(i))}}
+    for i in 0..tx.outputs.len(){
+        if tx.outputs[i].covenant is .Some(_){return .Err(.UnsupportedOutputCovenant(i))}
+        if tx.outputs[i].script_version!=0{return .Err(.UnsupportedOutputScriptVersion(i,tx.outputs[i].script_version))}
+    }
+    .Ok(())
+}
+fn input_scope(e:kaspa.context_validation.UtxoEntry,idx:u64)->Result<(),Rule>{
+    if e.covenant_id is .Some(_){return .Err(.UnsupportedInputCovenant(idx))}
+    if e.script_version!=0{return .Err(.UnsupportedInputScriptVersion(idx,e.script_version))}
+    let b=e.script
+    if b.len()==34 {
+        if b[0]!=32||b[33]!=0xac{return .Err(.UnsupportedInputScript(idx))}
+    } else if b.len()==35 {
+        if b[0]!=33||b[34]!=0xab{return .Err(.UnsupportedInputScript(idx))}
+    } else {return .Err(.UnsupportedInputScript(idx))}
+    .Ok(())
+}
+// Whole-transaction context checks, but not proof of signatures.
+pub fn check_context_rules(tx:kaspa.validation.Tx,view:[kaspa.context_validation.UtxoEntry],context:V1Context)->Result<CheckedRules,Rule>{
+    // Explicit trusted activation boundary, not an activation computation.
+    if !context.post_toccata{return .Err(.ActivationNotEstablished)}
+    let header=context.header
+    let iso=kaspa.validation.validate(tx,kaspa.validation.default_limits())
+    if iso is .Err(err){return .Err(.Isolation(err))}
+    check_scope(tx)?
+    for idx in 0..tx.inputs.len() {
+        if !kaspa.context_validation.absolute_finalized(tx.lock_time,tx.inputs[idx].sequence,header.header_daa_score,header.past_median_time_ms){
+            return .Err(.NotFinalized(idx))
+        }
+    }
+    if view.len()>4096{return .Err(.ViewLimit)}
+    let matched:Vec<u64>=[]
+    // Resolve every input before any monetary validation, in spending order.
+    for idx in 0..tx.inputs.len(){matched.push(find_entry(tx.inputs[idx],idx,view)?)}
+    for idx in 0..matched.len(){input_scope(view[matched[idx]],idx)?}
+    // The reference checks all coinbase maturities before any input amounts.
+    for idx in 0..matched.len(){
+        let e=view[matched[idx]]
+        let .Ok(ready)=kaspa.context_validation.coinbase_mature(e.is_coinbase,e.block_daa_score,header.pov_daa_score) else {return .Err(.ContextRange(idx))}
+        if !ready{return .Err(.ImmatureCoinbase(idx))}
+    }
+    let total_in:u64=0
+    for idx in 0..matched.len(){
+        let e=view[matched[idx]]
+        if e.amount==0{return .Err(.InputAmountZero(idx))}
+        if e.amount>std.u64.MAX-total_in{return .Err(.InputAmountOverflow(idx))}
+        total_in+=e.amount
+        if total_in>kaspa.mass.max_sompi(){return .Err(.InputAmountTooHigh(idx))}
+    }
+    let total_out:u64=0
+    // Isolation already checked each output range, aggregate and overflow.
+    for o in tx.outputs{total_out+=o.value}
+    if total_out>total_in{return .Err(.SpendTooHigh(total_out,total_in))}
+    let icells:Vec<kaspa.mass.Cell>=[]
+    for idx in matched{
+        let e=view[idx]
+        let .Some(p)=kaspa.mass.plurality(e.script.len(),false) else {return .Err(.MassIncomputable)}
+        icells.push(kaspa.mass.Cell{amount:e.amount,plurality:p})
+    }
+    let ocells:Vec<kaspa.mass.Cell>=[]
+    for o in tx.outputs{
+        let .Some(p)=kaspa.mass.plurality(o.script.len(),false) else {return .Err(.MassIncomputable)}
+        ocells.push(kaspa.mass.Cell{amount:o.value,plurality:p})
+    }
+    let .Some(m)=kaspa.mass.calculate(false,icells,ocells,kaspa.mass.storage_param()) else {return .Err(.MassIncomputable)}
+    if m!=tx.storage_mass{return .Err(.WrongMass(m,tx.storage_mass))}
+    for idx in 0..matched.len(){
+        let e=view[matched[idx]]
+        let .Ok(ready)=kaspa.context_validation.relative_finalized(tx.inputs[idx].sequence,e.block_daa_score,header.pov_daa_score) else {return .Err(.ContextRange(idx))}
+        if !ready{return .Err(.SequenceLock(idx))}
+    }
+    let non=kaspa.validation.noncontextual_masses(tx,kaspa.validation.default_limits(),1,10)
+    if non is .Err(err){return .Err(.Isolation(err))}
+    let .Ok(masses)=non else{return .Err(.MassIncomputable)}
+    let budgets:u64=0
+    for i in 0..tx.inputs.len(){
+        let .Budget(b)=tx.inputs[i].commit else{return .Err(.UnsupportedCommit(i))}
+        budgets+=b.to_u64()
+    }
+    .Ok(CheckedRules{entry_indices:move matched,total_in:total_in,total_out:total_out,fee:total_in-total_out,storage_mass:m,
+      compute_mass:masses.compute_mass,transient_mass:masses.transient_mass,budget_total:budgets})
+}
+fn populate(tx:kaspa.validation.Tx,view:[kaspa.context_validation.UtxoEntry],checked:CheckedRules)->Result<kaspa.script_crypto.DigestTx,Rule>{
+    let inputs:Vec<kaspa.script_crypto.PopulatedInput>=[]
+    for idx in 0..tx.inputs.len(){
+        let input=tx.inputs[idx]
+        let e=view[checked.entry_indices[idx]]
+        let .Budget(k)=input.commit else{return .Err(.UnsupportedCommit(idx))}
+        inputs.push(kaspa.script_crypto.PopulatedInput{txid:input.transaction_id,index:input.index,sequence:input.sequence,commit:.Budget(k),
+          utxo_value:e.amount,utxo_script_version:e.script_version,utxo_script:e.script.clone()})
+    }
+    let outputs:Vec<kaspa.script_crypto.Output>=[]
+    for o in tx.outputs{
+        outputs.push(kaspa.script_crypto.Output{value:o.value,script_version:o.script_version,script:o.script.clone(),covenant:.None})
+    }
+    .Ok(kaspa.script_crypto.DigestTx{version:tx.version,inputs:move inputs,outputs:move outputs,lock_time:tx.lock_time,
+      subnet:tx.subnet,gas:tx.gas,payload:tx.payload.clone()})
+}
+fn bytevec(b:[u8])->Vec<u8>{
+    let out:Vec<u8>=[]
+    for x in b{out.push(x)}
+    move out
+}
+// The full populated context is reused for every input. Hash mode is sourced
+// from this exact input's canonical signature script, not a supplied request.
+fn prepare_at(dtx:kaspa.script_crypto.DigestTx,tx:kaspa.validation.Tx,idx:u64)->Result<Prepared,Rule>{
+    if idx>=tx.inputs.len(){return .Err(.InvalidInputIndex(idx))}
+    let b=dtx.inputs[idx].utxo_script
+    let algorithm:kaspa.script_signature_context.Algorithm=if b.len()==34 {.Schnorr}else{.Ecdsa}
+    let witness=tx.inputs[idx].signature_script
+    if witness.len()!=66{return .Err(.NoncanonicalWitness(idx))}
+    if witness[0]!=65{return .Err(.NoncanonicalWitness(idx))}
+    let mode=witness[65]
+    let .Budget(budget)=tx.inputs[idx].commit else{return .Err(.UnsupportedCommit(idx))}
+    if !kaspa.script_crypto.valid_type(mode){return .Err(.InvalidHashType(idx,mode))}
+    let d=if algorithm==kaspa.script_signature_context.Algorithm.Schnorr {
+        kaspa.script_crypto.schnorr_digest(dtx,idx,mode)
+    }else{kaspa.script_crypto.ecdsa_digest(dtx,idx,mode)}
+    let .Ok(digest)=d else {return .Err(.DigestFailure(idx))}
+    if digest.len()!=32{return .Err(.DigestFailure(idx))}
+    .Ok(Prepared{index:idx,algorithm:algorithm,hash_type:mode,digest:move digest,
+      key:bytevec(b[1..b.len()-1]),signature:bytevec(witness[1..65]),budget:budget,allowed_script_units:budget_allowance(budget)})
+}
+fn verify_at(dtx:kaspa.script_crypto.DigestTx,tx:kaspa.validation.Tx,idx:u64)->Result<VerifiedInput,Rule>{
+    let p=prepare_at(dtx,tx,idx)?
+    if p.allowed_script_units<SIGOP_COST{return .Err(.ExceededBudget(idx,SIGOP_COST,p.allowed_script_units))}
+    let sig=try {
+        if p.algorithm==kaspa.script_signature_context.Algorithm.Schnorr {
+            kaspa.sigverify.verify_schnorr(p.key,p.digest,p.signature)?
+        }else{kaspa.sigverify.verify_ecdsa(p.key,p.digest,p.signature)?}
+    } catch {std.DivByZero { .. }=>return .Err(.ArithmeticFailure(idx))}
+    match sig {
+        .Valid=>{
+            if p.allowed_script_units<ONE_SIGOP_UNITS{return .Err(.ExceededBudget(idx,ONE_SIGOP_UNITS,p.allowed_script_units))}
+            .Ok(VerifiedInput{index:idx,algorithm:p.algorithm,hash_type:p.hash_type,digest:p.digest.clone(),
+              used_sigops:1,used_script_units:ONE_SIGOP_UNITS,allowed_script_units:p.allowed_script_units,budget:p.budget})
+        },
+        .InvalidPublicKey|.InvalidPublicKeyLength=>.Err(.InvalidKey(idx)),
+        .InvalidSignatureEncoding|.InvalidSignatureLength=>.Err(.InvalidSignatureEncoding(idx)),
+        .InvalidDigestLength=>.Err(.DigestFailure(idx)),
+        .Invalid=>.Err(.InvalidSignature(idx))
+    }
+}
+// Diagnostic only: validate contextual rules and calculate one unverified digest.
+pub fn prepare_input(tx:kaspa.validation.Tx,view:[kaspa.context_validation.UtxoEntry],context:V1Context,idx:u64)->Result<Prepared,Rule>{
+    let checked=check_context_rules(tx,view,context)?
+    let dtx=populate(tx,view,checked)?
+    prepare_at(dtx,tx,idx)
+}
+// Diagnostic only: verifies ONE input; NEVER establishes all inputs passed.
+pub fn verify_one_input(tx:kaspa.validation.Tx,view:[kaspa.context_validation.UtxoEntry],context:V1Context,idx:u64)->Result<VerifiedInput,Rule>{
+    let checked=check_context_rules(tx,view,context)?
+    let dtx=populate(tx,view,checked)?
+    verify_at(dtx,tx,idx)
+}
+// All signatures are mandatory; no externally constructed Prepared or VerifiedInput
+// is accepted by this API. Every digest uses exact shared populated tx/index.
+pub fn validate_standard(tx:kaspa.validation.Tx,view:[kaspa.context_validation.UtxoEntry],context:V1Context)->Result<VerifiedSubset,Rule>{
+    let checked=check_context_rules(tx,view,context)?
+    let dtx=populate(tx,view,checked)?
+    let signatures:Vec<VerifiedInput>=[]
+    for idx in 0..tx.inputs.len(){signatures.push(verify_at(dtx,tx,idx)?)}
+    let count=signatures.len()
+    let allowed:u64=0
+    for v in signatures{allowed+=v.allowed_script_units}
+    .Ok(VerifiedSubset{total_in:checked.total_in,total_out:checked.total_out,fee:checked.fee,storage_mass:checked.storage_mass,
+      compute_mass:checked.compute_mass,transient_mass:checked.transient_mass,budget_total:checked.budget_total,
+      used_sigops:count,used_script_units:count*ONE_SIGOP_UNITS,allowed_script_units:allowed,inputs:move signatures})
+}

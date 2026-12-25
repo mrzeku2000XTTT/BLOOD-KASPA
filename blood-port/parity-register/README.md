@@ -78,6 +78,7 @@ On every relevant assignment: map exact source feature and network-specific acti
 - Prepared, not scored: the manifest binding check sums the row 691 shard counts to 1164. Each unchanged count matches the child, and each changed count moves by that journal's removes and adds. The VM passed 77 and refused 4. Native 81/81. This is not the append commit. See `../next-tn10-nonzero-append-image/README.md`.
 - Prepared, not scored: each changed object's before-image has the parent descriptor count, and its after-image has the child descriptor count. The VM passed 77 and refused 4. Native 81/81. This is not the append commit. See `../next-tn10-nonzero-append-image/README.md`.
 - Prepared, not scored: the nofollow reader replays all fifty-seven staged revision-0 shards. Each replay stays at revision 0 and has the child descriptor's row count. Native 81/81. The VM still refuses that host test. This is not the append commit. See `../next-tn10-nonzero-append-image/README.md`.
+- Prepared, not scored: the same read-back gives the forward image 236 rows, the reverse image 235 rows, and each changed shard the child descriptor's row count. Native 81/81. The VM still refuses that host test. This is not the append commit. See `../next-tn10-nonzero-append-image/README.md`.
 - Main remains owner-controlled. No real funds or mainnet testing without separate scope.
 
 This register does not change the protocol or assign completion to Rust-backed wrappers. Read it alongside `../NORTH_STAR.md`.

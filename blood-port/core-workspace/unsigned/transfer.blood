@@ -1,0 +1,174 @@
+// Unsigned single-input native v0 testnet-10 construction only.
+// UTXO data and network are caller-supplied statements, not authenticated facts.
+namespace kaspa.dynamic_unsigned
+
+pub struct PublicUtxo {
+    network: str,
+    id: Vec<u8>,
+    index: u32,
+    owner: str,
+    value: u64,
+    script_version: u16,
+    script: Vec<u8>,
+    daa: u64,
+    coinbase: bool,
+    has_covenant: bool
+}
+
+pub struct Payment {
+    recipient: str,
+    change_address: str,
+    value: u64,
+    explicit_fee: u64,
+    fee_ceiling: u64
+}
+
+pub fn standard_script(address: str) -> Option<Vec<u8>> {
+    let .Some(a) = kaspa.address.decode(address) else { return .None }
+    if a.prefix != "kaspatest" { return .None }
+    let result: Vec<u8> = []
+    if a.version == 0 { result.push(32) }
+    else if a.version == 1 { result.push(33) }
+    else if a.version == 8 { result.push(170); result.push(32) }
+    else { return .None }
+    for b in a.payload { result.push(b) }
+    if a.version == 0 { result.push(172) }
+    else if a.version == 1 { result.push(171) }
+    else { result.push(135) }
+    .Some(move result)
+}
+
+fn same_bytes(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i] != b[i] { return false } }
+    true
+}
+
+fn hex(data: [u8]) -> Option<str> {
+    let out = std.bytes.Bytes.new()
+    let digits = "0123456789abcdef"
+    for b in data {
+        out.push_byte(digits.byte((b >> 4).to_u64()))
+        out.push_byte(digits.byte((b & 15).to_u64()))
+    }
+    let result = try { out.to_str()? } catch { std.Malformed { .. } => return .None }
+    .Some(move result)
+}
+
+pub fn build(input: PublicUtxo, payment: Payment) -> Option<kaspa.txlab.Tx> {
+    // Source: pinned consensus/core/src/constants.rs MAX_SOMPI.
+    let max_sompi = kaspa.mass.max_sompi()
+    if input.network != "testnet-10" || input.id.len() != 32 || input.coinbase || input.has_covenant ||
+       input.script_version != 0 || input.value == 0 || input.value > max_sompi { return .None }
+    if payment.value == 0 || payment.value > input.value || payment.explicit_fee == 0 ||
+       payment.explicit_fee > payment.fee_ceiling { return .None }
+    let left = input.value - payment.value
+    if payment.explicit_fee > left { return .None }
+    let change = left - payment.explicit_fee
+    let .Some(owner) = kaspa.address.decode(input.owner) else { return .None }
+    // v0 Schnorr P2PK inputs only; no script inference.
+    if owner.version != 0 { return .None }
+    let .Some(source) = standard_script(input.owner) else { return .None }
+    if !same_bytes(source,input.script) { return .None }
+    let .Some(dest) = standard_script(payment.recipient) else { return .None }
+    let .Some(refund) = standard_script(payment.change_address) else { return .None }
+    let outputs: Vec<kaspa.txlab.Output> = [kaspa.txlab.Output {value: payment.value, script_version: 0, script: dest, has_covenant: false}]
+    if change > 0 { outputs.push(kaspa.txlab.Output {value: change, script_version: 0, script: refund, has_covenant: false}) }
+    .Some(kaspa.txlab.Tx {
+        version: 0,
+        inputs: [kaspa.txlab.Input {transaction_id: input.id.clone(), index: input.index, signature_script: [], sequence: 0, sigops: 1, budget: 0}],
+        outputs: move outputs,
+        lock_time: 0, subnet: [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0], gas: 0, payload: [],
+        storage_mass: 0
+    })
+}
+
+// Apply the pinned contextual formula only after constructing/validating the
+// actual draft. Derive every amount and serialized script length from it and
+// its supplied UTXO; no caller-supplied mass, inferred fee or network lookup.
+pub fn build_with_storage_mass(input: PublicUtxo, payment: Payment) -> Option<kaspa.txlab.Tx> {
+    let .Some(tx) = build(input,payment) else { return .None }
+    let .Some(ip) = kaspa.mass.plurality(input.script.len(), input.has_covenant) else { return .None }
+    let cells: Vec<kaspa.mass.Cell> = []
+    for out in tx.outputs {
+        let .Some(op) = kaspa.mass.plurality(out.script.len(), out.has_covenant) else { return .None }
+        cells.push(kaspa.mass.Cell {plurality: op, amount: out.value})
+    }
+    let .Some(mass) = kaspa.mass.calculate(false,[kaspa.mass.Cell {plurality: ip, amount: input.value}],cells,kaspa.mass.storage_param()) else { return .None }
+    tx.storage_mass = mass
+    .Some(move tx)
+}
+
+// SDK-compatible field shape; `safe_json` (without the suffix) is the
+// compatibility path in which storageMass=0 means UNASSESSED.
+// Uses the fields of the built transaction rather than a separate fixed fixture.
+pub fn safe_json(input: PublicUtxo, payment: Payment) -> Option<str> {
+    let .Some(tx) = build(input, payment) else { return .None }
+    serialize(input,tx)
+}
+
+pub fn safe_json_with_storage_mass(input: PublicUtxo, payment: Payment) -> Option<str> {
+    let .Some(tx) = build_with_storage_mass(input,payment) else { return .None }
+    serialize(input,tx)
+}
+
+fn serialize(input: PublicUtxo, tx: kaspa.txlab.Tx) -> Option<str> {
+    serialize_many([input.clone()],tx)
+}
+
+fn serialize_many(sources: [PublicUtxo], tx: kaspa.txlab.Tx) -> Option<str> {
+    if sources.len() != tx.inputs.len() { return .None }
+    let .Some(hash) = kaspa.txhash.txid_v0(tx) else { return .None }
+    let .Some(id) = hex(hash) else { return .None }
+    let mass = tx.storage_mass
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"id\":\"")
+    out.push_str(id)
+    out.push_str("\",\"version\":0,\"inputs\":[")
+    let first_input = true
+    for i in 0..sources.len() {
+        let input = sources[i]
+        let txin = tx.inputs[i]
+        // UTXO metadata must be paired with the corresponding actual outpoint.
+        if txin.index != input.index || !same_bytes(txin.transaction_id,input.id) ||
+           txin.signature_script.len() != 0 || txin.sequence != 0 || txin.sigops != 1 || txin.budget != 0 { return .None }
+        if !first_input { out.push_str(",") }
+        first_input = false
+        let .Some(previous) = hex(input.id) else { return .None }
+        let .Some(spk) = hex(input.script) else { return .None }
+        let index = input.index
+        let value = input.value
+        let daa = input.daa
+        out.push_str("{\"transactionId\":\"")
+        out.push_str(previous)
+        out.push_str("\",\"index\":")
+        out.push_str("${index}")
+        out.push_str(",\"sequence\":\"0\",\"sigOpCount\":1,\"computeBudget\":0,\"signatureScript\":\"\",\"utxo\":{\"address\":\"")
+        out.push_str(input.owner)
+        out.push_str("\",\"amount\":\"")
+        out.push_str("${value}")
+        out.push_str("\",\"scriptPublicKey\":\"0000")
+        out.push_str(spk)
+        out.push_str("\",\"blockDaaScore\":\"")
+        out.push_str("${daa}")
+        out.push_str("\",\"isCoinbase\":false,\"covenantId\":null}}")
+    }
+    out.push_str("],\"outputs\":[")
+    let first = true
+    for dest in tx.outputs {
+        if !first { out.push_str(",") }
+        first = false
+        let v = dest.value
+        let .Some(script_hex) = hex(dest.script) else { return .None }
+        out.push_str("{\"value\":\"")
+        out.push_str("${v}")
+        out.push_str("\",\"scriptPublicKey\":\"0000")
+        out.push_str(script_hex)
+        out.push_str("\",\"covenant\":null}")
+    }
+    out.push_str("],\"subnetworkId\":\"0000000000000000000000000000000000000000\",\"lockTime\":\"0\",\"gas\":\"0\",\"storageMass\":\"")
+    out.push_str("${mass}")
+    out.push_str("\",\"payload\":\"\"}")
+    let result = try { out.to_str()? } catch { std.Malformed { .. } => return .None }
+    .Some(move result)
+}

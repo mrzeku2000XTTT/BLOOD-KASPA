@@ -1,0 +1,109 @@
+// Native bounded exact retained-parent construction; graph/retention inputs
+// are explicit diagnostics, not independently authenticated current context.
+namespace kaspa.tn10_indirect_parents
+@derive(Copy,Eq)
+pub enum Error{Bounds,Graph,Identity,MissingHistory,MissingPruningFuture,RelatedParents,WrongLevels,Proof,Source,Scope}
+pub struct HeaderInfo{tag:u64,block_level:u64,levels:Vec<Vec<u64>>}
+pub struct View{priv nodes:Vec<HeaderInfo>,priv graph:kaspa.reachability.Graph,priv roots:Vec<u64>,priv pruned:Vec<u64>,priv genesis:u64,priv max_level:u64}
+priv struct Candidate{tag:u64,refs:Vec<u64>}
+pub struct ResultLevels{levels:Vec<Vec<u64>>,first_future_parent:u64,swapped:bool,pruned_reference_checks:u64,prioritized_pruned:u64,ignored_pruned:u64,removed_candidates:u64}
+priv fn own_node(h:HeaderInfo)->HeaderInfo{HeaderInfo{tag:h.tag,block_level:h.block_level,levels:h.levels.clone()}}
+priv fn index(nodes:[HeaderInfo],tag:u64)->Option<u64>{for i in 0..nodes.len(){if nodes[i].tag==tag{return .Some(i)}};.None}
+// A local retained graph, known origin children derived from lack of
+// retained parent edges, and an explicit known-pruned roster. Absent IDs
+// not present in that roster cannot silently become pruned references.
+pub fn open(nodes:[HeaderInfo],offsets:[u64],edges:[u64],known_pruned:[u64],genesis:u64,max_level:u64)->Result<View,Error>{
+ let n=nodes.len();if n==0||n>693||max_level>254||known_pruned.len()>693{return .Err(.Bounds)}
+ let .Some(g)=kaspa.reachability.snapshot(offsets,edges)else{return .Err(.Graph)};if kaspa.reachability.row_count(g)!=n{return .Err(.Graph)}
+ let seen:Vec<u64>=[];let roots:Vec<u64>=[];let pruned:Vec<u64>=[]
+ for tag in known_pruned{if seen.contains(tag)||index(nodes,tag).is_some(){return .Err(.Identity)};seen.push(tag);pruned.push(tag)}
+ let copy:Vec<HeaderInfo>=[]
+ for i in 0..n{
+  let h=nodes[i];if seen.contains(h.tag)||h.block_level>max_level||h.levels.len()>max_level+1{return .Err(.Identity)};seen.push(h.tag)
+  if h.tag==genesis{if h.levels.len()!=0||h.block_level!=max_level||offsets[i]!=offsets[i+1]{return .Err(.Graph)}}else{if h.levels.len()==0{return .Err(.MissingHistory)}}
+  let expanded:u64=0
+  for l in h.levels{
+   if l.len()==0||l.len()>128||l.len()>32768-expanded{return .Err(.Bounds)};expanded+=l.len()
+   let uniq:Vec<u64>=[]
+   for p in l{if p==h.tag||uniq.contains(p){return .Err(.Graph)};uniq.push(p)
+    if index(nodes,p) is .Some(j){if j>=i{return .Err(.Graph)}}else{if !pruned.contains(p)&&p!=genesis{return .Err(.MissingHistory)}}}
+  }
+  // Retention edges are the known remaining direct parents. Origin-root
+  // children are allowed to have historical declared pruned parents.
+  let remaining:Vec<u64>=[]
+  if h.levels.len()>0{for p in h.levels[0]{if index(nodes,p).is_some(){remaining.push(p)}}}
+  if remaining.len()!=offsets[i+1]-offsets[i]{return .Err(.Graph)}
+  for j in offsets[i]..offsets[i+1]{if !remaining.contains(nodes[edges[j]].tag){return .Err(.Graph)}}
+  if offsets[i]==offsets[i+1]{roots.push(h.tag)}
+  copy.push(own_node(h))
+ }
+ if roots.len()==0{return .Err(.Graph)}
+ .Ok(View{nodes:move copy,graph:move g,roots:move roots,pruned:move pruned,genesis:genesis,max_level:max_level})
+}
+priv fn ancestor(v:View,a:u64,b:u64)->Result<bool,Error>{
+ let .Some(x)=index(v.nodes,a)else{return .Err(.MissingHistory)};let .Some(y)=index(v.nodes,b)else{return .Err(.MissingHistory)}
+ let .Some(z)=kaspa.reachability.is_dag_ancestor_of(v.graph,x,y)else{return .Err(.Graph)};.Ok(z)
+}
+priv fn levels(v:View,tag:u64,level:u64)->Result<Vec<u64>,Error>{
+ let .Some(i)=index(v.nodes,tag)else{return .Err(.MissingHistory)};let h=v.nodes[i]
+ if level<h.levels.len(){return .Ok(h.levels[level].clone())}
+ if h.levels.len()==0{return .Ok([])};.Ok([v.genesis])
+}
+priv fn push_unique(mut a:Vec<u64>,b:[u64]){for v in b{if !a.contains(v){a.push(v)}}}
+priv fn refs(v:View,tag:u64,level:u64)->Result<Vec<u64>,Error>{
+ if index(v.nodes,tag).is_some(){return .Ok([tag])}
+ if !v.pruned.contains(tag)&&tag!=v.genesis{return .Err(.MissingHistory)}
+ let r:Vec<u64>=[];for c in v.roots{if levels(v,c,level)?.contains(tag){r.push(c)}};.Ok(move r)
+}
+priv fn candidate_is_ancestor(v:View,refs:[u64],p:u64)->Result<bool,Error>{for r in refs{if ancestor(v,r,p)?{return .Ok(true)}};.Ok(false)}
+priv fn ancestor_of_candidate(v:View,p:u64,refs:[u64])->Result<bool,Error>{for r in refs{if ancestor(v,p,r)?{return .Ok(true)}};.Ok(false)}
+// Exact pinned ParentsManager.calc_block_parents order: first parent in
+// processing PP future, direct candidates, inherited levels, priority
+// marker, pruned-origin references, stable retain+append, genesis stop.
+pub fn derive(v:View,point:u64,direct:[u64])->Result<ResultLevels,Error>{
+ if direct.len()==0||direct.len()>81{return .Err(.Bounds)}
+ if index(v.nodes,point).is_none(){return .Err(.MissingHistory)}
+ let ds:Vec<u64>=[];for p in direct{if index(v.nodes,p).is_none(){return .Err(.MissingHistory)};if ds.contains(p){return .Err(.RelatedParents)};ds.push(p)}
+ for i in 0..ds.len(){for j in i+1..ds.len(){if ancestor(v,ds[i],ds[j])?||ancestor(v,ds[j],ds[i])?{return .Err(.RelatedParents)}}}
+ let eligible=ds.len();for i in 0..ds.len(){if ancestor(v,point,ds[i])?{eligible=i;break}}
+ if eligible==ds.len(){return .Err(.MissingPruningFuture)}
+ let first=ds[eligible];ds[eligible]=ds[0];ds[0]=first
+ let output:Vec<Vec<u64>>=[];let lookups:u64=0;let priority:u64=0;let ignored:u64=0;let removed:u64=0
+ for level in 0..v.max_level+1{
+  let candidates:Vec<Candidate>=[];let grand:Vec<u64>=[];let marker:u64=0
+  for p in ds{let .Some(i)=index(v.nodes,p)else{return .Err(.MissingHistory)};if level<=v.nodes[i].block_level{candidates.push(Candidate{tag:p,refs:[p]})}}
+  if candidates.len()==0{
+   push_unique(mut grand,levels(v,ds[0],level)?);marker=grand.len()
+   for i in 1..ds.len(){push_unique(mut grand,levels(v,ds[i],level)?)}
+  }else{for p in ds{let .Some(i)=index(v.nodes,p)else{return .Err(.MissingHistory)};if level>v.nodes[i].block_level{push_unique(mut grand,levels(v,p,level)?)}}}
+  let result:Vec<u64>=[]
+  if candidates.len()==0&&marker==grand.len(){for p in grand{result.push(p)}}else{
+   for i in 0..grand.len(){let p=grand[i];let retained=index(v.nodes,p).is_some()
+    let r=refs(v,p,level)?;if !retained{lookups+=1}
+    if i<marker{if !retained{priority+=1};candidates.push(Candidate{tag:p,refs:move r});continue}
+    if !retained{ignored+=1;continue}
+    let kept:Vec<Candidate>=[];let did_remove=false
+    for c in move candidates{if candidate_is_ancestor(v,c.refs,p)?{did_remove=true;removed+=1}else{kept.push(move c)}}
+    candidates=move kept
+    let existing_future=false
+    if !did_remove{existing_future=for c in candidates{if ancestor_of_candidate(v,p,c.refs)?{break true}}else{false}}
+    if did_remove||!existing_future{candidates.push(Candidate{tag:p,refs:move r})}
+   }
+   for c in candidates{result.push(c.tag)}
+  }
+  if level>0&&result==[v.genesis]{break}
+  if result.len()==0{return .Err(.MissingHistory)};if result.len()>128{return .Err(.Bounds)};output.push(move result)
+ }
+ .Ok(ResultLevels{levels:move output,first_future_parent:first,swapped:eligible!=0,pruned_reference_checks:lookups,prioritized_pruned:priority,ignored_pruned:ignored,removed_candidates:removed})
+}
+// Original post-PoW check compares expanded level counts and each equal
+// cardinality ordered list or equal sets. No replacement of direct selected
+// parent chain-qualification rule is implied.
+pub fn matches_declared(expected:[Vec<u64>],declared:[Vec<u64>])->bool{
+ if expected.len()!=declared.len(){return false}
+ for i in 0..expected.len(){let x=expected[i];let y=declared[i];if x.len()!=y.len(){return false};if x==y{continue};for p in x{if !y.contains(p){return false}};for p in y{if !x.contains(p){return false}}};true
+}
+// Exact original calc_level_from_pow, fixed proof only, no search.
+pub fn proof_level(raw:[u8],max_level:u64)->Option<u64>{if raw.len()!=32||max_level>254{return .None}
+ for i in 0..32{let mutbyte=raw[31-i].to_u64();if mutbyte!=0{let bits:u64=0;while mutbyte!=0{mutbyte=mutbyte>>1;bits+=1};let b=8*(31-i)+bits;return .Some(if b>max_level{0}else{max_level-b})}};.Some(max_level)
+}

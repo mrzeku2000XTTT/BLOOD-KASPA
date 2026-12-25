@@ -1,0 +1,122 @@
+// Read-only exact proof terminal evidence gate for persisted current candidates.
+namespace kaspa.tn10_native_acquisition
+@derive(Copy,Eq)
+pub enum TerminalError{Binding,MissingCandidate,MalformedReplay,IncompleteWire}
+@derive(Copy,Eq)
+pub enum TerminalBlocker{NeedCompletePeerProof,LocalGenesisCannotAdvance,DifferentDeclaredPruningReference,MissingCanonicalProofRows,MissingTrustedHistory,ProofShapeRefused,MissingConsensusProofAuthority}
+pub struct TerminalReport{
+ pub target:Vec<u8>,pub declared_point:Vec<u8>,pub local_point:Vec<u8>,pub proof_point:Vec<u8>,
+ pub candidate_pin:Vec<u8>,pub generation:Vec<u8>,pub source:Vec<u8>,pub missing_proof_ids:Vec<Vec<u8>>,
+ pub blocker:TerminalBlocker,pub refs:u64,pub chunks:u64,pub proof_shape:Option<kaspa.pruning_history.ProofShape>,
+ pub next_trusted_request_allowed:bool,pub next_smt_request_allowed:bool,pub next_utxo_request_allowed:bool,
+ pub state_import_allowed:bool,pub synced:bool
+}
+// Actual raw Kaspad messages retained by the existing stateful proof codec;
+// no caller-supplied complete/valid flags or synthetic proof status.
+pub fn replay_terminal(raw:[u8],pin:[u8])->Result<kaspa.pruningwire.ProofReview,TerminalError>{
+ if raw.len()<48||raw.len()>1048576||pin.len()!=32||sha(raw)!=pin||raw[0..8]!=b"KBPTERM1"{return .Err(.MalformedReplay)}
+ let protocol=get(raw,8,2).to_u32();let route=get(raw,10,4).to_u32();let point=cp(raw[14..46]);let count=get(raw,46,2)
+ if protocol!=11||route==0||count==0||count>512{return .Err(.MalformedReplay)}
+ let .Ok(start)=kaspa.pruningwire.start_proof(protocol,route,point,0) else{return .Err(.MalformedReplay)}
+ let s=start.state;let off:u64=48
+ for i in 0..count{
+  if off>raw.len()||raw.len()-off<4{return .Err(.MalformedReplay)}
+  let n=get(raw,off,4);off+=4
+  if n==0||n>262144||n>raw.len()-off{return .Err(.MalformedReplay)}
+  let .Some(m)=kaspa.peerstream.decode_envelope(raw[off..off+n],262144) else{return .Err(.MalformedReplay)}
+  off+=n
+  if kaspa.pruningwire.receive_proof(mut s,m,i+1) is .Err{return .Err(.IncompleteWire)}
+ }
+ if off!=raw.len(){return .Err(.MalformedReplay)}
+ let .Some(review)=kaspa.pruningwire.proof_review(s) else{return .Err(.IncompleteWire)}
+ .Ok(move review)
+}
+priv fn select_blocker(local:[u8],point:[u8],declared:[u8])->TerminalBlocker{
+ // Upstream rejects the genesis/same(current) proof before requesting
+ // trusted anticone. A different remote point is not necessarily a bad
+ // protocol proof, but cannot resolve THIS recorded declared reference.
+ if point.len()==0{return .NeedCompletePeerProof}
+ if point==local{return .LocalGenesisCannotAdvance}
+ if point!=declared{return .DifferentDeclaredPruningReference}
+ .MissingCanonicalProofRows
+}
+priv fn terminal_view(x:RuntimeSource,pin:[u8],v:kaspa.tn10_node_startup.View,proof:Option<kaspa.pruningwire.ProofReview>)->Result<TerminalReport,TerminalError>{
+ let .Ok(a)=state_view(x,pin,v) else{return .Err(.Binding)}
+ let .Some(r)=a.current else{return .Err(.MissingCandidate)}
+ let .Some(recovered)=kaspa.tn10_node_startup.query(v) else{return .Err(.Binding)}
+ let p=kaspa.tn10_sync_progress.progress(recovered)
+ let .Ok(s)=kaspa.tn10_sync_progress.inspect(p) else{return .Err(.Binding)}
+ if r.generation!=kaspa.tn10_sync_progress.generation_digest(recovered)||r.source_pin!=s.source_pin||r.target!=s.target||
+    a.persistence_refusal!=.Some(.UnadoptedPruning)||r.processing_pruning_authenticated||r.current_import_allowed||r.active_state_write_allowed||
+    !r.actual_fixed_proof||!r.persisted_candidate_only{return .Err(.Binding)}
+ let o=TerminalReport{target:r.target.clone(),declared_point:r.declared_pruning.clone(),local_point:a.local.genesis_id.clone(),proof_point:[],
+   candidate_pin:r.review_pin.clone(),generation:r.generation.clone(),source:r.source_pin.clone(),missing_proof_ids:[],
+   blocker:.NeedCompletePeerProof,refs:0,chunks:0,proof_shape:.None,next_trusted_request_allowed:false,next_smt_request_allowed:false,
+   next_utxo_request_allowed:false,state_import_allowed:false,synced:false}
+ if proof is .Some(q){
+  if kaspa.pruningwire.proof_import_allowed(q){return .Err(.Binding)}
+  o.proof_point=kaspa.pruningwire.proof_point(q);o.refs=kaspa.pruningwire.proof_refs(q);o.chunks=kaspa.pruningwire.proof_chunks(q)
+  o.blocker=select_blocker(o.local_point,o.proof_point,o.declared_point)
+  if o.blocker is .MissingCanonicalProofRows{
+   // Structural proof data can be reviewed only using exact persisted
+   // fixed-PoW source bytes; peer rows not already committed remain missing.
+   let rows=kaspa.tn10_sync_progress.current_inputs(p);let hs=kaspa.pruningwire.proof_headers(q)
+   let ids:Vec<Vec<u8>>=[]
+   if hs.len()>kaspa.pruning_history.MAX_LAYOUT{return .Err(.Binding)}
+   for w in hs{
+    ids.push(w.hash.clone())
+    let present=false
+    for row in rows{
+     if row.id==w.hash{
+      if row.preimage!=w.canonical{return .Err(.Binding)}
+      present=true
+     }
+    }
+    if !present{o.missing_proof_ids.push(w.hash.clone())}
+   }
+   if o.missing_proof_ids.len()==0{
+    let levels:Vec<Vec<Vec<u8>>>=[]
+    for level in kaspa.pruningwire.proof_levels(q){
+     let group:Vec<Vec<u8>>=[]
+     for j in level{if j>=ids.len(){return .Err(.Binding)};group.push(ids[j].clone())}
+     levels.push(move group)
+    }
+    let src:Vec<kaspa.pruning_history.Raw>=[]
+    for row in rows{src.push(kaspa.pruning_history.Raw{id:row.id.clone(),preimage:row.preimage.clone()})}
+    let .Some(seed)=kaspa.genesis_bootstrap.bootstrap(.Testnet10) else{return .Err(.Binding)}
+    let .Ok(g)=kaspa.pruning_history.open_genesis(seed,genesis_history_pin()) else{return .Err(.Binding)}
+    let request=kaspa.pruning_history.Request{point:o.declared_point.clone(),source:move src,proof_ids:ids.clone(),trusted:[],tail:[]}
+    let z=kaspa.pruning_history.inspect_current(g,kaspa.tn10_sync_progress.current_bundle(p),request,levels,r.source_pin)
+    if z is .Ok(b){
+     if b.point!=o.declared_point||b.current_historical_import_allowed||b.current_processing_pruning_authenticated{return .Err(.Binding)}
+     o.proof_shape=.Some(b.proof.clone())
+     o.blocker=if b.proof.basic_shape_not_ruled_out{.MissingConsensusProofAuthority}else{.ProofShapeRefused}
+    }else{o.blocker=.MissingTrustedHistory}
+   }
+  }
+ }
+ .Ok(move o)
+}
+pub fn read_terminal(x:RuntimeSource,pin:[u8],proof:Option<kaspa.pruningwire.ProofReview>)->Result<TerminalReport,TerminalError> needs {std.sys.Fs}{
+ let .Ok(v)=kaspa.tn10_node_startup.read_only(x.p,x.config,x.roster.sources) else{return .Err(.Binding)}
+ terminal_view(x,pin,v,proof)
+}
+priv fn blocker_label(x:TerminalBlocker)->str{
+ match x{.NeedCompletePeerProof=>"NeedCompletePeerProof",.LocalGenesisCannotAdvance=>"LocalGenesisCannotAdvance",.DifferentDeclaredPruningReference=>"DifferentDeclaredPruningReference",.MissingCanonicalProofRows=>"MissingCanonicalProofRows",.MissingTrustedHistory=>"MissingTrustedHistory",.ProofShapeRefused=>"ProofShapeRefused",.MissingConsensusProofAuthority=>"MissingConsensusProofAuthority"}
+}
+pub fn terminal_command()->u8 needs {std.sys.Fs,std.sys.Env,std.sys.Stdio}{
+ let args:Vec<str>=[];for i in 0..9{let .Some(a)=std.sys.Env.arg(i) else{break};args.push(a)}
+ if args.len()!=6&&args.len()!=8{return err("Expected proof-terminal LOOKAHEAD_PIN [FRAME_BUNDLE SHA]")}
+ let .Ok(x)=runtime_source(args[1],args[2],args[3]) else{return err("Runtime source refused")}
+ let .Some(pin)=parse_hex(args[5]) else{return err("Reference pin refused")}
+ let proof:Option<kaspa.pruningwire.ProofReview>=.None
+ if args.len()==8{
+  let .Some(h)=parse_hex(args[7]) else{return err("Proof frame bundle pin refused")}
+  let .Ok(raw)=read_pinned(args[6],1048576,h) else{return err("Proof frame bundle refused")}
+  let .Ok(r)=replay_terminal(raw,h) else{return err("Malformed or incomplete proof stream")}
+  proof=.Some(move r)
+ }
+ let .Ok(r)=read_terminal(x,pin,proof) else{return err("Persisted candidate authority refused")}
+ let b=blocker_label(r.blocker)
+ emit("{\"event\":\"offline-proof-terminal-review\",\"target\":${quote(r.target)},\"declaredPruningPoint\":${quote(r.declared_point)},\"localPruningPoint\":${quote(r.local_point)},\"proofPoint\":${quote(r.proof_point)},\"generation\":${quote(r.generation)},\"sourcePin\":${quote(r.source)},\"candidateReviewPin\":${quote(r.candidate_pin)},\"blocker\":\"${b}\",\"proofReferences\":${r.refs},\"proofChunks\":${r.chunks},\"missingProofIds\":${hashes(r.missing_proof_ids)},\"nextTrustedRequestAllowed\":false,\"nextSmtRequestAllowed\":false,\"nextUtxoRequestAllowed\":false,\"stateImportAllowed\":false,\"synced\":false}")
+}

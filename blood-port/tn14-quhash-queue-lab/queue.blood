@@ -1,0 +1,205 @@
+// TN14 QuHash queue arithmetic in one bounded, immutable local review.
+// Not a consensus/UTXO authority gate, persistent store or live queue.
+namespace kaspa.tn14_quhash_queue
+pub const INSPECTIONS_PER_SPEND:u64=6
+pub const MAX_RETAINED:u64=512
+pub const MAX_FRAMES:u64=32
+pub const MAX_KNOWN:u64=512
+
+@derive(Copy,Eq)
+pub enum Error { Bound, Duplicate, Unknown, AlreadySpent, Bucket, State, Hash, Overflow }
+
+priv struct Retained {
+    ordinal:u64, before:Vec<u8>, after:Vec<u8>,
+    rows:Vec<kaspa.tn14_quhash.Event>, seal:kaspa.tn14_quhash_compose.Frame
+}
+priv struct Tape { cursor:kaspa.tn14_quhash.CursorFields, frames:Vec<Retained> }
+priv struct Known { digest:Vec<u8>, bucket:u64, live:bool }
+pub struct Queue { priv tape:Tape, priv known:Vec<Known>, priv spent:Vec<Vec<u8>> }
+pub struct Update {
+    priv next:Queue,priv appended:Vec<kaspa.tn14_quhash.Event>,
+    priv added:Vec<Vec<u8>>,priv removed:Vec<Vec<u8>>,
+    priv reads:u64,priv marker_reads:u64
+}
+
+priv fn init_tape()->Option<Tape>{.Some(Tape{cursor:kaspa.tn14_quhash_compose.initial_cursor()?,frames:[]})}
+pub fn initial()->Option<Queue>{.Some(Queue{tape:init_tape()?,known:[],spent:[]})}
+pub fn cursor(q:Queue)->kaspa.tn14_quhash.CursorFields{q.tape.cursor.clone()}
+pub fn commitment(q:Queue)->Result<Vec<u8>,Error>{
+    let .Ok(v)=kaspa.tn14_quhash_compose.cursor_commitment(q.tape.cursor) else{return .Err(.Hash)};.Ok(v)
+}
+pub fn state(u:Update)->Queue{u.next.clone()}
+pub fn appended(u:Update)->Vec<kaspa.tn14_quhash.Event>{u.appended.clone()}
+pub fn added(u:Update)->Vec<Vec<u8>>{u.added.clone()}
+pub fn removed(u:Update)->Vec<Vec<u8>>{u.removed.clone()}
+pub fn logical_frame_reads(u:Update)->u64{u.reads}
+pub fn logical_marker_reads(u:Update)->u64{u.marker_reads}
+pub fn markers(q:Queue)->Vec<Vec<u8>>{q.spent.clone()}
+priv fn find_digest(v:[Vec<u8>],d:[u8])->Option<u64>{
+    for i in 0..v.len(){if v[i]==d{return .Some(i)}};.None
+}
+priv fn known_at(v:[Known],d:[u8])->Option<u64>{
+    for i in 0..v.len(){if v[i].digest==d{return .Some(i)}};.None
+}
+priv fn erase(mut v:Vec<Vec<u8>>,i:u64){
+    // Preserve all other row order; no hash-table dependence.
+    let next:Vec<Vec<u8>>=[];for j in 0..v.len(){if i!=j{next.push(v[j].clone())}};v=move next
+}
+
+priv fn retained_count(t:Tape)->u64{let n:u64=0;for f in t.frames{n+=f.rows.len()};n}
+priv fn tape_ok(t:Tape)->bool{
+    let c=t.cursor
+    if t.frames.len()!=c.frames||c.frames>MAX_FRAMES||c.next_seq<c.frames{return false}
+    if c.head.len()!=48||c.tail.len()!=48||c.skip>MAX_RETAINED||c.length>MAX_RETAINED-c.skip{return false}
+    if t.frames.len()==0{return c.length==0&&c.skip==0&&c.head==c.tail}
+    if c.skip>=t.frames[0].rows.len(){return false}
+    let endpoint=c.head.clone();let seq=c.next_seq-c.frames;let count:u64=0
+    for f in t.frames{
+        let n=f.rows.len()
+        if f.ordinal!=seq||f.before!=endpoint||f.after.len()!=48||n==0||
+            n>kaspa.tn14_quhash_compose.MAX_EVENTS||kaspa.tn14_quhash_compose.event_count(f.seal)!=n||
+            n>MAX_RETAINED-count{return false}
+        count+=n;seq+=1;endpoint=f.after.clone()
+    }
+    count==c.length+c.skip&&endpoint==c.tail&&seq==c.next_seq
+}
+priv fn active_tape(t:Tape)->Vec<kaspa.tn14_quhash.Event>{
+    let rows:Vec<kaspa.tn14_quhash.Event>=[]
+    for i in 0..t.frames.len(){
+        let f=t.frames[i];let start=if i==0{t.cursor.skip}else{0}
+        for j in start..f.rows.len(){rows.push(f.rows[j].clone())}
+    }
+    move rows
+}
+pub fn active(q:Queue)->Vec<kaspa.tn14_quhash.Event>{active_tape(q.tape)}
+
+// Cursor::append_frame, exact nonempty frame rule. Preflight all local bounds.
+priv fn append_tape(mut t:Tape,events:[kaspa.tn14_quhash.Event])->Result<(),Error>{
+    if !tape_ok(t){return .Err(.State)}
+    let n=events.len()
+    if n==0{return .Ok(())}
+    if n>kaspa.tn14_quhash_compose.MAX_EVENTS||t.frames.len()>=MAX_FRAMES||
+        n>MAX_RETAINED-retained_count(t){return .Err(.Bound)}
+    if t.cursor.next_seq==18446744073709551615{return .Err(.Overflow)}
+    let .Ok(.Some(seal))=kaspa.tn14_quhash_compose.frame_root(events) else{return .Err(.Hash)}
+    let .Ok(tail)=kaspa.tn14_quhash_compose.frame_link(t.cursor.tail,seal) else{return .Err(.Hash)}
+    let rows:Vec<kaspa.tn14_quhash.Event>=[];for e in events{rows.push(e.clone())}
+    let f=Retained{ordinal:t.cursor.next_seq,before:t.cursor.tail.clone(),after:tail.clone(),rows:move rows,seal:move seal}
+    t.frames.push(move f);t.cursor.tail=move tail;t.cursor.length+=n;t.cursor.frames+=1;t.cursor.next_seq+=1
+    if !tape_ok(t){return .Err(.State)};.Ok(())
+}
+
+// Cursor::consume_head: exactly one active prefix element. The oldest
+// complete frame (including skipped bytes) remains until entirely consumed.
+priv fn pop_stored(mut t:Tape)->Result<kaspa.tn14_quhash.Event,Error>{
+    if t.cursor.length==0||t.frames.len()==0||t.cursor.skip>=t.frames[0].rows.len(){return .Err(.State)}
+    let f=t.frames[0]
+    if f.ordinal!=t.cursor.next_seq-t.cursor.frames||f.before!=t.cursor.head{return .Err(.State)}
+    let e=f.rows[t.cursor.skip].clone()
+    t.cursor.length-=1;t.cursor.skip+=1
+    if t.cursor.skip==f.rows.len(){
+        t.cursor.head=f.after.clone();t.cursor.frames-=1;t.cursor.skip=0
+        let next:Vec<Retained>=[];for j in 1..t.frames.len(){next.push(t.frames[j].clone())};t.frames=move next
+    }
+    .Ok(e)
+}
+
+// Defensive, bounded history check for caller-provided synthetic net events.
+// This is NOT a consensus UTXO validator. Upstream assumes valid distinct
+// net events, once-created and at most once-spent. This review enforces those
+// conditions against all the locally observed history, including fully
+// removed records, plus consistent bucket identity.
+priv fn preflight(q:Queue,events:[kaspa.tn14_quhash.Event])->Result<Vec<Known>,Error>{
+    if events.len()>kaspa.tn14_quhash_compose.MAX_EVENTS{return .Err(.Bound)}
+    let known=q.known.clone();let seen:Vec<Vec<u8>>=[]
+    for e in events{
+        let d=kaspa.tn14_quhash.digest(e);let k=kaspa.tn14_quhash.kind(e);let b=kaspa.tn14_quhash.bucket(e)
+        if find_digest(seen,d).is_some(){return .Err(.Duplicate)}
+        seen.push(d.clone())
+        let at=known_at(known,d)
+        if k==.Create{
+            if at.is_some(){return .Err(.Duplicate)}
+            if known.len()>=MAX_KNOWN{return .Err(.Bound)}
+            known.push(Known{digest:move d,bucket:b,live:true})
+        }else{
+            let .Some(i)=at else{return .Err(.Unknown)}
+            if known[i].bucket!=b{return .Err(.Bucket)}
+            if !known[i].live{return .Err(.AlreadySpent)}
+            known[i].live=false
+        }
+    }
+    .Ok(move known)
+}
+
+priv fn state_ok(q:Queue)->bool{
+    if !tape_ok(q.tape)||q.known.len()>MAX_KNOWN||q.spent.len()>MAX_KNOWN{return false}
+    let rows=active_tape(q.tape)
+    let creates=Vec.filled(q.known.len(),0u8);let spends=Vec.filled(q.known.len(),0u8)
+    for e in rows{
+        let d=kaspa.tn14_quhash.digest(e)
+        let .Some(i)=known_at(q.known,d) else{return false}
+        if q.known[i].bucket!=kaspa.tn14_quhash.bucket(e){return false}
+        if kaspa.tn14_quhash.kind(e)==.Create{
+            if creates[i]!=0||spends[i]!=0{return false};creates[i]=1
+        }else{
+            if spends[i]!=0||q.known[i].live{return false};spends[i]=1
+        }
+    }
+    let marked:u64=0
+    for i in 0..q.known.len(){
+        let k=q.known[i]
+        let m=find_digest(q.spent,k.digest).is_some()
+        if m{marked+=1}
+        if k.live{if creates[i]!=1||spends[i]!=0||m{return false}}
+        else{
+            // Dead, pending-spent creation may remain only alongside matching
+            // spend marker. A lone trailing spend event can await inspection.
+            if creates[i]==1 && spends[i]!=1{return false}
+            if m!=(creates[i]==1&&spends[i]==1){return false}
+        }
+    }
+    marked==q.spent.len()
+}
+
+// Exact Queue::apply scan order. The immutable input is never edited on error.
+// Only inherited rows can be popped in this mergeset. Every spend marks first
+// and then inspects up to six inherited rows, rotating still-live creations.
+pub fn apply(parent:Queue,events:[kaspa.tn14_quhash.Event])->Result<Update,Error>{
+    if !state_ok(parent){return .Err(.State)}
+    let known=match preflight(parent,events){.Err(e)=>return .Err(e),.Ok(v)=>v}
+    let t=parent.tape.clone();let add:Vec<Vec<u8>>=[];let removed:Vec<Vec<u8>>=[];let pending:Vec<kaspa.tn14_quhash.Event>=[]
+    let reads:u64=0;let queries:u64=0;let cached:Option<u64>=.None
+    for e in events{if kaspa.tn14_quhash.kind(e)==.Spend{add.push(kaspa.tn14_quhash.digest(e))}}
+    for e in events{
+        pending.push(e.clone())
+        if kaspa.tn14_quhash.kind(e)==.Spend{
+            let inspections=if t.cursor.length<INSPECTIONS_PER_SPEND{t.cursor.length}else{INSPECTIONS_PER_SPEND}
+            for _ in 0..inspections{
+                let ord=t.cursor.next_seq-t.cursor.frames
+                if cached!=.Some(ord){reads+=1;cached=.Some(ord)}
+                let .Ok(old)=pop_stored(mut t) else{return .Err(.State)}
+                if t.cursor.skip==0{cached=.None}
+                if kaspa.tn14_quhash.kind(old)==.Create{
+                    let d=kaspa.tn14_quhash.digest(old)
+                    if find_digest(add,d) is .Some(i){erase(mut add,i)}
+                    else {
+                        queries+=1
+                        if find_digest(parent.spent,d).is_some(){removed.push(d)}
+                        else{pending.push(old.clone())}
+                    }
+                }
+            }
+        }
+    }
+    let output:Vec<kaspa.tn14_quhash.Event>=[]
+    for e in pending{
+        if t.cursor.length!=0||kaspa.tn14_quhash.kind(e)==.Create{output.push(e.clone())}
+    }
+    if append_tape(mut t,output) is .Err(e){return .Err(e)}
+    let spent=parent.spent.clone()
+    for d in removed{let .Some(i)=find_digest(spent,d) else{return .Err(.State)};erase(mut spent,i)}
+    for d in add{if find_digest(spent,d).is_some(){return .Err(.State)};spent.push(d.clone())}
+    let q=Queue{tape:move t,known:move known,spent:move spent}
+    if !state_ok(q){return .Err(.State)}
+    .Ok(Update{next:move q,appended:move output,added:move add,removed:move removed,reads:reads,marker_reads:queries})
+}

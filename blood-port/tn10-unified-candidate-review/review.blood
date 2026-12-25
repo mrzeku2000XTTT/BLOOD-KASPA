@@ -1,0 +1,51 @@
+// A query in the existing native node. The caller supplies ONLY an exact ID;
+// the source, active durable generation, body, local authority and catalog
+// receipt are independently reopened. Nothing in this path mutates the node.
+namespace kaspa.tn10_native_acquisition
+priv fn barrier_name(b:kaspa.tn10_node_pipeline.Barrier)->str{
+ match b{
+ .MissingDirect=>"MissingDirect",.UnknownAncestorFrontier=>"UnknownAncestorFrontier",.MissingHigherReference=>"MissingHigherReference",
+ .MissingDeclaredPruningReference=>"MissingDeclaredPruningReference",.AuthenticatedPredecessorStatus=>"AuthenticatedPredecessorStatus",
+ .AdoptedProcessingPruning=>"AdoptedProcessingPruning",.AuthenticatedDaaWindow=>"AuthenticatedDaaWindow",.AuthenticatedMedianWindow=>"AuthenticatedMedianWindow",
+ .FullContextualHeaderValidation=>"FullContextualHeaderValidation",.HistoricalValidationClock=>"HistoricalValidationClock",.BoundBody=>"BoundBody",
+ .RootAuthenticatedAcceptedPastUtxos=>"RootAuthenticatedAcceptedPastUtxos",.CompleteAcceptedMergeSources=>"CompleteAcceptedMergeSources",
+ .ContextualTransactionRules=>"ContextualTransactionRules",.ExactCoinbaseRewards=>"ExactCoinbaseRewards",.AuthenticatedParentSequenceLanes=>"AuthenticatedParentSequenceLanes",
+ .RecomputedBodyStateCommitments=>"RecomputedBodyStateCommitments",.DurableCurrentTn10Authority=>"DurableCurrentTn10Authority"}
+}
+pub fn candidate_review_command()->u8 needs {std.sys.Fs,std.sys.Env,std.sys.Stdio}{
+ let args:Vec<str>=[];for i in 0..7{let .Some(v)=std.sys.Env.arg(i) else{break};args.push(v)}
+ if args.len()!=6{return err("Expected candidate-review BLOCK_ID")}
+ let .Some(id)=parse_hex(args[5]) else{return err("Invalid candidate ID")}
+ let .Ok(x)=runtime_source(args[1],args[2],args[3]) else{return err("Pinned roster refused")}
+ let .Ok(v)=kaspa.tn10_node_startup.read_only(x.p,x.config,x.roster.sources) else{return err("Local node view refused")}
+ let .Ok(r)=source_view(x,v) else{return err("Node/source binding refused")}
+ let snap=kaspa.tn10_native_node.summary(r.snapshot)
+ if !snap.lifecycle.clean_shutdown||!snap.lifecycle.genesis_checkpoint_verified||snap.lifecycle.local_known_status_rows!=1||snap.lifecycle.synced{return err("Fresh clean authority required")}
+ let .Some(old)=kaspa.tn10_node_startup.query(v) else{return err("No acquisition generation")}
+ let .Some(q)=snap.recovered else{return err("No replayed generation")}
+ if q.generation_digest!=kaspa.tn10_sync_progress.generation_digest(old)||q.catalog_digest!=kaspa.tn10_sync_progress.catalog_digest(old){return err("Inconsistent generation")}
+ let pr=kaspa.tn10_sync_progress.progress(old);let co=kaspa.tn10_sync_progress.coordinator(pr)
+ let .Some(n)=kaspa.tn10_node_evidence.row_for_id(co,id) else{return err("Not in acquisition")}
+ let .Some(row)=kaspa.tn10_node_evidence.report(co,n) else{return err("Candidate not visible")}
+ let b=kaspa.tn10_sync_progress.current_bundle(pr);let inputs=kaspa.tn10_sync_progress.current_inputs(pr)
+ if n>=inputs.len()||row.id!=id||row.write_allowed||row.live_admission_allowed{return err("Row binding refused")}
+ let .Ok(header)=kaspa.tn10_bundle.context_for(b,inputs[n]) else{return err("Header evidence refused")}
+ if header.row!=n||header.proof.hash!=id||!header.proof.passed_declared_target||header.live_admission_allowed{return err("Header proof refused")}
+ let auth=kaspa.tn10_node_startup.local_authority(v);let local=kaspa.tn10_local_authority.local_summary(auth)
+ if local.genesis_id!=snap.genesis.id||local.known_status_rows!=1||!local.local_genesis_body_known{return err("Unbound genesis")}
+ if kaspa.tn10_local_authority.local_status(auth,id)!=.MissingAuthenticatedStatus{return err("Not an unadmitted candidate")}
+ let .Ok(ix)=kaspa.tn10_local_authority.prepare_index(auth,b,inputs,q.progress.source_pin) else{return err("Predecessor index refused")}
+ let .Some(ir)=kaspa.tn10_local_authority.indexed_row(ix,n) else{return err("Predecessor row missing")}
+ if ir.id!=id||ir.direct_ids.len()==0{return err("Predecessor row mismatch")}
+ let missing:Vec<Vec<u8>>=[];let known:Vec<Vec<u8>>=[]
+ for pid in ir.direct_ids{match kaspa.tn10_local_authority.local_status(auth,pid){
+  .AuthenticatedLocalGenesisBody=>known.push(pid.clone()),.MissingAuthenticatedStatus=>missing.push(pid.clone())
+ }}
+ let .Ok(gate)=kaspa.tn10_node_evidence.catalog_gate(co,kaspa.tn10_sync_progress.catalog_view(old),n) else{return err("No matching durable candidate")}
+ if gate.id!=id||gate.row!=n||gate.barriers!=row.barriers||gate.barriers.len()==0{return err("Candidate write gate disagrees")}
+ let isolated=if row.body is .Some(e){if e.block_id!=id{return err("Body identity mismatch")};e.outcome is .Accepted(_)}else{false}
+ if isolated==gate.barriers.contains(.BoundBody){return err("Bound body disagrees")}
+ let blockers="[";for i in 0..gate.barriers.len(){if i>0{blockers="${blockers},"};blockers="${blockers}\"${barrier_name(gate.barriers[i])}\""};blockers="${blockers}]"
+ let body=if row.body is .Some(e){"{\"isolationPassed\":${jb(isolated)},\"transactionCount\":${e.transaction_count},\"bodyDigest\":${quote(e.body_digest)}}"}else{"null"}
+ emit("{\"event\":\"offline-candidate-review\",\"network\":\"kaspa-testnet-10\",\"candidate\":${quote(id)},\"row\":${n},\"sourcePin\":${quote(q.progress.source_pin)},\"generationDigest\":${quote(q.generation_digest)},\"catalogDigest\":${quote(q.catalog_digest)},\"lifecycleDigest\":${quote(snap.lifecycle_digest)},\"localGenesis\":${quote(local.genesis_id)},\"declaredTargetProofPassed\":${jb(header.proof.passed_declared_target)},\"historicalWallClockVerified\":${jb(header.historical_wallclock_verified)},\"body\":${body},\"directParents\":${hashes(ir.direct_ids)},\"authenticatedParents\":${hashes(known)},\"missingAuthenticatedParents\":${hashes(missing)},\"writeBarriers\":${blockers},\"localKnownStatusRows\":${local.known_status_rows},\"admissionAllowed\":${jb(row.live_admission_allowed)},\"synced\":${jb(snap.lifecycle.synced)}}")
+}

@@ -1,0 +1,70 @@
+// Request planning only: pinned v11 no-shared chain branch.
+// This does not prove the remote peer, the claimed cumulative work, or its
+// pruning point. No transmission or validation after the request occurs.
+namespace kaspa.tn10_native_acquisition
+@derive(Copy,Eq)
+enum ProofPlan{NeedNoShared,WeakRelay,RecentLocalFinality,RecentLocalDaa,ProofRequestOnly}
+priv fn greater_work(a:[u8],b:[u8])->bool{
+ if a.len()!=24||b.len()!=24{return false}
+ for i in 0..24{if a[i]!=b[i]{return a[i]>b[i]}}
+ false
+}
+priv fn sat_add(a:u64,b:u64)->u64{if std.u64.MAX-a<b{std.u64.MAX}else{a+b}}
+priv fn sat_sub(a:u64,b:u64)->u64{if a<b{0}else{a-b}}
+priv fn sat_mul(a:u64,b:u64)->u64{if a!=0&&b>std.u64.MAX/a{std.u64.MAX}else{a*b}}
+// Conservative no-shared branch: require recency checks even when the
+// upstream daemon would skip them during a newly created consensus.
+// This avoids inventing a local creation timestamp, not persisted by this lab.
+priv fn proof_threshold(no_shared:bool,relay_score:u64,relay_work:[u8],tip_score:u64,tip_work:[u8],depth:u64,
+                        clock:u64,fp_timestamp:u64,fp_daa:u64,sink_daa:u64,finality_ms:u64,target_ms:u64)->ProofPlan{
+ if !no_shared{return .NeedNoShared}
+ if relay_score<sat_add(tip_score,depth)||!greater_work(relay_work,tip_work){return .WeakRelay}
+ if clock<sat_add(fp_timestamp,sat_mul(finality_ms,3)/2){return .RecentLocalFinality}
+ if clock<sat_add(sat_add(fp_timestamp,sat_mul(sat_sub(sink_daa,fp_daa),target_ms)),finality_ms/2){return .RecentLocalDaa}
+ .ProofRequestOnly
+}
+pub fn proof_request_command()->u8 needs {std.sys.Fs,std.sys.Env,std.sys.Stdio}{
+ let args:Vec<str>=[];for i in 0..9{let .Some(v)=std.sys.Env.arg(i) else{break};args.push(v)}
+ if args.len()!=7{return err("Expected proof-request-review LOCATOR SHA")}
+ let .Ok(x)=runtime_source(args[1],args[2],args[3]) else{return err("Runtime source refused")}
+ let .Ok(v)=kaspa.tn10_node_startup.read_only(x.p,x.config,x.roster.sources) else{return err("Local authority unavailable")}
+ let .Ok(receipt)=source_view(x,v) else{return err("Roster and persisted view binding refused")}
+ let snap=kaspa.tn10_native_node.summary(receipt.snapshot)
+ if !snap.lifecycle.clean_shutdown||!snap.lifecycle.genesis_checkpoint_verified||snap.lifecycle.local_known_status_rows!=1{return err("Unsupported local authority state")}
+ let .Some(recovered)=kaspa.tn10_node_startup.query(v) else{return err("No persisted relay evidence")}
+ let prog=kaspa.tn10_sync_progress.progress(recovered)
+ let .Ok(st)=kaspa.tn10_sync_progress.inspect(prog) else{return err("Unverified progress")}
+ let .Some(seed)=kaspa.genesis_bootstrap.bootstrap(.Testnet10) else{return err("Configured genesis unavailable")}
+ let meta=kaspa.genesis_bootstrap.metadata(seed)
+ let auth=kaspa.tn10_node_startup.local_authority(v)
+ if kaspa.tn10_local_authority.local_status(auth,meta.genesis_hash)!=.AuthenticatedLocalGenesisBody||
+  meta.genesis_hash!=snap.genesis.id||meta.local_pruning_point!=meta.genesis_hash||meta.selected_chain_hash!=meta.genesis_hash||
+  meta.genesis_blue_score!=0||meta.genesis_daa_score!=0||meta.local_utxo_count!=0{return err("Wrong local pruning/selected chain anchor")}
+ let .Some(start)=kaspa.ibd.start(11,1,0) else{return err("Session unavailable")}
+ let s=start.session
+ let .Ok(f)=locator_file(args[5],args[6]) else{return err("Pinned locator refused")}
+ if !step_local_locator(auth,mut s,f,1){return err("Locator refused")}
+ if s.phase!=.NoShared{return err("Not a no-shared negotiation")}
+ // Narrow historical evidence scope: the external locator's first hash must
+ // be the actually persisted target, and last hash must equal its own
+ // captured declared pruning point. Unlike the upstream general flow,
+ // this intentionally avoids a second unrelated relay claim.
+ if s.sink!=st.target||s.prune==meta.genesis_hash{return err("Locator/relay scope mismatch")}
+ let rows=kaspa.tn10_sync_progress.current_inputs(prog)
+ let preimage:Vec<u8>=[]
+ for r in rows{if r.id==st.target{preimage=r.preimage.clone()}}
+ if preimage.len()<182{return err("Relay header missing")}
+ let .Some(h)=kaspa.header.parse_preimage(preimage) else{return err("Malformed relay preimage")}
+ if !kaspa.header.matches_preimage_hash(preimage,st.target)||h.pruning_point!=s.prune{return err("Relay hash/pruning point mismatch")}
+ let .Some(p)=kaspa.pow_validation.check_claimed_header(h,st.target) else{return err("Relay fixed proof missing")}
+ if !p.passed{return err("Relay fixed proof invalid")}
+ let prm=kaspa.consensus_params.parameters(.Testnet10)
+ if h.version!=kaspa.consensus_params.core_constants().block_version{return err("Wrong relay block version")}
+ let depth=prm.blockrate.pruning_depth
+ let finality_ms=kaspa.consensus_params.finality_duration_ms(prm)
+ let result=proof_threshold(true,h.blue_score,h.blue_work_be,meta.genesis_blue_score,meta.genesis_blue_work,depth,
+  x.roster.clock,meta.genesis_timestamp,meta.genesis_daa_score,meta.genesis_daa_score,finality_ms,prm.blockrate.target_time_per_block)
+ if result!=.ProofRequestOnly{return err("Pruning proof request thresholds not met")}
+ let .Some(req)=kaspa.peerstream.encode_envelope(kaspa.peerstream.Envelope{payload_field:48,request_id:0,response_id:0,payload:[]},2352) else{return err("Request codec refused")}
+ emit("{\"event\":\"offline-pruning-proof-request-review\",\"target\":${quote(st.target)},\"declaredPruningPoint\":${quote(h.pruning_point)},\"sourcePin\":${quote(st.source_pin)},\"lifecycleDigest\":${quote(snap.lifecycle_digest)},\"replayClock\":${x.roster.clock},\"relayBlueScore\":${h.blue_score},\"relayBlueWork\":${quote(h.blue_work_be)},\"configuredPruningDepth\":${depth},\"finalityDurationMs\":${finality_ms},\"requestHex\":${quote(req)},\"fixedPowVerified\":true,\"proofRequested\":false,\"requestPlanOnly\":true,\"remoteCumulativeWorkAuthenticated\":false,\"peerPruningPointAuthenticated\":false,\"currentAdmissionAllowed\":false,\"transmissionAllowed\":false,\"synced\":false}")
+}

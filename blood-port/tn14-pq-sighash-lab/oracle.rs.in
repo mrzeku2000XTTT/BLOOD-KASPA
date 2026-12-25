@@ -1,0 +1,98 @@
+use std::{io::{self,BufRead,Write},process::{Command,Stdio}};
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+struct Hash([u8;32]);
+impl Hash{fn as_bytes(&self)->[u8;32]{self.0}}
+impl AsRef<[u8]> for Hash{fn as_ref(&self)->&[u8]{&self.0}}
+const ZERO_HASH:Hash=Hash([0;32]);
+type BlueWorkType=u64; // unused by sighash; supports the pinned extension trait
+trait HasherBase{fn update<A:AsRef<[u8]>>(&mut self,d:A)->&mut Self;}
+trait Hasher:HasherBase{fn finalize(self)->Hash;}
+struct TransactionSigningHash(Vec<u8>);
+impl TransactionSigningHash{fn new()->Self{Self(vec![])}}
+impl HasherBase for TransactionSigningHash{fn update<A:AsRef<[u8]>>(&mut self,d:A)->&mut Self{self.0.extend(d.as_ref());self}}
+impl Hasher for TransactionSigningHash{
+ fn finalize(self)->Hash{
+   // Independent external crypto only in the Rust test oracle. No secrets.
+   let mut p=Command::new("openssl").args(["mac","-macopt","hexkey:5472616e73616374696f6e5369676e696e6748617368","-macopt","size:32","BLAKE2BMAC"]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+   p.stdin.take().unwrap().write_all(&self.0).unwrap();
+   let r=p.wait_with_output().unwrap();assert!(r.status.success());
+   let s=String::from_utf8(r.stdout).unwrap();let s=s.trim();assert_eq!(s.len(),64);
+   Hash(core::array::from_fn(|i|u8::from_str_radix(&s[i*2..i*2+2],16).unwrap()))
+ }
+}
+HASHER_EXTENSIONS
+SIGFLAGS
+#[derive(Clone,Copy)] struct TransactionOutpoint{transaction_id:Hash,index:u32}
+struct ComputeCommit{sigops:Option<u8>} impl ComputeCommit{fn sig_op_count(&self)->Option<u8>{self.sigops}}
+struct TransactionInput{previous_outpoint:TransactionOutpoint,sequence:u64,compute_commit:ComputeCommit}
+#[derive(Clone)] struct ScriptPublicKey{version:u16,script:Vec<u8>}
+impl ScriptPublicKey{fn version(&self)->u16{self.version}fn script(&self)->&[u8]{&self.script}}
+struct Entry{amount:u64,script_public_key:ScriptPublicKey}
+struct Covenant{authorizing_input:u16,covenant_id:Hash}
+struct TransactionOutput{value:u64,script_public_key:ScriptPublicKey,covenant:Option<Covenant>}
+#[derive(Clone,Copy)]struct SubnetworkId([u8;20]);
+impl SubnetworkId{fn is_native(&self)->bool{self.0==[0;20]}}
+impl AsRef<[u8]> for SubnetworkId{fn as_ref(&self)->&[u8]{&self.0}}
+struct Transaction{version:u16,inputs:Vec<TransactionInput>,outputs:Vec<TransactionOutput>,lock_time:u64,subnetwork_id:SubnetworkId,gas:u64,payload:Vec<u8>}
+trait VerifiableTransaction{fn tx(&self)->&Transaction;fn populated_input(&self,index:usize)->(&TransactionInput,&Entry);}
+struct Populated{t:Transaction,e:Vec<Entry>}
+impl VerifiableTransaction for Populated{fn tx(&self)->&Transaction{&self.t}fn populated_input(&self,i:usize)->(&TransactionInput,&Entry){(&self.t.inputs[i],&self.e[i])}}
+trait SigHashReusedValues{
+ fn previous_outputs_hash(&self,set:impl Fn()->Hash)->Hash;
+ fn sequences_hash(&self,set:impl Fn()->Hash)->Hash;
+ fn sig_op_counts_hash(&self,set:impl Fn()->Hash)->Hash;
+ fn outputs_hash(&self,set:impl Fn()->Hash)->Hash;
+ fn payload_hash(&self,set:impl Fn()->Hash)->Hash;
+}
+struct NoCache;
+impl SigHashReusedValues for NoCache{
+ fn previous_outputs_hash(&self,f:impl Fn()->Hash)->Hash{f()}
+ fn sequences_hash(&self,f:impl Fn()->Hash)->Hash{f()}
+ fn sig_op_counts_hash(&self,f:impl Fn()->Hash)->Hash{f()}
+ fn outputs_hash(&self,f:impl Fn()->Hash)->Hash{f()}
+ fn payload_hash(&self,f:impl Fn()->Hash)->Hash{f()}
+}
+SIGHASH_FUNCTIONS
+#[derive(Clone,Copy)] enum ScriptSource<'a>{TxInput{tx:&'a Populated,idx:usize},Other}
+#[derive(Debug)]enum TxScriptError{InvalidOpcode(String),NotATransactionInput,InvalidStackOperation,InvalidSigHashTypeLength(usize),InvalidSigHashType(u8)}
+struct Stack(Vec<Vec<u8>>);
+impl Stack{
+ fn pop_raw(&mut self)->Result<[Vec<u8>;1],TxScriptError>{Ok([self.0.pop().ok_or(TxScriptError::InvalidStackOperation)?])}
+ fn push_item(&mut self,d:Hash)->Result<(),TxScriptError>{self.0.push(d.0.to_vec());Ok(())}
+}
+struct Vm<'a>{pq_opcodes_enabled:bool,script_source:ScriptSource<'a>,dstack:Stack,reused_values:&'a NoCache}
+#[derive(Debug)] struct Op;
+impl Op{fn run(&self,vm:&mut Vm)->Result<(),TxScriptError> OPCODE_BODY}
+fn fixture(v:u16,m:u8)->Populated{
+ let spk=|s:Vec<u8>|ScriptPublicKey{version:0,script:s};
+ let mut t=Transaction{version:v,inputs:(0..2u32).map(|i|TransactionInput{
+  previous_outpoint:TransactionOutpoint{transaction_id:ZERO_HASH,index:i},sequence:i.into(),
+  compute_commit:ComputeCommit{sigops:if v==0{Some(1)}else{None}}
+ }).collect(),outputs:[10,20].into_iter().map(|value|TransactionOutput{value,script_public_key:spk(vec![81]),covenant:None}).collect(),
+ lock_time:0,subnetwork_id:SubnetworkId([0;20]),gas:0,payload:vec![]};
+ let mut e=[50,60].into_iter().map(|amount|Entry{amount,script_public_key:spk(vec![220,135])}).collect::<Vec<_>>();
+ match m{
+  1=>{t.outputs.pop();e[1].amount=700;e[1].script_public_key.version=1;}
+  2=>{t.subnetwork_id.0[1]=7;t.gas=123;t.payload=vec![9,8,7];}
+  3=>{t.inputs[0].sequence=u64::MAX;t.lock_time=500000000001;t.outputs[1].value=37;e[0].script_public_key.script.push(81);}
+  _=>{}
+ }
+ Populated{t,e}
+}
+fn main(){
+ for line in io::stdin().lock().lines(){
+  let s=line.unwrap();let v:Vec<u64>=s.split_whitespace().map(|x|x.parse().unwrap()).collect();
+  let tx=fixture(v[0] as u16,v[1] as u8);
+  let flag=v[5..].iter().map(|&x|x as u8).collect::<Vec<_>>();
+  let st=if v[4]==0{vec![]}else{vec![vec![99,100],flag]};
+  let mut vm=Vm{pq_opcodes_enabled:v[3]>0,script_source:if v[2]<2{ScriptSource::TxInput{tx:&tx,idx:v[2] as usize}}else{ScriptSource::Other},dstack:Stack(st),reused_values:&NoCache};
+  match Op.run(&mut vm){
+    Err(TxScriptError::InvalidOpcode(_))=>println!("Disabled"),
+    Err(TxScriptError::NotATransactionInput)=>println!("NotInput"),
+    Err(TxScriptError::InvalidStackOperation)=>println!("Underflow"),
+    Err(TxScriptError::InvalidSigHashTypeLength(_))=>println!("FlagLength"),
+    Err(TxScriptError::InvalidSigHashType(_))=>println!("FlagValue"),
+    Ok(())=>{assert_eq!(vm.dstack.0[0],vec![99,100]);for b in &vm.dstack.0[1]{print!("{b:02x}")}println!()}
+  }
+ }
+}

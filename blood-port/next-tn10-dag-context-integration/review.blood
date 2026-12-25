@@ -1,0 +1,114 @@
+// Current TN10 partial-source DAG context review only.
+// No fabricated history or locally authoritative status; no state mutation.
+namespace kaspa.tn10_dag_context
+@derive(Copy,Eq)
+pub enum Error { Source,UnknownTarget,InvalidContext,GenesisAuthority,OrderingConflict }
+pub struct ParentEvidence {
+    pub id:Vec<u8>,pub visible_header:bool,pub local_status:kaspa.tn10_local_authority.Status,
+    pub authenticated_genesis_relation:Option<bool>
+}
+pub struct Report {
+    pub source_pin:Vec<u8>,
+    pub candidate:Vec<u8>,
+    pub parents:Vec<ParentEvidence>,
+    pub unresolved_frontier:Vec<Vec<u8>>,
+    pub missing_parent_headers:Vec<Vec<u8>>,
+    pub missing_parent_status:Vec<Vec<u8>>,
+    pub conditional_selected_parent:Option<Vec<u8>>,
+    pub conditional_numeric_members_descending:Option<Vec<Vec<u8>>>,
+    pub observed_graph_root_complete:bool,
+    pub authenticated_reachability_rows:u64,
+    pub authenticated_target_ancestry:Option<bool>,
+    pub authenticated_selected_parent:Option<Vec<u8>>,
+    pub authenticated_mergeset_available:bool,
+    pub live_admission_allowed:bool
+}
+fn reverse_work_be(w:[u8])->Option<Vec<u8>> {
+    if w.len()!=24{return .None}
+    let v:Vec<u8>=[]
+    for i in 0..24{v.push(w[23-i])}
+    .Some(move v)
+}
+fn locate(rows:[kaspa.tn10_bundle.Input],id:[u8])->Option<u64>{
+    for i in 0..rows.len(){if rows[i].id==id{return .Some(i)}}
+    .None
+}
+// The sole genuinely authenticated local row is configured genesis.
+// Its actual own work is from the configured compact bits, not the header's
+// zero cumulative blue work. Build/reopen our existing coherent interval
+// index over only that known admitted state. Do not add observed headers.
+fn sealed_genesis(local:kaspa.tn10_local_authority.LocalAuthority)->Option<kaspa.dagstate.ReachIndex>{
+    let s=kaspa.tn10_local_authority.local_summary(local)
+    let seed=kaspa.genesis_bootstrap.bootstrap(.Testnet10)?
+    let m=kaspa.genesis_bootstrap.metadata(seed)
+    if !(m.trust is .VerifiedEmptyGenesis)||m.genesis_hash!=s.genesis_id||!s.local_genesis_body_known||
+        s.known_status_rows!=1||m.header_utxo_commitment!=s.empty_utxo_root||
+        kaspa.tn10_local_authority.local_status(local,m.genesis_hash)!=.AuthenticatedLocalGenesisBody{return .None}
+    let work=reverse_work_be(kaspa.blockwork.calc_work_be(m.genesis_bits)?)?
+    let state=kaspa.dagstate.initialize(124,m.genesis_hash,work)?
+    let root=kaspa.dagstate.result(state,0)?
+    if root.selected_parent!=kaspa.dagstate.GENESIS_PARENT||root.blue_score!=m.genesis_blue_score||root.blue_work_le!=reverse_work_be(m.genesis_blue_work)?{return .None}
+    let idx=kaspa.dagstate.restore_reach(kaspa.dagstate.snapshot(state))?
+    if kaspa.dagstate.is_ancestor_by_hash(idx,m.genesis_hash,m.genesis_hash)!=.Some(true){return .None}
+    .Some(move idx)
+}
+// The supplied ancestor index, local authority and opaque VerifiedBundle must
+// come from the existing evidence gate; expected_source is independent pin.
+pub fn review(local:kaspa.tn10_local_authority.LocalAuthority,bundle:kaspa.tn10_bundle.VerifiedBundle,
+    input:Vec<kaspa.tn10_bundle.Input>,idx:kaspa.tn10_local_authority.AncestorIndex,
+    expected_source:[u8],target_id:[u8])->Result<Report,Error>{
+    let .Some(pin)=kaspa.tn10_bundle.bundle_pin(input) else{return .Err(.Source)}
+    let isum=kaspa.tn10_local_authority.index_summary(idx)
+    if expected_source.len()!=32||pin!=expected_source||pin!=kaspa.tn10_bundle.committed_pin(bundle)||
+       pin!=isum.pin||input.len()!=isum.row_count||input.len()!=kaspa.tn10_bundle.count(bundle){return .Err(.Source)}
+    let .Some(row)=locate(input,target_id) else{return .Err(.UnknownTarget)}
+    let .Some(indexed)=kaspa.tn10_local_authority.indexed_row(idx,row) else{return .Err(.InvalidContext)}
+    if indexed.id!=target_id{return .Err(.InvalidContext)}
+    let .Some(h)=kaspa.header.parse_preimage(input[row].preimage) else{return .Err(.InvalidContext)}
+    if h.level_counts.len()==0||indexed.direct_ids.len()!=h.level_counts[0]{return .Err(.InvalidContext)}
+    for p in 0..indexed.direct_ids.len(){if indexed.direct_ids[p]!=h.parents[p*32..(p+1)*32]{return .Err(.InvalidContext)}}
+    let .Some(auth)=sealed_genesis(local) else{return .Err(.GenesisAuthority)}
+    let g=kaspa.tn10_local_authority.local_summary(local).genesis_id
+    let parents:Vec<ParentEvidence>=[]
+    let missing_headers:Vec<Vec<u8>>=[]
+    let missing_status:Vec<Vec<u8>>=[]
+    let candidates:Vec<kaspa.order.Candidate>=[]
+    for id in indexed.direct_ids{
+        let status=kaspa.tn10_local_authority.local_status(local,id)
+        if status!=.AuthenticatedLocalGenesisBody{missing_status.push(id.clone())}
+        let w:Option<Vec<u8>>=.None
+        if id==g{w=.Some(Vec.filled(24,0u8))}
+        else if locate(input,id) is .Some(p){
+            if p>=row{return .Err(.InvalidContext)}
+            let .Some(ph)=kaspa.header.parse_preimage(input[p].preimage) else{return .Err(.InvalidContext)}
+            w=reverse_work_be(ph.blue_work_be)
+            if w.is_none(){return .Err(.InvalidContext)}
+        }
+        let present=w.is_some()
+        if w is .Some(work){
+            candidates.push(kaspa.order.Candidate{blue_work_le:move work,hash:id.clone()})
+        }else{missing_headers.push(id.clone())}
+        parents.push(ParentEvidence{id:id.clone(),visible_header:present,local_status:status,
+            authenticated_genesis_relation:kaspa.dagstate.is_ancestor_by_hash(auth,g,id)})
+    }
+    let conditional:Option<Vec<u8>>=.None
+    if missing_headers.len()==0 {
+        let .Some(best)=kaspa.order.select_parent(candidates) else{return .Err(.InvalidContext)}
+        conditional=.Some(candidates[best].hash.clone())
+    }
+    let members:Option<Vec<Vec<u8>>>=.None
+    if kaspa.tn10_bundle.local_numbers(bundle,row) is .Some(n){
+        if conditional!=.Some(n.selected_parent.clone())||n.exact_members.len()==0||
+          n.exact_members[0]!=n.selected_parent{return .Err(.OrderingConflict)}
+        // This is the bundle service's conditional exact local membership
+        // roster (selected first, remaining descending work), not colors or
+        // actual consensus GHOSTDAG/acceptance order.
+        members=.Some(n.exact_members.clone())
+    }
+    .Ok(Report{source_pin:move pin,candidate:input[row].id.clone(),parents:move parents,
+       unresolved_frontier:indexed.unresolved_external_frontier.clone(),missing_parent_headers:move missing_headers,
+       missing_parent_status:move missing_status,conditional_selected_parent:move conditional,
+       conditional_numeric_members_descending:move members,observed_graph_root_complete:indexed.complete_direct_graph_from_genesis,
+       authenticated_reachability_rows:1,authenticated_target_ancestry:kaspa.dagstate.is_ancestor_by_hash(auth,g,target_id),
+       authenticated_selected_parent:.None,authenticated_mergeset_available:false,live_admission_allowed:false})
+}

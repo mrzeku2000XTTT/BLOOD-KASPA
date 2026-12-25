@@ -1,0 +1,85 @@
+// TN14 isolated OpSigHash digest step; no signatures, no chain authority.
+namespace kaspa.tn14_pq_sighash
+
+@derive(Copy,Eq)
+pub enum Error {
+    Disabled, NotInput, Underflow, FlagLength, FlagValue, Resource,
+    UnsupportedCanonicalTx, ContextMismatch, Bounds, Crypto(kaspa.script_crypto.Error)
+}
+pub struct PriorOutput {
+    txid:[u8;32], index:u32, amount:u64, script_version:u16, script:Vec<u8>
+}
+pub struct InputContext {
+    tx_preimage:Vec<u8>, input_index:u64, prev_outputs:Vec<PriorOutput>
+}
+pub struct Step {
+    stack:Vec<Vec<u8>>, used_script_units:u64
+}
+priv fn bytes32(v:[u8])->[u8;32] {
+    let b:[u8;32]=[0u8;32]
+    for i in 0..32{b[i]=v[i]}
+    b
+}
+priv fn populated(c:InputContext)->Result<kaspa.script_crypto.DigestTx,Error> {
+    let .Some(tx)=kaspa.body.parse_full(c.tx_preimage) else{return .Err(.UnsupportedCanonicalTx)}
+    let .Some(raw)=kaspa.txlab.preimage(tx,0) else{return .Err(.UnsupportedCanonicalTx)}
+    if raw!=c.tx_preimage{return .Err(.UnsupportedCanonicalTx)}
+    // This bounded adapter requires every canonical input's matching prior
+    // output, including when hash flags omit other-input fields.
+    if c.input_index>=tx.inputs.len()||c.prev_outputs.len()!=tx.inputs.len(){return .Err(.ContextMismatch)}
+    let inputs:Vec<kaspa.script_crypto.PopulatedInput>=[]
+    let outputs:Vec<kaspa.script_crypto.Output>=[]
+    let total:u64=0
+    for i in 0..tx.inputs.len(){
+        let inpt=tx.inputs[i]
+        let prev=c.prev_outputs[i]
+        let id=bytes32(inpt.transaction_id)
+        if prev.txid!=id||prev.index!=inpt.index{return .Err(.ContextMismatch)}
+        for j in 0..i{if inputs[j].txid==id&&inputs[j].index==inpt.index{return .Err(.ContextMismatch)}}
+        if prev.script.len()>65536||prev.script.len()>1048576-total{return .Err(.Bounds)}
+        total+=prev.script.len()
+        let commit:kaspa.script_crypto.Commit=if tx.version==0{.Sigops(inpt.sigops)}else{.Budget(inpt.budget)}
+        inputs.push(kaspa.script_crypto.PopulatedInput{
+          txid:id,index:inpt.index,sequence:inpt.sequence,commit:commit,
+          utxo_value:prev.amount,utxo_script_version:prev.script_version,utxo_script:prev.script.clone()
+        })
+    }
+    for out in tx.outputs{
+        if out.has_covenant{return .Err(.UnsupportedCanonicalTx)}
+        outputs.push(kaspa.script_crypto.Output{value:out.value,script_version:out.script_version,script:out.script.clone(),covenant:.None})
+    }
+    let subnet:[u8;20]=[0u8;20];for i in 0..20{subnet[i]=tx.subnet[i]}
+    .Ok(kaspa.script_crypto.DigestTx{version:tx.version,inputs:move inputs,outputs:move outputs,
+        lock_time:tx.lock_time,subnet:subnet,gas:tx.gas,payload:tx.payload.clone()})
+}
+// Caller provides consensus-derived activation; this only evaluates one
+// active decoded stack operation. No interpreter control-flow or stored status.
+// Immutable input on failure: never exposes a partially modified stack.
+pub fn step(enabled:bool,ctx:Option<InputContext>,stack:[Vec<u8>],remaining:u64)->Result<Step,Error> {
+    if !enabled{return .Err(.Disabled)}
+    let .Some(c)=ctx else{return .Err(.NotInput)}
+    if stack.len()==0{return .Err(.Underflow)}
+    if stack.len()>244{return .Err(.Bounds)}
+    let total:u64=0
+    for v in stack {
+        if v.len()>1000000||v.len()>1048576-total{return .Err(.Bounds)}
+        total+=v.len()
+    }
+    let flag=stack[stack.len()-1]
+    if flag.len()!=1{return .Err(.FlagLength)}
+    let gate=kaspa.tn14_pq.sighash(enabled,.TransactionInput,flag.len(),flag[0])
+    if gate.reason!=.NeedsExecution{return .Err(.FlagValue)}
+    let tx=populated(c)?
+    let digest=kaspa.script_crypto.schnorr_digest(tx,c.input_index,flag[0])
+    if digest is .Err(e){return .Err(.Crypto(e))}
+    let .Ok(d)=digest else{return .Err(.Bounds)}
+    if d.len()!=32{return .Err(.Bounds)}
+    // Actual opcode charge is zero, standard pushed-byte charge is 32.
+    // A local byte cap is not a consensus rule.
+    if remaining<32{return .Err(.Resource)}
+    if total-1>1048576-32{return .Err(.Bounds)}
+    let out:Vec<Vec<u8>>=[]
+    for i in 0..stack.len()-1 {out.push(stack[i].clone())}
+    out.push(move d)
+    .Ok(Step{stack:move out,used_script_units:32})
+}

@@ -1,0 +1,326 @@
+// Offline TN10 partial header composition, not network admission.
+// The anchor and its complete caches are TRUSTED input, not proven here.
+namespace kaspa.header_pipeline
+
+pub struct Anchor {
+    record: kaspa.daa_consensus.TrustedRecord,
+    difficulty_cache: Vec<kaspa.daa_consensus.TrustedRecord>,
+    median_cache: Vec<kaspa.daa_consensus.TrustedRecord>,
+    // Caller explicitly supplies an authenticated common ancestor and
+    // complete inherited caches; all local past outside anchor is supplied.
+    complete: bool
+}
+@derive(Copy,Eq)
+pub enum MissingContext {
+    BoundsOrShape, UntrustedAnchor, MalformedCache, MissingParent,
+    InvalidTopology, MissingPruningPoint, UnsupportedDaa, PredecessorMismatch,
+    WorkOverflow, InconsistentSelectedParent, UnsupportedMedian
+}
+pub struct Report {
+    selected_parent:[u8;32],
+    blue_score:u64,
+    blue_work_be:[u8;24],
+    daa_score:u64,
+    bits:u32,
+    median_time:u64,
+    mergeset_size:u64,
+    difficulty_window_size:u64,
+    median_window_size:u64
+}
+pub enum ContextResult {
+    PartialPass(Report),
+    Reject(kaspa.context_header.Rule),
+    Unavailable(MissingContext)
+}
+pub enum PipelineResult {
+    // Only candidate isolation + specified context rules. No full acceptance.
+    PartialPass(u8,Report),
+    IsolationFailure(kaspa.block_validation.Outcome),
+    ContextFailure(ContextResult)
+}
+struct GraphData {
+    rows:Vec<kaspa.daa_consensus.TrustedRecord>,
+    keys:Vec<kaspa.ghostdag.BlockKey>,
+    offsets:Vec<u64>,
+    edges:Vec<u64>
+}
+struct Caches {
+    difficulty:Vec<kaspa.daa_consensus.TrustedRecord>,
+    median:Vec<kaspa.daa_consensus.TrustedRecord>
+}
+fn genesis() -> Vec<u8> {
+    [0xf8,0x96,0xa3,0x03,0x48,0x73,0xbe,0x17,0x39,0xfc,0x43,0x59,0x23,0x68,0x99,0xfd,0x3d,0x65,0xd2,0xbc,0x94,0xf9,0x78,0x0d,0xf0,0xd0,0xda,0x3e,0xb1,0xcc,0x43,0x70]
+}
+fn copy_record(r:kaspa.daa_consensus.TrustedRecord) -> kaspa.daa_consensus.TrustedRecord {
+    kaspa.daa_consensus.TrustedRecord {block_id:r.block_id.clone(),blue_work_be:r.blue_work_be.clone(),
+        blue_score:r.blue_score,daa_score:r.daa_score,bits:r.bits,timestamp_ms:r.timestamp_ms}
+}
+fn copy_records(v:[kaspa.daa_consensus.TrustedRecord]) -> Vec<kaspa.daa_consensus.TrustedRecord> {
+    let out:Vec<kaspa.daa_consensus.TrustedRecord>=[]
+    for r in v { out.push(copy_record(r)) }
+    move out
+}
+fn id32(v:[u8]) -> [u8;32] {
+    let h:[u8;32]=[0u8;32]
+    for j in 0..32 { h[j]=v[j] }
+    h
+}
+fn work24(v:[u8]) -> [u8;24] {
+    let h:[u8;24]=[0u8;24]
+    for j in 0..24 { h[j]=v[j] }
+    h
+}
+fn reverse(v:[u8]) -> Vec<u8> {
+    let out:Vec<u8>=[]
+    for j in 0..v.len() { out.push(v[v.len()-j-1]) }
+    move out
+}
+fn lookup(rows:[kaspa.daa_consensus.TrustedRecord],id:[u8]) -> Option<u64> {
+    for i in 0..rows.len() {
+        if id.len()!=32 { return .None }
+        let yes=for j in 0..32 {
+            if rows[i].block_id[j]!=id[j] {break false}
+        } else {true}
+        if yes { return .Some(i) }
+    }
+    .None
+}
+fn valid_record(r:kaspa.daa_consensus.TrustedRecord) -> bool {
+    if r.block_id.len()!=32 || r.blue_work_be.len()!=24 || r.block_id==Vec.filled(32,0u8) ||
+        r.block_id==Vec.filled(32,254u8) { return false }
+    kaspa.blockwork.calc_work_be(r.bits).is_some()
+}
+fn valid_anchor(a:Anchor) -> bool {
+    if !a.complete || !valid_record(a.record) { return false }
+    let r=a.record
+    if r.block_id==genesis() {
+        return r.blue_work_be==Vec.filled(24,0u8) && r.blue_score==0 && r.daa_score==0 &&
+            r.timestamp_ms==0x17c5f62fbb6 && r.bits==0x1e7fffff &&
+            a.difficulty_cache.len()==0 && a.median_cache.len()==0
+    }
+    r.daa_score>=88657000
+}
+fn same(a:kaspa.daa_consensus.TrustedRecord,b:kaspa.daa_consensus.TrustedRecord) -> bool {
+    a.block_id==b.block_id && a.blue_work_be==b.blue_work_be && a.blue_score==b.blue_score &&
+        a.daa_score==b.daa_score && a.timestamp_ms==b.timestamp_ms && a.bits==b.bits
+}
+fn lower_work(a:[u8],b:[u8]) -> bool {
+    for i in 0..24 {
+        if a[i]<b[i] { return true }
+        if a[i]>b[i] { return false }
+    }
+    false
+}
+fn valid_cache(list:[kaspa.daa_consensus.TrustedRecord],local:[kaspa.daa_consensus.TrustedRecord],cap:u64) -> bool {
+    if list.len()>cap { return false }
+    for i in 0..list.len() {
+        let r=list[i]
+        if !valid_record(r) || r.daa_score<88657000 || r.block_id==genesis() ||
+            !lower_work(r.blue_work_be,local[0].blue_work_be) ||
+            lookup(local,r.block_id).is_some() || lookup(list[0..i],r.block_id).is_some() { return false }
+    }
+    true
+}
+fn append(mut g:GraphData,h:kaspa.header.Header) -> Result<(),MissingContext> {
+    if h.level_counts.len()==0 || h.level_counts[0]==0 || h.level_counts[0]>16 { return .Err(.BoundsOrShape) }
+    let .Some(id)=kaspa.hash.header_hash(h) else { return .Err(.BoundsOrShape) }
+    if lookup(g.rows,id).is_some() || id==genesis() { return .Err(.InvalidTopology) }
+    let .Some(work)=kaspa.blockwork.calc_work_be(h.bits) else { return .Err(.BoundsOrShape) }
+    for p in 0..h.level_counts[0] {
+        let .Some(row)=lookup(g.rows,h.parents[p*32..(p+1)*32]) else { return .Err(.MissingParent) }
+        g.edges.push(row)
+    }
+    g.offsets.push(g.edges.len())
+    g.keys.push(kaspa.ghostdag.BlockKey {hash:id.clone(),own_work_le:reverse(work)})
+    g.rows.push(kaspa.daa_consensus.TrustedRecord {block_id:move id,blue_work_be:h.blue_work_be.clone(),
+        blue_score:h.blue_score,daa_score:h.daa_score,bits:h.bits,timestamp_ms:h.timestamp})
+    .Ok(())
+}
+fn add_be(base:[u8],delta_le:[u8]) -> Option<Vec<u8>> {
+    let out:Vec<u8>=Vec.filled(24,0u8)
+    let carry:u64=0
+    for i in 0..24 {
+        let sum=base[23-i].to_u64()+delta_le[i].to_u64()+carry
+        out[23-i]=(sum&255).to_u8()
+        carry=sum>>8
+    }
+    if carry!=0 { return .None }
+    .Some(move out)
+}
+fn prepare(a:Anchor,previous:[kaspa.header.Header],h:kaspa.header.Header) -> Result<GraphData,MissingContext> {
+    if previous.len()+2>kaspa.ghostdag.MAX_LAB_VERTICES { return .Err(.BoundsOrShape) }
+    if !valid_anchor(a) { return .Err(.UntrustedAnchor) }
+    let .Some(own)=kaspa.blockwork.calc_work_be(a.record.bits) else { return .Err(.UntrustedAnchor) }
+    let g=GraphData { rows:[copy_record(a.record)],keys:[kaspa.ghostdag.BlockKey {
+        hash:a.record.block_id.clone(),own_work_le:reverse(own)}], offsets:[0,0],edges:[]}
+    for p in previous {
+        if append(mut g,p) is .Err(e) { return .Err(e) }
+    }
+    if append(mut g,h) is .Err(e) { return .Err(e) }
+    if !valid_cache(a.difficulty_cache,g.rows,661) || !valid_cache(a.median_cache,g.rows,27) {
+        return .Err(.MalformedCache)
+    }
+    for r in a.median_cache {
+        if lookup(a.difficulty_cache,r.block_id) is .Some(i) {
+            if !same(r,a.difficulty_cache[i]) { return .Err(.MalformedCache) }
+        }
+    }
+    .Ok(move g)
+}
+fn descending(a:kaspa.daa_consensus.TrustedRecord,b:kaspa.daa_consensus.TrustedRecord) -> std.Ordering {
+    for i in 0..24 {
+        if a.blue_work_be[i]>b.blue_work_be[i] { return .Less }
+        if a.blue_work_be[i]<b.blue_work_be[i] { return .Greater }
+    }
+    for i in 0..32 {
+        if a.block_id[i]>b.block_id[i] { return .Less }
+        if a.block_id[i]<b.block_id[i] { return .Greater }
+    }
+    .Equal
+}
+// Pinned TN10 PMT rate = 100 DAA increments; retain highest 27 work/hash keys.
+// For complete inherited cache, adding current samples + truncation is
+// equivalent to the bounded reverse-heap union; sort ties raw digest.
+fn next_median(score:u64,parent:kaspa.daa_consensus.TrustedRecord,
+    mergeset:[kaspa.daa_consensus.TrustedRecord],prior:[kaspa.daa_consensus.TrustedRecord]) -> Option<Vec<kaspa.daa_consensus.TrustedRecord>> {
+    if parent.block_id==genesis() { return .Some([]) }
+    let ordered=copy_records(mergeset)
+    ordered.sort_by(descending)
+    let all:Vec<kaspa.daa_consensus.TrustedRecord>=[copy_record(parent)]
+    for r in ordered { all.push(copy_record(r)) }
+    let out=copy_records(prior)
+    let threshold=if score<26440 {0} else {score-26440}
+    let eligible:u64=0
+    for r in all {
+        if r.blue_score<threshold { continue }
+        eligible+=1
+        if eligible>std.u64.MAX-parent.daa_score { return .None }
+        if (parent.daa_score+eligible)%100==0 {
+            if lookup(out,r.block_id).is_some() { return .None }
+            out.push(copy_record(r))
+        }
+    }
+    out.sort_by(descending)
+    if out.len()>27 {out.truncate(27)}
+    .Some(move out)
+}
+fn retained(ids:[Vec<u8>],parent:kaspa.daa_consensus.TrustedRecord,mergeset:[kaspa.daa_consensus.TrustedRecord],
+            prior:[kaspa.daa_consensus.TrustedRecord]) -> Option<Vec<kaspa.daa_consensus.TrustedRecord>> {
+    let out:Vec<kaspa.daa_consensus.TrustedRecord>=[]
+    for id in ids {
+        if id==parent.block_id { out.push(copy_record(parent)); continue }
+        if lookup(mergeset,id) is .Some(i) { out.push(copy_record(mergeset[i])); continue }
+        if lookup(prior,id) is .Some(i) { out.push(copy_record(prior[i])); continue }
+        return .None
+    }
+    .Some(move out)
+}
+
+// The candidate context check is intentionally callable as a diagnostic without
+// proof verification; only check_tn10 below composes actual isolation.
+pub fn derive_context(h:kaspa.header.Header,a:Anchor,previous:[kaspa.header.Header],pruning:[u8;32]) -> ContextResult {
+    let built=prepare(a,previous,h)
+    if built is .Err(e) { return .Unavailable(e) }
+    let .Ok(g)=built else { return .Unavailable(.BoundsOrShape) }
+    let .Some(colors)=kaspa.ghostdag.color_dag(g.keys,g.offsets,g.edges,124) else {
+        return .Unavailable(.InvalidTopology)
+    }
+    let n=g.rows.len()
+    let crows:Vec<kaspa.context_header.Row>=[]
+    // Add trusted anchor cumulative work/score to relative GHOSTDAG output.
+    // All descendants share anchor's entire inherited blue past, so it is
+    // comparable with every new block and cannot change local anticone counts.
+    // The same additive work offset preserves all parent/tie ordering.
+    for i in 0..n {
+        let c=colors[i]
+        if c.blue_score>std.u64.MAX-a.record.blue_score { return .Unavailable(.WorkOverflow) }
+        let .Some(work)=add_be(a.record.blue_work_be,c.blue_work_le) else { return .Unavailable(.WorkOverflow) }
+        let score=a.record.blue_score+c.blue_score
+        if i<n-1 && (g.rows[i].blue_score!=score || g.rows[i].blue_work_be!=work) {
+            return .Unavailable(.PredecessorMismatch)
+        }
+        crows.push(kaspa.context_header.Row {id:id32(g.rows[i].block_id),status:.HeaderOnly,
+            blue_work_le:work24(reverse(work)),timestamp_ms:g.rows[i].timestamp_ms})
+    }
+    let .Some(s)=kaspa.context_header.snapshot(crows,g.offsets,g.edges) else { return .Unavailable(.InvalidTopology) }
+    let .Ok(selected)=kaspa.context_header.selected_parent(h,s) else { return .Unavailable(.InvalidTopology) }
+    let candidate=colors[n-1]
+    if selected!=id32(g.rows[candidate.selected_parent].block_id) { return .Unavailable(.InconsistentSelectedParent) }
+    let .Some(prune)=lookup(g.rows,pruning) else { return .Unavailable(.MissingPruningPoint) }
+    if prune==n-1 { return .Unavailable(.MissingPruningPoint) }
+    let .Some(graph)=kaspa.reachability.snapshot(g.offsets,g.edges) else { return .Unavailable(.InvalidTopology) }
+    let future=false
+    for p in g.edges[g.offsets[n-1]..g.offsets[n]] {
+        if kaspa.reachability.is_dag_ancestor_of(graph,prune,p)==.Some(true) { future=true }
+    }
+    if !future { return .Reject(.PruningViolation(pruning)) }
+
+    let caches:Vec<Caches>=[Caches {difficulty:copy_records(a.difficulty_cache),median:copy_records(a.median_cache)}]
+    for i in 1..n {
+        let c=colors[i]
+        let r=g.rows[i]
+        let parent=g.rows[c.selected_parent]
+        let prior=caches[c.selected_parent]
+        let others:Vec<kaspa.daa_consensus.TrustedRecord>=[]
+        for row in c.blues { if row!=c.selected_parent { others.push(copy_record(g.rows[row])) } }
+        for row in c.reds { others.push(copy_record(g.rows[row])) }
+        let actual_score=a.record.blue_score+c.blue_score
+        let .Some(actual_work)=add_be(a.record.blue_work_be,c.blue_work_le) else {return .Unavailable(.WorkOverflow)}
+        let .Some(daa)=kaspa.daa_consensus.check_tn10(actual_score,r.daa_score,r.bits,parent,
+            copy_records(others),copy_records(prior.difficulty),true) else { return .Unavailable(.UnsupportedDaa) }
+        if !daa.score_matches {
+            if i<n-1 {return .Unavailable(.PredecessorMismatch)}
+            return .Reject(.UnexpectedHeaderDaaScore(daa.expected_daa_score,r.daa_score))
+        }
+        if !daa.bits_match {
+            if i<n-1 {return .Unavailable(.PredecessorMismatch)}
+            return .Reject(.UnexpectedDifficulty(r.bits,daa.expected_bits))
+        }
+        if r.blue_score!=actual_score {
+            return .Reject(.UnexpectedHeaderBlueScore(actual_score,r.blue_score))
+        }
+        if r.blue_work_be!=actual_work {
+            return .Reject(.UnexpectedHeaderBlueWork(work24(actual_work),work24(r.blue_work_be)))
+        }
+        let .Some(pmt)=next_median(actual_score,parent,others,prior.median) else { return .Unavailable(.UnsupportedMedian) }
+        let times:Vec<u64>=[]
+        for t in pmt { times.push(t.timestamp_ms) }
+        let .Some(median)=kaspa.context_header.past_median_time(times,parent.timestamp_ms) else {
+            return .Unavailable(.UnsupportedMedian)
+        }
+        let size=c.blues.len()+c.reds.len()
+        if r.timestamp_ms<=median {
+            if i<n-1 {return .Unavailable(.PredecessorMismatch)}
+            return .Reject(.TimeTooOld(r.timestamp_ms,median))
+        }
+        if size>248 {
+            if i<n-1 {return .Unavailable(.PredecessorMismatch)}
+            return .Reject(.MergeSetTooBig(size,248))
+        }
+        if i==n-1 {
+            return .PartialPass(Report {selected_parent:selected,blue_score:actual_score,
+                blue_work_be:work24(actual_work),daa_score:daa.expected_daa_score,bits:daa.expected_bits,
+                median_time:median,mergeset_size:size,difficulty_window_size:daa.window_ids.len(),
+                median_window_size:pmt.len()})
+        }
+        let .Some(window)=retained(daa.window_ids,parent,others,prior.difficulty) else {
+            return .Unavailable(.UnsupportedDaa)
+        }
+        caches.push(Caches {difficulty:move window,median:move pmt})
+    }
+    .Unavailable(.BoundsOrShape)
+}
+
+pub fn check_tn10(h:kaspa.header.Header,claimed:[u8],now_ms:u64,a:Anchor,
+                 previous:[kaspa.header.Header],pruning:[u8;32]) -> PipelineResult {
+    let outcome=kaspa.block_validation.validate_claimed_header(h,claimed,kaspa.block_validation.tn10_limits(now_ms))
+    let .Accepted(level)=outcome else { return .IsolationFailure(outcome) }
+    let context=derive_context(h,a,previous,pruning)
+    if context is .PartialPass(report) {
+        return .PartialPass(level,Report {selected_parent:report.selected_parent,blue_score:report.blue_score,
+            blue_work_be:report.blue_work_be,daa_score:report.daa_score,bits:report.bits,
+            median_time:report.median_time,mergeset_size:report.mergeset_size,
+            difficulty_window_size:report.difficulty_window_size,median_window_size:report.median_window_size})
+    }
+    .ContextFailure(move context)
+}

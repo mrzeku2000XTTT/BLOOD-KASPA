@@ -1,0 +1,183 @@
+namespace kaspa.header_pipeline
+
+fn be(x:u64) -> Vec<u8> {
+    let w:Vec<u8>=Vec.filled(24,0u8)
+    for i in 0..8 {w[23-i]=((x>>(8*i))&255).to_u8()}
+    move w
+}
+fn ident(x:u64) -> Vec<u8> {
+    let w:Vec<u8>=Vec.filled(32,0u8)
+    for i in 0..8 {w[i]=((x>>(8*i))&255).to_u8()}
+    move w
+}
+fn anchor() -> Anchor {
+    Anchor {
+        record:kaspa.daa_consensus.TrustedRecord {block_id:ident(1),blue_work_be:be(1000),
+            blue_score:90000000,daa_score:88657098,timestamp_ms:10000,bits:0x207fffff},
+        difficulty_cache:[],median_cache:[],complete:true}
+}
+fn genesis_anchor() -> Anchor {
+    Anchor {record:kaspa.daa_consensus.TrustedRecord { block_id:genesis(),
+        blue_work_be:be(0),blue_score:0,daa_score:0,timestamp_ms:0x17c5f62fbb6,bits:0x1e7fffff },
+        difficulty_cache:[],median_cache:[],complete:true}
+}
+fn header(parents:Vec<Vec<u8>>,score:u64,work:u64,daa:u64,stamp:u64,bits:u32,nonce:u64) -> kaspa.header.Header {
+    let flat:Vec<u8>=[]
+    for id in parents { for b in id {flat.push(b)} }
+    kaspa.header.Header {
+        version:2,level_counts:[parents.len()],parents:move flat,hash_merkle_root:Vec.filled(32,0u8),
+        accepted_id_merkle_root:Vec.filled(32,0u8),utxo_commitment:Vec.filled(32,0u8),
+        timestamp:stamp,bits:bits,nonce:nonce,daa_score:daa,blue_score:score,blue_work_be:be(work),
+        pruning_point:Vec.filled(32,0u8)}
+}
+fn passes(r:ContextResult,score:u64,work:u64,daa:u64,median:u64,merge:u64) -> bool {
+    if r is .PartialPass(p) {
+        return p.blue_score==score && p.blue_work_be==work24(be(work)) && p.daa_score==daa &&
+            p.median_time==median && p.mergeset_size==merge
+    }
+    false
+}
+fn unavailable(r:ContextResult,want:MissingContext) -> bool {
+    if r is .Unavailable(e) {return e==want}
+    false
+}
+fn rejected(r:ContextResult,want:kaspa.context_header.Rule) -> bool {
+    if r is .Reject(e) {return e==want}
+    false
+}
+
+test "exact public genesis record produces independently derived single-child arithmetic context" {
+    let a=genesis_anchor()
+    let h=header([genesis()],1,131072,0,a.record.timestamp_ms+1,0x1e7fffff,0)
+    let p=derive_context(h,a,[],id32(genesis()))
+    assert passes(p,1,131072,0,a.record.timestamp_ms,1)
+    // This is context-only synthetic data; no proof nonce was searched.
+    if p is .PartialPass(r) {assert r.bits==0x1e7fffff && r.difficulty_window_size==0 && r.median_window_size==0}
+}
+test "genesis anchor exact values and supported scope" {
+    let a=genesis_anchor()
+    let b=header([genesis()],1,131072,0,a.record.timestamp_ms+1,0x1e7fffff,0)
+    let .Some(bid)=kaspa.hash.header_hash(b) else {assert false; return}
+    let h=header([bid],2,262144,1,a.record.timestamp_ms+2,0x1e7fffff,0)
+    assert unavailable(derive_context(h,a,[b.clone()],id32(genesis())),.UnsupportedDaa)
+    a.record.timestamp_ms+=1
+    assert unavailable(derive_context(b,a,[],id32(genesis())),.UntrustedAnchor)
+}
+test "derived current synthetic fork merges both parents and samples selected parent" {
+    let a=anchor()
+    let b=header([ident(1)],90000001,1002,88657099,10100,0x207fffff,0)
+    let c=header([ident(1)],90000001,1002,88657099,10200,0x207fffff,1)
+    let .Some(bid)=kaspa.hash.header_hash(b) else {assert false;return}
+    let .Some(cid)=kaspa.hash.header_hash(c) else {assert false;return}
+    let win=if descending(kaspa.daa_consensus.TrustedRecord {block_id:bid.clone(),blue_work_be:be(1002),
+        blue_score:90000001,daa_score:88657099,timestamp_ms:10100,bits:0x207fffff},
+        kaspa.daa_consensus.TrustedRecord {block_id:cid.clone(),blue_work_be:be(1002),
+        blue_score:90000001,daa_score:88657099,timestamp_ms:10200,bits:0x207fffff}) is .Less {bid.clone()} else {cid.clone()}
+    let median=if win==bid {10100} else {10200}
+    let h=header([bid,cid],90000003,1006,88657101,10300,0x207fffff,2)
+    let r=derive_context(h,a,[b,c],id32(ident(1)))
+    assert passes(r,90000003,1006,88657101,median,2)
+    if r is .PartialPass(p) {
+        assert p.selected_parent==id32(win) && p.median_window_size==1 && p.difficulty_window_size==0
+    }
+}
+test "local predecessor work and DAA claims cannot silently supply derived values" {
+    let a=anchor()
+    let b=header([ident(1)],90000001,1003,88657099,10100,0x207fffff,0)
+    let .Some(bid)=kaspa.hash.header_hash(b) else {assert false;return}
+    let h=header([bid],90000002,1004,88657100,10200,0x207fffff,0)
+    assert unavailable(derive_context(h,a,[b.clone()],id32(ident(1))),.PredecessorMismatch)
+    b.blue_work_be=be(1002)
+    b.daa_score=88657100
+    let .Some(changed)=kaspa.hash.header_hash(b) else {assert false;return}
+    h.parents=changed
+    assert unavailable(derive_context(h,a,[b.clone()],id32(ident(1))),.PredecessorMismatch)
+}
+test "candidate score bits blue work and PMT compare to derived context" {
+    let a=anchor()
+    let h=header([ident(1)],90000001,1002,88657100,10100,0x207fffff,0)
+    assert rejected(derive_context(h,a,[],id32(ident(1))),.UnexpectedHeaderDaaScore(88657099,88657100))
+    h.daa_score=88657099
+    h.bits=0x207ffffe
+    assert rejected(derive_context(h,a,[],id32(ident(1))),.UnexpectedDifficulty(0x207ffffe,0x207fffff))
+    h.bits=0x207fffff
+    h.blue_score=90000002
+    assert rejected(derive_context(h,a,[],id32(ident(1))),.UnexpectedHeaderBlueScore(90000001,90000002))
+    h.blue_score=90000001
+    h.blue_work_be=be(1001)
+    assert rejected(derive_context(h,a,[],id32(ident(1))),.UnexpectedHeaderBlueWork(work24(be(1002)),work24(be(1001))))
+    h.blue_work_be=be(1002)
+    h.timestamp=10000
+    assert rejected(derive_context(h,a,[],id32(ident(1))),.TimeTooOld(10000,10000))
+}
+test "trust, topology, missing pruning, missing parent and isolation fail closed" {
+    let a=anchor()
+    let h=header([ident(1)],90000001,1002,88657099,10100,0x207fffff,0)
+    a.complete=false
+    assert unavailable(derive_context(h,a,[],id32(ident(1))),.UntrustedAnchor)
+    a.complete=true
+    assert unavailable(derive_context(h,a,[],id32(ident(5))),.MissingPruningPoint)
+    let b=header([ident(1)],90000001,1002,88657099,10100,0x207fffff,0)
+    let .Some(bid)=kaspa.hash.header_hash(b) else {assert false;return}
+    let repeat=header([ident(1),ident(1)],90000001,1002,88657099,10100,0x207fffff,0)
+    assert unavailable(derive_context(repeat,a,[],id32(ident(1))),.InvalidTopology)
+    let related=header([bid,ident(1)],90000002,1004,88657100,10200,0x207fffff,0)
+    assert unavailable(derive_context(related,a,[b],id32(ident(1))),.InvalidTopology)
+    assert unavailable(derive_context(related,a,[],id32(ident(1))),.MissingParent)
+    assert check_tn10(h,ident(5),10100,a,[],id32(ident(1))) is .IsolationFailure(.IdentityMismatch)
+}
+test "synthetic 150 row difficulty window derived at threshold and inherited PMT" {
+    let a=anchor()
+    a.record.daa_score=88657039
+    a.record.timestamp_ms=1000000
+    for i in 1..150 {
+        // Exact 4000-ms spacing, equal targets. The 150th sample is anchor.
+        a.difficulty_cache.push(kaspa.daa_consensus.TrustedRecord {block_id:ident(1000+i),
+            blue_work_be:be(1000-i),blue_score:90000000-i*40,daa_score:88657039-i*40,
+            timestamp_ms:1000000-i*4000,bits:0x207fffff})
+    }
+    a.median_cache.push(kaspa.daa_consensus.TrustedRecord {block_id:ident(777),blue_work_be:be(999),
+        blue_score:89999900,daa_score:88656939,timestamp_ms:990000,bits:0x207fffff})
+    // Median cache record is below activation; enforce scope before use.
+    a.median_cache[0].daa_score=88657000
+    let h=header([ident(1)],90000001,1002,88657040,1000100,0x207fffff,0)
+    // Prior explicit cache is malformed: oldest predecessor crosses Crescendo.
+    assert unavailable(derive_context(h,a,[],id32(ident(1))),.MalformedCache)
+    // Shift all scores to current synthetic context without changing spacing.
+    a.record.daa_score+=10000
+    for i in 0..149 { a.difficulty_cache[i].daa_score+=10000 }
+    a.median_cache[0].daa_score+=10000
+    h.daa_score+=10000
+    let r=derive_context(h,a,[],id32(ident(1)))
+    assert passes(r,90000001,1002,h.daa_score,990000,1)
+    if r is .PartialPass(p) {assert p.difficulty_window_size==150 && p.median_window_size==1 && p.bits==0x207fffff}
+}
+
+test "complete inherited median cache retains the highest 27 work/hash samples" {
+    let a=anchor()
+    a.record.daa_score=88667199
+    a.record.timestamp_ms=10000
+    for i in 1..28 {
+        a.median_cache.push(kaspa.daa_consensus.TrustedRecord {block_id:ident(100+i),blue_work_be:be(1000-i),
+            blue_score:90000000-i*100,daa_score:88667199-i*100,timestamp_ms:10000-i*100,bits:0x207fffff})
+    }
+    // Current root is sampled at DAA 88667200. It displaces oldest sample.
+    // 27 times 7400..10000, middle 11 symmetric about 8700.
+    let h=header([ident(1)],90000001,1002,88667200,10100,0x207fffff,0)
+    let r=derive_context(h,a,[],id32(ident(1)))
+    assert passes(r,90000001,1002,88667200,8700,1)
+    if r is .PartialPass(p) {assert p.median_window_size==27 && p.difficulty_window_size==1}
+}
+test "cache inconsistency overlap and anchor work overflow fail closed" {
+    let a=anchor()
+    let h=header([ident(1)],90000001,1002,88657099,10100,0x207fffff,0)
+    a.median_cache.push(kaspa.daa_consensus.TrustedRecord {block_id:ident(8),blue_work_be:be(999),
+        blue_score:89999999,daa_score:88657000,timestamp_ms:9000,bits:0x207fffff})
+    a.difficulty_cache.push(copy_record(a.median_cache[0]))
+    a.median_cache[0].timestamp_ms=9001
+    assert unavailable(derive_context(h,a,[],id32(ident(1))),.MalformedCache)
+    a.median_cache=[]
+    a.difficulty_cache=[]
+    a.record.blue_work_be=Vec.filled(24,255u8)
+    assert unavailable(derive_context(h,a,[],id32(ident(1))),.WorkOverflow)
+}

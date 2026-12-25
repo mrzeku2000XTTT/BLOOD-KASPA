@@ -1,0 +1,164 @@
+// The runtime lookahead is a separate observed-source capability, never
+// authority to jump visibility. Reuse exact prior decoder, actual native
+// startup and existing atomic Plan; new multi-route verified closure policy.
+namespace kaspa.tn10_native_acquisition
+@derive(Copy,Eq)
+pub enum BatchError{Native(Error),Multi(kaspa.tn10_multiroute.Error),Reference,NoProgress,Binding}
+pub struct BatchReceipt{pub native:Receipt,pub multi:Option<kaspa.tn10_multiroute.View>}
+priv fn reference(x:RuntimeSource,pin:[u8])->Result<kaspa.tn10_multiroute.Reference,BatchError>{
+ // Roster bytes are private and already validated by decode_roster. This
+ // extracts one exact explicitly selected source set, then revalidates all
+ // fixed PoW preimages and the independent source pin. No lookahead reveal.
+ if pin.len()!=32||!roster_pins(x.roster).contains(cp(pin)){return .Err(.Reference)}
+ let raw=x.raw;let n=get(raw,8,2);let pos:u64=10
+ for _ in 0..n{
+  let id=cp(raw[pos..pos+32]);let clock=get(raw,pos+32,8);let count=get(raw,pos+40,2);pos+=42
+  let rows:Vec<kaspa.tn10_bundle.Input>=[]
+  for _ in 0..count{
+   let h=cp(raw[pos..pos+32]);let size=get(raw,pos+32,4);pos+=36
+   rows.push(kaspa.tn10_bundle.Input{id:move h,preimage:cp(raw[pos..pos+size])});pos+=size
+  }
+  if id==pin{
+   let .Ok(b)=kaspa.tn10_bundle.open_bundle(rows,id,clock) else{return .Err(.Reference)}
+   let q=kaspa.tn10_multiroute.open_reference(b,rows,pin)
+   if q is .Err(e){return .Err(.Multi(e))};let .Ok(r)=q else{return .Err(.Binding)};return .Ok(move r)
+  }
+ }
+ .Err(.Reference)
+}
+priv fn checked_root(x:RuntimeSource)->Result<kaspa.dependency_context.Root,BatchError>{
+ let z=root(x.roster);if z is .Err(e){return .Err(.Native(e))};let .Ok(r)=z else{return .Err(.Binding)};.Ok(move r)
+}
+priv fn multi_progress(x:RuntimeSource,ref:kaspa.tn10_multiroute.Reference,p:kaspa.tn10_sync_progress.Progress)->Result<kaspa.tn10_multiroute.Session,BatchError>{
+ let .Ok(s)=kaspa.tn10_sync_progress.inspect(p) else{return .Err(.Binding)}
+ let z=kaspa.tn10_multiroute.bind_progress(checked_root(x)?,ref,p,s.source_pin,s.checkpoint_pin)
+ if z is .Err(e){return .Err(.Multi(e))};let .Ok(a)=z else{return .Err(.Binding)};.Ok(move a)
+}
+priv fn multi_disk(x:RuntimeSource,ref:kaspa.tn10_multiroute.Reference,old:kaspa.tn10_sync_progress.Recovered)->Result<kaspa.tn10_multiroute.Session,BatchError>{
+ let .Ok(s)=kaspa.tn10_sync_progress.inspect(kaspa.tn10_sync_progress.progress(old)) else{return .Err(.Binding)}
+ let z=kaspa.tn10_multiroute.bind_recovered(checked_root(x)?,ref,old,kaspa.tn10_sync_progress.generation_digest(old),kaspa.tn10_sync_progress.catalog_digest(old),s.source_pin,s.checkpoint_pin)
+ if z is .Err(e){return .Err(.Multi(e))};let .Ok(a)=z else{return .Err(.Binding)};.Ok(move a)
+}
+priv fn checked_view(x:RuntimeSource,ref:kaspa.tn10_multiroute.Reference,v:kaspa.tn10_node_startup.View)->Result<BatchReceipt,BatchError>{
+ let native=bind_view(v,x.roster)
+ if native is .Err(e){return .Err(.Native(e))};let .Ok(n)=native else{return .Err(.Binding)}
+ let s=kaspa.tn10_native_node.summary(n.snapshot)
+ let context:Option<kaspa.tn10_multiroute.View>=.None
+ if kaspa.tn10_node_startup.query(v) is .Some(old){
+  let .Some(q)=s.recovered else{return .Err(.Binding)}
+  let a=kaspa.tn10_multiroute.inspect(multi_disk(x,ref,old)?)
+  if a.target!=q.progress.target||a.source_pin!=q.progress.source_pin||a.checkpoint_pin!=q.progress.checkpoint_pin||
+   a.actual_history_authorized||a.current_admission||a.active_utxo||a.action.transmission_allowed||a.high_water!=q.progress.high_water||a.staged_count!=q.progress.partial.staged_count{return .Err(.Binding)}
+  context=.Some(move a)
+ }
+ .Ok(BatchReceipt{native:move n,multi:move context})
+}
+pub fn batch_status(x:RuntimeSource,pin:[u8])->Result<BatchReceipt,BatchError> needs {std.sys.Fs}{
+ let ref=reference(x,pin)?
+ let v=kaspa.tn10_node_startup.read_only(x.p,x.config,x.roster.sources)
+ if v is .Err(e){return .Err(.Native(.Startup(e)))};let .Ok(z)=v else{return .Err(.Binding)}
+ checked_view(x,ref,z)
+}
+priv fn plan_next(x:RuntimeSource,ref:kaspa.tn10_multiroute.Reference,old:kaspa.tn10_sync_progress.Recovered,a:Action)->Result<kaspa.tn10_sync_progress.Plan,BatchError>{
+ let session=multi_disk(x,ref,old)?
+ if a is .Body(id,body){
+  let p=kaspa.tn10_sync_progress.progress(old)
+  let .Some(row)=kaspa.tn10_node_evidence.row_for_id(kaspa.tn10_sync_progress.coordinator(p),id) else{return .Err(.Native(.Missing))}
+  let z=kaspa.tn10_sync_progress.offer(mut p,row,body);if z is .Err(e){return .Err(.Native(.Progress(e)))}
+  session=multi_progress(x,ref,p)?
+ }else{
+  let z=match a{
+   .Receive(wire)=>kaspa.tn10_multiroute.stage(mut session,wire),
+   .Expand(pin,next)=>{
+    let k=source(x.roster,pin)
+    if k is .Err(e){return .Err(.Native(e))};let .Ok(s)=k else{return .Err(.Binding)}
+    kaspa.tn10_multiroute.expand(mut session,s,pin,next)
+   },
+   .Retire(next)=>kaspa.tn10_multiroute.retire(mut session,next),
+   _=>return .Err(.Native(.Action))
+  }
+  if z is .Err(e){return .Err(.Multi(e))}
+ }
+ let z=kaspa.tn10_multiroute.prepare_persistence(session,old,kaspa.tn10_sync_progress.generation_digest(old),kaspa.tn10_sync_progress.catalog_digest(old))
+ if z is .Err(e){return .Err(.Multi(e))};let .Ok(p)=z else{return .Err(.Binding)};.Ok(move p)
+}
+pub fn batch_apply(x:RuntimeSource,pin:[u8],action:Action)->Result<BatchReceipt,BatchError> needs {std.sys.Fs}{
+ let ref=reference(x,pin)?
+ let old=kaspa.tn10_node_startup.read_only(x.p,x.config,x.roster.sources)
+ if old is .Err(e){return .Err(.Native(.Startup(e)))};let .Ok(v)=old else{return .Err(.Binding)}
+ let prior=checked_view(x,ref,v)?;let s=kaspa.tn10_native_node.summary(prior.native.snapshot)
+ if !s.lifecycle.clean_shutdown{return .Err(.Native(.NotClean))}
+ let plan:kaspa.tn10_sync_progress.Plan=if action is .Seed(source_pin,target,batch,route){
+  if s.recovered.is_some(){return .Err(.Native(.Existing))}
+  let a=source(x.roster,source_pin);if a is .Err(e){return .Err(.Native(e))};let .Ok(src)=a else{return .Err(.Binding)}
+  let b=kaspa.tn10_sync_progress.start(src,target,batch,route)
+  if b is .Err(e){return .Err(.Native(.Progress(e)))};let .Ok(p)=b else{return .Err(.Binding)}
+  let _=multi_progress(x,ref,p)?
+  let z=kaspa.tn10_sync_progress.initial(p)
+  if z is .Err(e){return .Err(.Native(.Progress(e)))};let .Ok(q)=z else{return .Err(.Binding)};q
+ }else{
+  let .Some(d)=kaspa.tn10_node_startup.query(v) else{return .Err(.NoProgress)}
+  plan_next(x,ref,d,action)?
+ }
+ // Same exact private prior lifecycle/commit tail refactored to a shared
+ // function at staging, with no second candidate DB or mutation algorithm.
+ let seal=kaspa.tn10_sync_progress.plan_digest(plan)
+ let z=persist_plan(x.p,x.config,x.roster,s,plan)
+ if z is .Err(e){return .Err(.Native(e))};let .Ok(n)=z else{return .Err(.Binding)}
+ let next=batch_status(x,pin)?
+ let a=kaspa.tn10_native_node.summary(n.snapshot);let b=kaspa.tn10_native_node.summary(next.native.snapshot)
+ if a.lifecycle_digest!=b.lifecycle_digest||b.lifecycle.progress_generation!=.Some(seal){return .Err(.Binding)}
+ .Ok(move next)
+}
+priv fn batch_error(e:BatchError)->str{
+ match e{
+  .Native(n)=>str_error(n),.Reference=>"BatchReference",.NoProgress=>"BatchNoProgress",.Binding=>"BatchBinding",
+  .Multi(m)=>match m{.Bounds=>"MultiBounds",.Binding=>"MultiBinding",.Reference=>"MultiReference",.Context=>"MultiContext",.Route=>"MultiRoute",.Phase=>"MultiPhase",.WrongBody=>"MultiWrongBody",.Progress(_)=>"MultiProgress",.Driver(_)=>"MultiDriver"}
+ }
+}
+priv fn multi_json(v:Option<kaspa.tn10_multiroute.View>)->str{
+ if v is .Some(a){
+  let n=if a.action.route is .Some(r){"${r}"}else{"null"}
+  return "{\"referencePin\":${quote(a.reference_pin)},\"referenceCount\":${a.reference_count},\"visibleCount\":${a.visible_count},\"closurePin\":${quote(a.closure_pin)},\"phasePin\":${quote(a.phase_pin)},\"targetCount\":${a.targets.len()},\"externalDirect\":${hashes(a.external_direct)},\"externalHigher\":${hashes(a.external_higher)},\"declaredPruning\":${hashes(a.declared_pruning)},\"capturedMissingDirect\":${hashes(a.captured_missing_direct)},\"uncapturedMissingDirect\":${hashes(a.uncaptured_missing_direct)},\"stagedCount\":${a.staged_count},\"highWater\":${a.high_water},\"events\":${a.events},\"nextRoute\":${n},\"nextId\":${quote(a.action.id)},\"canCommitStaged\":${jb(a.action.can_commit_staged)},\"awaitingUncaptured\":${a.action.awaiting_uncaptured},\"awaitingCapturedBlocked\":${a.action.awaiting_captured_blocked},\"nonlinearContextCount\":${a.nonlinear_context_count},\"actualHistoryAuthorized\":false,\"currentAdmission\":false,\"activeUtxo\":false,\"transmissionAllowed\":false}"
+ };"null"
+}
+priv fn batch_result(a:Result<BatchReceipt,BatchError>)->u8 needs {std.sys.Stdio}{
+ match a{.Ok(x)=>emit("{\"native\":${readiness(x.native)},\"multiroute\":${multi_json(x.multi)}}"),.Err(e)=>err(batch_error(e))}
+}
+priv fn batch_command()->u8 needs {std.sys.Fs,std.sys.Env,std.sys.Stdio}{
+ let args:Vec<str>=[];for i in 0..13{let .Some(a)=std.sys.Env.arg(i) else{break};args.push(a)}
+ if std.sys.Env.arg(13).is_some()||args.len()<6{return err("Explicit batch reference SHA required")}
+ let a=runtime_source(args[1],args[2],args[3]);if a is .Err(e){return err(str_error(e))};let .Ok(x)=a else{return err("Runtime source")}
+ let .Some(ref)=parse_hex(args[5]) else{return err("Invalid independent lookahead source pin")}
+ let cmd=args[4]
+ if cmd=="batch-status"&&args.len()==6{return batch_result(batch_status(x,ref))}
+ if cmd=="batch-seed"&&args.len()==10{
+  let .Some(pin)=parse_hex(args[6]) else{return err("Invalid source pin")}
+  let .Some(target)=parse_hex(args[7]) else{return err("Invalid target")}
+  let .Some(batch)=num(args[8],64) else{return err("Invalid batch count")}
+  let .Some(route)=num(args[9],std.u32.MAX.to_u64()) else{return err("Invalid route")}
+  return batch_result(batch_apply(x,ref,.Seed(pin,target,batch,route.to_u32())))
+ }
+ if cmd=="batch-receive"&&args.len()==8{
+  let .Some(pin)=parse_hex(args[7]) else{return err("Invalid wire digest")}
+  let z=read_pinned(args[6],4194304,pin);if z is .Err(e){return err(str_error(e))};let .Ok(w)=z else{return err("Wire refused")}
+  return batch_result(batch_apply(x,ref,.Receive(w)))
+ }
+ if cmd=="batch-expand"&&args.len()==8{
+  let .Some(pin)=parse_hex(args[6]) else{return err("Invalid expanded source pin")}
+  let .Some(route)=num(args[7],std.u32.MAX.to_u64()) else{return err("Invalid route")}
+  return batch_result(batch_apply(x,ref,.Expand(pin,route.to_u32())))
+ }
+ if cmd=="batch-retire"&&args.len()==7{
+  let .Some(route)=num(args[6],std.u32.MAX.to_u64()) else{return err("Invalid route")}
+  return batch_result(batch_apply(x,ref,.Retire(route.to_u32())))
+ }
+ if cmd=="batch-body"&&args.len()==9{
+  let .Some(id)=parse_hex(args[6]) else{return err("Invalid block ID")}
+  let .Some(pin)=parse_hex(args[8]) else{return err("Invalid body pin")}
+  let z=read_pinned(args[7],4194304,pin);if z is .Err(e){return err(str_error(e))};let .Ok(raw)=z else{return err("Body read")}
+  let a=decode_body(raw);if a is .Err(e){return err(str_error(e))};let .Ok(body)=a else{return err("Body decoding")}
+  return batch_result(batch_apply(x,ref,.Body(id,body)))
+ }
+ err("Unsupported batch command")
+}

@@ -1,0 +1,237 @@
+namespace kaspa.peer_server
+const PATH:str="/protowire.P2P/MessageStream"
+priv fn limits()->grpc.EnvelopeLimits {grpc.EnvelopeLimits {max_recv_message_bytes:LIMIT,max_send_message_bytes:LIMIT}}
+priv fn id(n:u8)->Vec<u8>{Vec.filled(16,n)}
+priv fn version(p:u32,server:bool,wrong:bool)->Option<Vec<u8>> {
+    if p!=10 && p!=11{return .None}
+    let agent:Vec<u8>=if server{[47,66,108,111,111,100,71,101,110,101,115,105,115,76,97,98,58,48,46,48,46,50,50,47]}else{[47,66,108,111,111,100,67,108,105,101,110,116,76,97,98,58,48,46,48,46,50,50,47]}
+    let net:Vec<u8>=if wrong{[109,97,105,110]}else{kaspa.peerhandshake.tn10_name()}
+    kaspa.peerhandshake.encode_version(kaspa.peerhandshake.VersionInfo {protocol_version:p,services:0,timestamp_bits:123,address:.None,
+        peer_id:id(if server{222}else{p.to_u8()}),user_agent:move agent,disable_relay_tx:true,subnetwork_id:.None,network:move net})
+}
+priv fn ping(pong:bool,n:u64)->Vec<u8>{kaspa.p2pcodec.encode_keepalive(kaspa.p2pcodec.Keepalive {pong:pong,nonce:n})}
+struct Handler {
+    genesis:Genesis,local_version:u32,probe:bool,
+    started:bool=false,got_version:bool=false,got_ack:bool=false,sent_ready:bool=false,
+    ready:bool=false,pong_seen:bool=false,negotiated:u32=0,requests:u64=0
+}
+impl grpc.ServerHandler for Handler {
+    fn start(mut h:Self,mut call:grpc.ServerCall) fails {grpc.Status} {
+        if !call.path_eq(PATH){fail grpc.Status.unimplemented("P2P lab path")}
+        if h.started{fail grpc.Status.failed_precondition("one stream only")}
+        // Official Rust peer advertises gzip. The verified runtime admits
+        // only identity/gzip and bounds decompression to LIMIT bytes.
+        // Respond with identity, accepted by both kinds of requester.
+        call.negotiate_response_encoding(.IdentityOnly)
+        let .Some(v)=version(h.local_version,true,false) else{fail grpc.Status.internal("server Version")}
+        call.send_message(v)?;h.started=true
+    }
+    fn message(mut h:Self,mut call:grpc.ServerCall,payload:Vec<u8>) fails {grpc.Status} {
+        if !h.sent_ready {
+            let .Some(m)=kaspa.peerhandshake.decode_message(payload) else{fail grpc.Status.invalid_argument("expected handshake")}
+            if m is .Version(v) {
+                if h.got_version{fail grpc.Status.invalid_argument("duplicate Version")}
+                let .Accepted(p)=kaspa.peerhandshake.gate(v,id(222),[127,0,0,1],[]) else{fail grpc.Status.invalid_argument("peer gate")}
+                h.negotiated=if p<h.local_version{p}else{h.local_version}
+                h.got_version=true;call.send_message(kaspa.peerhandshake.encode_verack())?
+            } else if m is .Verack {
+                if h.got_ack{fail grpc.Status.invalid_argument("duplicate Verack")}
+                h.got_ack=true
+            } else {fail grpc.Status.invalid_argument("early Ready")}
+            if h.got_version && h.got_ack {
+                if h.negotiated!=10 && h.negotiated!=11{fail grpc.Status.invalid_argument("protocol")}
+                h.sent_ready=true;call.send_message(kaspa.peerhandshake.encode_ready())?
+            }
+            return
+        }
+        if !h.ready {
+            if !(kaspa.peerhandshake.decode_message(payload) is .Some(.Ready)){fail grpc.Status.invalid_argument("expected Ready")}
+            h.ready=true
+            // Independent challenge, proves actual opposite peer responds.
+            call.send_message(ping(false,150))?
+            return
+        }
+        if kaspa.p2pcodec.decode_keepalive(payload) is .Some(k) {
+            if k.pong {
+                if k.nonce!=150 || h.pong_seen{fail grpc.Status.invalid_argument("Pong mismatch")}
+                h.pong_seen=true
+                if h.probe{call.finish(grpc.Status.ok())}
+                return
+            }
+        }
+        if h.requests>=MAX_REQUESTS{fail grpc.Status.resource_exhausted("local request cap")}
+        h.requests+=1
+        let r=reply(h.genesis,payload)
+        match r {
+            .Wire(w)=>{call.send_message(w)?},
+            .Malformed=>{fail grpc.Status.invalid_argument("malformed bounded P2P request")},
+            .Unknown=>{fail grpc.Status.invalid_argument("only known configured genesis available")},
+            .Unsupported=>{fail grpc.Status.unimplemented("read-only genesis service")}
+        }
+    }
+    fn half_close(mut h:Self,mut call:grpc.ServerCall) fails {grpc.Status} {
+        if !h.ready || !h.pong_seen{fail grpc.Status.failed_precondition("incomplete handshake/keepalive")}
+        call.finish(grpc.Status.ok())
+    }
+    fn cancel(mut h:Self,mut call:grpc.ServerCall,cause:grpc.CancelCause){h.started=true}
+}
+priv fn port_arg(s:str)->Option<u16> {
+    if s.len()==0 || s.len()>5{return .None}
+    let n:u64=0
+    for i in 0..s.len(){
+        let b=s.byte(i);if b<48 || b>57{return .None}
+        n=n*10+(b-48).to_u64()
+    }
+    if n<1024 || n>65535{return .None}
+    .Some(n.to_u16())
+}
+priv fn protocol_arg(s:str)->Option<u32>{if s=="11"{.Some(11)}else if s=="10"{.Some(10)}else{.None}}
+priv fn marker(s:str) needs {std.sys.Stdio} fails {std.sys.IoError}{std.sys.Stdio.write_out(s)?}
+priv fn wait(listener:std.os.Fd)->bool needs {std.sys.Poll} fails {std.sys.IoError} {
+    let p=std.sys.Poll.open()?
+    let result=try {
+        std.sys.Poll.register_fd(mut p,listener.borrow(),std.sys.Token {raw:1},std.sys.Interest.of(.Readable))?
+        let events:Vec<std.sys.PollEvent>=[]
+        let n=std.sys.Poll.wait(mut p,mut events,.Some(7000000000))?
+        n>0 && events.len()>0 && events[0].readable
+    }
+    std.sys.Poll.close(mut p)?
+    match result {.Ok(ok)=>ok,.Err(err)=>fail err}
+}
+priv fn serve(p:u32,probe:bool)->u8 needs {std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Process,std.sys.Stdio} fails {std.sys.IoError} {
+    let .Some(genesis)=initialize() else{std.sys.Stdio.eprintln("genesis authentication failed");return 1}
+    if trusted_hash(genesis)!=genesis_hash(){std.sys.Stdio.eprintln("configured identity mismatch");return 1}
+    let listener=std.sys.Net.listen(std.sys.SocketAddr.localhost(0),std.sys.ListenOptions {backlog:1,reuse_addr:false})?
+    defer std.sys.Net.close_quiet(move listener)
+    let port=std.sys.Net.local_port(listener)?;let pid=std.sys.Process.pid()
+    if port<1024{return 1}
+    marker("READY 127.0.0.1 ${port} PID ${pid}\n")?
+    if !wait(listener)?{marker("SERVER ACCEPT_TIMEOUT PID ${pid}\n")?;return 2}
+    let peer=std.sys.Net.accept_nonblocking(listener)?
+    let cfg=http.H2Config {mode:.Streaming,max_streams:1,max_body:16384,max_send_body:16384,max_buffered:32768,max_send_buffered:32768}
+    let sock:http.H2Socket=try {http.H2Socket.accept(move peer,cfg)?} catch {e=>{std.sys.Stdio.eprintln("h2 accept: $e");return 1}}
+    let conn=grpc.ServerConnection.new_with_limits(move sock,Handler {genesis:move genesis,local_version:p,probe:probe},limits())
+    let started=std.sys.Clock.now()
+    while !conn.is_closed() && std.sys.Clock.now()-started<10000000000{conn.poll(std.sys.Clock.now()+2000000)}
+    let closed=conn.is_closed();conn.close()
+    if !closed{marker("SERVER STREAM_TIMEOUT PID ${pid}\n")?;return 2}
+    marker("SERVER CLOSED PID ${pid}\n")?
+    0
+}
+priv fn channel(port:u16)->grpc.Channel needs {std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Random,http.HostLookup} fails {grpc.Status} {
+    let cfg=grpc.ChannelConfig.cleartext("127.0.0.1",port)?.with_private_ips()
+        .with_connect_timeout_ms(2000).with_default_timeout_ms(6000).with_envelope_limits(limits()).with_queue_limits(16,16384)
+    grpc.Channel.open(move cfg)?
+}
+priv fn recv(mut ch:grpc.Channel,rx:grpc.CallReceiver)->Vec<u8> needs {std.sys.Net,std.sys.Poll,std.sys.Clock} fails {grpc.Status} {
+    let .Some(v)=grpc.Channel.recv(mut ch,rx)? else{fail grpc.Status.internal("early EOF")}
+    move v
+}
+priv fn expect_err(mut ch:grpc.Channel,rx:grpc.CallReceiver,code:grpc.Code)->bool needs {std.sys.Net,std.sys.Poll,std.sys.Clock} {
+    let err:Option<grpc.Status>=try {let _=grpc.Channel.recv(mut ch,rx)?;.None} catch {e=>.Some(e)}
+    grpc.Channel.release(mut ch,rx)
+    let .Some(s)=err else{return false}
+    s.code==code
+}
+priv fn mode_arg(s:str)->Option<u8> {
+    if s=="valid"{return .Some(0)}
+    if s=="wrong-network"{return .Some(1)}
+    if s=="wrong-phase"{return .Some(2)}
+    if s=="unknown-block"{return .Some(3)}
+    if s=="forbidden"{return .Some(4)}
+    if s=="budget"{return .Some(5)}
+    if s=="gzip"{return .Some(6)}
+    .None
+}
+priv fn exchange(mut ch:grpc.Channel,p:u32,mode:u8)->bool needs {std.sys.Net,std.sys.Poll,std.sys.Clock} fails {grpc.Status} {
+    let opts=grpc.CallOptions.default().with_timeout_ms(6000)
+    if mode==6{opts=opts.with_compression(.Gzip)}
+    let pair=grpc.Channel.bidi_stream(mut ch,PATH,opts)?
+    let tx=pair.0;let rx=pair.1
+    if mode==2 {
+        // Server Version may arrive before the invalid early request.
+        let _=recv(mut ch,rx)?
+        grpc.Channel.send(mut ch,tx,pairs()[0].request)?
+        return expect_err(mut ch,rx,.InvalidArgument)
+    }
+    let .Some(v)=version(p,false,mode==1) else{return false}
+    grpc.Channel.send(mut ch,tx,v)?
+    if mode==1 {
+        let _=recv(mut ch,rx)?
+        return expect_err(mut ch,rx,.InvalidArgument)
+    }
+    let got_v=false;let got_ack=false
+    for i in 0..2 {
+        let .Some(h)=kaspa.peerhandshake.decode_message(recv(mut ch,rx)?) else{return false}
+        if h is .Version(other) {
+            if got_v || other.peer_id!=id(222) || other.user_agent!=server_agent() || other.protocol_version!=11 ||
+                !(kaspa.peerhandshake.gate(other,id(p.to_u8()),[127,0,0,1],[]) is .Accepted(11)){return false}
+            got_v=true;grpc.Channel.send(mut ch,tx,kaspa.peerhandshake.encode_verack())?
+        } else if h is .Verack {
+            if got_ack{return false}
+            got_ack=true
+        } else{return false}
+    }
+    if !got_v || !got_ack || !(kaspa.peerhandshake.decode_message(recv(mut ch,rx)?) is .Some(.Ready)){return false}
+    grpc.Channel.send(mut ch,tx,kaspa.peerhandshake.encode_ready())?
+    if recv(mut ch,rx)?!=ping(false,150){return false}
+    grpc.Channel.send(mut ch,tx,ping(true,150))?
+    if mode==3 || mode==4 {
+        let q=if mode==3{unknown_request()}else{forbidden_request()}
+        grpc.Channel.send(mut ch,tx,q)?
+        let code:grpc.Code=if mode==3{.InvalidArgument}else{.Unimplemented}
+        return expect_err(mut ch,rx,code)
+    }
+    if mode==5 {
+        let vv=pairs()[0]
+        for i in 0..MAX_REQUESTS {
+            grpc.Channel.send(mut ch,tx,vv.request)?
+            if recv(mut ch,rx)?!=vv.response{return false}
+        }
+        grpc.Channel.send(mut ch,tx,vv.request)?
+        return expect_err(mut ch,rx,.ResourceExhausted)
+    }
+    for v in pairs() {
+        grpc.Channel.send(mut ch,tx,v.request)?
+        if recv(mut ch,rx)?!=v.response{return false}
+    }
+    grpc.Channel.half_close(mut ch,tx)?
+    let end=grpc.Channel.recv(mut ch,rx)?
+    grpc.Channel.release(mut ch,rx)
+    end.is_none()
+}
+priv fn client(port:u16,p:u32,mode:u8,name:str)->u8 needs {std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Random,http.HostLookup,std.sys.Process,std.sys.Stdio} fails {std.sys.IoError} {
+    let ch:grpc.Channel=try {channel(port)?} catch {e=>{std.sys.Stdio.eprintln("local peer: ${e.message}");return 1}}
+    let ok=try {exchange(mut ch,p,mode)?} catch {e=>{std.sys.Stdio.eprintln("local peer: ${e.message}");false}}
+    grpc.Channel.close(move ch)
+    if !ok{return 1}
+    marker("CLIENT PASS protocol=${p} mode=${name} PID ${std.sys.Process.pid()}\n")?
+    0
+}
+priv fn command()->u8 needs {std.sys.Env,std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Random,http.HostLookup,std.sys.Process,std.sys.Stdio} fails {std.sys.IoError} {
+    let .Some(op)=std.sys.Env.arg(0) else{return 3}
+    if op=="server" {
+        let .Some(txt)=std.sys.Env.arg(1) else{return 3}
+        let .Some(mode)=std.sys.Env.arg(2) else{return 3}
+        if std.sys.Env.arg(3).is_some(){return 3}
+        let .Some(p)=protocol_arg(txt) else{return 3}
+        if mode!="serve" && mode!="probe"{return 3}
+        return serve(p,mode=="probe")?
+    }
+    if op=="client" {
+        let .Some(pt)=std.sys.Env.arg(1) else{return 3}
+        let .Some(v)=std.sys.Env.arg(2) else{return 3}
+        let .Some(m)=std.sys.Env.arg(3) else{return 3}
+        if std.sys.Env.arg(4).is_some(){return 3}
+        let .Some(port)=port_arg(pt) else{return 3}
+        let .Some(p)=protocol_arg(v) else{return 3}
+        let .Some(mode)=mode_arg(m) else{return 3}
+        return client(port,p,mode,m)?
+    }
+    3
+}
+pub fn main()->u8 needs {std.sys.Env} {
+    provide {http.LiteralLookup,std.sys.SystemStdio,std.sys.SystemProcess,std.sys.Net.Live,std.sys.Poll.Live,std.sys.Clock.Live,std.sys.Random.Live}{
+        try {command()?}catch{e=>{std.sys.Stdio.eprintln("peer lab: $e");1}}
+    }
+}

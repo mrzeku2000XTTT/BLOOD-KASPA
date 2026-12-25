@@ -1,0 +1,140 @@
+// Genesis-only read service. Derive actual wire block from the sealed
+// configured TN10 checkpoint. No cached response bytes or public node.
+namespace kaspa.peer_server
+pub const LIMIT:u64=512
+pub const MAX_REQUESTS:u64=16
+pub struct Genesis {
+    priv hash:Vec<u8>,
+    priv header:Vec<u8>,
+    priv body:Vec<u8>,
+    priv block:Vec<u8>
+}
+pub enum Reply {Wire(Vec<u8>),Malformed,Unknown,Unsupported}
+@derive(Copy)
+struct Var {value:u64,next:u64}
+priv fn cp(a:[u8])->Vec<u8> {
+    let out:Vec<u8>=[]
+    for x in a{out.push(x)}
+    move out
+}
+priv fn vr(a:[u8],at:u64)->Option<Var> {
+    let p=at;let n:u64=0
+    for i in 0..10 {
+        if p>=a.len(){return .None}
+        let b=a[p].to_u64();p+=1;n=n|((b&127)<<(7*i))
+        if i==9 && b>1{return .None}
+        if b<128 {
+            if i!=0 && b==0{return .None}
+            return .Some(Var {value:n,next:p})
+        }
+    }
+    .None
+}
+priv fn var(mut d:Vec<u8>,v:u64) {
+    let n=v
+    while n>=128{d.push(((n&127)|128).to_u8());n=n>>7}
+    d.push(n.to_u8())
+}
+priv fn scalar(mut d:Vec<u8>,f:u32,v:u64) {
+    if v==0{return}
+    var(mut d,f.to_u64()*8);var(mut d,v)
+}
+priv fn msg(mut d:Vec<u8>,f:u32,v:[u8]) {
+    var(mut d,f.to_u64()*8+2);var(mut d,v.len())
+    for x in v{d.push(x)}
+}
+priv fn nested_hash(mut d:Vec<u8>,f:u32,h:[u8]) {
+    let p:Vec<u8>=[10,32]
+    for b in h{p.push(b)}
+    msg(mut d,f,p)
+}
+priv fn header_wire(h:kaspa.header.Header)->Option<Vec<u8>> {
+    if h.version!=0 || h.level_counts.len()!=0 || h.parents.len()!=0 ||
+        h.hash_merkle_root.len()!=32 || h.utxo_commitment.len()!=32 || h.accepted_id_merkle_root.len()!=32 ||
+        h.pruning_point.len()!=32 || h.blue_work_be!=Vec.filled(24,0u8) || h.blue_score!=0{return .None}
+    let d:Vec<u8>=[]
+    scalar(mut d,1,h.version.to_u64())
+    nested_hash(mut d,3,h.hash_merkle_root);nested_hash(mut d,4,h.accepted_id_merkle_root)
+    nested_hash(mut d,5,h.utxo_commitment)
+    scalar(mut d,6,h.timestamp);scalar(mut d,7,h.bits.to_u64());scalar(mut d,8,h.nonce);scalar(mut d,9,h.daa_score)
+    // BlueWork zero proto3 bytes omitted, no represented parents.
+    scalar(mut d,13,h.blue_score);nested_hash(mut d,14,h.pruning_point)
+    .Some(move d)
+}
+pub fn initialize()->Option<Genesis> {
+    let .Some(seed)=kaspa.genesis_bootstrap.bootstrap(.Testnet10) else{return .None}
+    let m=kaspa.genesis_bootstrap.metadata(seed)
+    if !(m.trust is .VerifiedEmptyGenesis) || !m.header_matches_local_empty || m.local_utxo_count!=0{return .None}
+    let raw=kaspa.genesis_bootstrap.header_preimage(seed)
+    let .Some(h)=kaspa.header.parse_preimage(raw) else{return .None}
+    let .Some(hw)=header_wire(h) else{return .None}
+    let body=kaspa.genesis_bootstrap.body_fixture(seed)
+    let .Some(b)=kaspa.peerblockbody.decode_body(body) else{return .None}
+    if b.transactions.len()!=1 || b.hash_merkle_root!=m.genesis_tx_full_hash || b.transactions[0].id!=m.genesis_tx_id{return .None}
+    if body.len()<2 || body[0]!=10{return .None}
+    let .Some(tx_size)=vr(body,1) else{return .None}
+    if tx_size.value!=body.len()-tx_size.next{return .None}
+    let full:Vec<u8>=[]
+    msg(mut full,1,hw);msg(mut full,2,body[tx_size.next..body.len()])
+    // Re-decode our own actual generated wire through independent transport
+    // parser and check exact canonical genesis + body hash binding.
+    let .Some(w)=kaspa.peerblockbody.decode_block(full) else{return .None}
+    if w.header.hash!=m.genesis_hash || w.header.canonical!=raw || w.body.hash_merkle_root!=m.genesis_tx_full_hash ||
+        w.body.transactions.len()!=1 || w.body.transactions[0].canonical!=b.transactions[0].canonical{return .None}
+    .Some(Genesis {hash:cp(m.genesis_hash),header:move raw,body:move body,block:move full})
+}
+pub fn trusted_hash(s:Genesis)->Vec<u8> {cp(s.hash)}
+priv fn emit(field:u32,route:u32,p:[u8])->Reply {
+    let .Some(w)=kaspa.peerstream.encode_envelope(kaspa.peerstream.Envelope {
+        payload_field:field,request_id:0,response_id:route,payload:cp(p)},LIMIT) else{return .Malformed}
+    .Wire(move w)
+}
+priv fn single_hash_payload(s:Genesis)->Vec<u8>{
+    let d:Vec<u8>=[];nested_hash(mut d,1,s.hash);move d
+}
+priv fn pair_payload(s:Genesis)->Vec<u8>{
+    let d:Vec<u8>=[];nested_hash(mut d,1,s.hash);nested_hash(mut d,2,s.hash);move d
+}
+pub fn reply(s:Genesis,raw:[u8])->Reply {
+    let .Some(w)=kaspa.peerstream.decode_envelope(raw,LIMIT) else{return .Malformed}
+    if w.response_id!=0{return .Malformed}
+    let r=w.request_id
+    if w.payload_field==53 {
+        // Full or equal known-genesis bounded locator only.
+        if w.payload.len()!=0 && w.payload!=pair_payload(s){return .Unknown}
+        return emit(54,r,single_hash_payload(s))
+    }
+    if w.payload_field==45 {
+        let .Some(p)=kaspa.peersync.decode_payload(45,w.payload) else{return .Malformed}
+        let .RequestHeaders(req)=p else{return .Malformed}
+        if req.low!=s.hash || req.high!=s.hash{return .Unknown}
+        return emit(43,r,[])
+    }
+    if w.payload_field==46 {
+        let .Some(p)=kaspa.peersync.decode_payload(46,w.payload) else{return .Malformed}
+        let .RequestBlockLocator(req)=p else{return .Malformed}
+        if req.high!=s.hash{return .Unknown}
+        if req.limit==0 || req.limit>512{return .Malformed}
+        return emit(5,r,single_hash_payload(s))
+    }
+    if w.payload_field==10 || w.payload_field==26 || w.payload_field==58 {
+        if r==0{return .Malformed}
+        // Exactly one known genesis, no arbitrary/duplicate IDs.
+        if w.payload!=single_hash_payload(s){return .Unknown}
+        let out:u32=if w.payload_field==10{2}else if w.payload_field==26{13}else{57}
+        let data=if out==57{cp(s.body)}else{cp(s.block)}
+        return emit(out,r,data)
+    }
+    if w.payload_field==6 {
+        if w.payload.len()!=0{return .Malformed}
+        // Empty addresses: no peer discovery or advertisement.
+        return emit(1,r,[])
+    }
+    if kaspa.p2pcodec.decode_keepalive(cp(raw)) is .Some(k) {
+        if k.pong{return .Unsupported}
+        return .Wire(kaspa.p2pcodec.encode_keepalive(kaspa.p2pcodec.Keepalive {pong:true,nonce:k.nonce}))
+    }
+    // Never relay/accept/submit transactions or block announcements;
+    // no unknown chain retrieval/UTXO/pruning data.
+    .Unsupported
+}

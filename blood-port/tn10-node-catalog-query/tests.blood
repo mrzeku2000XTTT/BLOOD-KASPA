@@ -1,0 +1,90 @@
+namespace kaspa.tn10_node_catalog_query
+priv fn config()->Option<kaspa.tn10_node_startup.Config>{
+    let .Ok(c)=kaspa.tn10_node_startup.configured(actual_capture(),capture_pin(),proof_pin()) else{return .None}
+    .Some(move c)
+}
+test "vm same native sync store is required and aliases refuse"{
+    let .Some(n)=kaspa.tn10_node_startup.paths_for_prefix("fixture") else{assert false;return}
+    let .Some(p)=paths(n,"catalog") else{assert false;return}
+    assert p.sync==n.sync&&p.sync_catalog==n.catalog&&paths_match(n,p)
+    let .Some(other)=kaspa.node_checkpoint_catalog.paths("other") else{assert false;return}
+    assert !paths_match(n,other)
+    let bad=kaspa.node_checkpoint_catalog.Paths{root:n.genesis.clone(),archive:p.archive.clone(),pages:p.pages.clone(),sync:n.sync.clone(),sync_catalog:n.catalog.clone()}
+    assert !paths_match(n,bad)
+}
+test "native configured lifecycle uses same sync catalog, exact archival checkpoint and indexed current gate"{
+    provide {std.sys.Host}{
+        let dir=std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let .Some(n)=kaspa.tn10_node_startup.paths_for_prefix(dir.join("node")?) else{assert false;return}
+        let .Some(p)=paths(n,dir.join("catalog")?) else{assert false;return}
+        let .Some(c)=config() else{assert false;return}
+        let .Some(ss)=sources() else{assert false;return}
+        let .Some(rs)=rosters() else{assert false;return}
+        let .Some(ws)=witnesses() else{assert false;return}
+        let .Ok(h)=kaspa.tn10_node_startup.initialize(n,c,ss) else{assert false;return}
+        assert open(n,c,p,ws[0],ss,rs[0]) is .Err(.NoProgress)
+        let .Some(progress)=initial_sync_stream(ss[0]) else{assert false;return}
+        let .Ok(s)=kaspa.tn10_sync_progress.initialize(n.sync,n.catalog,progress) else{assert false;return}
+        let .Ok(ap)=kaspa.archive_indexed_disk.initial(ws[0]) else{assert false;return}
+        let .Ok(a)=kaspa.archive_indexed_disk.initialize(p.archive,ap,ws[0]) else{assert false;return}
+        let .Ok(q)=kaspa.node_checkpoint_catalog.prepare(p,.None,kaspa.archive_indexed_disk.active_digest(a),kaspa.tn10_sync_progress.generation_digest(s),ws[0],ss,rs[0]) else{assert false;return}
+        let .Ok(g0)=kaspa.node_checkpoint_catalog.commit(p,q) else{assert false;return}
+        let .Ok(clean)=kaspa.tn10_node_startup.shutdown(h,ss) else{assert false;return}
+        let .Ok(v0)=bind(clean,g0) else{assert false;return}
+        let .Ok(st)=summary(v0) else{assert false;return}
+        assert st.lifecycle.clean_shutdown&&st.genesis.current_genesis_verified&&st.current_sync_exact&&st.catalog.digest==expected_digest()[0]
+        assert st.catalog.marker.index_count==252&&st.current.generation_digest==expected_sync()[0]&&!st.current_admission_allowed&&!st.archive_eligible_current_tn10
+        let original=full_inputs()
+        let id=original[8].id.clone()
+        let .Ok(t)=candidate(v0,id) else{assert false;return}
+        assert t.scope==.CurrentPartialBlocked&&t.evidence.len()==2&&t.local_row.is_some()&&!t.write_allowed
+        let .Some(trow)=t.local_row else{assert false;return}
+        assert trow.write_blocked.barriers.contains(.DurableCurrentTn10Authority)&&trow.write_blocked.barriers.contains(.BoundBody)
+        let .Ok(other)=candidate(v0,original[100].id) else{assert false;return}
+        assert other.scope==.ObservedCatalogOnly&&other.local_row.is_none()&&other.evidence.len()==1&&other.current_authority_missing
+        let .Ok(miss)=candidate(v0,Vec.filled(32,0u8)) else{assert false;return}
+        assert miss.scope==.Unknown&&miss.evidence.len()==0&&miss.local_row.is_none()&&miss.current_authority_missing
+        assert candidate(v0,[]) is .Err(.Bounds)
+        // Exact original accepted source spent output from row4996→5000
+        // independently recorded by historical-indexed-state-replay receipt.
+        let spent=unhex(b"ff17ce7f5570e34f0afed7243150860a5a4d9c4c3163f7116dce470e475ebe0f")
+        let .Ok(before)=archive_output(v0,spent,0) else{assert false;return}
+        let .Some(entry)=before.archived_entry else{assert false;return}
+        assert before.checkpoint_row==4996&&entry.amount==44000000001&&before.archival_only&&!before.current_tn10_membership_proven
+        let .Ok(h1)=kaspa.tn10_node_startup.startup(n,c,ss) else{assert false;return}
+        assert transition(mut progress,ss,1)
+        let .Ok(sp)=kaspa.tn10_sync_progress.prepare(s,progress) else{assert false;return}
+        let .Ok(s1)=kaspa.tn10_sync_progress.commit(n.sync,n.catalog,sp) else{assert false;return}
+        let .Ok(ap1)=kaspa.archive_indexed_disk.prepare(a,ws[0],ws[1]) else{assert false;return}
+        let .Ok(a1)=kaspa.archive_indexed_disk.commit(p.archive,ap1,ws[0],ws[1]) else{assert false;return}
+        let .Ok(q1)=kaspa.node_checkpoint_catalog.prepare(p,.Some(g0.clone()),kaspa.archive_indexed_disk.active_digest(a1),kaspa.tn10_sync_progress.generation_digest(s1),ws[1],ss,rs[1]) else{assert false;return}
+        // Underlying node now observes newer sync, old global view remains
+        // coherent but must not be silently combined with newer node query.
+        let .Ok(newer)=kaspa.tn10_node_startup.read_only(n,c,ss) else{assert false;return}
+        assert bind(newer,g0) is .Err(.Generation)
+        assert open(n,c,p,ws[0],ss,rs[0]) is .Err(.Generation)
+        let .Ok(g1)=kaspa.node_checkpoint_catalog.commit(p,q1) else{assert false;return}
+        assert bind(clean,g1) is .Err(.Generation)
+        let .Ok(inflight)=open(n,c,p,ws[1],ss,rs[1]) else{assert false;return}
+        let .Ok(is)=summary(inflight) else{assert false;return}
+        assert !is.lifecycle.clean_shutdown&&is.catalog.digest==expected_digest()[1]&&is.current.generation_digest==expected_sync()[1]
+        let .Ok(cl1)=kaspa.tn10_node_startup.shutdown(h1,ss) else{assert false;return}
+        let .Ok(final)=open(n,c,p,ws[1],ss,rs[1]) else{assert false;return}
+        let .Ok(fs)=summary(final) else{assert false;return}
+        assert fs.lifecycle.clean_shutdown&&fs.lifecycle.epoch==2&&fs.lifecycle_digest==kaspa.tn10_node_startup.startup_digest(cl1)
+        assert fs.catalog.marker.index_count==263&&fs.catalog.marker.archive_count==6820&&fs.current.catalog.staged_evidence==2
+        assert !fs.current_admission_allowed&&!fs.current_active_utxo&&!fs.transmit_allowed&&!fs.archive_eligible_current_tn10
+        let .Ok(after)=archive_output(final,spent,0) else{assert false;return}
+        assert after.checkpoint_row==5000&&after.archived_entry.is_none()&&!after.current_tn10_membership_proven
+        let .Ok(report)=candidate(final,id) else{assert false;return}
+        assert report.scope==.CurrentPartialBlocked&&report.evidence.len()==4&&report.local_row.is_some()
+        let .Some(rr)=report.local_row else{assert false;return}
+        assert !rr.write_blocked.barriers.contains(.BoundBody)&&rr.write_blocked.barriers.contains(.DurableCurrentTn10Authority)
+        assert query(final).generation_digest==expected_sync()[1]
+        assert open(n,c,p,ws[0],ss,rs[1]) is .Err(.Catalog(.Binding))
+        assert open(n,c,p,ws[1],ss,rs[0]) is .Err(.Catalog(.Binding))
+        let .Some(wrong)=kaspa.node_checkpoint_catalog.paths(dir.join("other")?) else{assert false;return}
+        assert open(n,c,wrong,ws[1],ss,rs[1]) is .Err(.Paths)
+    }
+}

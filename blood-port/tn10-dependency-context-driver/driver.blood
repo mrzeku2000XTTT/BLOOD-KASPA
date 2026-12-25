@@ -1,0 +1,267 @@
+// Bridge actual immutable delivered source and route lifecycle to the
+// nonlinear complete-root header-context verifier. No duplicate peer
+// protocol, candidate state, window cache, or status writer.
+namespace kaspa.dependency_context
+@derive(Copy,Eq)
+pub enum Error{Binding,Bounds,Root,MissingTarget,Topology,Frontier,Route,Phase,Progress(kaspa.tn10_sync_progress.Error)}
+@derive(Copy,Eq)
+pub enum Next{AwaitRoutedResponse,CommitIndependentExpansion,AwaitHistoricalAuthority,HeaderContextOnly,ContextRejected}
+pub struct Root{
+    priv seed:kaspa.genesis_bootstrap.Bootstrap,priv proof:kaspa.full_window_authority.FullWindowProof,
+    priv proof_pin:Vec<u8>,priv id:Vec<u8>,priv context_pin:Vec<u8>,priv clock:u64
+}
+pub struct Action{
+    pub next:Next,pub route:Option<u32>,pub expected_id:Vec<u8>,pub target_direct_dependency:bool,
+    pub prior_same_route_dependency:bool,pub transmission_allowed:bool
+}
+pub struct Report{
+    pub target:Vec<u8>,pub source_pin:Vec<u8>,pub closure_pin:Vec<u8>,
+    pub root_context_pin:Vec<u8>,pub known_pool_count:u64,pub needed_rows:Vec<Vec<u8>>,
+    pub topologically_rooted_rows:Vec<Vec<u8>>,pub missing_direct:Vec<Vec<u8>>,pub missing_higher:Vec<Vec<u8>>,
+    pub declared_non_genesis_pruning:Vec<Vec<u8>>,pub target_relative_complete:bool,
+    pub target_rooted_complete:bool,pub local_header_context_count:u64,pub target_context_token_available:bool,
+    pub current_historical_activation_bridge_required:bool,pub scope_precludes_complete_current_history:bool,
+    pub predecessor_body_status_authenticated:bool,pub accepted_past_utxo_authenticated:bool,pub live_admission:bool,
+    pub context_error:Option<kaspa.nonlinear_header.Error>
+}
+pub struct Plan{
+    priv r:Report,priv root_authority:Option<kaspa.nonlinear_header.Authority>,
+    priv target_context:Option<kaspa.nonlinear_header.CurrentHeaderContext>
+}
+pub struct View{
+    pub report:Report,pub actual_route_action:Action,pub route_high_water:u32,pub staged_count:u64,
+    pub checkpoint_pin:Vec<u8>,pub progress_event_count:u64,pub coordinator_barriers:Vec<kaspa.tn10_node_pipeline.Barrier>,
+    pub exact_source_context_joined:bool
+}
+pub struct Session{
+    priv root:Root,priv progress:kaspa.tn10_sync_progress.Progress,priv plan:Plan,priv view:View
+}
+priv fn bytes(a:[u8])->Vec<u8>{let b:Vec<u8>=[];b.push_bytes(a);move b}
+priv fn le(mut b:Vec<u8>,v:u64){for i in 0..8{b.push(((v>>(8*i))&255).to_u8())}}
+priv fn append(mut b:Vec<u8>,a:[u8]){b.push_bytes(a)}
+priv fn cmp(a:[u8],b:[u8])->std.Ordering{for j in 0..32{if a[j]<b[j]{return .Less};if a[j]>b[j]{return .Greater}};.Equal}
+priv fn sort(mut out:Vec<Vec<u8>>){out.sort_by{a,b=>cmp(a,b)}}
+priv fn unique(mut ids:Vec<Vec<u8>>,id:[u8]){if !ids.contains(bytes(id)){ids.push(bytes(id))}}
+priv fn locate(rows:[kaspa.tn10_bundle.Input],id:[u8])->Option<u64>{
+    for j in 0..rows.len(){if rows[j].id==id{return .Some(j)}};.None
+}
+priv fn roster(mut b:Vec<u8>,a:[Vec<u8>]){le(mut b,a.len());for x in a{append(mut b,x)}}
+priv fn same_set(a:[Vec<u8>],b:[Vec<u8>])->bool{
+    if a.len()!=b.len(){return false};for id in a{let found=for x in b{if x==id{break true}}else{false};if !found{return false}};true
+}
+pub fn open_root(seed:kaspa.genesis_bootstrap.Bootstrap,proof:kaspa.full_window_authority.FullWindowProof,
+    independently_expected_proof:[u8],clock:u64)->Result<Root,Error>{
+    let .Ok(a)=kaspa.nonlinear_header.open_tn10(seed,proof,independently_expected_proof,[],clock) else{return .Err(.Root)}
+    let s=kaspa.nonlinear_header.summary(a)
+    let .Some(e)=kaspa.nonlinear_header.at(a,0) else{return .Err(.Root)}
+    if !(s.scope is .Tn10PinnedService)||s.rows!=1||s.live_admission||s.body_context_authenticated||s.ordinary_proof_passes!=0{return .Err(.Root)}
+    .Ok(Root{seed:seed.clone(),proof:proof.clone(),proof_pin:bytes(independently_expected_proof),id:e.id.clone(),context_pin:s.context_pin,clock:clock})
+}
+priv fn evaluate(root:Root,bundle:kaspa.tn10_bundle.VerifiedBundle,input:[kaspa.tn10_bundle.Input],
+    expected:[u8],target:[u8],prior:kaspa.tn10_frontier.RowWait)->Result<Plan,Error>{
+    if input.len()==0||input.len()>512||expected.len()!=32||target.len()!=32{return .Err(.Bounds)}
+    let .Some(pin)=kaspa.tn10_bundle.bundle_pin(input) else{return .Err(.Binding)}
+    if pin!=expected||pin!=kaspa.tn10_bundle.committed_pin(bundle)||input.len()!=kaspa.tn10_bundle.count(bundle){return .Err(.Binding)}
+    let .Some(t)=locate(input,target) else{return .Err(.MissingTarget)}
+    let .Ok(actual)=kaspa.tn10_bundle.context_for(bundle,input[t]) else{return .Err(.Binding)}
+    if actual.replay_clock_ms!=root.clock||actual.proof.hash!=target||!actual.proof.passed_declared_target||
+        actual.predecessor_status_authenticated||actual.live_admission_allowed||prior.row!=t||prior.id!=target||
+        prior.predecessor_status_authenticated||prior.processing_pruning_authenticated||prior.daa_window_authenticated||
+        prior.pmt_window_authenticated||!prior.proof_verified_in_bundle||prior.live_admission_allowed{return .Err(.Binding)}
+    let h:Vec<kaspa.header.Header>=[]
+    for x in input{let .Some(p)=kaspa.header.parse_preimage(x.preimage) else{return .Err(.Topology)};h.push(p)}
+    let n=input.len();let needed=Vec.filled(n,false);needed[t]=true
+    let missing:Vec<Vec<u8>>=[];let higher:Vec<Vec<u8>>=[];let pruning:Vec<Vec<u8>>=[]
+    // Every included row is in immutable bundle; its direct references
+    // precede it if visible. Walk only target's actual ancestor closure,
+    // not unrelated pool rows or their incidental missing dependencies.
+    for j in 0..t+1{
+        let i=t-j;if !needed[i]{continue};let v=h[i]
+        if v.level_counts.len()==0||v.level_counts[0]==0{return .Err(.Topology)}
+        for p in 0..v.level_counts[0]{
+            let id=v.parents[32*p..32*(p+1)]
+            if id==root.id{continue}
+            if locate(input,id) is .Some(k){if k>=i{return .Err(.Topology)};needed[k]=true}
+            else{unique(mut missing,id)}
+        }
+        let offset=v.level_counts[0]
+        for level in 1..v.level_counts.len(){
+            for p in offset..offset+v.level_counts[level]{
+                let id=v.parents[32*p..32*(p+1)]
+                if id!=root.id&&locate(input,id).is_none(){unique(mut higher,id)}
+            }
+            offset+=v.level_counts[level]
+        }
+        if v.pruning_point!=root.id{unique(mut pruning,v.pruning_point)}
+    }
+    sort(mut missing);sort(mut higher);sort(mut pruning)
+    // Reconcile independently walked direct closure with actual existing
+    // scheduler. That partial scheduler treats configured genesis as an
+    // external reference; only this genuine sealed root may satisfy it.
+    let expected_missing:Vec<Vec<u8>>=[]
+    for id in prior.unresolved_direct_frontier{if id!=root.id{expected_missing.push(id.clone())}}
+    if !same_set(missing,expected_missing)||!same_set(prior.unresolved_direct_frontier,actual.unresolved_frontier){return .Err(.Frontier)}
+    let ready=Vec.filled(n,false);let required:Vec<Vec<u8>>=[];let rooted:Vec<Vec<u8>>=[]
+    let rooted_input:Vec<kaspa.profile_context.HeaderInput>=[]
+    for i in 0..n{
+        if !needed[i]{continue};required.push(input[i].id.clone())
+        let ok=for p in 0..h[i].level_counts[0]{
+            let id=h[i].parents[32*p..32*(p+1)]
+            if id==root.id{continue}
+            if locate(input,id) is .Some(k){if !ready[k]{break false}}else{break false}
+        }else{true}
+        if ok{ready[i]=true;rooted.push(input[i].id.clone())
+            rooted_input.push(kaspa.profile_context.HeaderInput{id:input[i].id.clone(),preimage:input[i].preimage.clone()})}
+    }
+    if ready[t]!=(missing.len()==0){return .Err(.Topology)}
+    // A ready graph is an opportunity to perform the actual nonlinear
+    // contextual verifier, not automatic admission. This post-Crescendo
+    // verified source cannot provide a bounded full historical prefix
+    // from genesis; an actual historic bridge is a separate prerequisite.
+    let authority:Option<kaspa.nonlinear_header.Authority>=.None
+    let token:Option<kaspa.nonlinear_header.CurrentHeaderContext>=.None
+    let rejection:Option<kaspa.nonlinear_header.Error>=.None
+    let count:u64=0
+    if rooted_input.len()>0{
+        let v=kaspa.nonlinear_header.open_tn10(root.seed,root.proof,root.proof_pin,rooted_input,root.clock)
+        if v is .Ok(a){
+            let s=kaspa.nonlinear_header.summary(a)
+            if s.scope!=.Tn10PinnedService||s.rows!=rooted_input.len()+1||s.live_admission{return .Err(.Binding)}
+            count=s.rows-1
+            if ready[t]{
+                let r=kaspa.nonlinear_header.current_context(a,target)
+                if r is .Ok(c){token=.Some(c.clone())}else if r is .Err(e){rejection=.Some(e.clone())}
+            }
+            authority=.Some(a.clone())
+        }else if v is .Err(e){rejection=.Some(e.clone())}
+    }
+    let b=bytes(b"KBDCTX01");append(mut b,pin);append(mut b,target);append(mut b,root.context_pin)
+    for v in [required.clone(),rooted.clone(),missing.clone(),higher.clone(),pruning.clone()]{roster(mut b,v)}
+    le(mut b,count)
+    let report=Report{target:bytes(target),source_pin:pin,closure_pin:bytes(std.crypto.sha256(b)),root_context_pin:root.context_pin.clone(),
+        known_pool_count:n,needed_rows:required,topologically_rooted_rows:rooted,missing_direct:missing,missing_higher:higher,
+        declared_non_genesis_pruning:pruning,target_relative_complete:prior.observed_ancestry_complete,target_rooted_complete:ready[t],
+        local_header_context_count:count,target_context_token_available:token.is_some(),current_historical_activation_bridge_required:true,
+        scope_precludes_complete_current_history:true,predecessor_body_status_authenticated:false,accepted_past_utxo_authenticated:false,
+        live_admission:false,context_error:rejection}
+    .Ok(Plan{r:report,root_authority:authority,target_context:token})
+}
+pub fn report(p:Plan)->Report{p.r.clone()}
+pub fn local_authority(p:Plan)->Option<kaspa.nonlinear_header.Authority>{p.root_authority.clone()}
+pub fn context(p:Plan)->Option<kaspa.nonlinear_header.CurrentHeaderContext>{p.target_context.clone()}
+// Whole captured pool diagnostic and actual closure computation. The
+// scheduler performs its original fixed-evidence reference planning.
+pub fn evaluate_pool(root:Root,bundle:kaspa.tn10_bundle.VerifiedBundle,input:Vec<kaspa.tn10_bundle.Input>,
+    independent_source_pin:[u8],target:[u8])->Result<Plan,Error>{
+    let .Ok(s)=kaspa.tn10_frontier.prepare(bundle,input) else{return .Err(.Frontier)}
+    let rows:Vec<u64>=[];for j in 0..input.len(){rows.push(j)}
+    if kaspa.tn10_frontier.reveal_rows(mut s,rows).is_err(){return .Err(.Frontier)}
+    let .Ok(p)=kaspa.tn10_frontier.make_plan(s,1,1) else{return .Err(.Frontier)}
+    for w in kaspa.tn10_frontier.row_waits(p){if w.id==target{return evaluate(root,bundle,input,independent_source_pin,target,w)}}
+    .Err(.MissingTarget)
+}
+priv fn none_action(n:Next)->Action{Action{next:n,route:.None,expected_id:[],target_direct_dependency:false,prior_same_route_dependency:false,transmission_allowed:false}}
+priv fn next_action(p:Plan,routes:[kaspa.tn10_relay_intake.Outstanding],staged:u64)->Action{
+    if staged>0{
+        // Complete the same strict ordered response route before proposing
+        // its independently pinned expansion. Other routes stay untouched.
+        for a in routes{
+            if !(a.state is .Awaiting){continue}
+            let pending=for b in routes{if a.request_id==b.request_id&&b.state==.Staged{break true}}else{false}
+            if pending{
+                let direct=p.r.missing_direct.contains(a.id)
+                return Action{next:.AwaitRoutedResponse,route:.Some(a.request_id),expected_id:a.id.clone(),
+                    target_direct_dependency:direct,prior_same_route_dependency:!direct,transmission_allowed:false}
+            }
+        }
+        return none_action(.CommitIndependentExpansion)
+    }
+    if p.r.target_context_token_available{return none_action(.HeaderContextOnly)}
+    if p.r.context_error.is_some(){return none_action(.ContextRejected)}
+    // Select actual outstanding route in the order issued by the real
+    // scheduler. Never skip an earlier awaiting reply on the same route.
+    for a in routes{
+        if !(a.state is .Awaiting){continue}
+        let needed=for b in routes{if b.request_id==a.request_id&&b.state==.Awaiting&&p.r.missing_direct.contains(b.id){break true}}else{false}
+        if !needed{continue}
+        let direct=p.r.missing_direct.contains(a.id)
+        return Action{next:.AwaitRoutedResponse,route:.Some(a.request_id),expected_id:a.id.clone(),target_direct_dependency:direct,
+            prior_same_route_dependency:!direct,transmission_allowed:false}
+    }
+    none_action(.AwaitHistoricalAuthority)
+}
+pub fn bind_progress(root:Root,p:kaspa.tn10_sync_progress.Progress,expected_source:[u8],expected_checkpoint:[u8])->Result<Session,Error>{
+    let .Ok(s)=kaspa.tn10_sync_progress.inspect(p) else{return .Err(.Binding)}
+    if s.source_pin!=expected_source||s.checkpoint_pin!=expected_checkpoint||s.current_admission_allowed||
+        s.partial.actual_history_authenticated||s.partial.can_import_current_cache||!s.historical_routes_replay_only{return .Err(.Binding)}
+    let c=kaspa.tn10_sync_progress.coordinator(p)
+    let .Some(row)=kaspa.tn10_node_evidence.report(c,s.partial.source_row) else{return .Err(.Binding)}
+    let .Ok(w)=kaspa.tn10_node_evidence.prepare_write(c,row.row) else{return .Err(.Binding)}
+    if row.id!=s.target||w.id!=s.target||row.write_allowed||row.live_admission_allowed||
+        !w.barriers.contains(.DurableCurrentTn10Authority)||!w.barriers.contains(.RootAuthenticatedAcceptedPastUtxos){return .Err(.Binding)}
+    let .Ok(q)=evaluate(root,kaspa.tn10_sync_progress.current_bundle(p),kaspa.tn10_sync_progress.current_inputs(p),expected_source,s.target,row.frontier) else{return .Err(.Frontier)}
+    if !same_set(row.frontier.unresolved_direct_frontier,s.partial.unresolved_frontier){return .Err(.Binding)}
+    let v=View{report:report(q),actual_route_action:next_action(q,s.routes,s.partial.staged_count),route_high_water:s.high_water,
+        staged_count:s.partial.staged_count,checkpoint_pin:s.checkpoint_pin.clone(),progress_event_count:s.events,
+        coordinator_barriers:w.barriers.clone(),exact_source_context_joined:true}
+    .Ok(Session{root:root.clone(),progress:p.clone(),plan:q,view:v})
+}
+pub fn view(s:Session)->View{s.view.clone()}
+pub fn progress(s:Session)->kaspa.tn10_sync_progress.Progress{s.progress.clone()}
+pub fn target_context(s:Session)->Option<kaspa.nonlinear_header.CurrentHeaderContext>{s.plan.target_context.clone()}
+// Read actual recovered durable generation, no reconstructible report or
+// manually injected route/state is accepted as a capability.
+pub fn bind_recovered(root:Root,r:kaspa.tn10_sync_progress.Recovered,expected_generation:[u8],expected_catalog:[u8],
+    expected_source:[u8],expected_checkpoint:[u8])->Result<Session,Error>{
+    if kaspa.tn10_sync_progress.generation_digest(r)!=expected_generation||kaspa.tn10_sync_progress.catalog_digest(r)!=expected_catalog{return .Err(.Binding)}
+    bind_progress(root,kaspa.tn10_sync_progress.progress(r),expected_source,expected_checkpoint)
+}
+priv fn rebind(s:Session,p:kaspa.tn10_sync_progress.Progress)->Result<Session,Error>{
+    let .Ok(v)=kaspa.tn10_sync_progress.inspect(p) else{return .Err(.Binding)}
+    if v.target!=s.view.report.target{return .Err(.Binding)}
+    bind_progress(s.root,p,v.source_pin,v.checkpoint_pin)
+}
+// Exactly one existing priority route from real state. Actual Progress
+// consumes authentic strict route/body/PoW through both prior lanes.
+pub fn receive(mut s:Session,wire:[u8])->Result<(),Error>{
+    let a=s.view.actual_route_action
+    if !(a.next is .AwaitRoutedResponse){return .Err(.Phase)}
+    let .Some(route)=a.route else{return .Err(.Route)}
+    let .Some(env)=kaspa.peerstream.decode_envelope(wire,kaspa.tn10_relay_intake.MAX_RELAY_BYTES) else{return .Err(.Route)}
+    if env.response_id!=route||env.request_id!=0||env.payload_field!=2{return .Err(.Route)}
+    let p=s.progress.clone();let r=kaspa.tn10_sync_progress.receive(mut p,wire)
+    if r is .Err(e){return .Err(.Progress(e))}
+    let .Ok(q)=rebind(s,p) else{return .Err(.Binding)}
+    if q.view.report.closure_pin!=s.view.report.closure_pin||q.view.checkpoint_pin!=s.view.checkpoint_pin||
+        q.view.staged_count!=s.view.staged_count+1||
+        (q.view.actual_route_action.next!=.CommitIndependentExpansion&&q.view.actual_route_action.next!=.AwaitRoutedResponse){return .Err(.Binding)}
+    s=move q;.Ok(())
+}
+pub fn expand(mut s:Session,next:kaspa.tn10_sync_progress.Source,independent_expected_source:[u8],next_route:u32)->Result<(),Error>{
+    if s.view.actual_route_action.next!=.CommitIndependentExpansion||s.view.staged_count==0{return .Err(.Phase)}
+    if next_route<=s.view.route_high_water{return .Err(.Route)}
+    let p=s.progress.clone();let r=kaspa.tn10_sync_progress.expand(mut p,next,next_route)
+    if r is .Err(e){return .Err(.Progress(e))}
+    let .Ok(q)=rebind(s,p) else{return .Err(.Binding)}
+    if q.view.report.source_pin!=independent_expected_source||q.view.report.source_pin==s.view.report.source_pin||
+        q.view.staged_count!=0||q.view.report.closure_pin==s.view.report.closure_pin{return .Err(.Binding)}
+    s=move q;.Ok(())
+}
+pub fn retire(mut s:Session,next_route:u32)->Result<(),Error>{
+    if s.view.staged_count!=0||next_route<=s.view.route_high_water{return .Err(.Route)}
+    let p=s.progress.clone();let r=kaspa.tn10_sync_progress.retire(mut p,next_route)
+    if r is .Err(e){return .Err(.Progress(e))}
+    let .Ok(q)=rebind(s,p) else{return .Err(.Binding)}
+    if q.view.report.closure_pin!=s.view.report.closure_pin||q.view.checkpoint_pin!=s.view.checkpoint_pin||
+        q.view.route_high_water<next_route-1{return .Err(.Binding)}
+    s=move q;.Ok(())
+}
+// Use the existing cross-store commit plan, not a second database or
+// authority writer. Store still enforces its exact prior event prefix.
+pub fn prepare_persistence(s:Session,old:kaspa.tn10_sync_progress.Recovered,expected_generation:[u8],expected_catalog:[u8])
+    ->Result<kaspa.tn10_sync_progress.Plan,Error>{
+    if kaspa.tn10_sync_progress.generation_digest(old)!=expected_generation||kaspa.tn10_sync_progress.catalog_digest(old)!=expected_catalog{return .Err(.Binding)}
+    let r=kaspa.tn10_sync_progress.prepare(old,s.progress)
+    if r is .Err(e){return .Err(.Progress(e))}
+    let .Ok(q)=r else{return .Err(.Binding)};.Ok(q)
+}

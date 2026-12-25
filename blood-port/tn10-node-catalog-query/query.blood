@@ -1,0 +1,116 @@
+// Native lifecycle and catalog integration: one sync store, two explicitly
+// separated authority domains, immutable read-only current evidence.
+namespace kaspa.tn10_node_catalog_query
+@derive(Copy,Eq)
+pub enum Error{Paths,Startup(kaspa.tn10_node_startup.Error),Catalog(kaspa.node_checkpoint_catalog.Error),NoProgress,Generation,Binding,Bounds}
+@derive(Copy,Eq)
+pub enum Scope{Unknown,ObservedCatalogOnly,CurrentPartialBlocked}
+pub struct View{priv node:kaspa.tn10_node_startup.View,priv global:kaspa.node_checkpoint_catalog.View,priv query:kaspa.tn10_node_query.RecoveryQuery}
+pub struct Summary{
+    pub lifecycle:kaspa.tn10_node_startup.Readiness,pub lifecycle_digest:Vec<u8>,
+    pub catalog:kaspa.node_checkpoint_catalog.Status,pub genesis:kaspa.tn10_node_query.Genesis,
+    pub current:kaspa.tn10_node_query.RecoveryQuery,pub current_sync_exact:bool,pub current_admission_allowed:bool,
+    pub current_active_utxo:bool,pub archive_eligible_current_tn10:bool,pub transmit_allowed:bool
+}
+pub struct CandidateReport{
+    pub id:Vec<u8>,pub scope:Scope,pub evidence:Vec<kaspa.node_checkpoint_catalog.CandidateRef>,
+    pub local_row:Option<kaspa.tn10_node_startup.CandidateQuery>,pub current_authority_missing:bool,
+    pub current_admission_allowed:bool,pub write_allowed:bool
+}
+pub struct ArchiveOutput{
+    pub checkpoint_row:u64,pub root:Vec<u8>,pub digest:Vec<u8>,pub id:Vec<u8>,pub index:u32,
+    pub archived_entry:Option<kaspa.utxovalue.Entry>,pub archival_only:bool,pub current_tn10_membership_proven:bool
+}
+priv fn cp(a:[u8])->Vec<u8>{let v:Vec<u8>=[];v.push_bytes(a);move v}
+priv fn same_routes(a:[kaspa.tn10_relay_intake.Outstanding],b:[kaspa.tn10_relay_intake.Outstanding])->bool{
+    if a.len()!=b.len(){return false}
+    for i in 0..a.len(){if a[i].id!=b[i].id||a[i].state!=b[i].state||a[i].request_id!=b[i].request_id{return false}};true
+}
+priv fn paths_match(n:kaspa.tn10_node_startup.Paths,p:kaspa.node_checkpoint_catalog.Paths)->bool{
+    if p.sync!=n.sync||p.sync_catalog!=n.catalog{return false}
+    let a=[p.root.clone(),p.archive.clone(),p.pages.clone(),n.genesis.clone(),n.lifecycle.clone(),n.sync.clone(),n.catalog.clone()]
+    for i in 0..a.len(){if a[i].len()==0{return false};for j in 0..i{if a[i]==a[j]{return false}}}
+    true
+}
+// Explicitly use existing native-node sync+candidate catalog paths.
+pub fn paths(n:kaspa.tn10_node_startup.Paths,prefix:str)->Option<kaspa.node_checkpoint_catalog.Paths>{
+    let p=kaspa.node_checkpoint_catalog.paths(prefix)?
+    let q=kaspa.node_checkpoint_catalog.Paths{root:p.root.clone(),archive:p.archive.clone(),pages:p.pages.clone(),sync:n.sync.clone(),sync_catalog:n.catalog.clone()}
+    if !paths_match(n,q){return .None};.Some(move q)
+}
+pub fn bind(n:kaspa.tn10_node_startup.View,g:kaspa.node_checkpoint_catalog.View)->Result<View,Error>{
+    let .Ok(l)=kaspa.tn10_node_startup.readiness(n) else{return .Err(.Binding)}
+    let .Ok(genesis)=kaspa.tn10_node_query.genuine_genesis() else{return .Err(.Binding)}
+    if !l.genesis_checkpoint_verified||l.local_known_status_rows!=1||l.genesis.genesis_id!=genesis.id||l.genesis.empty_utxo_root!=genesis.utxo_commitment||
+        !l.genesis.genesis_pruning_comparison_verified||l.genesis.current_history_authenticated||l.genesis.proof_adoption_allowed||
+        l.synced||l.current_admission_allowed||l.current_active_utxo||l.public_network_started||!l.historical_routes_replay_only{return .Err(.Binding)}
+    let .Some(r)=kaspa.tn10_node_startup.query(n) else{return .Err(.NoProgress)}
+    let .Some(p)=l.progress else{return .Err(.Binding)}
+    let gs=kaspa.node_checkpoint_catalog.status(g);let m=gs.marker
+    let q=kaspa.node_checkpoint_catalog.sync(g)
+    if l.progress_generation!=.Some(m.sync_digest.clone())||l.catalogue!=.Some(m.sync_catalog.clone())||
+       kaspa.tn10_sync_progress.generation_digest(r)!=m.sync_digest||kaspa.tn10_sync_progress.generation_digest(q)!=m.sync_digest||
+       kaspa.tn10_sync_progress.catalog_digest(r)!=m.sync_catalog||kaspa.tn10_sync_progress.catalog_digest(q)!=m.sync_catalog||
+       p.checkpoint_pin!=m.checkpoint_pin||p.evidence_count!=m.sync_count{return .Err(.Generation)}
+    if !gs.archival_only||gs.archive_eligible_current_tn10||gs.current_admitted!=0||gs.active_current_utxo||!gs.replay_only_routes{return .Err(.Binding)}
+    let .Ok(v)=kaspa.tn10_node_query.bind_recovered(q) else{return .Err(.Binding)}
+    let s=v.progress
+    if v.generation_digest!=m.sync_digest||v.generation_revision!=m.sync_revision||v.catalog_digest!=m.sync_catalog||
+        s.source_pin!=p.source_pin||s.target!=p.target||s.checkpoint_pin!=p.checkpoint_pin||s.checkpoint_wire!=p.checkpoint_wire||
+        s.high_water!=p.high_water||s.phase!=p.phase||s.evidence_count!=p.evidence_count||!same_routes(s.routes,p.routes)||
+        s.current_admission_allowed||!s.historical_routes_replay_only||s.partial.actual_history_authenticated||
+        s.partial.can_import_current_cache||s.partial.live_admission{return .Err(.Binding)}
+    // Each exact durable current partial candidate must be indexed with its
+    // original evidence digest, source pin, kind, row and route. Identical
+    // block IDs with other provenance are not accepted as replacements.
+    for c in kaspa.tn10_sync_progress.current_candidates(kaspa.tn10_sync_progress.progress(r)){
+        let .Some(i)=kaspa.node_candidates.item(c) else{return .Err(.Binding)}
+        let entries=kaspa.node_checkpoint_catalog.candidates(g,i.id);let found:u64=0
+        for x in entries{if x.id==i.id&&x.digest==i.digest&&x.kind==i.kind&&x.pin==i.source_pin&&x.row==i.row&&x.route==i.route&&!x.current_admission_allowed{found+=1}}
+        if found!=1{return .Err(.Binding)}
+    }
+    let .Ok(t)=kaspa.tn10_node_startup.candidate(n,p.target) else{return .Err(.Binding)}
+    if t.row.id!=p.target||t.admitted_current||t.row.write_allowed||t.row.live_admission_allowed||
+       !t.write_blocked.barriers.contains(.DurableCurrentTn10Authority){return .Err(.Binding)}
+    .Ok(View{node:n.clone(),global:g.clone(),query:move v})
+}
+pub fn open(n:kaspa.tn10_node_startup.Paths,c:kaspa.tn10_node_startup.Config,p:kaspa.node_checkpoint_catalog.Paths,
+    w:kaspa.archive_indexed_disk.Witness,sources:[kaspa.tn10_sync_progress.Source],r:kaspa.node_checkpoint_catalog.Roster)->Result<View,Error> needs {std.sys.Fs}{
+    if !paths_match(n,p){return .Err(.Paths)}
+    let local=kaspa.tn10_node_startup.read_only(n,c,sources)
+    if local is .Err(e){return .Err(.Startup(e))}
+    let .Ok(v)=local else{return .Err(.Binding)}
+    if kaspa.tn10_node_startup.query(v).is_none(){return .Err(.NoProgress)}
+    let global=kaspa.node_checkpoint_catalog.reopen(p,w,sources,r)
+    if global is .Err(e){return .Err(.Catalog(e))}
+    let .Ok(g)=global else{return .Err(.Binding)}
+    bind(v,g)
+}
+pub fn summary(v:View)->Result<Summary,Error>{
+    let .Ok(l)=kaspa.tn10_node_startup.readiness(v.node) else{return .Err(.Binding)}
+    let .Ok(g)=kaspa.tn10_node_query.genuine_genesis() else{return .Err(.Binding)}
+    .Ok(Summary{lifecycle:move l,lifecycle_digest:kaspa.tn10_node_startup.startup_digest(v.node),
+        catalog:kaspa.node_checkpoint_catalog.status(v.global),genesis:move g,current:v.query.clone(),current_sync_exact:true,
+        current_admission_allowed:false,current_active_utxo:false,archive_eligible_current_tn10:false,transmit_allowed:false})
+}
+pub fn query(v:View)->kaspa.tn10_node_query.RecoveryQuery{v.query.clone()}
+pub fn candidate(v:View,id:[u8])->Result<CandidateReport,Error>{
+    if id.len()!=32{return .Err(.Bounds)}
+    let evidence=kaspa.node_checkpoint_catalog.candidates(v.global,id)
+    let r=kaspa.tn10_node_startup.candidate(v.node,id)
+    let current:Option<kaspa.tn10_node_startup.CandidateQuery>=.None
+    let scope:Scope=if evidence.len()==0{.Unknown}else{.ObservedCatalogOnly}
+    if r is .Ok(c){
+        if evidence.len()==0||c.admitted_current||c.row.id!=id||c.local_status!=.MissingAuthenticatedStatus||c.row.write_allowed||c.row.live_admission_allowed||
+            !c.write_blocked.barriers.contains(.DurableCurrentTn10Authority){return .Err(.Binding)}
+        current=.Some(c.clone());scope=.CurrentPartialBlocked
+    }else if r is .Err(e){if e!=.UnknownRow{return .Err(.Binding)}}
+    .Ok(CandidateReport{id:cp(id),scope:scope,evidence:move evidence,local_row:move current,current_authority_missing:true,current_admission_allowed:false,write_allowed:false})
+}
+pub fn archive_output(v:View,id:[u8],index:u32)->Result<ArchiveOutput,Error>{
+    if id.len()!=32{return .Err(.Bounds)}
+    let a=kaspa.node_checkpoint_catalog.archive(v.global)
+    let m=kaspa.archive_indexed_disk.marker(a)
+    .Ok(ArchiveOutput{checkpoint_row:m.row,root:m.root.clone(),digest:kaspa.archive_indexed_disk.active_digest(a),id:cp(id),index:index,
+        archived_entry:kaspa.archive_indexed_disk.lookup(a,id,index),archival_only:true,current_tn10_membership_proven:false})
+}

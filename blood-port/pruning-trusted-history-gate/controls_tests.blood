@@ -1,0 +1,99 @@
+namespace kaspa.pruning_history
+priv fn layout_digest(r:LayoutReport)->Vec<u8>{
+    let b=bytes(b"KBPLT001");le(mut b,r.rows.len())
+    for x in r.rows{
+        append(mut b,x.id);le(mut b,x.retained_parents.len());for id in x.retained_parents{append(mut b,id)}
+        append(mut b,x.selected);b.push(if x.selected_override{1u8}else{0u8})
+        le(mut b,x.known_ancestor_count);le(mut b,x.observed_missing.len());for id in x.observed_missing{append(mut b,id)}
+    }
+    for roster in [r.absent_direct.clone(),r.absent_higher.clone(),r.trusted_past.clone(),r.trusted_future.clone(),r.trusted_anticone.clone(),r.missing_anticone_bodies.clone()]{
+        le(mut b,roster.len());for id in roster{append(mut b,id)}
+    }
+    hash(b)
+}
+priv fn local_genesis()->Option<GenesisState>{
+    let .Some(seed)=kaspa.genesis_bootstrap.bootstrap(.Testnet10) else{return .None}
+    let .Ok(g)=open_genesis(seed,genesis_pin()) else{return .None}
+    .Some(g)
+}
+test "exact pinned threshold includes last in-range but not equality or saturating maximum"{
+    assert threshold(.PinnedTn10)==432000&&threshold(.OriginalCustom450SkipPow)==200
+    assert within_threshold(646451202,646019203,432000)
+    assert !within_threshold(646451202,646019202,432000)
+    assert !within_threshold(18446744073709551615u64,18446744073709551613u64,432000)
+    assert within_threshold(18446744073709551614u64,18446744073709551613u64,432000)
+}
+test "genuine configured TN10 local genesis empty commitment; no current import"{
+    let .Some(g)=local_genesis() else{assert false;return}
+    let .Ok(r)=genesis_report(g) else{assert false;return}
+    assert r.point==configured_genesis(.PinnedTn10)&&r.root==genesis_root()&&r.pin==genesis_pin()
+    assert r.configured_genesis_verified&&r.local_empty_state_verified&&!r.ordinary_import_allowed
+    assert r.segment.complete&&r.segment.steps==1&&r.segment.shortcut==r.point&&r.segment.cutoff==r.point
+    assert r.segment.context_score==.Some(0u64)&&r.segment.shortcut_score==.Some(0u64)&&!r.segment.authenticated_selected_history
+    let .Some(seed)=kaspa.genesis_bootstrap.bootstrap(.Testnet10) else{assert false;return}
+    assert open_genesis(seed,Vec.filled(32,1u8)) is .Err(.WrongProofPin)
+}
+test "archive genesis cannot enter TN10 authority"{
+    let .Some(seed)=kaspa.genesis_bootstrap.bootstrap(.Devnet) else{assert false;return}
+    assert open_genesis(seed,genesis_pin()) is .Err(.WrongProfile)
+}
+test "real current source rows7/6 stream exact links and demand actual absent row4"{
+    let q=cur2_q()
+    let .Ok(s)=begin(.PinnedTn10,q.source[1]) else{assert false;return}
+    let p=segment_report(s);assert p.steps==1&&p.expected_next==q.source[0].id&&p.context_score.is_none()
+    assert feed(mut s,q.source[1]) is .Err(.WrongLink)
+    assert feed(mut s,q.source[0]) is .Ok(())
+    let r=segment_report(s);assert r.steps==2&&r.context_score==.Some(646451202u64)&&r.point_score==646451203
+    assert r.expected_next==cur2_next()&&r.transcript==cur2_chain_pin()&&!r.complete&&!r.authenticated_selected_history
+    assert r.shortcut.len()==0&&r.cutoff.len()==0
+}
+test "actual known point body plus cropped current retained graph independently matches"{
+    let .Ok(r)=inspect_layout(.PinnedTn10,cur2_q()) else{assert false;return}
+    assert layout_digest(r)==cur2_digest()&&r.chain.transcript==cur2_chain_pin()
+    assert r.chain_ids.len()==2&&r.overrides.len()==1&&r.absent_direct.len()==2&&r.absent_higher.len()==37
+    assert r.trusted_past.len()==2&&r.trusted_future.len()==0&&r.trusted_anticone.len()==0
+    assert r.point_body_present&&r.body_root_matches==1&&!r.structural_apply_checks_pass
+    assert !r.current_import_allowed&&!r.historical_windows_authenticated&&!r.proof_geometry_authenticated
+}
+test "canonical wrong hash, wrong body and role omission reject instead of forging trust"{
+    let q=cur2_q();let bad=q.source[0].clone();bad.preimage[10]^=1u8
+    assert begin(.PinnedTn10,bad) is .Err(_)
+    q.trusted[1].body=.Some([0u8]);assert inspect_layout(.PinnedTn10,q) is .Err(.BodyRoot)
+}
+test "proof occurrence alone cannot complete trusted header map"{
+    let q=cur2_q();q.trusted=[q.trusted[1].clone()]
+    let .Ok(r)=inspect_layout(.PinnedTn10,q) else{assert false;return}
+    assert r.chain.steps==1&&!r.chain.complete&&r.chain.expected_next==q.source[0].id
+    assert r.overrides.len()==0&&!r.structural_apply_checks_pass
+}
+test "duplicate and unassigned source rows fail closed"{
+    let q=cur2_q();q.source.push(q.source[0].clone())
+    assert inspect_layout(.PinnedTn10,q) is .Err(.Duplicate)
+    let q2=cur2_q();q2.proof_ids=[q2.point.clone()];q2.trusted=[q2.trusted[1].clone()]
+    assert inspect_layout(.PinnedTn10,q2) is .Err(.MissingMember)
+}
+test "actual fixed-PoW current candidate proof too short and missing historical authority"{
+    let .Some(g)=local_genesis() else{assert false;return}
+    let .Ok(b)=kaspa.tn10_bundle.open_bundle(cur2_input(),cur2_pin(),1798150300000) else{assert false;return}
+    let q=cur2_q();let .Ok(r)=inspect_current(g,b,q,[q.proof_ids.clone()],cur2_pin()) else{assert false;return}
+    assert r.declared_target_pow_valid&&r.proof.nonempty_levels==1&&r.proof.required_levels==251&&r.proof.too_short_non_genesis_level==1
+    assert !r.proof.basic_shape_not_ruled_out&&r.source_pin==cur2_pin()&&layout_digest(r.layout)==cur2_digest()
+    assert !r.current_predecessor_status_authenticated&&!r.current_processing_pruning_authenticated&&!r.complete_daa_pmt_authenticated
+    assert !r.pruning_snapshot_utxo_authenticated&&!r.pruning_snapshot_sequence_authenticated&&!r.current_historical_import_allowed
+    assert inspect_current(g,b,q,[q.proof_ids.clone()],Vec.filled(32,9u8)) is .Err(.WrongSource)
+}
+test "exact declared current pruning point is absent, not substituted by target or genesis"{
+    let .Some(g)=local_genesis() else{assert false;return}
+    let .Ok(b)=kaspa.tn10_bundle.open_bundle(cur2_input(),cur2_pin(),1798150300000) else{assert false;return}
+    let q=cur2_q()
+    let h=raw_header(.PinnedTn10,q.source[1])
+    let .Ok(h)=h else{assert false;return}
+    assert h.pruning_point==unhex(b"640d362f902a8e47d751f41114261adf63347495ca829e9324a64de54d7177a5")
+    q.point=h.pruning_point.clone();q.proof_ids=[];q.trusted=[]
+    assert inspect_current(g,b,q,[],cur2_pin()) is .Err(.MissingPoint)
+    q.source[0].preimage[10]^=1u8
+    assert inspect_current(g,b,q,[],cur2_pin()) is .Err(.WrongSource)
+}
+test "strict apply-stage refusal on actual current incomplete selected history"{
+    assert check_apply_layout(.PinnedTn10,cur2_q()) is .Err(.MissingProofHistory)
+}

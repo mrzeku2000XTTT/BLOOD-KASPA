@@ -1,0 +1,183 @@
+// Retained all-level graph construction of pinned apply.rs. This is
+// structural evidence, not proof of unobserved ancestral relationships.
+namespace kaspa.pruning_history
+pub const MAX_LAYOUT:u64=512
+pub struct Member{pub id:Vec<u8>,pub body:Option<Vec<u8>>}
+pub struct Request{
+    pub point:Vec<u8>,pub source:Vec<Raw>,
+    // proof rows union (per-level validation is a separate gate);
+    // trusted rows and header-only tail supplied in distinct roles.
+    pub proof_ids:Vec<Vec<u8>>,pub trusted:Vec<Member>,pub tail:Vec<Vec<u8>>
+}
+pub struct LayoutRow{
+    pub id:Vec<u8>,pub retained_parents:Vec<Vec<u8>>,pub selected:Vec<u8>,
+    pub selected_override:bool,pub known_ancestor_count:u64,pub observed_missing:Vec<Vec<u8>>
+}
+pub struct LayoutReport{
+    pub profile:Profile,pub point:Vec<u8>,pub rows:Vec<LayoutRow>,pub chain:SegmentReport,
+    pub chain_ids:Vec<Vec<u8>>,pub overrides:Vec<Link>,pub unverified_tail:Vec<Vec<u8>>,
+    pub absent_direct:Vec<Vec<u8>>,pub absent_higher:Vec<Vec<u8>>,
+    pub trusted_past:Vec<Vec<u8>>,pub trusted_anticone:Vec<Vec<u8>>,
+    pub missing_anticone_bodies:Vec<Vec<u8>>,pub trusted_future:Vec<Vec<u8>>,
+    pub point_body_present:bool,pub body_root_matches:u64,
+    pub structural_apply_checks_pass:bool,pub proof_geometry_authenticated:bool,
+    pub historical_windows_authenticated:bool,pub current_import_allowed:bool
+}
+priv fn lookup(ids:[Vec<u8>],id:[u8])->Option<u64>{
+    for j in 0..ids.len(){if ids[j]==id{return .Some(j)}};.None
+}
+priv fn push_unique(mut l:Vec<Vec<u8>>,id:[u8]){
+    if !l.contains(bytes(id)){l.push(bytes(id))}
+}
+priv fn cmp_id(a:[u8],b:[u8])->std.Ordering{
+    for k in 0..32{if a[k]<b[k]{return .Less};if a[k]>b[k]{return .Greater}};.Equal
+}
+priv fn rank(h:[kaspa.header.Header],ids:[Vec<u8>],a:u64,b:u64)->std.Ordering{
+    if work_less(h[a].blue_work_be,h[b].blue_work_be){return .Less}
+    if work_less(h[b].blue_work_be,h[a].blue_work_be){return .Greater}
+    cmp_id(ids[a],ids[b])
+}
+priv fn bit(past:[u64],words:u64,a:u64,b:u64)->bool{past[b*words+a/64]&(1u64<<(a%64))!=0}
+priv fn ref_ids(h:kaspa.header.Header,start:u64,end:u64)->Vec<Vec<u8>>{
+    let a:Vec<Vec<u8>>=[];for k in start..end{a.push(bytes(h.parents[32*k..32*k+32]))};a
+}
+// Exact bounded apply graph for explicitly retained rows. No unknown IDs
+// inserted as roots, no observed nonreachability treated as genuine history.
+pub fn inspect_layout(profile:Profile,q:Request)->Result<LayoutReport,Error>{
+    let n=q.source.len()
+    if n==0||n>MAX_LAYOUT||q.proof_ids.len()>n||q.trusted.len()==0||q.trusted.len()>n||q.tail.len()>n{return .Err(.Bounds)}
+    let ids:Vec<Vec<u8>>=[];let hs:Vec<kaspa.header.Header>=[]
+    let total:u64=0
+    for raw in q.source{
+        if ids.contains(raw.id){return .Err(.Duplicate)}
+        if raw.preimage.len()>2097152-total{return .Err(.Bounds)};total+=raw.preimage.len()
+        hs.push(raw_header(profile,raw)?);ids.push(raw.id.clone())
+    }
+    let .Some(point)=lookup(ids,q.point) else{return .Err(.MissingPoint)}
+    let proofs:Vec<u64>=[];let trusted:Vec<u64>=[];let tail:Vec<u64>=[];let bodies:Vec<u64>=[]
+    for id in q.proof_ids{
+        let .Some(i)=lookup(ids,id) else{return .Err(.MissingMember)}
+        if proofs.contains(i){return .Err(.Duplicate)};proofs.push(i)
+    }
+    if !proofs.contains(point){return .Err(.MissingPoint)}
+    let body_bytes:u64=0
+    for tb in q.trusted{
+        let .Some(i)=lookup(ids,tb.id) else{return .Err(.MissingMember)}
+        if trusted.contains(i){return .Err(.Duplicate)};trusted.push(i)
+        if tb.body is .Some(b){
+            if b.len()>4194304-body_bytes{return .Err(.Bounds)};body_bytes+=b.len()
+            if !kaspa.peerblockbody.matches_body_root(b,hs[i].hash_merkle_root){return .Err(.BodyRoot)}
+            bodies.push(i)
+        }
+    }
+    for id in q.tail{
+        let .Some(i)=lookup(ids,id) else{return .Err(.MissingMember)}
+        if tail.contains(i)||trusted.contains(i){return .Err(.Duplicate)};tail.push(i)
+    }
+    for i in 0..n{if !proofs.contains(i)&&!trusted.contains(i)&&!tail.contains(i){return .Err(.MissingMember)}}
+    // The upstream trusted_header_map contains trusted set + header-only
+    // tail, *not* merely a header's occurrence in the pruning proof.
+    if !trusted.contains(point)&&!tail.contains(point){return .Err(.MissingPoint)}
+    let s=begin(profile,q.source[point])?
+    let chain_ids:Vec<Vec<u8>>=[q.point.clone()];let overrides:Vec<Link>=[]
+    while !s.complete{
+        let .Some(j)=lookup(ids,s.expected_next) else{break}
+        if !trusted.contains(j)&&!tail.contains(j){break}
+        let child=chain_ids[chain_ids.len()-1].clone();let parent=s.expected_next.clone()
+        feed(mut s,q.source[j])?
+        chain_ids.push(parent.clone());overrides.push(Link{child:child,parent:parent})
+    }
+    let unverified_tail:Vec<Vec<u8>>=[]
+    for i in tail{
+        if !chain_ids.contains(ids[i]){
+            if s.complete{return .Err(.UnexpectedTail)};unverified_tail.push(ids[i].clone())
+        }
+    }
+    let order:Vec<u64>=[]
+    for i in 0..n{
+        order.push(i)
+        let k=order.len()-1
+        while k>0&&rank(hs,ids,order[k],order[k-1]) is .Less{
+            let x=order[k-1];order[k-1]=order[k];order[k]=x;k-=1
+        }
+    }
+    let words=(n+63)/64;let past=Vec.filled(n*words,0u64);let rows:Vec<LayoutRow>=[]
+    let absent_direct:Vec<Vec<u8>>=[];let absent_higher:Vec<Vec<u8>>=[]
+    for row in order{
+        let h=hs[row];let refs:Vec<Vec<u8>>=[];let local_missing:Vec<Vec<u8>>=[]
+        let offset:u64=0;let level:u64=0
+        for num in h.level_counts{
+            for id in ref_ids(h,offset,offset+num){
+                push_unique(mut refs,id)
+                if lookup(ids,id).is_none(){push_unique(mut local_missing,id);if level==0{push_unique(mut absent_direct,id)}else{push_unique(mut absent_higher,id)}}
+            }
+            level+=1;offset+=num
+        }
+        let g=configured_genesis(profile)
+        if h.level_counts.len()>0&&h.level_counts.len()<(if profile is .PinnedTn10{251u64}else{255u64}){
+            // Source parents_at_level supplies genesis at omitted levels;
+            // if not retained, never grant it a visible ancestry relation.
+            if lookup(ids,g).is_some(){push_unique(mut refs,g)}
+        }
+        let candidates:Vec<u64>=[]
+        for id in refs{
+            if lookup(ids,id) is .Some(j){
+                if !work_less(hs[j].blue_work_be,h.blue_work_be){return .Err(.Work)}
+                candidates.push(j)
+                let k=candidates.len()-1
+                while k>0&&rank(hs,ids,candidates[k],candidates[k-1]) is .Greater{
+                    let x=candidates[k-1];candidates[k-1]=candidates[k];candidates[k]=x;k-=1
+                }
+            }
+        }
+        let maximal:Vec<u64>=[]
+        for j in candidates{
+            let redundant=for k in maximal{if bit(past,words,j,k){break true}}else{false}
+            if !redundant{maximal.push(j)}
+        }
+        // Source apply.rs explicitly rejects related level-0 retained direct
+        // parents after constructing combined-level reachability.
+        let direct=if h.level_counts.len()==0{[]}else{ref_ids(h,0,h.level_counts[0])}
+        for ia in 0..direct.len(){for ib in ia+1..direct.len(){
+            if lookup(ids,direct[ia]) is .Some(a){if lookup(ids,direct[ib]) is .Some(b){
+                if bit(past,words,a,b)||bit(past,words,b,a){return .Err(.RelatedParents)}
+            }}
+        }}
+        let replacement:Option<Vec<u8>>=for l in overrides{if l.child==ids[row]{break .Some(l.parent.clone())}}else{.None}
+        let selected=if replacement is .Some(sp){
+            let .Some(j)=lookup(ids,sp) else{return .Err(.SelectedOverride)}
+            if !maximal.contains(j){return .Err(.SelectedOverride)};sp.clone()
+        }else{if maximal.len()==0{Vec.filled(32,254u8)}else{ids[maximal[0]].clone()}}
+        for j in maximal{for w in 0..words{past[row*words+w]|=past[j*words+w]}}
+        past[row*words+row/64]|=1u64<<(row%64)
+        let count:u64=0
+        for j in 0..n{if row!=j&&bit(past,words,j,row){count+=1}}
+        let parents:Vec<Vec<u8>>=[];for j in maximal{parents.push(ids[j].clone())}
+        if parents.len()==0{parents.push(Vec.filled(32,254u8))}
+        rows.push(LayoutRow{id:ids[row].clone(),retained_parents:parents,selected:selected,selected_override:replacement.is_some(),known_ancestor_count:count,observed_missing:local_missing})
+    }
+    let known_past:Vec<Vec<u8>>=[];let anti:Vec<Vec<u8>>=[];let missing:Vec<Vec<u8>>=[];let future:Vec<Vec<u8>>=[]
+    for i in trusted{
+        if bit(past,words,i,point){known_past.push(ids[i].clone())}
+        else if bit(past,words,point,i){future.push(ids[i].clone())}
+        else{anti.push(ids[i].clone());if !bodies.contains(i){missing.push(ids[i].clone())}}
+    }
+    let structural=s.complete&&unverified_tail.len()==0&&future.len()==0&&missing.len()==0&&bodies.contains(point)
+    .Ok(LayoutReport{profile:profile,point:q.point.clone(),rows:rows,chain:segment_report(s),
+        chain_ids:chain_ids,overrides:overrides,unverified_tail:unverified_tail,
+        absent_direct:absent_direct,absent_higher:absent_higher,trusted_past:known_past,trusted_anticone:anti,
+        missing_anticone_bodies:missing,trusted_future:future,point_body_present:bodies.contains(point),body_root_matches:bodies.len(),
+        structural_apply_checks_pass:structural,proof_geometry_authenticated:false,historical_windows_authenticated:false,current_import_allowed:false})
+}
+// Strict reusable structural apply-stage decision. No positive result is
+// an authority token; prior actual MLS adoption, authenticated complete
+// historical DAA/PMT/selected context and snapshot state remain mandatory.
+pub fn check_apply_layout(profile:Profile,q:Request)->Result<LayoutReport,Error>{
+    let r=inspect_layout(profile,q)?
+    if !r.chain.complete{return .Err(.MissingProofHistory)}
+    if r.trusted_future.len()!=0{return .Err(.TrustedFuture)}
+    if r.missing_anticone_bodies.len()!=0{return .Err(.MissingAnticoneBody)}
+    if !r.point_body_present{return .Err(.BodyRoot)}
+    if !r.structural_apply_checks_pass{return .Err(.MissingProofHistory)}
+    .Ok(r)
+}

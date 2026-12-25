@@ -1,0 +1,109 @@
+namespace kaspa.pruning_history
+// Genuine configured local empty genesis is the sole state authority here;
+// current partial fixed proofs are not historical consensus evidence.
+pub struct GenesisState{priv point:Vec<u8>,priv root:Vec<u8>,priv header:Vec<u8>,priv pin:Vec<u8>}
+pub struct GenesisReport{pub point:Vec<u8>,pub root:Vec<u8>,pub pin:Vec<u8>,pub segment:SegmentReport,
+    pub configured_genesis_verified:bool,pub local_empty_state_verified:bool,pub ordinary_import_allowed:bool}
+pub struct ProofShape{
+    pub required_levels:u64,pub supplied_levels:u64,pub nonempty_levels:u64,
+    pub occurrences:u64,pub distinct_rows:u64,pub wrong_measured_level:u64,pub duplicate_at_level:u64,
+    pub unanchored_last:u64,pub too_short_non_genesis_level:u64,pub basic_shape_not_ruled_out:bool
+}
+pub struct CurrentReport{
+    pub source_pin:Vec<u8>,pub local_genesis_pin:Vec<u8>,pub point:Vec<u8>,pub measured_point_level:u8,
+    pub declared_target_pow_valid:bool,pub layout:LayoutReport,pub proof:ProofShape,
+    pub current_predecessor_status_authenticated:bool,pub current_processing_pruning_authenticated:bool,
+    pub complete_daa_pmt_authenticated:bool,pub pruning_snapshot_utxo_authenticated:bool,
+    pub pruning_snapshot_sequence_authenticated:bool,pub current_historical_import_allowed:bool
+}
+pub fn open_genesis(seed:kaspa.genesis_bootstrap.Bootstrap,expected:[u8])->Result<GenesisState,Error>{
+    let m=kaspa.genesis_bootstrap.metadata(seed)
+    if !(m.network is .Testnet10)||!(m.trust is .VerifiedEmptyGenesis)||
+        m.genesis_hash!=configured_genesis(.PinnedTn10)||m.local_pruning_point!=m.genesis_hash||
+        m.local_utxo_count!=0||m.genesis_blue_score!=0||m.genesis_daa_score!=0||
+        !m.header_matches_local_empty||m.local_empty_commitment!=m.header_utxo_commitment||
+        kaspa.genesis_bootstrap.verified_initial_utxo(seed).is_none(){return .Err(.WrongProfile)}
+    let header=kaspa.genesis_bootstrap.header_preimage(seed)
+    let h=raw_header(.PinnedTn10,Raw{id:m.genesis_hash.clone(),preimage:header.clone()})?
+    let body=kaspa.genesis_bootstrap.body_fixture(seed)
+    if !kaspa.peerblockbody.matches_body_root(body,h.hash_merkle_root){return .Err(.BodyRoot)}
+    let b=bytes(b"KBPGEN01");append(mut b,m.genesis_hash);append(mut b,m.local_empty_commitment)
+    le(mut b,header.len());append(mut b,header);le(mut b,body.len());append(mut b,body)
+    let pin=hash(b)
+    if expected.len()!=32||expected!=pin{return .Err(.WrongProofPin)}
+    .Ok(GenesisState{point:m.genesis_hash.clone(),root:m.local_empty_commitment.clone(),header:header,pin:pin})
+}
+pub fn genesis_report(g:GenesisState)->Result<GenesisReport,Error>{
+    let s=begin(.PinnedTn10,Raw{id:g.point.clone(),preimage:g.header.clone()})?
+    .Ok(GenesisReport{point:g.point.clone(),root:g.root.clone(),pin:g.pin.clone(),segment:segment_report(s),
+        configured_genesis_verified:true,local_empty_state_verified:true,ordinary_import_allowed:false})
+}
+priv fn proof_shape(q:Request,levels:[Vec<Vec<u8>>],actual_levels:[u8],point_level:u8)->Result<ProofShape,Error>{
+    if levels.len()>251||actual_levels.len()!=q.source.len(){return .Err(.Bounds)}
+    let n=q.source.len();let ids:Vec<Vec<u8>>=[];for r in q.source{ids.push(r.id.clone())}
+    let .Some(p)=lookup(ids,q.point) else{return .Err(.MissingPoint)}
+    let h=raw_header(.PinnedTn10,q.source[p])?
+    let nonempty:u64=0;let occurrences:u64=0;let distinct:Vec<Vec<u8>>=[]
+    let wrong:u64=0;let dup:u64=0;let unanchored:u64=0;let short:u64=0
+    for l in 0..levels.len(){
+        if levels[l].len()>n||levels[l].len()>8192-occurrences{return .Err(.Bounds)}
+        occurrences+=levels[l].len()
+        if levels[l].len()==0{continue}
+        nonempty+=1;let seen:Vec<Vec<u8>>=[]
+        for id in levels[l]{
+            let .Some(i)=lookup(ids,id) else{return .Err(.MissingMember)}
+            if !q.proof_ids.contains(id){return .Err(.MissingMember)}
+            push_unique(mut distinct,id);if seen.contains(id){dup+=1};seen.push(id.clone())
+            if actual_levels[i].to_u64()<l{wrong+=1}
+        }
+        // With no genesis first, a set smaller than M*2 is necessarily
+        // too shallow; >=2M cardinality alone is not proof of GHOSTDAG score.
+        if levels[l][0]!=configured_genesis(.PinnedTn10)&&levels[l].len()<2000{short+=1}
+        let last=levels[l][levels[l].len()-1]
+        if l<=point_level.to_u64(){if last!=q.point{unanchored+=1}}
+        else{
+            let off:u64=0
+            for k in 0..l{if k<h.level_counts.len(){off+=h.level_counts[k]}}
+            let declared:Vec<Vec<u8>>=if l<h.level_counts.len(){ref_ids(h,off,off+h.level_counts[l])}else{[configured_genesis(.PinnedTn10)]}
+            if !declared.contains(last){unanchored+=1}
+        }
+    }
+    // No implicit promotion if a declared proof member has no role in
+    // the actual supplied per-level lists.
+    if distinct.len()!=q.proof_ids.len(){return .Err(.MissingMember)}
+    let sufficient=levels.len()==251&&nonempty==251&&wrong==0&&dup==0&&unanchored==0&&short==0&&levels[0][levels[0].len()-1]==q.point
+    .Ok(ProofShape{required_levels:251,supplied_levels:levels.len(),nonempty_levels:nonempty,occurrences:occurrences,
+        distinct_rows:distinct.len(),wrong_measured_level:wrong,duplicate_at_level:dup,unanchored_last:unanchored,
+        too_short_non_genesis_level:short,basic_shape_not_ruled_out:sufficient})
+}
+// Real sealed fixed-PoW capture (not arbitrary 'valid' flags), exact same
+// canonical source roster and local immutable genesis checkpoint. Actual
+// full current selected history & accepted state are still missing.
+pub fn inspect_current(g:GenesisState,bundle:kaspa.tn10_bundle.VerifiedBundle,
+    q:Request,levels:[Vec<Vec<u8>>],expected:[u8])->Result<CurrentReport,Error>{
+    if q.source.len()==0||q.source.len()>MAX_LAYOUT||expected.len()!=32{return .Err(.Bounds)}
+    if kaspa.tn10_bundle.committed_pin(bundle)!=expected||kaspa.tn10_bundle.count(bundle)!=q.source.len(){return .Err(.WrongSource)}
+    let inputs:Vec<kaspa.tn10_bundle.Input>=[]
+    for r in q.source{inputs.push(kaspa.tn10_bundle.Input{id:r.id.clone(),preimage:r.preimage.clone()})}
+    let .Some(pin)=kaspa.tn10_bundle.bundle_pin(inputs) else{return .Err(.Bounds)}
+    if pin!=expected{return .Err(.WrongSource)}
+    let point_present=for x in q.source{if x.id==q.point{break true}}else{false}
+    if !point_present{return .Err(.MissingPoint)}
+    let actual_levels:Vec<u8>=[];let point_level:Option<u8>=.None
+    for i in 0..inputs.len(){
+        // Exact source pin and immutable verified bundle already bind
+        // canonical bytes; actual per-row fixed proof report remains required.
+        let .Some(r)=kaspa.tn10_bundle.context_at(bundle,i) else{return .Err(.WrongSource)}
+        if r.proof.hash!=inputs[i].id||!r.proof.passed_declared_target{return .Err(.WrongSource)}
+        actual_levels.push(r.proof.block_level)
+        if r.proof.hash==q.point{point_level=.Some(r.proof.block_level)}
+    }
+    let .Some(pl)=point_level else{return .Err(.MissingPoint)}
+    let shape=proof_shape(q,levels,actual_levels,pl)?
+    let layout=inspect_layout(.PinnedTn10,q)?
+    .Ok(CurrentReport{source_pin:bytes(expected),local_genesis_pin:g.pin.clone(),point:layout.point.clone(),
+        measured_point_level:pl,declared_target_pow_valid:true,layout:layout,proof:shape,
+        current_predecessor_status_authenticated:false,current_processing_pruning_authenticated:false,
+        complete_daa_pmt_authenticated:false,pruning_snapshot_utxo_authenticated:false,
+        pruning_snapshot_sequence_authenticated:false,current_historical_import_allowed:false})
+}

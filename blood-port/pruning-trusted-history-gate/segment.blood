@@ -1,0 +1,126 @@
+// Pinned apply.rs chain qualification/threshold walk. Canonical-link evidence
+// only: neither first-parent order nor a complete segment confers network
+// status. Caller must authenticate actual selected-parent history elsewhere.
+namespace kaspa.pruning_history
+@derive(Copy,Eq) pub enum Profile{PinnedTn10,OriginalCustom450SkipPow}
+@derive(Copy,Eq) pub enum Error{Bounds,WrongProfile,Malformed,Identity,Duplicate,Score,Work,Origin,Parents,
+    WrongLink,AlreadyComplete,MissingPoint,MissingMember,UnexpectedTail,SelectedOverride,RelatedParents,
+    TrustedFuture,MissingAnticoneBody,BodyRoot,WrongProofPin,WrongSource,MissingProofHistory}
+pub struct Raw{pub id:Vec<u8>,pub preimage:Vec<u8>}
+pub struct Link{pub child:Vec<u8>,pub parent:Vec<u8>}
+pub struct SegmentReport{
+    pub profile:Profile,pub point:Vec<u8>,pub point_score:u64,pub threshold:u64,
+    pub context_parent:Vec<u8>,pub context_score:Option<u64>,pub expected_next:Vec<u8>,
+    pub steps:u64,pub complete:bool,pub cutoff:Vec<u8>,pub cutoff_score:Option<u64>,
+    pub shortcut:Vec<u8>,pub shortcut_score:Option<u64>,pub shortcut_sequence_root:Vec<u8>,
+    pub transcript:Vec<u8>,pub authenticated_selected_history:bool
+}
+pub struct Segment{
+    priv profile:Profile,priv point:Vec<u8>,priv point_score:u64,priv context_parent:Vec<u8>,
+    priv context_score:Option<u64>,priv expected_next:Vec<u8>,priv steps:u64,priv complete:bool,
+    priv prev_score:u64,priv prev_work:Vec<u8>,priv cutoff:Vec<u8>,priv cutoff_score:Option<u64>,
+    priv shortcut:Vec<u8>,priv shortcut_score:Option<u64>,priv shortcut_sequence_root:Vec<u8>,
+    priv transcript:Vec<u8>
+}
+priv fn bytes(v:[u8])->Vec<u8>{let b:Vec<u8>=[];for x in v{b.push(x)};b}
+priv fn hash(v:[u8])->Vec<u8>{bytes(std.crypto.sha256(v))}
+priv fn unhex(v:[u8])->Vec<u8>{let b:Vec<u8>=[];for j in 0..v.len()/2{let a=v[2*j];let z=v[2*j+1];b.push((if a<=57{a-48}else{a-87})*16+(if z<=57{z-48}else{z-87}))};b}
+priv fn append(mut b:Vec<u8>,v:[u8]){for x in v{b.push(x)}}
+priv fn le(mut b:Vec<u8>,n:u64){for j in 0..8{b.push(((n>>(8*j))&255).to_u8())}}
+priv fn valid_id(v:[u8])->bool{v.len()==32&&v!=Vec.filled(32,0u8)&&v!=Vec.filled(32,254u8)}
+pub fn configured_genesis(p:Profile)->Vec<u8>{
+    if p is .PinnedTn10{unhex(b"f896a3034873be1739fc4359236899fd3d65d2bc94f9780df0d0da3eb1cc4370")}
+    else{unhex(b"4cb48d0b2073b802360145a15ad1abdc01d89b5c2fe4722630ab9b5fe9dfc4f2")}
+}
+pub fn threshold(p:Profile)->u64{if p is .PinnedTn10{432000}else{200}}
+pub fn within_threshold(high:u64,low:u64,f:u64)->bool{
+    // low.saturating_add(f)>high, exactly the shared Rust accessor.
+    if f>18446744073709551615u64-low{18446744073709551615u64>high}else{low+f>high}
+}
+priv fn work_less(a:[u8],b:[u8])->bool{
+    for j in 0..24{if a[j]<b[j]{return true};if a[j]>b[j]{return false}};false
+}
+priv fn raw_header(p:Profile,x:Raw)->Result<kaspa.header.Header,Error>{
+    if !valid_id(x.id)||x.preimage.len()<182||x.preimage.len()>16384{return .Err(.Bounds)}
+    let .Some(h)=kaspa.header.parse_preimage(x.preimage) else{return .Err(.Malformed)}
+    let .Some(id)=kaspa.hash.header_hash(h) else{return .Err(.Malformed)}
+    if id!=x.id{return .Err(.Identity)}
+    if h.blue_score>=9223372036854775807u64||h.daa_score>=9223372036854775807u64{return .Err(.Score)}
+    let genesis=configured_genesis(p)
+    if x.id==genesis{
+        if h.level_counts.len()!=0||h.blue_score!=0||h.daa_score!=0||h.blue_work_be!=Vec.filled(24,0u8){return .Err(.Parents)}
+        return .Ok(h)
+    }
+    let max_levels=if p is .PinnedTn10{251u64}else{255u64}
+    let cap=if p is .PinnedTn10{16u64}else{81u64}
+    if h.level_counts.len()==0||h.level_counts.len()>max_levels||h.level_counts[0]==0||h.level_counts[0]>cap||h.blue_score==0{return .Err(.Parents)}
+    let offset:u64=0
+    for level in h.level_counts{
+        let seen:Vec<Vec<u8>>=[]
+        for k in offset..offset+level{
+            let id=bytes(h.parents[32*k..32*k+32])
+            if id==Vec.filled(32,254u8){return .Err(.Origin)}
+            if !valid_id(id)||id==x.id||seen.contains(id){return .Err(.Parents)}
+            seen.push(id)
+        }
+        offset+=level
+    }
+    .Ok(h)
+}
+priv fn extend_digest(old:[u8],x:Raw)->Vec<u8>{
+    let b:Vec<u8>=bytes(b"KBPSCR01");append(mut b,old);append(mut b,x.id)
+    le(mut b,x.preimage.len());append(mut b,x.preimage);hash(b)
+}
+priv fn first_parent(h:kaspa.header.Header)->Vec<u8>{
+    if h.level_counts.len()==0{[]}else{bytes(h.parents[0..32])}
+}
+// Start from an exact canonical point header. No PoW or authority inferred.
+pub fn begin(p:Profile,point:Raw)->Result<Segment,Error>{
+    let h=raw_header(p,point)?
+    let genesis=point.id==configured_genesis(p)
+    let first=first_parent(h)
+    let b=bytes(b"KBPSCS01");b.push(if p is .PinnedTn10{0u8}else{1u8})
+    le(mut b,threshold(p));append(mut b,configured_genesis(p));append(mut b,point.id)
+    let transcript=extend_digest(hash(b),point)
+    .Ok(Segment{profile:p,point:point.id.clone(),point_score:h.blue_score,
+        context_parent:if genesis{point.id.clone()}else{first.clone()},
+        context_score:if genesis{.Some(0u64)}else{.None},
+        expected_next:first,steps:1,complete:genesis,prev_score:h.blue_score,prev_work:h.blue_work_be.clone(),
+        cutoff:if genesis{point.id.clone()}else{[]},cutoff_score:if genesis{.Some(0u64)}else{.None},
+        shortcut:if genesis{point.id.clone()}else{[]},shortcut_score:if genesis{.Some(0u64)}else{.None},
+        shortcut_sequence_root:if genesis{h.accepted_id_merkle_root.clone()}else{[]},transcript:transcript})
+}
+// O(1) retained state independent of the 432k TN10 bound; each next header
+// must hash to the authenticated link in the prior canonical header.
+pub fn feed(mut s:Segment,next:Raw)->Result<(),Error>{
+    if s.complete{return .Err(.AlreadyComplete)}
+    if next.id!=s.expected_next{return .Err(.WrongLink)}
+    let f=threshold(s.profile)
+    if s.steps>f+1{return .Err(.Bounds)}
+    let h=raw_header(s.profile,next)?
+    if h.blue_score>=s.prev_score{return .Err(.Score)}
+    if !work_less(h.blue_work_be,s.prev_work){return .Err(.Work)}
+    let bs=s.context_score ?? h.blue_score
+    let genesis=next.id==configured_genesis(s.profile)
+    let stop=genesis||!within_threshold(bs,h.blue_score,f)
+    let shortcut=if s.point_score<f+1{genesis}else{h.blue_score<=s.point_score-f-1||genesis}
+    // This is the highest encountered chain block at or below the shortcut
+    // threshold. The pp can merge >1 blue, so this can precede the cutoff.
+    if s.shortcut.len()==0&&shortcut{
+        s.shortcut=next.id.clone();s.shortcut_score=.Some(h.blue_score);s.shortcut_sequence_root=h.accepted_id_merkle_root.clone()
+    }
+    s.context_score=.Some(bs);s.prev_score=h.blue_score;s.prev_work=h.blue_work_be.clone()
+    s.steps+=1;s.transcript=extend_digest(s.transcript,next)
+    if stop{
+        if s.shortcut.len()!=32{return .Err(.Score)}
+        s.cutoff=next.id.clone();s.cutoff_score=.Some(h.blue_score);s.complete=true;s.expected_next=[]
+    }else{s.expected_next=first_parent(h)}
+    .Ok(())
+}
+pub fn segment_report(s:Segment)->SegmentReport{
+    SegmentReport{profile:s.profile,point:s.point.clone(),point_score:s.point_score,threshold:threshold(s.profile),
+        context_parent:s.context_parent.clone(),context_score:s.context_score,expected_next:s.expected_next.clone(),
+        steps:s.steps,complete:s.complete,cutoff:s.cutoff.clone(),cutoff_score:s.cutoff_score,
+        shortcut:s.shortcut.clone(),shortcut_score:s.shortcut_score,shortcut_sequence_root:s.shortcut_sequence_root.clone(),
+        transcript:s.transcript.clone(),authenticated_selected_history:false}
+}

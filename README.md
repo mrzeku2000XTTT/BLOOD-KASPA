@@ -2,7 +2,7 @@
 
 An experimental independent implementation of the Kaspa protocol in Blood, tracking Rusty Kaspa v2.3.0 (commit `2607c4629fe3eddad4e957247c6955358fc96e04`).
 
-**Not a live node or production wallet.** The current v0.9 checkpoint is an offline compatibility prototype. No peer connections, sync, mainnet operation, key custody or transaction signing. The goal is an independently validating Blood-native node, following [Kaspa's KIP-1 migration approach](https://github.com/kaspanet/kips/blob/master/kip-0001.md).
+**Experimental, not a synced node or production wallet.** The current v0.10 development code implements bounded consensus, state, storage and native protocol components in Blood. Genuine local reference-network tests are verified; public peers, full synchronization, mainnet operation, key custody and transaction signing are not enabled. The goal is the entire Kaspa implementation in Blood, with Rusty Kaspa used only as an independent reference, following [Kaspa's KIP-1 migration approach](https://github.com/kaspanet/kips/blob/master/kip-0001.md).
 
 ## Build and test
 Use the Blood 0.0.22 toolchain and a supported native compiler (Linux verification used Clang 19.1.7). From `blood-port/core-workspace`:
@@ -44,7 +44,46 @@ Recent integration modules: [derived header consensus](blood-port/header-consens
 
 These are separately bounded implementations, not an integrated live node. See [full migration roadmap](blood-port/KIP1-BLOOD-ROADMAP.md) and [upstream 70-crate inventory](blood-port/upstream-crates-v2.3.0.json).
 
-## Latest verified development checkpoints
+## Current checkpoint (2026-12-25 UTC)
+
+| Working Blood-native component | Verified result and scope |
+| --- | --- |
+| [Combined P2P bootstrap and RPC](blood-port/node-p2p-rpc-checkpoint-loopback/README.md) | Same native Blood process retrieves and verifies four real genesis response envelopes from a local isolated official reference, then answers 14 exact RPC replies; v10 and v11 both pass. |
+| [Real reference RPC](blood-port/node-rpc-rust-reference/README.md) / [genesis parity](blood-port/node-rpc-genesis-parity/README.md) | Native Blood queried an actual official reference; corrected count, DAG information and subnetwork replies match its bytes. |
+| [Real relay response](blood-port/node-relay-reference-intake/README.md) | Actual local Rust reference gave known genesis relay data; exact routes, canonical identities and commitments checked. |
+| [Real TN10 header bundle](blood-port/tn10-header-bundle-context/README.md) / [frontier](blood-port/tn10-frontier-scheduler/README.md) | 251 actual canonical headers passed declared-target work; 42 missing-history references identified, never transmitted to public peers. Required predecessor status, DAA/PMT and pruning authority still incomplete. |
+| [Actual historical state and sequence replay](blood-port/archive-ordinary-replay-later/README.md) | 320 authentic archived states with signed transactions, rewards, exact sequence and UTXO roots; 422 final unspent outputs. Explicit custom archive skip-PoW, not live consensus. |
+| [Larger signed transaction state](blood-port/historical-indexed-state-replay/README.md) | Selected genuine root-bound archival transitions, including actual nonzero storage mass and final 6,820-output state. Not all 5,001 blocks native-replayed. |
+| [64-shard disk state](blood-port/archive-indexed-persistent-state/README.md) | Actual 6,820-output state and inverse, five changed shards and 59 reused; native process killed mid-staging, fresh process resumed and another independently rebuilt exact state. |
+| [Current signed transaction evidence](blood-port/tn10-transaction-evidence/README.md) | 237 exact complete bodies, 576 transactions, 12 original known-input signatures and two distinct genuine multi-input transactions with exact fee and storage mass. Public producer values do not prove accepted UTXO membership. |
+| [Current evidence coordinator](blood-port/tn10-node-evidence-coordinator/README.md) / [candidate storage](blood-port/node-candidate-storage/README.md) | Actual header/body/signature evidence and durable candidate recovery are integrated. Incomplete authenticated consensus and state correctly prevent every current UTXO write. |
+
+**Current limitations:** no public-network initial sync; no non-genesis
+current block admitted. Bounded fixtures and explicit offline archive
+rules are not proof of mainnet compatibility. No production wallet,
+mining or signing. The goal remains a complete independent implementation,
+not a Rust wrapper.
+
+### Run the native historical CLI
+
+A clean 1,587-file public checkout at commit `5897382` independently
+restored all three compressed fixture checkpoints, rebuilt the native
+Blood historical CLI, and passed its eight process checks. The executable
+computes the actual archival transaction, fee, reward and state/sequence
+commitments without a Rust program.
+
+```sh
+bash blood-port/archive-replay-cli/build.sh /absolute/path/blood-archive-lab
+/absolute/path/blood-archive-lab --offline-lab replay-first-spend
+python3 blood-port/archive-replay-cli/smoke.py /absolute/path/blood-archive-lab
+```
+
+For full source regeneration, some public fixture receipts are stored
+as deterministic compressed ASCII chunks to keep the repository compact.
+Use the corresponding `materialize.py` instructions in each module.
+These restore exact original bytes only, not production chain state.
+
+## Earlier verified development checkpoints
 
 The following checks are real Blood execution, with Rusty Kaspa v2.3.0 retained only as an independent reference. They do **not** establish an independently validating synced node.
 
@@ -56,7 +95,7 @@ The following checks are real Blood execution, with Rusty Kaspa v2.3.0 retained 
 | Genesis and initial state | 29/29 VM/native; TN10/devnet/simnet empty commitment verified; mainnet historical checkpoint explicitly requires authenticated import. First-child archival checks 46/46 VM/native under pinned custom historical parameters, not live-network admission. |
 | UTXO commitments and persistence | Exact MuHash3072 roots, typed consensus serialization, durable journal, imported snapshot review, root-mismatch refusal, crash recovery and reversible state checkpoints. |
 | Linked state replay | 11/11 native and 10/10 default-VM selected tests; two genuine upstream historical signatures, second spends first output, 3 independently predicted MuHash commitments and exact reversible net diff. Combined two-signature VM test is explicitly resource-limited. |
-| Cryptographic scripts | Pure public Schnorr/ECDSA verification, genuine signed single-input context, genuine upstream 2-of-4 P2SH Schnorr native verification, bounded v1 and covenant context. Genuine signed v1 and fully signed multi-input standard positives remain outstanding. |
+| Cryptographic scripts | Pure public Schnorr/ECDSA verification, genuine signed single-input context, genuine upstream 2-of-4 P2SH Schnorr native verification, bounded v1 and covenant context. Two distinct genuine current signed multi-input transactions pass native signature and exact fee/storage-mass checks from verified public producer-output evidence. Accepted UTXO membership and genuine signed v1 positives remain outstanding. |
 | DAG/pruning | Integrated moving-root intervals with future-covering set, historical/synthetic independent ancestry checks, canonical local snapshot restore and safe pruning, proof structure and actual per-level derived GHOSTDAG with archived PoW checks. MLS comparison/full proof authentication and real pruning imports remain unverified. |
 
 ### Actual local Rust reference interoperability

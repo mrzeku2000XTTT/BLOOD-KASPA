@@ -82,6 +82,7 @@ On every relevant assignment: map exact source feature and network-specific acti
 - Prepared, not scored: the staged forward map, reverse map, and seven changed shards each open one frame, and that frame's removes and adds account for the replayed row count. Native 81/81. The VM still refuses that host test. This is not the append commit. See `../next-tn10-nonzero-append-image/README.md`.
 - Prepared, not scored: parsing the staged forward replay finds 236 rows and exactly one highest key, byte 22, holding 234. The other 235 keys start with byte 20. The reverse replay parses to 235 keys that start with byte 21. Native 81/81. The VM still refuses that host test. This is not the append commit. See `../next-tn10-nonzero-append-image/README.md`.
 - Prepared, not scored: those chain keys carry indexes 0 through 234 once each, and each reverse key carries the hash stored at that same index. Native 81/81. The VM still refuses that host test. This is not the append commit. See `../next-tn10-nonzero-append-image/README.md`.
+- Prepared, not scored: the staged forward before-image is revision 1 with highest 233. Indexes 0 through 233 match the replayed hashes, and index 234 is only in the replay. Native 81/81. The VM still refuses that host test. This is not the append commit. See `../next-tn10-nonzero-append-image/README.md`.
 - Main remains owner-controlled. No real funds or mainnet testing without separate scope.
 
 This register does not change the protocol or assign completion to Rust-backed wrappers. Read it alongside `../NORTH_STAR.md`.

@@ -251,6 +251,76 @@ priv fn rows_differ_by(before: [Row], after: [Row], removes: u64, adds: u64) -> 
     dropped == removes && inserted == adds
 }
 
+priv fn count_row(rows: [Row], key: [u8], value: [u8]) -> u64 {
+    let n: u64 = 0
+    for i in 0..rows.len() {
+        if rows[i].key == key && rows[i].value == value {
+            n = n + 1
+        }
+    }
+    n
+}
+
+priv struct FrameChange {
+    removed: Vec<Row>,
+    added: Vec<Row>,
+}
+
+priv fn frame_change(object: [u8]) -> Option<FrameChange> {
+    if object.len() < 24 || !(object[0..8] == b"KBBREDO1") { return .None }
+    let before_len = le_at(object, 8, 4)
+    let log_len = le_at(object, 12, 4)
+    if object.len() != 16 + before_len + log_len || log_len <= 24 { return .None }
+    let log = object[16 + before_len..object.len()]
+    let .Some(raw) = unphysical(log[24..log.len()]) else { return .None }
+    if raw.len() < 16 || !(raw[0..4] == b"FRM1") { return .None }
+    let body_len = le_at(raw, 4, 4)
+    if raw.len() != 12 + body_len + 4 { return .None }
+    let body = raw[12..12 + body_len]
+    if body.len() < 32 { return .None }
+    let removes = le_at(body, 24, 2)
+    let adds = le_at(body, 26, 2)
+    let image_len = le_at(body, 28, 4)
+    if image_len > body.len() - 32 { return .None }
+    let end = body.len() - image_len
+    let .Some(removed) = read_rows(body, 32, removes, end) else { return .None }
+    let .Some(added) = read_rows(body, removed.end, adds, end) else { return .None }
+    if added.end != end { return .None }
+    let gone = removed.rows
+    let extra = added.rows
+    .Some(FrameChange { removed: move gone, added: move extra })
+}
+
+priv fn frame_lists_gap(object: [u8], before: [Row], after: [Row]) -> bool {
+    let .Some(change) = frame_change(object) else { return false }
+    for i in 0..change.removed.len() {
+        if count_row(before, change.removed[i].key, change.removed[i].value) != 1 { return false }
+        if count_row(after, change.removed[i].key, change.removed[i].value) != 0 { return false }
+        if count_row(change.removed, change.removed[i].key, change.removed[i].value) != 1 { return false }
+    }
+    let dropped: u64 = 0
+    for i in 0..before.len() {
+        if count_row(after, before[i].key, before[i].value) == 0 {
+            if count_row(change.removed, before[i].key, before[i].value) != 1 { return false }
+            dropped = dropped + 1
+        }
+    }
+    if dropped != change.removed.len() { return false }
+    for i in 0..change.added.len() {
+        if count_row(after, change.added[i].key, change.added[i].value) != 1 { return false }
+        if count_row(before, change.added[i].key, change.added[i].value) != 0 { return false }
+        if count_row(change.added, change.added[i].key, change.added[i].value) != 1 { return false }
+    }
+    let inserted: u64 = 0
+    for i in 0..after.len() {
+        if count_row(before, after[i].key, after[i].value) == 0 {
+            if count_row(change.added, after[i].key, after[i].value) != 1 { return false }
+            inserted = inserted + 1
+        }
+    }
+    inserted == change.added.len()
+}
+
 priv fn must_stage(dir: std.test.TempDir, tag: str, bytes: Vec<u8>, digest: Vec<u8>) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
     let .Some(name) = store_file_name(tag, digest) else { return false }
     let path = dir.join(name)?
@@ -663,6 +733,7 @@ test "stage row 695 store files and refuse the active pointer" {
         let .Some(shard_old) = image_rows(shard_before) else { assert false; return }
         let .Some(shard_new) = image_rows(shard_replay) else { assert false; return }
         assert rows_differ_by(shard_old, shard_new, shard_open.removes, shard_open.adds)
+        assert frame_lists_gap(original, shard_old, shard_new)
         let changed: Vec<u64> = [22, 26, 28, 30, 42, 44]
         let images: Vec<Vec<u8>> = [
             hx(b"42a71954592431eee1aa75120fccd5d6c0cb9f6ce1cc2f35a5287240900f4d78"),
@@ -691,6 +762,7 @@ test "stage row 695 store files and refuse the active pointer" {
             let .Some(old_rows) = image_rows(old_image) else { assert false; return }
             let .Some(new_rows) = image_rows(replayed) else { assert false; return }
             assert rows_differ_by(old_rows, new_rows, opened.removes, opened.adds)
+            assert frame_lists_gap(saved, old_rows, new_rows)
         }
         let quiet: u64 = 0
         for i in 0..64 {

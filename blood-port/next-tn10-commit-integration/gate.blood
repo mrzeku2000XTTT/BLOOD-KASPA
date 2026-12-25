@@ -1,0 +1,125 @@
+// Candidate-specific current storage gate: independently reopened evidence
+// and exact local empty-genesis laboratory journal. No current issuer.
+namespace kaspa.tn10_commit_gate
+@derive(Copy,Eq)
+pub enum Error{Binding,Generation,Genesis,Snapshot,Journal,Incomplete,Candidate,Body,PlanBinding,MissingBody,MissingSelected,MissingParent,CurrentAuthority}
+pub struct Pins{pub lifecycle:Vec<u8>,pub generation:Vec<u8>,pub catalog:Vec<u8>}
+pub struct Pair{pub image:Vec<u8>,pub wal:Vec<u8>}
+pub struct Report{
+ pub id:Vec<u8>,pub genesis:Vec<u8>,pub genesis_root:Vec<u8>,pub source:Vec<u8>,
+ pub lifecycle:Vec<u8>,pub generation:Vec<u8>,pub catalog:Vec<u8>,pub selected:Option<Vec<u8>>,
+ pub selected_authority:bool,pub parent_matches_local_tip:bool,
+ pub declared_root:Vec<u8>,pub body_root:Vec<u8>,pub body_digest:Option<Vec<u8>>,pub body_isolated:bool,
+ pub barriers:Vec<kaspa.tn10_node_pipeline.Barrier>,pub revision:u64,pub image_sha:Vec<u8>,pub wal_sha:Vec<u8>
+}
+pub struct Bound{priv report:Report,priv image:kaspa.persist.Snapshot,priv wal:Vec<u8>}
+pub struct CurrentPlan{priv pin:Vec<u8>}
+
+priv fn copy(a:[u8])->Vec<u8>{let v:Vec<u8>=[];v.push_bytes(a);move v}
+priv fn sha(a:[u8])->Vec<u8>{copy(std.crypto.sha256(a))}
+priv fn pkey(p:u8,a:[u8])->Vec<u8>{let v:Vec<u8>=[p];v.push_bytes(a);move v}
+priv fn metadata(genesis:[u8])->Vec<kaspa.persist.Row>{
+ let z=Vec.filled(8,0u8);let tag=copy(b"KB10COMMITREVIEW");tag.push_bytes(genesis)
+ [kaspa.persist.Row{key:pkey(20,z),value:copy(genesis)},
+  kaspa.persist.Row{key:pkey(21,genesis),value:z.clone()},
+  kaspa.persist.Row{key:[22],value:z.clone()},kaspa.persist.Row{key:[28,1],value:move tag}]
+}
+priv fn local_genesis(v:kaspa.tn10_node_startup.View)->Result<kaspa.tn10_local_authority.LocalSummary,Error>{
+ let .Ok(r)=kaspa.tn10_node_startup.readiness(v) else{return .Err(.Genesis)}
+ let l=r.genesis
+ if !r.clean_shutdown||!r.genesis_checkpoint_verified||r.synced||r.current_active_utxo||r.current_admission_allowed||
+    l.known_status_rows!=1||!l.local_genesis_body_known||!l.genesis_pruning_comparison_verified||
+    l.current_history_authenticated||l.genesis_id.len()!=32{return .Err(.Genesis)}
+ let .Some(b)=kaspa.genesis_bootstrap.bootstrap(.Testnet10) else{return .Err(.Genesis)}
+ let .Some(s)=kaspa.genesis_bootstrap.verified_initial_utxo(b) else{return .Err(.Genesis)}
+ let m=kaspa.genesis_bootstrap.metadata(b)
+ if m.genesis_hash!=l.genesis_id||m.header_utxo_commitment!=l.empty_utxo_root||
+    kaspa.utxocommitment.root(s)!=.Some(l.empty_utxo_root.clone())||kaspa.utxostate.count(kaspa.utxocommitment.current(s))!=0{return .Err(.Genesis)}
+ .Ok(l)
+}
+// New deterministic staging projection, not the native genesis checkpoint
+// file nor a serialized RocksDB VirtualState. Pure and never written here.
+pub fn genesis_pair(v:kaspa.tn10_node_startup.View)->Result<Pair,Error>{
+ let l=local_genesis(v)?
+ let .Ok(image)=kaspa.replay.open_initial([],metadata(l.genesis_id)) else{return .Err(.Snapshot)}
+ if !kaspa.journalstate.valid_witness(image,0,kaspa.journalstate.Witness{records:[],metadata:metadata(l.genesis_id)}){return .Err(.Snapshot)}
+ .Ok(Pair{image:kaspa.persist.encode(image),wal:kaspa.journal.wal_header(image)})
+}
+priv fn pristine(expected:Pair,cp:[u8],wal:[u8])->Result<kaspa.persist.Snapshot,Error>{
+ if cp.len()>65536||wal.len()>131072{return .Err(.Snapshot)}
+ let .Ok(s)=kaspa.persist.decode(cp) else{return .Err(.Snapshot)}
+ let .Ok(r)=kaspa.journal.replay(s,wal) else{return .Err(.Journal)}
+ if r.incomplete_tail||r.valid_bytes!=wal.len(){return .Err(.Incomplete)}
+ if r.frames!=0||kaspa.persist.revision(r.snapshot)!=0||kaspa.persist.encode(r.snapshot)!=expected.image||
+    cp!=expected.image||wal!=expected.wal{return .Err(.Snapshot)}
+ .Ok(r.snapshot.clone())
+}
+pub fn bind(v:kaspa.tn10_node_startup.View,id:[u8],pins:Pins,cp:[u8],wal:[u8])->Result<Bound,Error>{
+ let l=local_genesis(v)?
+ let .Some(recovered)=kaspa.tn10_node_startup.query(v) else{return .Err(.Candidate)}
+ let g=kaspa.tn10_sync_progress.generation_digest(recovered);let cat=kaspa.tn10_sync_progress.catalog_digest(recovered)
+ let life=kaspa.tn10_node_startup.startup_digest(v)
+ if pins.lifecycle!=life||pins.generation!=g||pins.catalog!=cat{return .Err(.Generation)}
+ let .Ok(q)=kaspa.tn10_node_startup.candidate(v,id) else{return .Err(.Candidate)}
+ let p=kaspa.tn10_sync_progress.progress(recovered);let .Ok(st)=kaspa.tn10_sync_progress.inspect(p) else{return .Err(.Binding)}
+ let rows=kaspa.tn10_sync_progress.current_inputs(p);let n=q.row.row
+ if n>=rows.len()||rows[n].id!=id||q.row.id!=id||q.ancestry.id!=id||q.write_blocked.id!=id||
+    q.admitted_current||q.row.live_admission_allowed||q.row.write_allowed||q.row.barriers!=q.write_blocked.barriers||
+    !q.write_blocked.barriers.contains(.DurableCurrentTn10Authority)||q.local_status!=.MissingAuthenticatedStatus{return .Err(.Binding)}
+ let .Some(h)=kaspa.header.parse_preimage(rows[n].preimage) else{return .Err(.Binding)}
+ if !kaspa.header.matches_preimage_hash(rows[n].preimage,id)||q.row.declared_utxo!=h.utxo_commitment||
+    q.row.declared_sequence!=h.accepted_id_merkle_root{return .Err(.Binding)}
+ let .Ok(context)=kaspa.tn10_bundle.context_for(kaspa.tn10_sync_progress.current_bundle(p),rows[n]) else{return .Err(.Binding)}
+ if context.row!=n||context.proof.hash!=id||!context.proof.passed_declared_target||context.live_admission_allowed{return .Err(.Binding)}
+ let a=kaspa.tn10_node_startup.local_authority(v);let selected=q.row.selected_parent
+ let parent_auth=false;let parent_local=false
+ if selected is .Some(s){
+   if !q.ancestry.direct_ids.contains(s){return .Err(.Binding)}
+   parent_auth=kaspa.tn10_local_authority.local_status(a,s)==.AuthenticatedLocalGenesisBody
+   parent_local=s==l.genesis_id
+ }
+ let iso=false;let digest:Option<Vec<u8>>=.None
+ if q.row.body is .Some(b){
+   if b.block_id!=id||b.root!=h.hash_merkle_root||b.body_digest.len()!=32{return .Err(.Body)}
+   iso=b.outcome is .Accepted(_)
+   if iso{digest=.Some(b.body_digest.clone())}
+ }
+ if iso==q.write_blocked.barriers.contains(.BoundBody){return .Err(.Binding)}
+ let pair=genesis_pair(v)?;let image=pristine(pair,cp,wal)?
+ let rep=Report{id:copy(id),genesis:l.genesis_id.clone(),genesis_root:l.empty_utxo_root.clone(),
+    source:st.source_pin.clone(),lifecycle:move life,generation:move g,catalog:move cat,
+    selected:move selected,selected_authority:parent_auth,parent_matches_local_tip:parent_local,
+    declared_root:h.utxo_commitment.clone(),body_root:h.hash_merkle_root.clone(),body_digest:move digest,body_isolated:iso,
+    barriers:q.write_blocked.barriers.clone(),revision:kaspa.persist.revision(image),image_sha:sha(cp),wal_sha:sha(wal)}
+ .Ok(Bound{report:move rep,image:move image,wal:copy(wal)})
+}
+pub fn report(b:Bound)->Report{b.report.clone()}
+
+// Even a valid offline block-state plan is not current authority. If one
+// is supplied, verify the before image, body digest/root and complete new
+// witness against this exact candidate before returning any refusal. Never
+// call commit or write an after image.
+pub fn prepare_current(b:Bound,proposal:Option<kaspa.blockstate.Plan>)->Result<CurrentPlan,Error>{
+ if proposal is .Some(p){
+    if kaspa.blockstate.before_image(p)!=kaspa.persist.encode(b.image)||kaspa.blockstate.body_root(p)!=b.report.body_root||
+       !b.report.body_isolated{return .Err(.PlanBinding)}
+    let .Ok(after)=kaspa.persist.decode(kaspa.blockstate.after_image(p)) else{return .Err(.PlanBinding)}
+    let zero=Vec.filled(8,0u8);let one=zero.clone();one[0]=1
+    if kaspa.persist.get(after,pkey(20,zero))!=.Some(b.report.genesis.clone())||
+       kaspa.persist.get(after,pkey(21,b.report.genesis))!=.Some(zero.clone())||
+       kaspa.persist.get(after,pkey(20,one))!=.Some(b.report.id.clone())||
+       kaspa.persist.get(after,pkey(21,b.report.id))!=.Some(one.clone())||
+       kaspa.persist.get(after,[22])!=.Some(one.clone()){return .Err(.PlanBinding)}
+    let next=kaspa.blockstate.next_witness(p)
+    if !kaspa.journalstate.valid_witness(after,b.report.revision+1,next){return .Err(.PlanBinding)}
+    let .Ok(root)=kaspa.utxocommitment.from_rows(next.records) else{return .Err(.PlanBinding)}
+    if kaspa.utxocommitment.root(root)!=.Some(b.report.declared_root.clone()){return .Err(.PlanBinding)}
+    let .Ok(out)=kaspa.blockstate.classify(p,b.image,b.wal) else{return .Err(.PlanBinding)}
+    if !(out.status is .BeforeClean)||kaspa.persist.encode(out.snapshot)!=kaspa.persist.encode(b.image){return .Err(.PlanBinding)}
+ }
+ if !b.report.body_isolated{return .Err(.MissingBody)}
+ if b.report.selected.is_none(){return .Err(.MissingSelected)}
+ if !b.report.selected_authority||!b.report.parent_matches_local_tip{return .Err(.MissingParent)}
+ // Real current consensus authority is not implemented; no constructor.
+ .Err(.CurrentAuthority)
+}

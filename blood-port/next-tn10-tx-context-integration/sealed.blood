@@ -1,0 +1,84 @@
+// Stage into the existing native-acquire executable. Caller supplies only
+// candidate ID, never a claimed UTXO entry, header context or status flag.
+namespace kaspa.tn10_native_acquisition
+pub struct TxContextReceipt{
+ pub candidate:Vec<u8>,pub source:Vec<u8>,pub generation:Vec<u8>,pub catalog:Vec<u8>,
+ pub local_genesis_root:Vec<u8>,pub required_root:Vec<u8>,pub roster:kaspa.tn10_tx_roster.Roster,
+ pub producer_scope_available:bool,pub verified_producer_signatures:u64,
+ pub accepted_past_authenticated:bool,pub signature_context_authenticated:bool,
+ pub contextual_rules_complete:bool,pub write_allowed:bool
+}
+@derive(Copy,Eq)
+pub enum TxContextError{Binding,MissingBody,Body,Producer}
+pub fn read_tx_context(v:kaspa.tn10_node_startup.View,id:[u8])->Result<TxContextReceipt,TxContextError>{
+ let .Ok(ready)=kaspa.tn10_node_startup.readiness(v) else{return .Err(.Binding)}
+ if !ready.genesis_checkpoint_verified||!ready.clean_shutdown||ready.local_known_status_rows!=1||ready.synced||
+    ready.current_active_utxo||ready.current_admission_allowed||ready.genesis.current_history_authenticated{
+    return .Err(.Binding)
+ }
+ let .Ok(q)=kaspa.tn10_node_startup.candidate(v,id) else{return .Err(.Binding)}
+ if q.admitted_current || q.row.write_allowed || q.row.live_admission_allowed ||
+    !q.write_blocked.barriers.contains(.RootAuthenticatedAcceptedPastUtxos) ||
+    !q.write_blocked.barriers.contains(.ContextualTransactionRules) ||
+    !q.write_blocked.barriers.contains(.DurableCurrentTn10Authority){return .Err(.Binding)}
+ let .Some(e)=q.row.body else{return .Err(.MissingBody)}
+ if !(e.outcome is .Accepted(_)){return .Err(.MissingBody)}
+ let .Some(state)=kaspa.tn10_node_startup.query(v) else{return .Err(.Binding)}
+ let .Ok(p)=kaspa.tn10_sync_progress.inspect(kaspa.tn10_sync_progress.progress(state)) else{return .Err(.Binding)}
+ let found:Option<kaspa.node_candidates.Item>=.None
+ for item in kaspa.node_candidates.items(kaspa.tn10_sync_progress.catalog_view(state)){
+    if item.id==id&&item.kind==.BodyIsolated&&item.row==q.row.row&&item.source_pin==p.source_pin{
+       if found.is_some()||item.current_admission_allowed{return .Err(.Binding)}
+       found=.Some(item.clone())
+    }
+ }
+ let .Some(item)=found else{return .Err(.MissingBody)}
+ let .Ok(r)=kaspa.tn10_tx_roster.review(item.header,id,item.body) else{return .Err(.Body)}
+ if r.block_id!=e.block_id||r.body_root!=e.root||r.declared_root!=q.row.declared_utxo||
+    r.declared_root!=item.declared_utxo||r.txids!=e.tx_ids||r.full_hashes!=e.full_hashes||
+    r.needs.len()!=e.references.len(){return .Err(.Binding)}
+ for i in 0..r.needs.len(){
+   let x=r.needs[i];let y=e.references[i]
+   if x.ordinal!=y.ordinal||x.input!=y.input_index||x.txid!=y.spending_tx_id||
+       x.previous_id!=y.previous_id||x.previous_index!=y.previous_index{return .Err(.Binding)}
+ }
+ // The existing producer/signature evidence path only opens its actual pinned
+ // source, never uses locally guessed records or authenticated absence.
+ let co=kaspa.tn10_sync_progress.coordinator(kaspa.tn10_sync_progress.progress(state))
+ let joined=kaspa.tn10_node_evidence.join(co)
+ let supplied=false;let confirmed:u64=0
+ if joined is .Ok(j){
+    supplied=true
+    for ordinal in 1..r.txids.len(){
+      let .Ok(d)=kaspa.tn10_node_evidence.diagnose(j,q.row.row,ordinal) else{return .Err(.Producer)}
+      let t=d.transaction
+      if t.id!=r.txids[ordinal]||t.full_hash!=r.full_hashes[ordinal]||t.required_accepted_past_root!=r.declared_root||
+          t.authenticated_prestate_available||t.coinbase_maturity_verified||t.sequence_context_verified||
+          t.historical_context_authenticated||t.live_admission_allowed{return .Err(.Binding)}
+      confirmed+=t.signatures.len()
+    }
+ }
+ .Ok(TxContextReceipt{candidate:r.block_id.clone(),source:p.source_pin.clone(),
+ generation:kaspa.tn10_sync_progress.generation_digest(state),catalog:kaspa.tn10_sync_progress.catalog_digest(state),
+ local_genesis_root:ready.genesis.empty_utxo_root.clone(),required_root:r.declared_root.clone(),roster:move r,
+ producer_scope_available:supplied,verified_producer_signatures:confirmed,accepted_past_authenticated:false,
+ signature_context_authenticated:false,contextual_rules_complete:false,write_allowed:false})
+}
+pub fn tx_context_command()->u8 needs {std.sys.Fs,std.sys.Env,std.sys.Stdio}{
+ let .Some(prefix)=std.sys.Env.arg(1) else{return err("Missing prefix")}
+ let .Some(roster)=std.sys.Env.arg(2) else{return err("Missing roster")}
+ let .Some(pin)=std.sys.Env.arg(3) else{return err("Missing roster pin")}
+ let .Some(text)=std.sys.Env.arg(5) else{return err("Expected tx-context BLOCK_ID")}
+ if std.sys.Env.arg(6).is_some(){return err("Unexpected tx-context arguments")}
+ let .Some(id)=parse_hex(text) else{return err("Invalid candidate ID")}
+ let .Ok(x)=runtime_source(prefix,roster,pin) else{return err("Runtime source refused")}
+ let .Ok(v)=kaspa.tn10_node_startup.read_only(x.p,x.config,x.roster.sources) else{return err("Local view refused")}
+ let .Ok(r)=read_tx_context(v,id) else{return err("Bound transaction context unavailable")}
+ let list="["
+ for i in 0..r.roster.needs.len(){
+   let n=r.roster.needs[i];if i!=0{list="${list},"}
+   list="${list}{\"ordinal\":${n.ordinal},\"input\":${n.input},\"transactionId\":${quote(n.txid)},\"fullHash\":${quote(n.full_hash)},\"previousId\":${quote(n.previous_id)},\"previousIndex\":${n.previous_index}}"
+ }
+ list="${list}]"
+ emit("{\"event\":\"offline-tx-context\",\"candidate\":${quote(r.candidate)},\"source\":${quote(r.source)},\"generation\":${quote(r.generation)},\"catalogue\":${quote(r.catalog)},\"localGenesisRoot\":${quote(r.local_genesis_root)},\"requiredRoot\":${quote(r.required_root)},\"requiredOccurrences\":${r.roster.needs.len()},\"uniqueRequired\":${r.roster.unique_inputs},\"zeroLockTransactions\":${r.roster.zero_lock_transactions},\"needClock\":${r.roster.needs_header_clock.len()},\"unresolvedAuthenticatedOutpoints\":${list},\"producerScopeAvailable\":${jb(r.producer_scope_available)},\"verifiedObservedProducerSignatures\":${r.verified_producer_signatures},\"authenticatedAcceptedPast\":false,\"contextualRulesComplete\":false,\"writeAllowed\":false,\"synced\":false}")
+}

@@ -1,0 +1,52 @@
+// Read-only v11 proof receiver wrapper. No actual socket, peer scheduling,
+// historical authority, proof adoption or storage writes.
+namespace kaspa.pruningwire
+pub const INITIAL_PROOF_WAIT_MS:u64=600000
+pub const MORE_PROOF_WAIT_MS:u64=120000
+pub const TOTAL_PROOF_WAIT_MS:u64=900000
+@derive(Copy,Eq)
+pub enum BudgetError{Config,Request,Clock,FirstTimeout,ChunkTimeout,TotalTimeout,Bounds,Envelope,Wire(Error),Terminal}
+pub struct BudgetedProof{
+ priv state:ProofSession,priv initial:u64,priv last:u64,priv messages:u64,priv bytes:u64,
+ priv max_bytes:u64,priv max_packets:u64,priv terminal:bool
+}
+pub fn begin_budgeted(protocol:u32,route:u32,point:[u8],request_wire:[u8],clock:u64,
+                      byte_cap:u64,packet_cap:u64)->Result<BudgetedProof,BudgetError>{
+ if protocol!=11||clock>std.u64.MAX-TOTAL_PROOF_WAIT_MS||byte_cap==0||byte_cap>MAX_PROOF_WIRE||
+  packet_cap==0||packet_cap>MAX_PROOF_CHUNKS+1{return .Err(.Config)}
+ let .Ok(start)=start_proof(protocol,route,point,0) else{return .Err(.Config)}
+ let .Some(encoded)=kaspa.peerstream.encode_envelope(start.request,128) else{return .Err(.Request)}
+ if encoded!=request_wire{return .Err(.Request)}
+ .Ok(BudgetedProof{state:move start.state,initial:clock,last:clock,messages:0,bytes:0,max_bytes:byte_cap,max_packets:packet_cap,terminal:false})
+}
+priv fn budget_time(first:bool,start:u64,last:u64,now:u64)->Option<BudgetError>{
+ if now<last||now<start{return .Some(.Clock)}
+ if first&&now-last>=INITIAL_PROOF_WAIT_MS{return .Some(.FirstTimeout)}
+ if !first&&now-last>=MORE_PROOF_WAIT_MS{return .Some(.ChunkTimeout)}
+ // Deliberately stricter for final Done: upstream checks total inside
+ // Chunk handling; here delayed completion also cannot produce a receipt.
+ if now-start>TOTAL_PROOF_WAIT_MS{return .Some(.TotalTimeout)}
+ .None
+}
+priv fn budget_poison(mut r:BudgetedProof,e:BudgetError)->Result<Event,BudgetError>{
+ interrupt_proof(mut r.state);r.terminal=true;.Err(e)
+}
+pub fn receive_budgeted(mut r:BudgetedProof,wire:[u8],clock:u64)->Result<Event,BudgetError>{
+ if r.terminal{return .Err(.Terminal)}
+ if budget_time(r.messages==0,r.initial,r.last,clock) is .Some(e){return budget_poison(mut r,e)}
+ if wire.len()>MAX_WIRE+16||wire.len()>r.max_bytes-r.bytes||r.messages>=r.max_packets{return budget_poison(mut r,.Bounds)}
+ let .Some(m)=kaspa.peerstream.decode_envelope(wire,MAX_WIRE+16) else{return budget_poison(mut r,.Envelope)}
+ // Lower-level existing decoder has an artificial 120s step clock for
+ // every message. Actual elapsed time is enforced above. Monotone ordinal
+ // timestamps preserve its sequencing checks, not pretend wall-clock time.
+ let z=receive_proof(mut r.state,m,r.messages+1)
+ if z is .Err(e){return budget_poison(mut r,.Wire(e))}
+ let .Ok(event)=z else{return budget_poison(mut r,.Terminal)}
+ r.messages+=1;r.bytes+=wire.len();r.last=clock
+ if event==.Done{r.terminal=true}
+ .Ok(event)
+}
+pub fn budget_review(r:BudgetedProof)->Option<ProofReview>{proof_review(r.state)}
+pub fn budget_bytes(r:BudgetedProof)->u64{r.bytes}
+pub fn budget_packets(r:BudgetedProof)->u64{r.messages}
+pub fn budget_abort(mut r:BudgetedProof){if !r.terminal{interrupt_proof(mut r.state);r.terminal=true}}

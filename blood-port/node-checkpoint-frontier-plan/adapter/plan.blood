@@ -1,0 +1,62 @@
+// Offline integration: actual combined P2P/RPC captured genesis, separately
+// proof-verified current archive bundle, deterministic request planning only.
+namespace kaspa.checkpoint_frontier
+@derive(Copy,Eq)
+pub enum Error {Binding,Visibility,Planning,Authority,Wire}
+pub struct Anchor {priv session:kaspa.checkpoint.Session}
+pub struct BoundPlan {priv checkpoint:kaspa.checkpoint.Session,priv planned:kaspa.tn10_frontier.Plan}
+pub struct Summary {
+    trusted_genesis:Vec<u8>,received_evidence_pairs:u64,
+    bundle_pin:Vec<u8>,visible_count:u64,request_count:u64,
+    direct_missing:u64,higher_missing:u64,pruning_missing:u64,
+    direct_ready:u64,complete_context:u64,ibd_ready:u64,live_ready:u64,
+    transmission_allowed:bool
+}
+pub fn open(c:kaspa.checkpoint.Capture)->Option<Anchor> {
+    let .Some(s)=kaspa.checkpoint.bootstrap(c) else{return .None}
+    let summary=kaspa.checkpoint.summary(s)
+    if summary.received_pairs!=0 || summary.pending.is_some() || summary.evidence_head!=summary.trusted_genesis{return .None}
+    .Some(Anchor {session:move s})
+}
+pub fn checkpoint(a:Anchor)->Option<Vec<u8>> {kaspa.checkpoint.image(a.session)}
+pub fn create(a:Anchor,b:kaspa.tn10_bundle.VerifiedBundle,input:Vec<kaspa.tn10_bundle.Input>,
+             visible:[u64],batch:u64,first_route:u32)->Result<BoundPlan,Error> {
+    // The archive independently has its separate pinned proof witness; a
+    // verified actual genesis is NOT evidence for history linking to it.
+    let .Ok(s)=kaspa.tn10_frontier.prepare(b,input) else{return .Err(.Binding)}
+    let .Ok(_)=kaspa.tn10_frontier.reveal_rows(mut s,visible) else{return .Err(.Visibility)}
+    let .Ok(p)=kaspa.tn10_frontier.make_plan(s,batch,first_route) else{return .Err(.Planning)}
+    let t=kaspa.tn10_frontier.summary(p)
+    if t.full_context_ready_count!=0 || t.ibd_body_ready_count!=0 || t.live_admission_count!=0{return .Err(.Authority)}
+    for row in kaspa.tn10_frontier.row_waits(p) {
+        if !row.proof_verified_in_bundle || row.predecessor_status_authenticated || row.processing_pruning_authenticated ||
+            row.historical_clock_verified || row.daa_window_authenticated || row.pmt_window_authenticated ||
+            row.ibd_body_fetch_allowed || row.live_admission_allowed{return .Err(.Authority)}
+    }
+    for item in kaspa.tn10_frontier.dry_run_batches(p) {
+        // These are merely bounded request intentions. No transport handle
+        // or send operation exists in this module.
+        if item.transmission_allowed || item.payload_field!=10 || item.request_id==0{return .Err(.Authority)}
+        let .Some(w)=kaspa.peerstream.decode_envelope(item.envelope,65536) else{return .Err(.Wire)}
+        if w.payload_field!=10 || w.request_id!=item.request_id || w.response_id!=0 || w.payload!=item.nested_payload{return .Err(.Wire)}
+        let .Some(msg)=kaspa.peersync.decode_payload(10,w.payload) else{return .Err(.Wire)}
+        let .RequestRelayBlocks(ids)=msg else{return .Err(.Wire)}
+        if ids!=item.ids{return .Err(.Wire)}
+    }
+    .Ok(BoundPlan {checkpoint:a.session.clone(),planned:move p})
+}
+pub fn summary(p:BoundPlan)->Summary {
+    let c=kaspa.checkpoint.summary(p.checkpoint)
+    let t=kaspa.tn10_frontier.summary(p.planned)
+    Summary {trusted_genesis:c.trusted_genesis.clone(),received_evidence_pairs:c.received_pairs,
+        bundle_pin:t.bundle_pin.clone(),visible_count:t.visible_count,request_count:t.request_count,
+        direct_missing:t.external_direct_count,higher_missing:t.external_higher_only_count,pruning_missing:t.external_declared_pruning_only_count,
+        direct_ready:t.direct_ready_count,complete_context:t.full_context_ready_count,ibd_ready:t.ibd_body_ready_count,
+        live_ready:t.live_admission_count,transmission_allowed:false}
+}
+pub fn batches(p:BoundPlan)->Vec<kaspa.tn10_frontier.DryRunBatch> {
+    kaspa.tn10_frontier.dry_run_batches(p.planned)
+}
+pub fn plan_checkpoint(p:BoundPlan)->Option<Vec<u8>>{
+    kaspa.checkpoint.image(p.checkpoint)
+}

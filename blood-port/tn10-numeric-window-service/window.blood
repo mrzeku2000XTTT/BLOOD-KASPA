@@ -1,0 +1,222 @@
+// Full-capacity current TN10 conditional numeric service. Sorted-cache
+// linear merge + incrementally maintained wide target sum. A caller's
+// numeric roster is NEVER historical consensus authority.
+namespace kaspa.tn10_numeric_window
+pub const DAA_CAP:u64=661
+pub const PMT_CAP:u64=27
+pub const MAX_MERGE:u64=248
+pub const THRESHOLD:u64=26440
+pub const CUTOVER:u64=88657000
+@derive(Copy,Eq)
+pub enum Error {Bounds,InvalidRecord,CacheNotFull,Order,Duplicate,SourceMismatch,MissingAuthenticatedHistory,Arithmetic}
+struct Sample { record:kaspa.daa_consensus.TrustedRecord,target:std.bigint.BigInt }
+pub struct NumericCache {
+    priv owner:kaspa.daa_consensus.TrustedRecord,
+    priv daa:Vec<Sample>,priv median:Vec<kaspa.daa_consensus.TrustedRecord>,
+    priv target_sum:std.bigint.BigInt
+}
+pub struct Snapshot {
+    pub owner:kaspa.daa_consensus.TrustedRecord,
+    pub daa:Vec<kaspa.daa_consensus.TrustedRecord>,pub median:Vec<kaspa.daa_consensus.TrustedRecord>,
+    pub pin:Vec<u8>,pub consensus_authority:bool
+}
+pub struct Evaluation {
+    pub expected_daa:u64,pub expected_bits:u32,pub expected_pmt:u64,pub eligible_count:u64,
+    pub daa_added:Vec<Vec<u8>>,pub pmt_added:Vec<Vec<u8>>,pub excluded_non_daa:Vec<Vec<u8>>,
+    pub excluded_min_id:Vec<u8>,pub score_matches:bool,pub bits_match:bool,pub timestamp_strictly_newer:bool,
+    pub merge_key_comparisons:u64,pub aggregate_additions:u64,pub aggregate_subtractions:u64,
+    pub daa_extrema_rows_scanned:u64,pub cache_target_redecode_count:u64,
+    pub conditional_next:Option<NumericCache>,pub consensus_authority:bool
+}
+fn cmp_be(a:[u8],b:[u8])->std.Ordering {
+    for i in 0..a.len(){if a[i]<b[i]{return .Less};if a[i]>b[i]{return .Greater}}
+    .Equal
+}
+fn cmp(a:kaspa.daa_consensus.TrustedRecord,b:kaspa.daa_consensus.TrustedRecord)->std.Ordering{
+    let v=cmp_be(a.blue_work_be,b.blue_work_be)
+    if v is .Equal{cmp_be(a.block_id,b.block_id)}else{v}
+}
+fn desc(a:kaspa.daa_consensus.TrustedRecord,b:kaspa.daa_consensus.TrustedRecord)->std.Ordering{cmp(b,a)}
+fn equal(a:kaspa.daa_consensus.TrustedRecord,b:kaspa.daa_consensus.TrustedRecord)->bool{
+    a.block_id==b.block_id&&a.blue_work_be==b.blue_work_be&&a.blue_score==b.blue_score&&
+        a.daa_score==b.daa_score&&a.bits==b.bits&&a.timestamp_ms==b.timestamp_ms
+}
+fn bound()->std.bigint.BigInt{std.bigint.BigInt.sub(std.bigint.BigInt.one().shl(255),std.bigint.BigInt.one())}
+fn target(bits:u32)->Option<std.bigint.BigInt>{
+    let .Some(raw)=kaspa.difficulty.decode_compact_be(bits) else{return .None}
+    if raw.len()!=32||raw[0]>=128{return .None}
+    let x=std.bigint.BigInt.zero()
+    for b in raw{x=std.bigint.BigInt.add(x.shl(8),std.bigint.BigInt.from_u64(b.to_u64()))}
+    if x.is_zero(){return .None};.Some(move x)
+}
+fn be(x:std.bigint.BigInt)->Vec<u8>{
+    let b:Vec<u8>=[];for i in 0..32{b.push((x.shr(8*(31-i)).to_u64_wrapping()&255).to_u8())};b
+}
+fn valid(r:kaspa.daa_consensus.TrustedRecord)->bool{
+    r.block_id.len()==32&&r.blue_work_be.len()==24&&r.daa_score>=CUTOVER&&
+        r.block_id!=Vec.filled(32,0u8)&&r.block_id!=Vec.filled(32,254u8)&&
+        r.block_id!=[248u8,150,163,3,72,115,190,23,57,252,67,89,35,104,153,253,61,101,210,188,148,249,120,13,240,208,218,62,177,204,67,112]&&
+        r.blue_work_be!=Vec.filled(24,0u8)&&!target(r.bits).is_none()
+}
+fn append(mut b:Vec<u8>,x:[u8]){for v in x{b.push(v)}}
+fn le(mut b:Vec<u8>,x:u64){for i in 0..8{b.push(((x>>(8*i))&255).to_u8())}}
+fn add_record(mut b:Vec<u8>,x:kaspa.daa_consensus.TrustedRecord){
+    append(mut b,x.block_id);append(mut b,x.blue_work_be)
+    le(mut b,x.blue_score);le(mut b,x.daa_score);le(mut b,x.timestamp_ms);le(mut b,x.bits.to_u64())
+}
+fn sha(b:[u8])->Vec<u8>{let out:Vec<u8>=[];for v in std.crypto.sha256(b){out.push(v)};out}
+fn roster_pin(owner:kaspa.daa_consensus.TrustedRecord,daa:[kaspa.daa_consensus.TrustedRecord],median:[kaspa.daa_consensus.TrustedRecord])->Vec<u8>{
+    let b:Vec<u8>=[75,66,78,87,67,48,48,49] // KBNWC001
+    add_record(mut b,owner);le(mut b,daa.len());for r in daa{add_record(mut b,r)}
+    le(mut b,median.len());for r in median{add_record(mut b,r)};sha(b)
+}
+fn daa_records(s:[Sample])->Vec<kaspa.daa_consensus.TrustedRecord>{
+    let out:Vec<kaspa.daa_consensus.TrustedRecord>=[];for x in s{out.push(x.record.clone())};out
+}
+pub fn snapshot(c:NumericCache)->Snapshot{
+    let daa=daa_records(c.daa)
+    Snapshot{owner:c.owner.clone(),daa:daa.clone(),median:c.median.clone(),
+        pin:roster_pin(c.owner,daa,c.median),consensus_authority:false}
+}
+// Diagnostic constructor intentionally requires full-capacity current
+// windows. Absence never invokes below-minimum fallback. Pinned genesis
+// special empty window is handled by the separate genuine genesis bridge.
+pub fn prepare_conditional(owner:kaspa.daa_consensus.TrustedRecord,
+    daa:Vec<kaspa.daa_consensus.TrustedRecord>,median:Vec<kaspa.daa_consensus.TrustedRecord>)->Result<NumericCache,Error>{
+    if daa.len()!=DAA_CAP||median.len()!=PMT_CAP{return .Err(.CacheNotFull)}
+    if !valid(owner){return .Err(.InvalidRecord)}
+    let seen:Map<Vec<u8>,kaspa.daa_consensus.TrustedRecord>=Map.new<Vec<u8>,kaspa.daa_consensus.TrustedRecord>()
+    let samples:Vec<Sample>=[];let sum=std.bigint.BigInt.zero()
+    for i in 0..daa.len(){
+        let x=daa[i]
+        if !valid(x)||x.block_id==owner.block_id||!(cmp_be(x.blue_work_be,owner.blue_work_be) is .Less){return .Err(.InvalidRecord)}
+        if seen.contains(x.block_id){return .Err(.Duplicate)}
+        if i>0&&!(cmp(daa[i-1],x) is .Greater){return .Err(.Order)}
+        let .Some(t)=target(x.bits) else{return .Err(.InvalidRecord)}
+        sum=std.bigint.BigInt.add(sum,t)
+        seen.insert(x.block_id.clone(),x.clone());samples.push(Sample{record:x.clone(),target:move t})
+    }
+    let pseen:Set<Vec<u8>>=Set.new<Vec<u8>>()
+    for i in 0..median.len(){
+        let x=median[i]
+        if !valid(x)||x.block_id==owner.block_id||!(cmp_be(x.blue_work_be,owner.blue_work_be) is .Less){return .Err(.InvalidRecord)}
+        if !pseen.insert(x.block_id.clone()){return .Err(.Duplicate)}
+        if i>0&&!(cmp(median[i-1],x) is .Greater){return .Err(.Order)}
+        if seen.get_view(x.block_id) is .Some(y){if !equal(x,y){return .Err(.SourceMismatch)}}
+    }
+    .Ok(NumericCache{owner:owner.clone(),daa:move samples,median:median.clone(),target_sum:move sum})
+}
+// Restore only a conditional arithmetic cache, against independently saved
+// content pin; reconstruct wide sum from compact targets and verify shape.
+pub fn restore_conditional(s:Snapshot,independent_pin:[u8])->Result<NumericCache,Error>{
+    if s.daa.len()!=DAA_CAP||s.median.len()!=PMT_CAP{return .Err(.CacheNotFull)}
+    if s.owner.block_id.len()!=32||s.owner.blue_work_be.len()!=24{return .Err(.InvalidRecord)}
+    for r in s.daa{if r.block_id.len()!=32||r.blue_work_be.len()!=24{return .Err(.InvalidRecord)}}
+    for r in s.median{if r.block_id.len()!=32||r.blue_work_be.len()!=24{return .Err(.InvalidRecord)}}
+    if s.consensus_authority||independent_pin.len()!=32||s.pin!=independent_pin||
+        roster_pin(s.owner,s.daa,s.median)!=independent_pin{return .Err(.SourceMismatch)}
+    prepare_conditional(s.owner,s.daa,s.median)
+}
+struct Merged {daa:Vec<Sample>,sum:std.bigint.BigInt,compares:u64,added:u64,removed:u64}
+fn merge_daa(cache:NumericCache,new:[Sample])->Merged {
+    let i:u64=0;let j:u64=0;let comparisons:u64=0;let added:u64=0
+    let sum=cache.target_sum.clone()
+    let out:Vec<Sample>=[]
+    while out.len()<DAA_CAP {
+        let pick_new=false
+        if i>=cache.daa.len(){pick_new=true}
+        else if j<new.len(){comparisons+=1;pick_new=cmp(new[j].record,cache.daa[i].record) is .Greater}
+        if pick_new{out.push(new[j].clone());sum=std.bigint.BigInt.add(sum,new[j].target);j+=1;added+=1}
+        else{out.push(cache.daa[i].clone());i+=1}
+    }
+    // Old list is descending; remaining suffix is exactly the eviction set.
+    let removed=cache.daa.len()-i
+    for k in i..cache.daa.len(){sum=std.bigint.BigInt.sub(sum,cache.daa[k].target)}
+    Merged{daa:move out,sum:move sum,compares:comparisons,added:added,removed:removed}
+}
+struct PmtMerged {rows:Vec<kaspa.daa_consensus.TrustedRecord>,compares:u64}
+fn merge_pmt(old:[kaspa.daa_consensus.TrustedRecord],new:[kaspa.daa_consensus.TrustedRecord])->PmtMerged{
+    let i:u64=0;let j:u64=0;let comparisons:u64=0;let out:Vec<kaspa.daa_consensus.TrustedRecord>=[]
+    while out.len()<PMT_CAP{
+        let pick_new=false
+        if i>=old.len(){pick_new=true}
+        else if j<new.len(){comparisons+=1;pick_new=cmp(new[j],old[i]) is .Greater}
+        if pick_new{out.push(new[j].clone());j+=1}else{out.push(old[i].clone());i+=1}
+    }
+    PmtMerged{rows:move out,compares:comparisons}
+}
+struct DaaResult {bits:u32,removed:Vec<u8>}
+fn calc_daa(m:Merged)->Option<DaaResult>{
+    // Exactly the pinned min timestamp tie rule; full capacity always
+    // exceeds 150. Target sum is exact unbounded integer, including overflow
+    // above 256 bits for the complete window.
+    let min:u64=0;let max:u64=0
+    for i in 0..m.daa.len(){
+        let x=m.daa[i].record;let y=m.daa[min].record
+        if x.timestamp_ms<y.timestamp_ms||x.timestamp_ms==y.timestamp_ms&&cmp(x,y) is .Less{min=i}
+        if x.timestamp_ms>max{max=x.timestamp_ms}
+    }
+    let x=m.daa[min];let duration=max-x.record.timestamp_ms
+    let measured=if duration==0{1}else{duration}
+    let n=DAA_CAP-1
+    let sum=std.bigint.BigInt.sub(m.sum,x.target)
+    let avg=try{std.bigint.BigInt.div(sum,std.bigint.BigInt.from_u64(n))?}catch{std.DivByZero{}=>std.bigint.BigInt.zero()}
+    let product=std.bigint.BigInt.mul(avg,std.bigint.BigInt.from_u64(measured))
+    let adjusted=try{std.bigint.BigInt.div(product,std.bigint.BigInt.from_u64(100*40*n))?}catch{std.DivByZero{}=>std.bigint.BigInt.zero()}
+    if adjusted>bound(){adjusted=bound()}
+    let .Some(bits)=kaspa.difficulty.encode_compact_be(be(adjusted)) else{return .None}
+    if target(bits).is_none(){return .None}
+    .Some(DaaResult{bits:bits,removed:x.record.block_id.clone()})
+}
+fn calc_pmt(rows:[kaspa.daa_consensus.TrustedRecord])->Option<u64>{
+    let times:Vec<u64>=[];for r in rows{times.push(r.timestamp_ms)};times.sort()
+    let end=(PMT_CAP+11+1)/2;let sum:u64=0
+    for i in end-11..end{if times[i]>std.u64.MAX-sum{return .None};sum+=times[i]}
+    if sum>std.u64.MAX-5{return .None};.Some((sum+5)/11)
+}
+pub fn evaluate(cache:NumericCache,selected:kaspa.daa_consensus.TrustedRecord,child:kaspa.daa_consensus.TrustedRecord,
+    mergeset_without_parent:Vec<kaspa.daa_consensus.TrustedRecord>)->Result<Evaluation,Error>{
+    if !equal(cache.owner,selected){return .Err(.SourceMismatch)}
+    if mergeset_without_parent.len()>=MAX_MERGE{return .Err(.Bounds)}
+    if !valid(child)||child.block_id==selected.block_id||child.blue_score<=selected.blue_score||child.blue_score-selected.blue_score>mergeset_without_parent.len()+1||
+        !(cmp_be(child.blue_work_be,selected.blue_work_be) is .Greater){return .Err(.InvalidRecord)}
+    let seen:Set<Vec<u8>>=Set.new<Vec<u8>>()
+    seen.insert(child.block_id.clone());seen.insert(selected.block_id.clone())
+    // Cross-window overlap is legitimate, but no new mergeset member may
+    // appear in the selected parent's strict-past roster.
+    for x in cache.daa{if x.record.block_id==child.block_id{return .Err(.Duplicate)};seen.insert(x.record.block_id.clone())}
+    for x in cache.median{if x.block_id==child.block_id{return .Err(.Duplicate)};seen.insert(x.block_id.clone())}
+    let others:Vec<kaspa.daa_consensus.TrustedRecord>=[]
+    for x in mergeset_without_parent{
+        if !valid(x)||!(cmp(selected,x) is .Greater){return .Err(.InvalidRecord)}
+        if !seen.insert(x.block_id.clone()){return .Err(.Duplicate)}
+        others.push(x.clone())
+    }
+    others.sort_by(desc)
+    let all:Vec<kaspa.daa_consensus.TrustedRecord>=[selected.clone()];for x in others{all.push(x.clone())}
+    let threshold=if child.blue_score>THRESHOLD{child.blue_score-THRESHOLD}else{0}
+    let eligible:u64=0;let new_daa:Vec<Sample>=[];let new_pmt:Vec<kaspa.daa_consensus.TrustedRecord>=[]
+    let daa_ids:Vec<Vec<u8>>=[];let pmt_ids:Vec<Vec<u8>>=[];let non:Vec<Vec<u8>>=[]
+    for x in all{
+        if x.blue_score<threshold{non.push(x.block_id.clone());continue}
+        if eligible>=std.u64.MAX-selected.daa_score{return .Err(.Arithmetic)}
+        eligible+=1;let score=selected.daa_score+eligible
+        if score%40==0{
+            let .Some(t)=target(x.bits) else{return .Err(.InvalidRecord)}
+            new_daa.push(Sample{record:x.clone(),target:move t});daa_ids.push(x.block_id.clone())
+        }
+        if score%100==0{new_pmt.push(x.clone());pmt_ids.push(x.block_id.clone())}
+    }
+    // Selected parent and descending remainder preserve ordered local samples.
+    let m=merge_daa(cache,new_daa);let p=merge_pmt(cache.median,new_pmt)
+    let .Some(d)=calc_daa(m) else{return .Err(.Arithmetic)}
+    let .Some(t)=calc_pmt(p.rows) else{return .Err(.Arithmetic)}
+    let score=selected.daa_score+eligible
+    let ds=score==child.daa_score;let db=d.bits==child.bits;let dt=child.timestamp_ms>t
+    let next:Option<NumericCache>=if ds&&db&&dt{.Some(NumericCache{owner:child.clone(),daa:m.daa.clone(),median:p.rows.clone(),target_sum:m.sum.clone()})}else{.None}
+    .Ok(Evaluation{expected_daa:score,expected_bits:d.bits,expected_pmt:t,eligible_count:eligible,
+        daa_added:move daa_ids,pmt_added:move pmt_ids,excluded_non_daa:move non,excluded_min_id:d.removed.clone(),
+        score_matches:ds,bits_match:db,timestamp_strictly_newer:dt,merge_key_comparisons:m.compares+p.compares,
+        aggregate_additions:m.added,aggregate_subtractions:m.removed,daa_extrema_rows_scanned:DAA_CAP,
+        cache_target_redecode_count:0,conditional_next:move next,consensus_authority:false})
+}

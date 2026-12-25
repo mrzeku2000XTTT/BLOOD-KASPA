@@ -1,0 +1,141 @@
+namespace kaspa.txrequestlife
+priv fn auth()->Option<kaspa.tn10_local_authority.LocalAuthority>{
+ let .Ok(a)=kaspa.tn10_local_authority.open_local(kaspa.checkpoint.Capture{locator:v_cap_locator(),done:v_cap_done(),block:v_cap_block(),body:v_cap_body()},v_cap_pin()) else{return .None}
+ .Some(move a)
+}
+priv fn test_scope(owner:u64)->kaspa.txrelaycapture.Scope{kaspa.txrelaycapture.Scope{owner:owner,protocol:11,generation:Vec.filled(32,1u8),source:Vec.filled(32,2u8),lifecycle:Vec.filled(32,3u8)}}
+priv fn policy()->kaspa.txrelaycapture.Policy{kaspa.txrelaycapture.Policy{reported_nearly_synced:true,reported_throttle:false,reported_tps:0}}
+priv fn filters()->kaspa.txrelaycapture.Filters{kaspa.txrelaycapture.Filters{ready:[],orphan:[],accepted:[],in_flight:[]}}
+priv fn init(a:kaspa.tn10_local_authority.LocalAuthority)->Option<Registry>{
+ let .Ok(r)=open(a,test_scope(1),0) else{return .None}
+ .Some(move r)
+}
+priv fn noauth(s:Summary)->bool{!s.request_scope_authenticated&&!s.actual_requests_allowed&&!s.local_mempool_authenticated&&!s.admission_allowed&&!s.synced}
+test "exact deterministic Rust retry predicate only strict one second and not obtained"{
+ assert !reference_retry_due(0,false,0)&&!reference_retry_due(0,false,1000)&&reference_retry_due(0,false,1001)
+ assert !reference_retry_due(0,true,3000)&&!reference_retry_due(100,false,99)
+ assert !reference_retry_due(std.u64.MAX-1000,false,std.u64.MAX)
+ assert reference_retry_due(std.u64.MAX-1001,false,std.u64.MAX)
+}
+test "strict retry supersession old disconnect retains successor unlike reference map Drop"{
+ let .Some(a)=auth() else{assert false;return};let .Some(r)=init(a) else{assert false;return}
+ let s=test_scope(1);let t=test_scope(2)
+ let .Ok(x)=claim(mut r,a,s,v_inv_a(),policy(),filters(),v_req_a(),10,11,12) else{assert false;return}
+ assert registry_rows(r).len()==1&&registry_rows(r)[0].id==v_a()&&registry_rows(r)[0].owner==1
+ assert claim(mut r,a,t,v_inv_a(),policy(),filters(),v_req_a(),1011,1011,1011) is .Err(.NoRequest)
+ let .Ok(y)=claim(mut r,a,t,v_inv_a(),policy(),filters(),v_req_a(),1012,1012,1012) else{assert false;return}
+ assert registry_rows(r).len()==1&&registry_rows(r)[0].owner==2&&registry_rows(r)[0].stamp_ms==1012&&registry_job_count(r)==2
+ assert disconnect(mut r,mut x,a,s,1013) is .Ok(())
+ assert registry_rows(r).len()==1&&registry_rows(r)[0].owner==2&&job_summary(r,x).retained_successor==1
+ assert receive(mut r,mut y,a,t,v_nf_a(),1014) is .Ok(())
+ assert registry_rows(r).len()==0
+ let .Ok(o)=finish(mut r,mut y,a,t,1015) else{assert false;return}
+ assert completed_summary(o).notfound_releases==1&&completed_summary(o).released==1&&registry_job_count(r)==0&&noauth(completed_summary(o))
+ assert kaspa.txrelaycapture.reviewed_responses(completed_review(o))[0].kind==.NotFound
+}
+test "superseded old pending response refuses and releases only remaining own lease"{
+ let .Some(a)=auth() else{assert false;return};let .Some(r)=init(a) else{assert false;return}
+ let s=test_scope(1);let t=test_scope(2)
+ let .Ok(x)=claim(mut r,a,s,v_inv_ab(),policy(),filters(),v_req_ab(),10,11,12) else{assert false;return}
+ let .Ok(y)=claim(mut r,a,t,v_inv_a(),policy(),filters(),v_req_a(),1012,1012,1012) else{assert false;return}
+ assert registry_rows(r).len()==2
+ assert receive(mut r,mut x,a,s,v_tx_a(),1013) is .Err(.StaleOwnership)
+ assert job_phase(x)==.Failed&&registry_rows(r).len()==1&&registry_rows(r)[0].id==v_a()&&registry_rows(r)[0].owner==2
+ assert job_summary(r,x).released==1&&job_summary(r,x).retained_successor==1
+ assert receive(mut r,mut y,a,t,v_tx_a(),1014) is .Ok(())
+ let .Ok(o)=finish(mut r,mut y,a,t,1015) else{assert false;return}
+ assert completed_summary(o).transaction_releases==1&&noauth(completed_summary(o))
+}
+test "exact ordered Transaction and NotFound each release one diagnostic scope"{
+ let .Some(a)=auth() else{assert false;return};let .Some(r)=init(a) else{assert false;return}
+ let s=test_scope(1)
+ let .Ok(j)=claim(mut r,a,s,v_inv_ab(),policy(),filters(),v_req_ab(),10,11,12) else{assert false;return}
+ assert receive(mut r,mut j,a,s,v_tx_a(),13) is .Ok(())
+ assert registry_rows(r).len()==1&&registry_rows(r)[0].id==v_b()&&job_summary(r,j).transaction_releases==1
+ assert receive(mut r,mut j,a,s,v_nf_b(),14) is .Ok(())
+ assert registry_rows(r).len()==0&&job_phase(j)==.ResponsesComplete
+ let .Ok(o)=finish(mut r,mut j,a,s,15) else{assert false;return}
+ let q=completed_summary(o);let e=kaspa.txrelaycapture.reviewed_responses(completed_review(o))
+ assert q.released==2&&q.responses==2&&q.transaction_releases==1&&q.notfound_releases==1&&noauth(q)
+ let .Some(t)=e[0].transaction else{assert false;return}
+ assert t.id==v_a()&&t.canonical==v_canonical_a()&&t.full_hash==v_full_a()&&e[1].id==v_b()&&e[1].transaction.is_none()
+}
+test "cloned stale job cannot cancel current job after response"{
+ let .Some(a)=auth() else{assert false;return};let .Some(r)=init(a) else{assert false;return}
+ let s=test_scope(1)
+ let .Ok(j)=claim(mut r,a,s,v_inv_ab(),policy(),filters(),v_req_ab(),10,11,12) else{assert false;return}
+ let old=j.clone()
+ assert receive(mut r,mut j,a,s,v_nf_a(),13) is .Ok(())
+ assert disconnect(mut r,mut old,a,s,14) is .Err(.StaleOwnership)
+ assert registry_rows(r).len()==1&&registry_rows(r)[0].id==v_b()
+ assert receive(mut r,mut j,a,s,v_tx_b(),14) is .Ok(())
+ let .Ok(o)=finish(mut r,mut j,a,s,15) else{assert false;return}
+ assert completed_summary(o).responses==2&&noauth(completed_summary(o))
+}
+test "wrong identity fails capture and drops this owner's complete pending scope"{
+ let .Some(a)=auth() else{assert false;return};let .Some(r)=init(a) else{assert false;return}
+ let s=test_scope(1);let t=test_scope(2)
+ let .Ok(j)=claim(mut r,a,s,v_inv_ab(),policy(),filters(),v_req_ab(),10,11,12) else{assert false;return}
+ assert receive(mut r,mut j,a,s,v_tx_b(),13) is .Err(.Capture(.Identity))
+ assert registry_rows(r).len()==0&&registry_job_count(r)==0&&job_phase(j)==.Failed&&job_summary(r,j).released==2
+ let .Ok(x)=claim(mut r,a,t,v_inv_ab(),policy(),filters(),v_req_ab(),14,15,16) else{assert false;return}
+ assert job_ids(x)==[v_a(),v_b()]
+}
+test "disconnect releases remainder without 1s wait or actual negative status"{
+ let .Some(a)=auth() else{assert false;return};let .Some(r)=init(a) else{assert false;return}
+ let s=test_scope(1);let t=test_scope(2)
+ let .Ok(j)=claim(mut r,a,s,v_inv_ab(),policy(),filters(),v_req_ab(),10,11,12) else{assert false;return}
+ assert receive(mut r,mut j,a,s,v_nf_a(),13) is .Ok(())
+ assert disconnect(mut r,mut j,a,s,14) is .Ok(())
+ assert registry_rows(r).len()==0&&registry_job_count(r)==0&&job_phase(j)==.Disconnected&&job_summary(r,j).released==2
+ let .Ok(x)=claim(mut r,a,t,v_inv_ab(),policy(),filters(),v_req_ab(),15,16,17) else{assert false;return}
+ assert job_ids(x)==[v_a(),v_b()]&&noauth(job_summary(r,x))
+}
+test "explicit diagnostic expiry is distinct from retry threshold"{
+ let .Some(a)=auth() else{assert false;return};let .Some(r)=init(a) else{assert false;return}
+ let s=test_scope(1)
+ let .Ok(j)=claim(mut r,a,s,v_inv_a(),policy(),filters(),v_req_a(),10,11,12) else{assert false;return}
+ assert expire(mut r,mut j,a,s,1012) is .Err(.Order)&&registry_rows(r).len()==1
+ assert expire(mut r,mut j,a,s,120011) is .Err(.Order)&&registry_rows(r).len()==1
+ assert expire(mut r,mut j,a,s,120012) is .Ok(())
+ assert job_phase(j)==.Expired&&registry_rows(r).len()==0&&noauth(job_summary(r,j))
+}
+test "duplicate inventory scopes and same owner pending blocked"{
+ let .Some(a)=auth() else{assert false;return};let .Some(r)=init(a) else{assert false;return}
+ let s=test_scope(1)
+ let .Ok(j)=claim(mut r,a,s,v_inv_a_duplicate(),policy(),filters(),v_req_a(),10,11,12) else{assert false;return}
+ assert job_ids(j)==[v_a()]&&registry_rows(r).len()==1
+ assert claim(mut r,a,s,v_inv_b(),policy(),filters(),v_req_b(),13,14,15) is .Err(.OwnerBusy)
+}
+test "invalid caller in-flight or mismatched scope does not mutate registry"{
+ let .Some(a)=auth() else{assert false;return};let .Some(r)=init(a) else{assert false;return}
+ let s=test_scope(1);let t=s.clone();t.generation=Vec.filled(32,4u8)
+ let f=filters();f.in_flight=[v_a()]
+ assert claim(mut r,a,s,v_inv_a(),policy(),f,v_req_a(),10,11,12) is .Err(.Scope)
+ assert claim(mut r,a,t,v_inv_a(),policy(),filters(),v_req_a(),10,11,12) is .Err(.Scope)
+ assert registry_rows(r).len()==0&&registry_job_count(r)==0
+}
+test "wrong owner cannot release another pending lease"{
+ let .Some(a)=auth() else{assert false;return};let .Some(r)=init(a) else{assert false;return}
+ let s=test_scope(1);let t=test_scope(2)
+ let .Ok(j)=claim(mut r,a,s,v_inv_a(),policy(),filters(),v_req_a(),10,11,12) else{assert false;return}
+ assert disconnect(mut r,mut j,a,t,13) is .Err(.Scope)
+ assert receive(mut r,mut j,a,t,v_nf_a(),13) is .Err(.Scope)
+ assert registry_rows(r).len()==1&&registry_rows(r)[0].owner==1
+ assert receive(mut r,mut j,a,s,v_nf_a(),13) is .Ok(())
+ assert finish(mut r,mut j,a,s,14) is .Ok(_)
+}
+test "one-second retry exact without old response authority"{
+ let .Some(a)=auth() else{assert false;return};let .Some(r)=init(a) else{assert false;return}
+ let s=test_scope(1);let t=test_scope(2)
+ let .Ok(j)=claim(mut r,a,s,v_inv_a(),policy(),filters(),v_req_a(),10,11,12) else{assert false;return}
+ assert claim(mut r,a,t,v_inv_a(),policy(),filters(),v_req_a(),1011,1011,1011) is .Err(.NoRequest)
+ assert registry_rows(r)[0].owner==1&&job_phase(j)==.Pending
+}
+test "early finish refuses and drops all owned scopes"{
+ let .Some(a)=auth() else{assert false;return};let .Some(r)=init(a) else{assert false;return}
+ let s=test_scope(1)
+ let .Ok(j)=claim(mut r,a,s,v_inv_ab(),policy(),filters(),v_req_ab(),10,11,12) else{assert false;return}
+ assert finish(mut r,mut j,a,s,13) is .Err(.Order)
+ assert job_phase(j)==.Failed&&registry_rows(r).len()==0&&registry_job_count(r)==0
+}

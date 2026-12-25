@@ -1,0 +1,71 @@
+// Bounded logical selection-map preflight only; no DB/write capability.
+namespace kaspa.virtualreorg
+pub const MAX_CHAIN:u64=1024
+@derive(Copy,Eq)
+pub enum Error{Bounds,Malformed,Map,Path,Scope,Binding,Authority}
+pub struct IndexRow{pub index:u64,pub hash:Vec<u8>}
+pub struct IndexState{priv first:u64,priv hashes:Vec<Vec<u8>>,priv pin:Vec<u8>}
+@derive(Copy,Eq)
+pub enum Kind{DeleteReverse,DeleteForward,WriteReverse,WriteForward,Highest}
+pub struct Operation{pub kind:Kind,pub index:u64,pub hash:Vec<u8>}
+pub struct IndexPlan{priv before:IndexState,priv after:IndexState,priv operations:Vec<Operation>,priv removed:Vec<Vec<u8>>,priv added:Vec<Vec<u8>>,priv common:Vec<u8>,priv pin:Vec<u8>}
+fn hx(s:[u8])->Vec<u8>{let o:Vec<u8>=[];for i in 0..s.len()/2{let a=s[2*i];let b=s[2*i+1];o.push(((if a<=57{a-48}else{a-87})<<4)|(if b<=57{b-48}else{b-87}))};move o}
+fn sha(v:[u8])->Vec<u8>{let o:Vec<u8>=[];for x in std.crypto.sha256(v){o.push(x)};move o}
+fn n(mut b:Vec<u8>,v:u64){for j in 0..8{b.push(((v>>(8*j))&255).to_u8())}}
+fn blob(mut b:Vec<u8>,v:[u8]){n(mut b,v.len());for x in v{b.push(x)}}
+fn hashes(mut b:Vec<u8>,v:[Vec<u8>]){n(mut b,v.len());for x in v{blob(mut b,x)}}
+fn kind(k:Kind)->u8{match k{.DeleteReverse=>0,.DeleteForward=>1,.WriteReverse=>2,.WriteForward=>3,.Highest=>4}}
+fn clone_ids(v:[Vec<u8>])->Vec<Vec<u8>>{let o:Vec<Vec<u8>>=[];for x in v{o.push(x.clone())};move o}
+fn at(v:[Vec<u8>],h:[u8])->Option<u64>{for i in 0..v.len(){if v[i]==h{return .Some(i)}};.None}
+fn index_state(first:u64,ids:[Vec<u8>])->Result<IndexState,Error>{
+ if ids.len()==0||ids.len()>MAX_CHAIN||first>std.u64.MAX-(ids.len()-1){return .Err(.Bounds)}
+ let h:Vec<Vec<u8>>=[]
+ for x in ids{if x.len()!=32||at(h,x).is_some(){return .Err(.Malformed)};h.push(x.clone())}
+ let d:Vec<u8>=[75,66,86,82,73,88,48,49];n(mut d,first);hashes(mut d,h)
+ .Ok(IndexState{first:first,hashes:move h,pin:sha(d)})
+}
+// Input must contain the exact forward and reverse logical maps, no gaps or extras.
+// These are diagnostic rows; a separate opaque receipt supplies authority.
+pub fn open_index(first:u64,highest:u64,forward:[IndexRow],reverse:[IndexRow])->Result<IndexState,Error>{
+ if forward.len()==0||forward.len()>MAX_CHAIN||reverse.len()!=forward.len()||first>highest||highest-first!=forward.len()-1{return .Err(.Bounds)}
+ let ids:Vec<Vec<u8>>=[]
+ for i in 0..forward.len(){let r=forward[i];if r.index!=first+i{return .Err(.Map)};ids.push(r.hash.clone())}
+ let s=index_state(first,ids)?
+ let found:Vec<u64>=[]
+ for r in reverse{
+  if r.index<first||r.index>highest||r.hash!=s.hashes[r.index-first]{return .Err(.Map)}
+  for x in found{if x==r.index{return .Err(.Map)}};found.push(r.index)
+ }
+ .Ok(move s)
+}
+pub fn index_pin(s:IndexState)->Vec<u8>{s.pin.clone()}
+pub fn index_tip(s:IndexState)->IndexRow{IndexRow{index:s.first+(s.hashes.len()-1),hash:s.hashes[s.hashes.len()-1].clone()}}
+pub fn index_rows(s:IndexState)->Vec<IndexRow>{let v:Vec<IndexRow>=[];for i in 0..s.hashes.len(){v.push(IndexRow{index:s.first+i,hash:s.hashes[i].clone()})};move v}
+pub fn plan_pin(p:IndexPlan)->Vec<u8>{p.pin.clone()}
+pub fn plan_ops(p:IndexPlan)->Vec<Operation>{p.operations.clone()}
+pub fn plan_before(p:IndexPlan)->IndexState{p.before.clone()}
+pub fn plan_after(p:IndexPlan)->IndexState{p.after.clone()}
+pub fn plan_common(p:IndexPlan)->Vec<u8>{p.common.clone()}
+pub fn plan_removed(p:IndexPlan)->Vec<Vec<u8>>{p.removed.clone()}
+pub fn plan_added(p:IndexPlan)->Vec<Vec<u8>>{p.added.clone()}
+// Exact order emitted by pinned SelectedChainStore::apply_changes. Stricter
+// preflight guarantees a real suffix removal, no duplicate map identities,
+// no overflow, a retained common and no forged remove/re-add path.
+pub fn plan_index(s:IndexState,removed:[Vec<u8>],added:[Vec<u8>])->Result<IndexPlan,Error>{
+ if removed.len()>=s.hashes.len()||added.len()>MAX_CHAIN||s.hashes.len()-removed.len()>MAX_CHAIN-added.len(){return .Err(.Bounds)}
+ let retained=s.hashes.len()-removed.len()
+ let common=s.hashes[retained-1].clone();let old=index_tip(s)
+ let split=old.index-removed.len()
+ if added.len()>std.u64.MAX-split{return .Err(.Bounds)}
+ for i in 0..removed.len(){if removed[i]!=s.hashes[s.hashes.len()-1-i]{return .Err(.Path)}}
+ let result:Vec<Vec<u8>>=[];for i in 0..retained{result.push(s.hashes[i].clone())}
+ for a in added{if a.len()!=32||at(s.hashes,a).is_some()||at(result,a).is_some(){return .Err(.Path)};result.push(a.clone())}
+ let after=index_state(s.first,result)?
+ let o:Vec<Operation>=[]
+ for i in 0..removed.len(){let idx=old.index-i;let h=removed[i];o.push(Operation{kind:.DeleteReverse,index:idx,hash:h.clone()});o.push(Operation{kind:.DeleteForward,index:idx,hash:h.clone()})}
+ for i in 0..added.len(){let idx=split+i+1;let h=added[i];o.push(Operation{kind:.WriteReverse,index:idx,hash:h.clone()});o.push(Operation{kind:.WriteForward,index:idx,hash:h.clone()})}
+ o.push(Operation{kind:.Highest,index:split+added.len(),hash:[]})
+ let d:Vec<u8>=[75,66,86,82,73,80,48,49];blob(mut d,s.pin);blob(mut d,after.pin);blob(mut d,common);hashes(mut d,removed);hashes(mut d,added)
+ n(mut d,o.len());for x in o{d.push(kind(x.kind));n(mut d,x.index);blob(mut d,x.hash)}
+ .Ok(IndexPlan{before:s.clone(),after:move after,operations:move o,removed:clone_ids(removed),added:clone_ids(added),common:move common,pin:sha(d)})
+}

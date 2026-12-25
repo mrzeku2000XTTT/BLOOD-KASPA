@@ -1,0 +1,142 @@
+// Source-bound native orphan-root scheduling and separate durable
+// diagnostic retention plan. No peer traffic, real orphan pool mutation,
+// consensus retry/admission, or writes to current node data.
+namespace kaspa.tn10_native_acquisition
+priv fn dependency_groups(raw:[u8],a:kaspa.tn10_local_authority.LocalAuthority,view:kaspa.tn10_node_startup.View)->Option<Vec<kaspa.tn10_relay_durable.CurrentInput>>{
+ if raw.len()<16||raw.len()>2097152||raw[0..8]!=b"KBNDEP01"{return .None}
+ let n=get(raw,8,2);if n==0||n>8{return .None}
+ let groups:Vec<kaspa.tn10_relay_durable.CurrentInput>=[];let pos:u64=10
+ let .Some(old)=kaspa.tn10_node_startup.query(view) else{return .None}
+ let rows=kaspa.tn10_sync_progress.current_inputs(kaspa.tn10_sync_progress.progress(old))
+ let g=kaspa.tn10_local_authority.local_summary(a).genesis_id
+ for _ in 0..n{
+  if raw.len()-pos<2{return .None}
+  let count=get(raw,pos,2);pos+=2;if count==0||count>129{return .None}
+  let obs:Vec<kaspa.relayorphan.Observation>=[]
+  for _ in 0..count{
+   if raw.len()-pos<4{return .None};let len=get(raw,pos,4);pos+=4
+   if len==0||len>raw.len()-pos{return .None}
+   let .Some(f)=relay_replay_records(raw[pos..pos+len]) else{return .None};pos+=len
+   let .Ok(inv)=kaspa.relayorphan.observe_inv(a,f[0].bytes,0) else{return .None}
+   let id=kaspa.relayorphan.inv_hash(inv)
+   if kaspa.relayorphan.inv_status(inv)!=.MissingAuthenticatedStatus||kaspa.relayorphan.inv_request_allowed(inv){return .None}
+   let .Ok(c)=kaspa.relayorphan.start(a,.ArchiveCandidateDiagnostic,.Some(inv),id,f[1].bytes,1) else{return .None}
+   if !(kaspa.relayorphan.receive_block(mut c,a,f[2].bytes,2) is .Ok)||
+     !(kaspa.relayorphan.begin_locator(mut c,a,f[3].bytes,3) is .Ok)||
+     !(kaspa.relayorphan.receive_locator(mut c,a,f[4].bytes,4) is .Ok){return .None}
+   let .Ok(o)=kaspa.relayorphan.finish(mut c,a,5) else{return .None}
+   for claim in kaspa.relayorphan.observation_locator(o){
+    let found=claim==g
+    for row in rows{if row.id==claim{found=true}}
+    if !found{return .None}
+   }
+   obs.push(move o)
+  }
+  let first=obs[0];let pool:Vec<kaspa.relayorphan.Observation>=[]
+  for i in 1..obs.len(){pool.push(obs[i].clone())}
+  groups.push(kaspa.tn10_relay_durable.CurrentInput{target:first.clone(),pool:move pool})
+ }
+ if pos!=raw.len(){return .None};.Some(move groups)
+}
+priv fn durable_receipt_json(r:kaspa.tn10_relay_durable.Receipt)->str{
+ "{\"scope\":${quote(r.scope)},\"revision\":${r.revision},\"activeIds\":${hashes(r.active_ids)},\"activeRosters\":${hashes(r.active_rosters)},\"expired\":${r.expired},\"seen\":${r.seen},\"clockMs\":${r.clock_ms},\"basePin\":${quote(r.base_pin)},\"walPin\":${quote(r.wal_pin)},\"imagePin\":${quote(r.image_pin)},\"diagnosticOnly\":${jb(r.diagnostic_only)},\"actualPoolWritten\":${jb(r.actual_pool_written)},\"rootsRequestAllowed\":${jb(r.roots_request_allowed)},\"consensusRetryAllowed\":${jb(r.consensus_retry_allowed)},\"currentAdmissionAllowed\":${jb(r.current_admission_allowed)},\"synced\":${jb(r.synced)}}"
+}
+priv fn same_durable(a:kaspa.tn10_relay_durable.Receipt,b:kaspa.tn10_relay_durable.Receipt)->bool{
+ a.scope==b.scope&&a.revision==b.revision&&a.active_ids==b.active_ids&&a.active_rosters==b.active_rosters&&
+ a.expired==b.expired&&a.seen==b.seen&&a.clock_ms==b.clock_ms&&a.base_pin==b.base_pin&&a.wal_pin==b.wal_pin&&a.image_pin==b.image_pin&&
+ a.diagnostic_only&&b.diagnostic_only&&!a.actual_pool_written&&!b.actual_pool_written&&
+ !a.roots_request_allowed&&!b.roots_request_allowed&&!a.consensus_retry_allowed&&!b.consensus_retry_allowed&&
+ !a.current_admission_allowed&&!b.current_admission_allowed&&!a.synced&&!b.synced
+}
+priv fn stable_dependency_view(args:[str],pin:[u8],before:PostbodyCurrent)->Result<PostbodyCurrent,str> needs{std.sys.Fs}{
+ let r=read_postbody_guard(args[1],args[2],args[3],pin)
+ let current=match r{.Ok(v)=>move v,.Err(_)=>return .Err("Stale or changed source during dependency diagnostic")}
+ if !same_postbody_guard(before,current){return .Err("Stale or changed source during dependency diagnostic")}
+ .Ok(move current)
+}
+pub fn offline_relay_dependency_review_command()->u8 needs{std.sys.Fs,std.sys.Env,std.sys.Stdio}{
+ let args:Vec<str>=[];for i in 0..12{let .Some(a)=std.sys.Env.arg(i) else{break};args.push(a)}
+ if args.len()!=8&&args.len()!=11{return err("Expected offline-relay-dependency-review LOOKAHEAD_PIN BUNDLE SHA [retain|recover PATH --diagnostic-pair-only]")}
+ let disk=args.len()==11
+ if disk&&(args[8]!="retain"&&args[8]!="recover"||args[10]!="--diagnostic-pair-only"){return err("Explicit private diagnostic pair only")}
+ let path=if disk{args[9].clone()}else{""}
+ if disk{
+  if args[1].starts_with(path){return err("Diagnostic pair must not contain node prefix")}
+  let .Some(_)=kaspa.tn10_relay_durable.paths(path) else{return err("Invalid private diagnostic path")}
+  let .Ok(st)=try std.sys.Fs.lstat(path) else{return err("Private diagnostic directory required")}
+  if st.kind!=.Dir{return err("Private diagnostic directory required")}
+ }
+ let .Some(pin)=parse_hex(args[5]) else{return err("Invalid lookahead pin")}
+ let .Some(wp)=parse_hex(args[7]) else{return err("Invalid bundle pin")}
+ let .Ok(raw)=read_pinned(args[6],2097152,wp) else{return err("Pinned dependency bundle refused")}
+ let before=match read_postbody_guard(args[1],args[2],args[3],pin){.Ok(v)=>move v,.Err(e)=>return err(e)}
+ let .Some(groups)=dependency_groups(raw,before.authority,before.view) else{return err("Dependency candidate transcript bundle refused")}
+ // Replay clock is declared deterministic diagnostic timing only.
+ let .Ok(plan)=kaspa.tn10_relay_durable.current_begin(before.view,10) else{return err("Dependency diagnostic scope refused")}
+ let roots_json="[";let stages_json="["
+ for i in 0..groups.len(){
+  let item=groups[i].clone()
+  let .Ok(r)=kaspa.relaydeps.review_roots(before.authority,item.target,item.pool) else{return err("Dependency scheduler roster refused")}
+  let sm=kaspa.relaydeps.summary(r)
+  if sm.pool_membership_authenticated||sm.independently_missing_parents_authenticated||sm.roots_request_allowed||sm.consensus_retry_allowed||
+    sm.orphan_insert_allowed||sm.current_admission_allowed||sm.synced{return err("Dependency scheduler attempted authority")}
+  let target=kaspa.relaydeps.reviewed_target(r)
+  let roster=kaspa.relaydeps.reviewed_roster_digest(r)
+  let known=kaspa.relaydeps.reviewed_local_bodies(r)
+  let roots=kaspa.relaydeps.reviewed_roots(r)
+  let ancestors=kaspa.relaydeps.reviewed_ancestors(r)
+  let visited=kaspa.relaydeps.reviewed_visited(r)
+  if i>0{roots_json="${roots_json},";stages_json="${stages_json},"}
+  roots_json="${roots_json}{\"target\":${quote(target)},\"poolIds\":${hashes(kaspa.relaydeps.reviewed_pool_ids(r))},\"rosterDigest\":${quote(roster)},\"missingRoots\":${hashes(roots)},\"candidateAncestors\":${hashes(ancestors)},\"visited\":${hashes(visited)},\"authenticatedLocalBodies\":${hashes(known)},\"poolMembershipAuthenticated\":false,\"independentMissingParentsAuthenticated\":false,\"rootsRequestAllowed\":false,\"consensusRetryAllowed\":false,\"orphanInsertAllowed\":false}"
+  let now=100+i*100
+  let .Ok(v)=stable_dependency_view(args,pin,before) else{return err("Stale dependency insertion scope")}
+  if !(kaspa.tn10_relay_durable.current_stage(mut plan,v.view,[item.clone()],now) is .Ok){return err("Exact durable current isolated source or dependency retention refused")}
+  let receipt=kaspa.tn10_relay_durable.report(plan)
+  if receipt.active_ids.len()!=i+1||receipt.active_ids[i]!=target||receipt.active_rosters[i]!=roster||
+    receipt.revision!=i+1||receipt.seen!=i+1||receipt.expired!=0||receipt.actual_pool_written||receipt.current_admission_allowed{return err("Dependency stage receipt mismatch")}
+  // Duplicate on active retained target must refuse atomically, including
+  // exact roster identity. This is not duplicate live block processing.
+  if !(kaspa.tn10_relay_durable.current_stage(mut plan,v.view,[item],now) is .Err(.Duplicate))||
+    !same_durable(receipt,kaspa.tn10_relay_durable.report(plan)){return err("Duplicate retention refusal not atomic")}
+  stages_json="${stages_json}${durable_receipt_json(receipt)}"
+ }
+ roots_json="${roots_json}]";stages_json="${stages_json}]"
+ let active=kaspa.tn10_relay_durable.report(plan)
+ let .Ok(v)=stable_dependency_view(args,pin,before) else{return err("Stale dependency expiry scope")}
+ if !(kaspa.tn10_relay_durable.current_expire(mut plan,v.view,100+kaspa.tn10_relay_durable.RETENTION_MS-1) is .Err(.Empty))||
+   !same_durable(active,kaspa.tn10_relay_durable.report(plan)){return err("Premature retention expiry not atomic")}
+ let expires_json="["
+ for i in 0..groups.len(){
+  let .Ok(v)=stable_dependency_view(args,pin,before) else{return err("Stale dependency expiry scope")}
+  let expiry=100+i*100+kaspa.tn10_relay_durable.RETENTION_MS
+  if !(kaspa.tn10_relay_durable.current_expire(mut plan,v.view,expiry) is .Ok){return err("Exact boundary expiry refused")}
+  let receipt=kaspa.tn10_relay_durable.report(plan)
+  if receipt.active_ids.len()!=groups.len()-i-1||receipt.expired!=i+1||receipt.seen!=groups.len()||
+   receipt.revision!=groups.len()+i+1||receipt.clock_ms!=expiry||receipt.actual_pool_written||receipt.current_admission_allowed{return err("Dependency expiry receipt mismatch")}
+  if i>0{expires_json="${expires_json},"};expires_json="${expires_json}${durable_receipt_json(receipt)}"
+ }
+ expires_json="${expires_json}]"
+ let final=kaspa.tn10_relay_durable.report(plan)
+ if final.active_ids.len()!=0||final.expired!=groups.len()||!(kaspa.tn10_relay_durable.authorize_current(plan) is .Err(.CurrentAuthority)){
+  return err("Dependency diagnostic plan attempted current authority")
+ }
+ let written=false;let recovered=false
+ if disk{
+  let .Some(p)=kaspa.tn10_relay_durable.paths(path) else{return err("Invalid private diagnostic path")}
+  let .Ok(v)=stable_dependency_view(args,pin,before) else{return err("Stale before diagnostic pair")}
+  if args[8]=="retain"{
+   let .Ok(pending)=kaspa.tn10_relay_durable.start_disk(p,plan) else{return err("Create private diagnostic retention pair refused")}
+   for _ in 0..final.revision{
+    if !(stable_dependency_view(args,pin,before) is .Ok){return err("Stale during diagnostic retention pair; preserve partial diagnostic only")}
+    if !(kaspa.tn10_relay_durable.append_next(mut pending) is .Ok){return err("Append private diagnostic retention pair refused")}
+   }
+   written=true
+  }
+  let .Ok(v)=stable_dependency_view(args,pin,before) else{return err("Stale before diagnostic recovery")}
+  let .Ok(rr)=kaspa.tn10_relay_durable.current_recover(p,plan,v.view) else{return err("Exact private diagnostic pair recovery refused")}
+  if !same_durable(final,rr){return err("Private diagnostic recovery receipt mismatch")}
+  recovered=true
+ }
+ let .Ok(after)=stable_dependency_view(args,pin,before) else{return err("Stale final dependency receipt")}
+ emit("{\"event\":\"offline-relay-dependency-review\",\"network\":\"kaspa-testnet-10\",\"protocol\":11,${postbody_current_json(after)},\"wireBundlePin\":${quote(wp)},\"groupCount\":${groups.len()},\"rootReviews\":${roots_json},\"stageReceipts\":${stages_json},\"expiryReceipts\":${expires_json},\"finalRetentionReceipt\":${durable_receipt_json(final)},\"declaredReplayClockOnly\":true,\"duplicateStageRefusedWithoutMutation\":true,\"prematureExpiryRefusedWithoutMutation\":true,\"diagnosticPairWritten\":${jb(written)},\"diagnosticPairRecovered\":${jb(recovered)},\"actualPoolWritten\":false,\"rootsRequestAllowed\":false,\"consensusRetryAllowed\":false,\"orphanInsertAllowed\":false,\"postTransferAuthorityRechecked\":true}")
+}

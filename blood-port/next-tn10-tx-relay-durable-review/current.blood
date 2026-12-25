@@ -1,0 +1,70 @@
+// Bind complete opaque relay review to actual sealed current local View.
+// Owner/protocol and request filters remain reported diagnostics. Recheck
+// exact response order and raw-byte witness identity. No actual mempool.
+namespace kaspa.tn10_tx_relay_durable
+priv fn local_pin(s:kaspa.tn10_local_authority.LocalSummary)->Result<Vec<u8>,Error>{
+ if s.known_status_rows!=1||!s.local_genesis_body_known||s.proof_adoption_allowed||s.current_history_authenticated||s.local_pruning_point!=s.genesis_id{return .Err(.Scope)}
+ let x=cp(b"KBTXRLC1")
+ for a in [s.genesis_id.clone(),s.capture_pin.clone(),s.checkpoint_image_sha256.clone(),s.empty_utxo_root.clone(),s.local_pruning_point.clone()]{if !valid(a){return .Err(.Scope)};x.push_bytes(a)}
+ if s.genesis_pruning_comparison_verified&&!valid(s.genesis_proof_pin){return .Err(.Scope)}
+ if !s.genesis_pruning_comparison_verified&&s.genesis_proof_pin.len()!=0{return .Err(.Scope)}
+ x.push(if s.genesis_pruning_comparison_verified{1}else{0});x.push_u64_le(s.genesis_proof_pin.len());x.push_bytes(s.genesis_proof_pin);.Ok(sha(x))
+}
+priv fn actual_scope(v:kaspa.tn10_node_startup.View,owner:u64,proto:u32)->Result<Scope,Error>{
+ let .Ok(s)=kaspa.tn10_node_startup.readiness(v) else{return .Err(.Scope)}
+ if !s.clean_shutdown||!s.genesis_checkpoint_verified||s.local_known_status_rows!=1||s.synced||s.current_admission_allowed||s.current_active_utxo{return .Err(.Scope)}
+ let a=kaspa.tn10_node_startup.local_authority(v);let lp=local_pin(kaspa.tn10_local_authority.local_summary(a))?
+ let .Some(st)=kaspa.tn10_node_startup.query(v) else{return .Err(.Scope)}
+ let p=kaspa.tn10_sync_progress.progress(st);let .Ok(r)=kaspa.tn10_sync_progress.inspect(p) else{return .Err(.Scope)}
+ make_scope(1,owner,proto,kaspa.tn10_sync_progress.generation_digest(st),r.source_pin,kaspa.tn10_sync_progress.catalog_digest(st),kaspa.tn10_node_startup.startup_digest(v),lp)
+}
+priv fn remember_response(r:kaspa.txrelaycapture.Response,w:kaspa.txrelaycapture.Record)->Result<Outcome,Error>{
+ if !w.incoming||!valid(r.id){return .Err(.Identity)}
+ let .Some(m)=kaspa.peerstream.decode_envelope(w.bytes,kaspa.txrelaycapture.MAX_PACKET) else{return .Err(.Identity)}
+ if m.request_id!=0||m.response_id!=0{return .Err(.Identity)}
+ let .Some(exact)=kaspa.peerstream.encode_envelope(m,kaspa.txrelaycapture.MAX_PACKET) else{return .Err(.Identity)}
+ if exact!=w.bytes{return .Err(.Identity)}
+ if r.kind==.Transaction{
+  if m.payload_field!=3{return .Err(.Identity)}
+  let .Some(x)=r.transaction else{return .Err(.Identity)}
+  let .Some(y)=kaspa.peerblockbody.decode_transaction(m.payload) else{return .Err(.Identity)}
+  if x.id!=r.id||x.id!=y.id||x.full_hash!=y.full_hash||x.canonical!=y.canonical||!valid(x.full_hash){return .Err(.Identity)}
+  return .Ok(Outcome{kind:.Found,id:r.id.clone(),full:.Some(x.full_hash.clone()),canonical:.Some(sha(x.canonical)),wire:sha(w.bytes),at:w.monotonic_ms})
+ }
+ if m.payload_field!=21||r.transaction.is_some()||m.payload.len()!=36||m.payload[0..4]!=[10,34,10,32]||m.payload[4..36]!=r.id{return .Err(.Identity)}
+ .Ok(Outcome{kind:.ReportedNotFound,id:r.id.clone(),full:.None,canonical:.None,wire:sha(w.bytes),at:w.monotonic_ms})
+}
+priv fn from_review(s:Scope,r:kaspa.txrelaycapture.Review)->Result<Evidence,Error>{
+ let rs=kaspa.txrelaycapture.reviewed_scope(r);let q=kaspa.txrelaycapture.summary(r)
+ if rs.owner!=s.owner||rs.protocol!=s.protocol||rs.generation!=s.generation||rs.source!=s.source||rs.lifecycle!=s.lifecycle||local_pin(kaspa.txrelaycapture.reviewed_local(r))!=.Ok(s.local.clone()){return .Err(.Scope)}
+ if !q.transcript_structurally_complete||q.nearly_synced_authenticated||q.local_tx_status_authenticated||q.request_scope_authenticated||q.requests_allowed||q.mempool_admission_allowed||q.broadcast_allowed||q.synced{return .Err(.Scope)}
+ let ids=kaspa.txrelaycapture.planned_ids(kaspa.txrelaycapture.reviewed_plan(r));let returned=kaspa.txrelaycapture.reviewed_responses(r);let raw=kaspa.txrelaycapture.reviewed_records(r);let win=kaspa.txrelaycapture.reviewed_window(r)
+ if ids.len()==0||ids.len()>MAX_RESPONSES||ids.len()!=q.requested||returned.len()!=ids.len()||raw.len()!=ids.len()+2||win.len()!=2||win[0]>win[1]||raw[0].monotonic_ms!=win[0]||!raw[0].incoming||raw[1].incoming{return .Err(.Order)}
+ let d=cp(b"KBTXRTR1");d.push_bytes(s.pin);d.push_u64_le(win[0]);d.push_u64_le(win[1]);d.push_u64_le(q.announced);d.push_u64_le(q.requested);d.push_u64_le(q.returned_transactions);d.push_u64_le(q.not_found)
+ d.push_u64_le(q.reported_throttle_limit);d.push(if q.skipped_reported_unsynced{1}else{0});d.push_u64_le(q.suppressed_reported_known);d.push_u64_le(q.suppressed_reported_in_flight)
+ append_ids(mut d,ids);d.push_u64_le(raw.len())
+ let last=win[0];let bytes:u64=0
+ for x in raw{
+  if x.monotonic_ms<last||x.monotonic_ms>win[1]||x.bytes.len()==0||x.bytes.len()>kaspa.txrelaycapture.MAX_TOTAL-bytes{return .Err(.Order)}
+  last=x.monotonic_ms;bytes+=x.bytes.len();d.push(if x.incoming{1}else{0});d.push_u64_le(x.monotonic_ms);d.push_u64_le(x.bytes.len());d.push_bytes(x.bytes)
+ }
+ let rows:Vec<Outcome>=[];let found:u64=0;let missing:u64=0
+ for i in 0..returned.len(){
+  if returned[i].id!=ids[i]{return .Err(.Order)};let outcome=remember_response(returned[i],raw[i+2])?
+  if outcome.kind==.Found{found+=1}else{missing+=1};rows.push(move outcome)
+ }
+ if found!=q.returned_transactions||missing!=q.not_found{return .Err(.Order)}
+ evidence(s,sha(d),win[0],win[1],rows)
+}
+pub fn current_begin(v:kaspa.tn10_node_startup.View,owner:u64,protocol:u32,now:u64)->Result<Plan,Error>{begin(actual_scope(v,owner,protocol)?,now)}
+pub fn current_stage(mut p:Plan,v:kaspa.tn10_node_startup.View,items:[kaspa.txrelaycapture.Review],now:u64)->Result<(),Error>{
+ let s=actual_scope(v,p.m.scope.owner,p.m.scope.protocol)?;if s.pin!=p.m.scope.pin{return .Err(.Stale)}
+ if items.len()>MAX_STAGE_BATCHES{return .Err(.Bounds)}
+ let rows:Vec<Evidence>=[];for r in items{rows.push(from_review(s,r)?)};stage(mut p,s,rows,now)
+}
+pub fn current_expire(mut p:Plan,v:kaspa.tn10_node_startup.View,now:u64)->Result<(),Error>{
+ let s=actual_scope(v,p.m.scope.owner,p.m.scope.protocol)?;if s.pin!=p.m.scope.pin{return .Err(.Stale)};expire(mut p,s,now)
+}
+pub fn current_recover(p:Paths,plan:Plan,v:kaspa.tn10_node_startup.View)->Result<Receipt,Error> needs{std.sys.Fs}{
+ let s=actual_scope(v,plan.m.scope.owner,plan.m.scope.protocol)?;if s.pin!=plan.m.scope.pin{return .Err(.Stale)};recover(p,plan)
+}

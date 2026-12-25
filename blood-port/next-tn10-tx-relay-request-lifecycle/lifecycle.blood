@@ -1,0 +1,186 @@
+// Offline request-scope lifecycle diagnostic. Exact reference retry
+// boundary, explicit conservative owner token on stale supersession.
+// No real requests, mempool state, network or consensus authority.
+namespace kaspa.txrequestlife
+pub const RETRY_MS:u64=1000
+pub const MAX_ACTIVE:u64=1024
+pub const MAX_JOBS:u64=16
+pub const LOCAL_READ_EXPIRY_MS:u64=120000
+pub const LOCAL_TOTAL_EXPIRY_MS:u64=900000
+@derive(Copy,Eq)
+pub enum Phase{Pending,ResponsesComplete,Finished,Disconnected,Expired,Failed}
+@derive(Copy,Eq)
+pub enum Error{Authority,Scope,Clock,OwnerBusy,Capacity,NoRequest,Expired,StaleOwnership,Order,Terminal,Capture(kaspa.txrelaycapture.Error)}
+priv struct Active{hash:Vec<u8>,owner:u64,job:u64,stamp:u64}
+@derive(Copy)
+priv struct OwnerJob{owner:u64,job:u64,next:u64,last_ms:u64}
+pub struct Registry{
+ priv local:kaspa.tn10_local_authority.LocalSummary,priv base:kaspa.txrelaycapture.Scope,
+ priv active:Vec<Active>,priv jobs:Vec<OwnerJob>,priv next_job:u64,priv last_ms:u64
+}
+pub struct Job{
+ priv local:kaspa.tn10_local_authority.LocalSummary,priv scope:kaspa.txrelaycapture.Scope,
+ priv token:u64,priv capture:kaspa.txrelaycapture.Capture,priv ids:Vec<Vec<u8>>,priv next:u64,
+ priv started_ms:u64,priv last_ms:u64,priv phase:Phase,priv transactions:u64,priv notfound:u64,
+ priv released:u64,priv superseded:u64
+}
+pub struct ActiveReview{pub id:Vec<u8>,pub owner:u64,pub token:u64,pub stamp_ms:u64}
+pub struct Summary{
+ pub active_ids:u64,pub active_jobs:u64,pub owner:u64,pub token:u64,pub phase:Phase,pub requested:u64,
+ pub responses:u64,pub transaction_releases:u64,pub notfound_releases:u64,pub released:u64,pub retained_successor:u64,
+ pub request_scope_authenticated:bool,pub actual_requests_allowed:bool,pub local_mempool_authenticated:bool,
+ pub admission_allowed:bool,pub synced:bool
+}
+pub struct Completed{priv review:kaspa.txrelaycapture.Review,priv diagnostic:Summary}
+pub fn registry_rows(r:Registry)->Vec<ActiveReview>{
+ let out:Vec<ActiveReview>=[];for x in r.active{out.push(ActiveReview{id:x.hash.clone(),owner:x.owner,token:x.job,stamp_ms:x.stamp})};move out
+}
+pub fn registry_job_count(r:Registry)->u64{r.jobs.len()}
+pub fn job_phase(j:Job)->Phase{j.phase}
+pub fn job_ids(j:Job)->Vec<Vec<u8>>{j.ids.clone()}
+pub fn job_summary(r:Registry,j:Job)->Summary{
+ Summary{active_ids:r.active.len(),active_jobs:r.jobs.len(),owner:j.scope.owner,token:j.token,phase:j.phase,requested:j.ids.len(),
+ responses:j.next,transaction_releases:j.transactions,notfound_releases:j.notfound,released:j.released,retained_successor:j.superseded,
+ request_scope_authenticated:false,actual_requests_allowed:false,local_mempool_authenticated:false,admission_allowed:false,synced:false}
+}
+pub fn completed_review(c:Completed)->kaspa.txrelaycapture.Review{c.review.clone()}
+pub fn completed_summary(c:Completed)->Summary{c.diagnostic.clone()}
+// Exact reference predicate (strict greater-than one second, and no
+// retry after obtained). Actual tx-relay never reports obtained;
+// block relay does. No timer-based deletion is implied by this.
+pub fn reference_retry_due(stamp:u64,obtained:bool,now:u64)->bool{!obtained&&now>stamp&&now-stamp>RETRY_MS}
+priv fn local(a:kaspa.tn10_local_authority.LocalAuthority)->Option<kaspa.tn10_local_authority.LocalSummary>{
+ let s=kaspa.tn10_local_authority.local_summary(a)
+ if s.genesis_id.len()!=32||s.capture_pin.len()!=32||s.checkpoint_image_sha256.len()!=32||s.empty_utxo_root.len()!=32||
+    s.local_pruning_point!=s.genesis_id||s.known_status_rows!=1||!s.local_genesis_body_known||
+    s.current_history_authenticated||s.proof_adoption_allowed||
+    kaspa.tn10_local_authority.local_status(a,s.genesis_id)!=.AuthenticatedLocalGenesisBody{return .None}
+ .Some(move s)
+}
+priv fn same_local(a:kaspa.tn10_local_authority.LocalSummary,b:kaspa.tn10_local_authority.LocalSummary)->bool{
+ a.genesis_id==b.genesis_id&&a.capture_pin==b.capture_pin&&a.checkpoint_image_sha256==b.checkpoint_image_sha256&&
+ a.empty_utxo_root==b.empty_utxo_root&&a.local_pruning_point==b.local_pruning_point&&a.known_status_rows==b.known_status_rows&&
+ a.genesis_pruning_comparison_verified==b.genesis_pruning_comparison_verified&&a.genesis_proof_pin==b.genesis_proof_pin
+}
+priv fn scope_ok(s:kaspa.txrelaycapture.Scope)->bool{s.owner!=0&&(s.protocol==10||s.protocol==11)&&s.generation.len()==32&&s.source.len()==32&&s.lifecycle.len()==32}
+priv fn base_eq(a:kaspa.txrelaycapture.Scope,b:kaspa.txrelaycapture.Scope)->bool{a.protocol==b.protocol&&a.generation==b.generation&&a.source==b.source&&a.lifecycle==b.lifecycle}
+priv fn find(r:Registry,id:[u8])->Option<u64>{for i in 0..r.active.len(){if r.active[i].hash==id{return .Some(i)}};.None}
+priv fn owner_index(r:Registry,owner:u64)->Option<u64>{for i in 0..r.jobs.len(){if r.jobs[i].owner==owner{return .Some(i)}};.None}
+priv fn valid(a:kaspa.tn10_local_authority.LocalAuthority,r:Registry,s:kaspa.txrelaycapture.Scope,now:u64)->Option<Error>{
+ let .Some(l)=local(a) else{return .Some(.Authority)}
+ if !same_local(r.local,l)||!scope_ok(s)||!base_eq(r.base,s){return .Some(.Scope)}
+ if now<r.last_ms||now>std.u64.MAX-LOCAL_TOTAL_EXPIRY_MS{return .Some(.Clock)}
+ .None
+}
+pub fn open(a:kaspa.tn10_local_authority.LocalAuthority,s:kaspa.txrelaycapture.Scope,now:u64)->Result<Registry,Error>{
+ let .Some(l)=local(a) else{return .Err(.Authority)}
+ if !scope_ok(s){return .Err(.Scope)}
+ if now>std.u64.MAX-LOCAL_TOTAL_EXPIRY_MS{return .Err(.Clock)}
+ .Ok(Registry{local:move l,base:s.clone(),active:[],jobs:[],next_job:1,last_ms:now})
+}
+// Plan exact incoming inventory and already-observed matching request
+// via the previous opaque capture module. The in-flight filter derives
+// exclusively from current diagnostic registry and exact reference
+// one-second retry rule; external in-flight rows are refused.
+pub fn claim(mut r:Registry,a:kaspa.tn10_local_authority.LocalAuthority,s:kaspa.txrelaycapture.Scope,inv:[u8],
+ policy:kaspa.txrelaycapture.Policy,reported:kaspa.txrelaycapture.Filters,request:[u8],inv_ms:u64,plan_ms:u64,request_ms:u64)->Result<Job,Error>{
+ if valid(a,r,s,inv_ms) is .Some(e){return .Err(e)}
+ if plan_ms<inv_ms||request_ms<plan_ms||request_ms>std.u64.MAX-LOCAL_TOTAL_EXPIRY_MS{return .Err(.Clock)}
+ if reported.in_flight.len()!=0{return .Err(.Scope)}
+ if owner_index(r,s.owner).is_some(){return .Err(.OwnerBusy)}
+ if r.jobs.len()>=MAX_JOBS||r.next_job==std.u64.MAX{return .Err(.Capacity)}
+ let f=reported.clone()
+ for row in r.active{if !reference_retry_due(row.stamp,false,plan_ms){f.in_flight.push(row.hash.clone())}}
+ let i=match kaspa.txrelaycapture.observe_inv(a,s,inv,inv_ms){.Ok(v)=>v,.Err(e)=>return .Err(.Capture(e))}
+ let p=match kaspa.txrelaycapture.make_plan(a,s,i,policy,f,plan_ms){.Ok(v)=>v,.Err(e)=>return .Err(.Capture(e))}
+ let ids=kaspa.txrelaycapture.planned_ids(p)
+ if ids.len()==0{return .Err(.NoRequest)}
+ let extra:u64=0
+ for id in ids{if find(r,id).is_none(){extra+=1}}
+ if extra>MAX_ACTIVE-r.active.len(){return .Err(.Capacity)}
+ // No mutation until prior exact raw request and all bounds pass.
+ let c=match kaspa.txrelaycapture.start(a,s,p,request,request_ms){.Ok(v)=>v,.Err(e)=>return .Err(.Capture(e))}
+ let token=r.next_job
+ for id in ids{
+  let x=Active{hash:id.clone(),owner:s.owner,job:token,stamp:plan_ms}
+  if find(r,id) is .Some(i){r.active[i]=move x}else{r.active.push(move x)}
+ }
+ r.next_job+=1;r.jobs.push(OwnerJob{owner:s.owner,job:token,next:0,last_ms:request_ms});r.last_ms=request_ms
+ .Ok(Job{local:r.local.clone(),scope:s.clone(),token:token,capture:move c,ids:move ids,next:0,started_ms:inv_ms,last_ms:request_ms,
+ phase:.Pending,transactions:0,notfound:0,released:0,superseded:0})
+}
+priv fn terminal(j:Job)->bool{j.phase!=.Pending&&j.phase!=.ResponsesComplete}
+priv fn validate_job(a:kaspa.tn10_local_authority.LocalAuthority,r:Registry,j:Job,s:kaspa.txrelaycapture.Scope,now:u64)->Option<Error>{
+ if terminal(j){return .Some(.Terminal)}
+ if valid(a,r,s,now) is .Some(e){return .Some(e)}
+ if !same_local(r.local,j.local)||!base_eq(j.scope,s)||j.scope.owner!=s.owner{return .Some(.Scope)}
+ if now<j.last_ms{return .Some(.Clock)}
+ let .Some(i)=owner_index(r,s.owner) else{return .Some(.StaleOwnership)}
+ if r.jobs[i].job!=j.token||r.jobs[i].next!=j.next||r.jobs[i].last_ms!=j.last_ms{return .Some(.StaleOwnership)}
+ .None
+}
+priv fn remove_owner(mut r:Registry,j:Job){
+ let out:Vec<OwnerJob>=[]
+ for x in r.jobs{if x.owner!=j.scope.owner||x.job!=j.token{out.push(x)}}
+ r.jobs=move out
+}
+// Deliberately stronger than reference Drop keyed only by ID: an old
+// token never erases a successor's ownership after strict retry.
+priv fn release_one(mut r:Registry,mut j:Job,id:[u8]){
+ let out:Vec<Active>=[]
+ for x in r.active{
+  if x.hash==id&&x.owner==j.scope.owner&&x.job==j.token{j.released+=1}else{out.push(x.clone())}
+ }
+ r.active=move out
+}
+priv fn release_rest(mut r:Registry,mut j:Job){
+ for k in j.next..j.ids.len(){
+  let id=j.ids[k]
+  if find(r,id) is .Some(i){
+   if r.active[i].owner==j.scope.owner&&r.active[i].job==j.token{release_one(mut r,mut j,id)}
+   else{j.superseded+=1}
+  }
+ }
+ remove_owner(mut r,j)
+}
+priv fn terminate_job(mut r:Registry,mut j:Job,phase:Phase,now:u64){
+ release_rest(mut r,mut j);j.phase=phase;j.last_ms=now;r.last_ms=now
+}
+priv fn expired(j:Job,now:u64)->bool{now>=j.last_ms&&(now-j.last_ms>=LOCAL_READ_EXPIRY_MS||now-j.started_ms>=LOCAL_TOTAL_EXPIRY_MS)}
+// Every successful Transaction or NotFound goes through the prior
+// opaque strict decoder and exact order/ID check before releasing
+// only this token's lease. NotFound is not proof of actual absence.
+pub fn receive(mut r:Registry,mut j:Job,a:kaspa.tn10_local_authority.LocalAuthority,s:kaspa.txrelaycapture.Scope,raw:[u8],now:u64)->Result<(),Error>{
+ if validate_job(a,r,j,s,now) is .Some(e){return .Err(e)}
+ if expired(j,now){terminate_job(mut r,mut j,.Expired,now);return .Err(.Expired)}
+ if j.phase!=.Pending||j.next>=j.ids.len(){return .Err(.Order)}
+ let id=j.ids[j.next]
+ let own=match find(r,id){.Some(i)=>r.active[i].owner==j.scope.owner&&r.active[i].job==j.token,.None=>false}
+ if !own{terminate_job(mut r,mut j,.Failed,now);return .Err(.StaleOwnership)}
+ if kaspa.txrelaycapture.receive(mut j.capture,a,s,raw,now) is .Err(e){terminate_job(mut r,mut j,.Failed,now);return .Err(.Capture(e))}
+ let .Some(m)=kaspa.peerstream.decode_envelope(raw,kaspa.txrelaycapture.MAX_PACKET) else{terminate_job(mut r,mut j,.Failed,now);return .Err(.Order)}
+ if m.payload_field==3{j.transactions+=1}else if m.payload_field==21{j.notfound+=1}else{terminate_job(mut r,mut j,.Failed,now);return .Err(.Order)}
+ release_one(mut r,mut j,id);j.next+=1;j.last_ms=now;r.last_ms=now
+ if owner_index(r,j.scope.owner) is .Some(i){r.jobs[i].next=j.next;r.jobs[i].last_ms=now}
+ if j.next==j.ids.len(){j.phase=.ResponsesComplete}
+ .Ok(())
+}
+pub fn finish(mut r:Registry,mut j:Job,a:kaspa.tn10_local_authority.LocalAuthority,s:kaspa.txrelaycapture.Scope,now:u64)->Result<Completed,Error>{
+ if validate_job(a,r,j,s,now) is .Some(e){return .Err(e)}
+ if expired(j,now){terminate_job(mut r,mut j,.Expired,now);return .Err(.Expired)}
+ if j.phase!=.ResponsesComplete||j.next!=j.ids.len(){terminate_job(mut r,mut j,.Failed,now);return .Err(.Order)}
+ let v=match kaspa.txrelaycapture.finish(mut j.capture,a,s,now){.Ok(q)=>q,.Err(e)=>{terminate_job(mut r,mut j,.Failed,now);return .Err(.Capture(e))}}
+ remove_owner(mut r,j);j.phase=.Finished;j.last_ms=now;r.last_ms=now
+ .Ok(Completed{review:move v,diagnostic:job_summary(r,j)})
+}
+pub fn disconnect(mut r:Registry,mut j:Job,a:kaspa.tn10_local_authority.LocalAuthority,s:kaspa.txrelaycapture.Scope,now:u64)->Result<(),Error>{
+ if validate_job(a,r,j,s,now) is .Some(e){return .Err(e)}
+ terminate_job(mut r,mut j,.Disconnected,now);.Ok(())
+}
+// Local diagnostic expiry explicitly separate from upstream one-second
+// shared retry eligibility. A retry does not imply timer-based eviction.
+pub fn expire(mut r:Registry,mut j:Job,a:kaspa.tn10_local_authority.LocalAuthority,s:kaspa.txrelaycapture.Scope,now:u64)->Result<(),Error>{
+ if validate_job(a,r,j,s,now) is .Some(e){return .Err(e)}
+ if !expired(j,now){return .Err(.Order)}
+ terminate_job(mut r,mut j,.Expired,now);.Ok(())
+}

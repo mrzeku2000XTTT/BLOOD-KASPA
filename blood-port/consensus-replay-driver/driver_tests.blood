@@ -1,0 +1,106 @@
+namespace kaspa.replay_driver
+
+fn source_one()->Source {Source {hash:[9u8;32],header_daa:32023768,median_ms:500000000000}}
+fn source_two()->Source {Source {hash:[8u8;32],header_daa:32023770,median_ms:500000000100}}
+fn item_one()->Item {Item {source:0,ordinal:1,wire:signed_wire()}}
+fn item_two()->Item {Item {source:1,ordinal:1,wire:other_wire()}}
+fn trusted()->Authority {
+    // Artificial trust witnesses for the original public upstream exercise
+    // only. No authenticated real chain source is supplied.
+    Authority {roots_authenticated:true,source_contexts_authenticated:true,
+        accepted_refs_authenticated:true,replay:kaspa.replay_orchestrator.Trust {
+          utxo_view_complete:true,source_order_authenticated:true,
+          remaining_source_rules_complete:true,coinbase_accounting_resolved:true}}
+}
+fn base_rows()->Vec<kaspa.utxostate.Record> {[original_row(),untouched()]}
+fn wrong_root()->Vec<u8> {Vec.filled(32,88u8)}
+
+test "actual signed context and independently expected MuHash roots produce exact stable receipt" {
+    // Reverse supplied prestate row order; actual MuHash and stable receipt
+    // must not depend on iteration order.
+    let rows=[untouched(),original_row()]
+    let .Ok(r)=replay(rows,root_before(),root_after(),[source_one()],[signed_ref()],[item_one()],32023768,trusted()) else {assert false;return}
+    assert before_root(r)==bytes32(root_before()) && after_root(r)==bytes32(root_after())
+    assert accepted_count(r)==1 && fees(r)==10000 && mass_totals(r)==[144,2036,1264]
+    assert receipt_digest(r)==expected_digest() && receipt_bytes(r)==.Some(expected_receipt())
+    assert before_records(r).len()==2 && after_records(r).len()==3
+    let .Ok(b)=kaspa.utxostate.from_rows(rows) else {assert false;return}
+    let state=after_state(r)
+    let removed=original_row()
+    assert kaspa.utxostate.get(state,removed.tx_id,removed.index).is_none()
+    for e in expected_outputs() {
+        let .Some(actual)=kaspa.utxostate.get(state,e.tx_id,e.index) else {assert false;return}
+        assert same(actual,e)
+    }
+    let .Ok(reversed)=kaspa.utxostate.revert(state,net_diff(r)) else {assert false;return}
+    assert kaspa.utxostate.equal(reversed,b)
+    assert kaspa.utxostate.count(b)==2
+}
+test "independent wrong prestate commitment rejects before any transaction preview" {
+    assert replay(base_rows(),wrong_root(),root_after(),[source_one()],[signed_ref()],[item_one()],32023768,trusted()) is .Err(.BeforeRootMismatch)
+    assert replay([original_row(),original_row()],root_before(),root_after(),[source_one()],[signed_ref()],[item_one()],32023768,trusted()) is .Err(.BeforeState)
+    assert replay(base_rows(),[1],root_after(),[source_one()],[signed_ref()],[item_one()],32023768,trusted()) is .Err(.RootWidth)
+}
+test "real contextual signature passes but wrong expected successor root refuses receipt" {
+    assert replay(base_rows(),root_before(),wrong_root(),[source_one()],[signed_ref()],[item_one()],32023768,trusted()) is .Err(.AfterRootMismatch)
+}
+test "independently committed wrong-key prestate still fails actual signature" {
+    // Correct commitment for different populated previous-output key does
+    // not make the original published witness authorized.
+    assert replay([wrong_row(),untouched()],root_wrong_key(),root_after(),[source_one()],[signed_ref()],[item_one()],32023768,trusted())
+      is .Err(.ContextFailure(0,.ContextFailure(0,.Signature(.InvalidSignature))))
+}
+test "accepted source refs and actual exact wire identities enforce index/order and duplicates" {
+    let a=signed_ref();let b=other_ref()
+    let x=item_one();let y=item_two()
+    assert check_order([source_one(),source_two()],[a.clone(),b.clone()],[x.clone(),y.clone()],32023768) is .Ok
+    assert check_order([source_one(),source_two()],[b.clone(),a.clone()],[y.clone(),x.clone()],32023768) is .Err(.InvalidOrder(1))
+    let slot=b.clone();slot.ordinal=0
+    assert check_order([source_one(),source_two()],[a.clone(),slot],[x.clone(),y.clone()],32023768) is .Err(.InvalidOrder(1))
+    let wrong=y.clone();wrong.wire=signed_wire()
+    assert check_order([source_one(),source_two()],[a.clone(),b.clone()],[x.clone(),wrong],32023768) is .Err(.ReferenceMismatch(1))
+    let altered=a.clone();altered.full_hash=[5u8;32]
+    assert check_order([source_one()],[altered],[x.clone()],32023768) is .Err(.ReferenceMismatch(0))
+    let dup=a.clone();dup.source=1
+    assert check_order([source_one(),source_two()],[a.clone(),dup],[x.clone(),y.clone()],32023768) is .Err(.DuplicateTransaction(1))
+    assert check_order([source_one(),source_one()],[a.clone()],[x.clone()],32023768) is .Err(.InvalidSource(1))
+    assert check_order([source_one()],[a.clone()],[Item {source:0,ordinal:1,wire:[1,2]}],32023768) is .Err(.Wire(0))
+}
+test "authority gates are distinct and never inferred from matching roots or wire" {
+    let a=trusted()
+    a.roots_authenticated=false
+    assert replay(base_rows(),root_before(),root_after(),[source_one()],[signed_ref()],[item_one()],32023768,a) is .Err(.MissingRootAuthority)
+    a.roots_authenticated=true
+    a.source_contexts_authenticated=false
+    assert replay(base_rows(),root_before(),root_after(),[source_one()],[signed_ref()],[item_one()],32023768,a) is .Err(.MissingSourceAuthority)
+    a.source_contexts_authenticated=true
+    a.accepted_refs_authenticated=false
+    assert replay(base_rows(),root_before(),root_after(),[source_one()],[signed_ref()],[item_one()],32023768,a) is .Err(.MissingOrderAuthority)
+    a.accepted_refs_authenticated=true
+    a.replay.utxo_view_complete=false
+    assert replay(base_rows(),root_before(),root_after(),[source_one()],[signed_ref()],[item_one()],32023768,a) is .Err(.MissingUtxoAuthority)
+    a.replay.utxo_view_complete=true
+    a.replay.remaining_source_rules_complete=false
+    assert replay(base_rows(),root_before(),root_after(),[source_one()],[signed_ref()],[item_one()],32023768,a) is .Err(.MissingSourceRules)
+    a.replay.remaining_source_rules_complete=true
+    a.replay.coinbase_accounting_resolved=false
+    assert replay(base_rows(),root_before(),root_after(),[source_one()],[signed_ref()],[item_one()],32023768,a) is .Err(.MissingCoinbaseContext)
+}
+test "later source unsupported version fails atomic ordered preview after first real signed source" {
+    assert replay(base_rows(),root_before(),root_after(),[source_one(),source_two()],
+        [signed_ref(),other_ref()],[item_one(),item_two()],32023768,trusted())
+        is .Err(.ContextFailure(1,.UnsupportedVersion(0,1)))
+}
+// Pure rolling diagnostic on independently predicted rows/net of the same
+// signed witness, separated from repeated signature in default VM budget.
+// A manually constructed private test Receipt is NOT an authorization proof.
+test "actual rolling commitment cross-check matches independent signed-reference state roots" {
+    let before=base_rows()
+    let after=expected_outputs()
+    after.push(untouched())
+    let .Ok(state)=kaspa.utxostate.from_rows(after) else {assert false;return}
+    let r=Receipt {before:bytes32(root_before()),after:bytes32(root_after()),before_rows:sorted(before),
+        after_rows:sorted(after),state:move state,net:difference(before,after),sources:[source_one()],
+        refs:[],tx_receipts:[],pov:32023768,fees:10000,storage:144,compute:2036,transient:1264,digest:[]}
+    assert verify_rolling(r) is .Ok
+}

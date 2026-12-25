@@ -1,0 +1,307 @@
+// Frozen, bounded pruning index. Stable row slots, preserved sibling
+// order and explicit reachability-relations (not original header edges).
+namespace kaspa.reachabilityprune
+
+struct Rows {rows:Vec<u64>}
+pub struct PruneIndex {
+    priv active:Vec<u8>,
+    priv root:u64,
+    priv parents:Vec<u64>,
+    priv heights:Vec<u64>,
+    priv children_order:Vec<Rows>,
+    priv relations:Vec<Rows>,
+    priv intervals:Vec<Interval>,
+    priv covers:Vec<Rows>,
+    priv original_past:Vec<u8>,
+    priv original_selected:Vec<u64>,
+    priv deleted:u64,
+    priv leaf:u64,
+    priv sole:u64,
+    priv multi:u64,
+    priv cover_replacements:u64,
+    priv relation_replacements:u64
+}
+@derive(Copy)
+pub struct PruneStats {
+    deleted:u64,leaf:u64,sole:u64,multi:u64,cover_replacements:u64,relation_replacements:u64
+}
+pub fn slots(s:PruneIndex)->u64 {s.active.len()}
+pub fn alive(s:PruneIndex,row:u64)->bool {row<slots(s)&&s.active[row]==1}
+pub fn survivor_count(s:PruneIndex)->u64 {slots(s)-s.deleted}
+pub fn prune_root(s:PruneIndex)->u64 {s.root}
+pub fn prune_stats(s:PruneIndex)->PruneStats {
+    PruneStats {deleted:s.deleted,leaf:s.leaf,sole:s.sole,multi:s.multi,
+        cover_replacements:s.cover_replacements,relation_replacements:s.relation_replacements}
+}
+pub fn prune_interval(s:PruneIndex,row:u64)->Option<Interval> {
+    if !alive(s,row){return .None}
+    .Some(s.intervals[row])
+}
+pub fn prune_parent(s:PruneIndex,row:u64)->Option<u64> {
+    if !alive(s,row){return .None}
+    .Some(s.parents[row])
+}
+// Original heights are preserved as in Rust's delete_block; not depths
+// in the compressed post-pruning tree. Never used for reindex hints.
+pub fn prune_height(s:PruneIndex,row:u64)->Option<u64> {
+    if !alive(s,row){return .None}
+    .Some(s.heights[row])
+}
+pub fn prune_children(s:PruneIndex,row:u64)->Option<Vec<u64>> {
+    if !alive(s,row){return .None}
+    .Some(s.children_order[row].rows.clone())
+}
+pub fn prune_cover(s:PruneIndex,row:u64)->Option<Vec<u64>> {
+    if !alive(s,row){return .None}
+    .Some(s.covers[row].rows.clone())
+}
+pub fn prune_relations(s:PruneIndex,row:u64)->Option<Vec<u64>> {
+    if !alive(s,row){return .None}
+    .Some(s.relations[row].rows.clone())
+}
+fn original_past(s:PruneIndex,a:u64,b:u64)->bool {s.original_past[b*MAX_VERTICES+a]!=0}
+fn path_contains(parents:[u64],a:u64,b:u64)->bool {
+    let cur=b
+    while true {
+        if cur==a{return true}
+        if cur==0{return false}
+        cur=parents[cur]
+    }
+    false
+}
+fn copy_rows(rows:[Rows])->Vec<Rows> {
+    let out:Vec<Rows>=[]
+    for r in rows{out.push(Rows {rows:r.rows.clone()})}
+    move out
+}
+fn clone_prune(s:PruneIndex)->PruneIndex {
+    PruneIndex {active:s.active.clone(),root:s.root,parents:s.parents.clone(),heights:s.heights.clone(),
+        children_order:copy_rows(s.children_order),relations:copy_rows(s.relations),intervals:s.intervals.clone(),
+        covers:copy_rows(s.covers),original_past:s.original_past.clone(),original_selected:s.original_selected.clone(),
+        deleted:s.deleted,leaf:s.leaf,sole:s.sole,multi:s.multi,cover_replacements:s.cover_replacements,
+        relation_replacements:s.relation_replacements}
+}
+// Direct parents at freeze are the maximal strict ancestors of each row
+// in the complete input DAG. Antichain admissions make this set equal to
+// the original declared relation parent set; initial order is canonical.
+pub fn freeze(dag:DagIndex)->Option<PruneIndex> {
+    if !dag_verify_all(dag){return .None}
+    let n=dag_count(dag)
+    let active:Vec<u8>=[]
+    let cs:Vec<Rows>=[]
+    let ds:Vec<Rows>=[]
+    let cov:Vec<Rows>=[]
+    for row in 0..n {
+        active.push(1)
+        cs.push(Rows {rows:children(dag.tree,row)})
+        cov.push(Rows {rows:dag.covers[row].rows.clone()})
+        let direct:Vec<u64>=[]
+        for a in 0..row {
+            if !graph_past(dag,a,row){continue}
+            let maximal=for b in a+1..row {
+                if graph_past(dag,a,b)&&graph_past(dag,b,row){break false}
+            } else {true}
+            if maximal{direct.push(a)}
+        }
+        ds.push(Rows {rows:move direct})
+    }
+    let s=PruneIndex {active:move active,root:dag_root(dag),parents:dag.tree.parents.clone(),heights:dag.tree.heights.clone(),
+        children_order:move cs,relations:move ds,intervals:dag.tree.intervals.clone(),covers:move cov,
+        original_past:dag.past.clone(),original_selected:dag.tree.parents.clone(),deleted:0,leaf:0,sole:0,multi:0,
+        cover_replacements:0,relation_replacements:0}
+    if !prune_verify(s){return .None}
+    .Some(move s)
+}
+@derive(Copy)
+struct PruneSearch {found:bool,position:u64}
+fn prune_search(s:PruneIndex,rows:[u64],b:u64)->PruneSearch {
+    let p=s.intervals[b].end
+    let lo:u64=0
+    let hi=rows.len()
+    while lo<hi {
+        let mid=lo+(hi-lo)/2
+        if s.intervals[rows[mid]].start<p{lo=mid+1}else{hi=mid}
+    }
+    if lo<rows.len()&&s.intervals[rows[lo]].start==p{return PruneSearch {found:true,position:lo}}
+    if lo>0&&contains_raw(s.intervals[rows[lo-1]],s.intervals[b]){
+        return PruneSearch {found:true,position:lo-1}
+    }
+    PruneSearch {found:false,position:lo}
+}
+fn reaches(s:PruneIndex,a:u64,b:u64)->bool {
+    if contains_raw(s.intervals[a],s.intervals[b]){return true}
+    prune_search(s,s.covers[a].rows,b).found
+}
+pub fn prune_ancestor(s:PruneIndex,a:u64,b:u64)->Option<bool> {
+    if !alive(s,a)||!alive(s,b){return .None}
+    .Some(reaches(s,a,b))
+}
+pub fn prune_chain(s:PruneIndex,a:u64,b:u64)->Option<bool> {
+    if !alive(s,a)||!alive(s,b){return .None}
+    .Some(contains_raw(s.intervals[a],s.intervals[b]))
+}
+pub fn prune_strict(s:PruneIndex,a:u64,b:u64)->Option<bool> {
+    if !alive(s,a)||!alive(s,b){return .None}
+    .Some(strict_raw(s.intervals[a],s.intervals[b]))
+}
+pub fn prune_next(s:PruneIndex,a:u64,b:u64)->Option<u64> {
+    if !alive(s,a)||!alive(s,b)||!strict_raw(s.intervals[a],s.intervals[b]){return .None}
+    let cs=s.children_order[a].rows
+    let found=prune_search(s,cs,b)
+    if found.found {.Some(cs[found.position])}else{.None}
+}
+pub fn prune_can_delete(s:PruneIndex,row:u64)->bool {
+    alive(s,row)&&row!=0&&!contains_raw(s.intervals[row],s.intervals[s.root])
+}
+pub fn prune_validate(s:PruneIndex)->bool {
+    let n=slots(s)
+    if n==0||n>MAX_VERTICES||!alive(s,0)||!alive(s,s.root){return false}
+    let seen:Vec<u8>=zeros(n)
+    for row in 0..n {
+        if !alive(s,row){continue}
+        let iv=s.intervals[row]
+        if !valid(iv)||length(iv)==0{return false}
+        if row>0&&(!alive(s,s.parents[row])||s.parents[row]>=row){return false}
+        let cs=s.children_order[row].rows
+        for j in 0..cs.len() {
+            let c=cs[j]
+            if !alive(s,c)||s.parents[c]!=row||seen[c]!=0{return false}
+            seen[c]=1
+            if !strict_raw(iv,s.intervals[c]){return false}
+            if j>0&&s.intervals[cs[j-1]].end+1!=s.intervals[c].start{return false}
+        }
+        let cov=s.covers[row].rows
+        for j in 0..cov.len() {
+            let c=cov[j]
+            if !alive(s,c)||!original_past(s,row,c)||contains_raw(iv,s.intervals[c]){return false}
+            if j>0&&s.intervals[cov[j-1]].end>=s.intervals[c].start{return false}
+        }
+        let ds=s.relations[row].rows
+        if row>0&&ds.len()==0{return false}
+        if row==0&&ds.len()!=0{return false}
+        for j in 0..ds.len() {
+            let p=ds[j]
+            if !alive(s,p)||p>=row||!original_past(s,p,row){return false}
+            for k in 0..j {
+                if original_past(s,p,ds[k])||original_past(s,ds[k],p){return false}
+            }
+        }
+    }
+    for row in 1..n {
+        if alive(s,row)&&seen[row]!=1{return false}
+    }
+    true
+}
+// Full closure of remaining reachability relations, by topological row
+// accumulation. Independent of interval/FCS query implementation.
+pub fn prune_verify(s:PruneIndex)->bool {
+    if !prune_validate(s){return false}
+    let n=slots(s)
+    let closure=zeros(n*n)
+    for b in 0..n {
+        if !alive(s,b){continue}
+        closure[b*n+b]=1
+        for p in s.relations[b].rows {
+            for a in 0..n {
+                if closure[p*n+a]!=0{closure[b*n+a]=1}
+            }
+        }
+        for a in 0..n {
+            if !alive(s,a){continue}
+            let want=original_past(s,a,b)
+            let chain=path_contains(s.original_selected,a,b)
+            if (closure[b*n+a]!=0)!=want||reaches(s,a,b)!=want{return false}
+            if contains_raw(s.intervals[a],s.intervals[b])!=chain||path_contains(s.parents,a,b)!=chain{return false}
+        }
+    }
+    true
+}
+fn splice(rows:[u64],pos:u64,with:[u64])->Vec<u64> {
+    let out:Vec<u64>=[]
+    for j in 0..pos{out.push(rows[j])}
+    for r in with{out.push(r)}
+    for j in pos+1..rows.len(){out.push(rows[j])}
+    move out
+}
+// Delete reachability relations, pinned relations.rs: swap-remove deleted
+// parent then append needed grandparents not already in other parents' past.
+fn reparent_relations(mut stage:PruneIndex,original:PruneIndex,row:u64)->bool {
+    let grandparents=original.relations[row].rows
+    for child in row+1..slots(original) {
+        if !alive(original,child){continue}
+        let ps=original.relations[child].rows
+        let pos=ps.len()
+        for j in 0..ps.len(){if ps[j]==row{pos=j;break}}
+        if pos==ps.len(){continue}
+        let others:Vec<u64>=[]
+        for j in 0..ps.len()-1 {
+            if j==pos{others.push(ps[ps.len()-1])}
+            else {others.push(ps[j])}
+        }
+        // Filter against the original other parents, not newly appended
+        // grandparents (grandparents themselves are an antichain).
+        let kept=others.clone()
+        for g in grandparents {
+            let needed=for p in kept {
+                if reaches(original,g,p){break false}
+            } else {true}
+            if needed{others.push(g)}
+        }
+        stage.relations[child].rows=move others
+        stage.relation_replacements+=1
+    }
+    true
+}
+// Exact selected-tree/FCS delete effect on staged state. Reject origin,
+// active reindex root and all ancestors of root; no root/append API after freeze.
+pub fn remove(mut s:PruneIndex,row:u64)->bool {
+    if !prune_can_delete(s,row){return false}
+    let stage=clone_prune(s)
+    let parent=s.parents[row]
+    let cs=s.children_order[row].rows
+    let siblings=s.children_order[parent].rows
+    let found=prune_search(s,siblings,row)
+    if !found.found||siblings[found.position]!=row{return false}
+    let pos=found.position
+    stage.children_order[parent].rows=splice(siblings,pos,cs)
+    for c in cs{stage.parents[c]=parent}
+    if !reparent_relations(mut stage,s,row){return false}
+    // The mergeset excluding selected parent is derived from actual
+    // pre-delete reachability, retaining only active ancestors.
+    for a in 0..slots(s) {
+        if !alive(s,a)||a==row{continue}
+        if !reaches(s,a,row)||reaches(s,a,parent){continue}
+        let cov=s.covers[a].rows
+        let f=prune_search(s,cov,row)
+        if !f.found||cov[f.position]!=row{return false}
+        stage.covers[a].rows=splice(cov,f.position,cs)
+        stage.cover_replacements+=1
+    }
+    let iv=s.intervals[row]
+    if cs.len()==0 {
+        if pos>0 {
+            let prev=siblings[pos-1]
+            let old=s.intervals[prev]
+            stage.intervals[prev]=Interval {start:old.start,end:iv.end}
+        }
+        stage.leaf+=1
+    } else if cs.len()==1 {
+        stage.intervals[cs[0]]=iv
+        stage.sole+=1
+    } else {
+        let first=cs[0]
+        let last=cs[cs.len()-1]
+        stage.intervals[first]=Interval {start:iv.start,end:s.intervals[first].end}
+        stage.intervals[last]=Interval {start:s.intervals[last].start,end:iv.end}
+        stage.multi+=1
+    }
+    stage.active[row]=0
+    stage.parents[row]=ROOT_PARENT
+    stage.children_order[row].rows=[]
+    stage.relations[row].rows=[]
+    stage.covers[row].rows=[]
+    stage.deleted+=1
+    if !prune_verify(stage){return false}
+    s=move stage
+    true
+}

@@ -1,0 +1,205 @@
+// Acquire genuine fixed-proof predecessor evidence through the strict
+// routed relay intake and refresh the target's conditional window checkpoint.
+// Checkpoint content changes; target header identity never changes.
+namespace kaspa.tn10_window_acquisition
+pub const MAX_RECOVERY_BYTES:u64=262400
+@derive(Copy,Eq)
+pub enum Error{
+    Bounds,Binding,UncommittedResponses,Relay(kaspa.tn10_relay_intake.Error),
+    Window(kaspa.tn10_window_checkpoint.Error),Handoff(kaspa.tn10_numeric_window.Error),
+    RecoveryPin,RecoveryFormat,RouteReuse
+}
+pub struct Acquisition{
+    priv session:kaspa.tn10_relay_intake.Session,
+    priv checkpoint:kaspa.tn10_window_checkpoint.Checkpoint,
+    priv source:Vec<kaspa.tn10_bundle.Input>,
+    priv batch_size:u64,
+    priv target_id:Vec<u8>
+}
+pub struct State{
+    pub target_id:Vec<u8>,pub source_pin:Vec<u8>,pub checkpoint_pin:Vec<u8>,pub source_row:u64,
+    pub source_count:u64,pub anchor_id:Vec<u8>,pub suffix_links:u64,
+    pub observed_daa:Vec<Vec<u8>>,pub observed_pmt:Vec<Vec<u8>>,
+    pub unresolved_frontier:Vec<Vec<u8>>,pub daa_capacity_deficit:u64,
+    pub daa_minimum_deficit:u64,pub pmt_capacity_deficit:u64,
+    pub route_high_water:u32,pub staged_count:u64,
+    pub fixed_proof_evidence:bool,pub actual_history_authenticated:bool,pub can_import_current_cache:bool,pub live_admission:bool
+}
+pub struct Transition{
+    pub previous:State,pub current:State,
+    pub revealed:Vec<Vec<u8>>,pub response_hashes:Vec<Vec<u8>>,pub response_routes:Vec<u32>,
+    pub daa_candidate_added:Vec<Vec<u8>>,pub daa_candidate_removed:Vec<Vec<u8>>,
+    pub pmt_candidate_added:Vec<Vec<u8>>,pub pmt_candidate_removed:Vec<Vec<u8>>,
+    pub historical_context_authenticated:bool,pub live_admission_allowed:bool
+}
+pub struct Recovery{
+    pub wire:Vec<u8>,pub pin:Vec<u8>,pub source_pin:Vec<u8>,pub checkpoint_pin:Vec<u8>,
+    pub target_id:Vec<u8>,pub route_high_water:u32,pub can_import_current_cache:bool
+}
+fn index(rows:[kaspa.tn10_bundle.Input],id:[u8])->Option<u64>{
+    if id.len()!=32{return .None}
+    for i in 0..rows.len(){if rows[i].id==id{return .Some(i)}}
+    .None
+}
+fn all_rows(n:u64)->Vec<u64>{let a:Vec<u64>=[];for i in 0..n{a.push(i)};a}
+fn delta(a:[Vec<u8>],b:[Vec<u8>])->Vec<Vec<u8>>{
+    let x:Vec<Vec<u8>>=[];for r in a{let found=for q in b{if r==q{break true}}else{false};if !found{x.push(r.clone())}};x
+}
+fn same_ids(a:[Vec<u8>],b:[Vec<u8>])->bool{
+    if a.len()!=b.len(){return false}
+    for x in a{
+        let hit=for y in b{if x==y{break true}}else{false}
+        if !hit{return false}
+    }
+    true
+}
+fn proof_binding(bundle:kaspa.tn10_bundle.VerifiedBundle,input:[kaspa.tn10_bundle.Input],expected:[u8])->bool{
+    if expected.len()!=32||input.len()==0||input.len()>512||input.len()!=kaspa.tn10_bundle.count(bundle){return false}
+    let .Some(p)=kaspa.tn10_bundle.bundle_pin(input) else{return false}
+    p==expected&&p==kaspa.tn10_bundle.committed_pin(bundle)
+}
+pub fn plan(a:Acquisition)->kaspa.tn10_frontier.Plan{kaspa.tn10_relay_intake.plan(a.session)}
+pub fn outstanding(a:Acquisition)->Vec<kaspa.tn10_relay_intake.Outstanding>{kaspa.tn10_relay_intake.outstanding(a.session)}
+pub fn verified_checkpoint(a:Acquisition)->kaspa.tn10_window_checkpoint.Checkpoint{a.checkpoint.clone()}
+pub fn inspect(a:Acquisition)->Result<State,Error>{
+    let c=kaspa.tn10_window_checkpoint.summary(a.checkpoint)
+    let p=plan(a);let s=kaspa.tn10_frontier.summary(p)
+    if c.id!=a.target_id||c.row>=a.source.len()||a.source[c.row].id!=c.id||
+        c.row_count!=a.source.len()||s.bundle_pin!=c.source_pin||s.visible_count!=a.source.len()||
+        !(c.kind is .FixedProofBundle)||!c.fixed_declared_target_proofs_checked||c.can_import_current_cache||
+        c.predecessor_history_authenticated||c.processing_pruning_adopted||c.live_admission{return .Err(.Binding)}
+    let .Some(source_pin)=kaspa.tn10_bundle.bundle_pin(a.source) else{return .Err(.Binding)}
+    if source_pin!=c.source_pin{return .Err(.Binding)}
+    for r in kaspa.tn10_frontier.row_waits(p){
+        if r.row!=c.row||r.id!=a.target_id{continue}
+        if !r.full_pool_window_hint_available||!r.proof_verified_in_bundle||r.conditional_window_links!=c.suffix_links||
+            r.conditional_window_anchor>=a.source.len()||a.source[r.conditional_window_anchor].id!=c.anchor_id||
+            !same_ids(r.unresolved_direct_frontier,c.frontier)||
+            r.predecessor_status_authenticated||r.processing_pruning_authenticated||r.daa_window_authenticated||
+            r.pmt_window_authenticated||r.live_admission_allowed||r.ibd_body_fetch_allowed{return .Err(.Binding)}
+        let h=kaspa.tn10_numeric_window.bind_restarted_delivery(p,a.checkpoint,
+            kaspa.tn10_frontier.plan_pin(p),c.checkpoint_pin,a.target_id)
+        if h is .Err(e){return .Err(.Handoff(e))}
+        let .Ok(wait)=h else{return .Err(.Binding)}
+        if wait.numeric_cache_import_allowed||wait.live_admission_allowed||
+            !wait.needs_daa_cache||!wait.needs_pmt_cache||!wait.needs_predecessor_status||
+            !wait.needs_processing_pruning{return .Err(.Binding)}
+        return .Ok(State{target_id:c.id.clone(),source_pin:c.source_pin.clone(),checkpoint_pin:c.checkpoint_pin.clone(),
+            source_row:c.row,source_count:c.row_count,anchor_id:c.anchor_id.clone(),suffix_links:c.suffix_links,
+            observed_daa:c.daa_samples.clone(),observed_pmt:c.median_samples.clone(),unresolved_frontier:r.unresolved_direct_frontier.clone(),
+            daa_capacity_deficit:r.conditional_daa_capacity_deficit,daa_minimum_deficit:r.conditional_daa_minimum_deficit,
+            pmt_capacity_deficit:r.conditional_median_capacity_deficit,
+            route_high_water:kaspa.tn10_relay_intake.route_high_water(a.session),
+            staged_count:kaspa.tn10_relay_intake.staged(a.session).len(),fixed_proof_evidence:true,
+            actual_history_authenticated:false,can_import_current_cache:false,live_admission:false})
+    }
+    .Err(.Binding)
+}
+fn open(bundle:kaspa.tn10_bundle.VerifiedBundle,input:Vec<kaspa.tn10_bundle.Input>,
+    checkpoint:kaspa.tn10_window_checkpoint.Checkpoint,batch_size:u64,first_route:u32,target:[u8])->Result<Acquisition,Error>{
+    if batch_size==0||batch_size>64||first_route==0{return .Err(.Bounds)}
+    let c=kaspa.tn10_window_checkpoint.summary(checkpoint)
+    if c.id!=target||!proof_binding(bundle,input,c.source_pin){return .Err(.Binding)}
+    // No hidden pool here: checkpoint partial samples use the whole
+    // delivered source. Every source row must be revealed to this lane.
+    let result=kaspa.tn10_relay_intake.start(bundle,input,all_rows(input.len()),batch_size,first_route)
+    if result is .Err(e){return .Err(.Relay(e))}
+    let .Ok(s)=move result else{return .Err(.Binding)}
+    let t:Vec<u8>=[];for b in target{t.push(b)}
+    let a=Acquisition{session:move s,checkpoint:checkpoint.clone(),source:input.clone(),batch_size:batch_size,target_id:move t}
+    if inspect(a).is_err(){return .Err(.Binding)}
+    .Ok(move a)
+}
+pub fn start(bundle:kaspa.tn10_bundle.VerifiedBundle,input:Vec<kaspa.tn10_bundle.Input>,expected_source:[u8],
+    target:[u8],batch_size:u64,first_route:u32)->Result<Acquisition,Error>{
+    if !proof_binding(bundle,input,expected_source){return .Err(.Binding)}
+    let .Some(i)=index(input,target) else{return .Err(.Binding)}
+    let c=kaspa.tn10_window_checkpoint.checkpoint_fixed_bundle(bundle,input,expected_source,i)
+    if c is .Err(e){return .Err(.Window(e))}
+    let .Ok(cp)=c else{return .Err(.Binding)}
+    open(bundle,input,cp,batch_size,first_route,target)
+}
+pub fn receive(mut a:Acquisition,wire:[u8])->Result<kaspa.tn10_relay_intake.Receipt,Error>{
+    let r=kaspa.tn10_relay_intake.receive(mut a.session,wire)
+    if r is .Err(e){return .Err(.Relay(e))}
+    let .Ok(out)=move r else{return .Err(.Binding)}
+    .Ok(move out)
+}
+// Atomic in-memory transition: stage changes on a copy of the opaque
+// session, derive new checkpoint and bind exact target; only then replace
+// all source/session/checkpoint together. The source's independent expanded
+// pin is mandatory. A failed step leaves the old durable identity intact.
+pub fn extend(mut a:Acquisition,bundle:kaspa.tn10_bundle.VerifiedBundle,
+    input:Vec<kaspa.tn10_bundle.Input>,independent_expected_source:[u8],next_first_route:u32)->Result<Transition,Error>{
+    let .Ok(before)=inspect(a) else{return .Err(.Binding)}
+    if !proof_binding(bundle,input,independent_expected_source){return .Err(.Binding)}
+    let .Some(i)=index(input,a.target_id) else{return .Err(.Binding)}
+    let s=a.session.clone()
+    let r=kaspa.tn10_relay_intake.apply_expansion(mut s,bundle,input,independent_expected_source,next_first_route)
+    if r is .Err(e){return .Err(.Relay(e))}
+    let .Ok(exp)=move r else{return .Err(.Binding)}
+    if exp.prior_pin!=kaspa.tn10_frontier.plan_pin(plan(a))||exp.expanded_pin!=independent_expected_source||
+        exp.retained_old_rows!=a.source.len()||exp.new_rows!=input.len()||
+        exp.historical_context_authenticated||exp.live_admission_allowed||exp.revealed.len()!=exp.staged_receipts.len()||
+        exp.revealed.len()!=input.len()-a.source.len(){return .Err(.Binding)}
+    let result=kaspa.tn10_window_checkpoint.checkpoint_fixed_bundle(bundle,input,independent_expected_source,i)
+    if result is .Err(e){return .Err(.Window(e))}
+    let .Ok(cp)=result else{return .Err(.Binding)}
+    let next=Acquisition{session:move s,checkpoint:cp.clone(),source:input.clone(),batch_size:a.batch_size,target_id:a.target_id.clone()}
+    let .Ok(after)=inspect(next) else{return .Err(.Binding)}
+    if before.target_id!=after.target_id||before.source_pin==after.source_pin||before.checkpoint_pin==after.checkpoint_pin||
+        after.staged_count!=0||kaspa.tn10_frontier.plan_pin(exp.renewed_plan)!=kaspa.tn10_frontier.plan_pin(plan(next))||
+        after.route_high_water<next_first_route-1{return .Err(.Binding)}
+    let rh:Vec<Vec<u8>>=[];let routes:Vec<u32>=[]
+    for j in 0..exp.staged_receipts.len(){
+        let rr=exp.staged_receipts[j]
+        if rr.id!=exp.revealed[j]||!rr.revealed_in_scheduler||!rr.passes_declared_target||
+            !rr.body_root_matched||rr.historical_context_authenticated||rr.live_admission_allowed{return .Err(.Binding)}
+        rh.push(rr.response_sha256.clone());routes.push(rr.request_id)
+    }
+    // Suffix reconstruction can add or remove conditional candidates after
+    // more ancestry is discovered. Never assert monotonic authority or count.
+    let dd=delta(after.observed_daa,before.observed_daa);let dr=delta(before.observed_daa,after.observed_daa)
+    let md=delta(after.observed_pmt,before.observed_pmt);let mr=delta(before.observed_pmt,after.observed_pmt)
+    a.session=next.session.clone();a.checkpoint=next.checkpoint.clone();a.source=next.source.clone()
+    .Ok(Transition{previous:move before,current:move after,revealed:exp.revealed.clone(),response_hashes:move rh,response_routes:move routes,
+        daa_candidate_added:move dd,daa_candidate_removed:move dr,pmt_candidate_added:move md,pmt_candidate_removed:move mr,
+        historical_context_authenticated:false,live_admission_allowed:false})
+}
+fn append(mut b:Vec<u8>,x:[u8]){for v in x{b.push(v)}}
+fn le(mut b:Vec<u8>,x:u64){for i in 0..8{b.push(((x>>(8*i))&255).to_u8())}}
+fn get64(b:[u8],at:u64)->u64{let v:u64=0;for i in 0..8{v|=b[at+i].to_u64()<<(i*8)};v}
+fn sha(x:[u8])->Vec<u8>{let b:Vec<u8>=[];for v in std.crypto.sha256(x){b.push(v)};b}
+// Durable recovery wrapper for the latest committed window evidence;
+// pending responses are intentionally not serialized. Route high-water
+// committed alongside exact source/target and inner checkpoint identities.
+pub fn save(a:Acquisition)->Result<Recovery,Error>{
+    let .Ok(s)=inspect(a) else{return .Err(.Binding)}
+    if s.staged_count!=0{return .Err(.UncommittedResponses)}
+    let inner=kaspa.tn10_window_checkpoint.serialize(a.checkpoint)
+    let b:Vec<u8>=[75,66,87,65,67,48,48,49] // KBWAC001
+    append(mut b,s.source_pin);append(mut b,s.checkpoint_pin);append(mut b,s.target_id)
+    le(mut b,s.route_high_water.to_u64());le(mut b,a.batch_size);le(mut b,inner.len());append(mut b,inner)
+    if b.len()>MAX_RECOVERY_BYTES{return .Err(.Bounds)}
+    .Ok(Recovery{wire:b.clone(),pin:sha(b),source_pin:s.source_pin.clone(),checkpoint_pin:s.checkpoint_pin.clone(),
+        target_id:s.target_id.clone(),route_high_water:s.route_high_water,can_import_current_cache:false})
+}
+// Restart against independent recovery/source pins and genuine reverified
+// bundle. Every old request route is retired; the new route must exceed
+// persisted high-water. No old session or staged reply survives this path.
+pub fn resume(data:[u8],independent_recovery_pin:[u8],bundle:kaspa.tn10_bundle.VerifiedBundle,
+    input:Vec<kaspa.tn10_bundle.Input>,independent_source_pin:[u8],next_first_route:u32)->Result<Acquisition,Error>{
+    if data.len()<128||data.len()>MAX_RECOVERY_BYTES||independent_recovery_pin.len()!=32||
+        independent_source_pin.len()!=32{return .Err(.Bounds)}
+    if sha(data)!=independent_recovery_pin{return .Err(.RecoveryPin)}
+    if data[0..8]!=[75u8,66,87,65,67,48,48,49]||data[8..40]!=independent_source_pin||
+        !proof_binding(bundle,input,independent_source_pin){return .Err(.Binding)}
+    let saved_route=get64(data,104);let batch=get64(data,112);let len=get64(data,120)
+    if saved_route>4294967295u64||batch==0||batch>64||len!=data.len()-128{return .Err(.RecoveryFormat)}
+    if next_first_route.to_u64()<=saved_route{return .Err(.RouteReuse)}
+    let c=kaspa.tn10_window_checkpoint.restore_fixed_bundle(data[128..data.len()],data[40..72],
+        bundle,input,independent_source_pin)
+    if c is .Err(e){return .Err(.Window(e))}
+    let .Ok(cp)=c else{return .Err(.Binding)}
+    open(bundle,input,cp,batch,next_first_route,data[72..104])
+}

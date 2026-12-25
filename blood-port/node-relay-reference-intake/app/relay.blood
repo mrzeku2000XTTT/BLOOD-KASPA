@@ -1,0 +1,121 @@
+// Actual isolated known-genesis relay retrieval, plus strict offline current-era
+// archive intake comparison. The two authority domains are never conflated.
+namespace kaspa.combined
+struct CapturePair {
+    genesis:kaspa.checkpoint.Capture,
+    relay400:Vec<u8>,relay401:Vec<u8>
+}
+priv fn relay_request(route:u32)->Option<Vec<u8>> {
+    // No frontier dry-run envelope or unknown archive hash ever sent.
+    let .Some(payload)=kaspa.peersync.encode_payload(.RequestRelayBlocks([genesis_hash()])) else{return .None}
+    kaspa.peerstream.encode_envelope(kaspa.peerstream.Envelope {
+        payload_field:10,request_id:route,response_id:0,payload:move payload},P2P_LIMIT)
+}
+priv fn valid_relay(c:kaspa.checkpoint.Capture,wire:[u8],route:u32)->bool {
+    let .Some(v)=incoming(wire,2,route) else{return false}
+    let .Some(w)=kaspa.peerblockbody.decode_block(v.payload) else{return false}
+    let .Some(old)=incoming(c.block,13,23) else{return false}
+    let .Some(k)=kaspa.peerblockbody.decode_block(old.payload) else{return false}
+    if w.header.hash!=genesis_hash() || w.header.canonical!=k.header.canonical ||
+        w.body.hash_merkle_root!=k.body.hash_merkle_root || w.body.transactions.len()!=1 || k.body.transactions.len()!=1{return false}
+    let a=w.body.transactions[0];let b=k.body.transactions[0]
+    a.id==b.id && a.full_hash==b.full_hash && a.canonical==b.canonical
+}
+priv fn exchange_relays(mut ch:grpc.Channel,p:u32)->CapturePair needs {std.sys.Net,std.sys.Poll,std.sys.Clock} fails {grpc.Status} {
+    let .Some(v)=version(p) else {fail grpc.Status.invalid_argument("protocol")}
+    let pair=grpc.Channel.bidi_stream(mut ch,P2P_PATH,grpc.CallOptions.default().with_timeout_ms(8000))?
+    let tx=pair.0;let rx=pair.1
+    grpc.Channel.send(mut ch,tx,v)?
+    let got_version=false;let got_ack=false
+    for i in 0..2 {
+        let .Some(h)=kaspa.peerhandshake.decode_message(recv(mut ch,rx)?) else {fail grpc.Status.internal("bad reference handshake")}
+        if h is .Version(vr) {
+            check(!got_version && vr.protocol_version==11 && ref_agent(vr.user_agent),"incorrect reference version")?
+            check(kaspa.peerhandshake.gate(vr,peer_id(p),[127,0,0,1],[]) is .Accepted(11),"incorrect reference network/identity")?
+            got_version=true
+            grpc.Channel.send(mut ch,tx,kaspa.peerhandshake.encode_verack())?
+        } else if h is .Verack {
+            check(!got_ack,"duplicate Verack")?
+            got_ack=true
+        } else {fail grpc.Status.internal("unexpected handshake payload")}
+    }
+    check(got_version && got_ack,"incomplete handshake")?
+    grpc.Channel.send(mut ch,tx,kaspa.peerhandshake.encode_ready())?
+    check(kaspa.peerhandshake.decode_message(recv(mut ch,rx)?) is .Some(.Ready),"missing Ready")?
+    let c=get_capture(mut ch,tx,rx)?
+    if kaspa.checkpoint.bootstrap(c).is_none(){fail grpc.Status.internal("actual genesis checkpoint rejected")}
+    let .Some(req)=relay_request(400) else{fail grpc.Status.internal("relay request")}
+    grpc.Channel.send(mut ch,tx,req)?
+    let a=read_raw(mut ch,tx,rx,2,400)?
+    check(valid_relay(c,a,400),"relay400 identity/body mismatch")?
+    let .Some(req2)=relay_request(401) else{fail grpc.Status.internal("relay request2")}
+    grpc.Channel.send(mut ch,tx,req2)?
+    let b=read_raw(mut ch,tx,rx,2,401)?
+    check(valid_relay(c,b,401),"relay401 identity/body mismatch")?
+    grpc.Channel.half_close(mut ch,tx)?
+    grpc.Channel.release(mut ch,rx)
+    CapturePair {genesis:move c,relay400:move a,relay401:move b}
+}
+priv fn retrieve(port:u16,p:u32)->Option<CapturePair> needs {std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Random,http.HostLookup,std.sys.Stdio} {
+    let ch:grpc.Channel=try {peer_channel(port)?} catch {e=>{std.sys.Stdio.eprintln("reference: ${e.message}");return .None}}
+    let result:Option<CapturePair>=try {.Some(exchange_relays(mut ch,p)?)} catch {e=>{std.sys.Stdio.eprintln("relay read: ${e.message}");.None}}
+    grpc.Channel.close(move ch)
+    move result
+}
+priv fn offline_session()->Option<kaspa.tn10_relay_intake.Session> {
+    let f=child8()
+    let .Ok(b)=kaspa.tn10_bundle.open_bundle(f,[137,132,155,22,22,71,224,149,42,233,205,92,91,152,68,169,108,206,223,163,251,105,226,85,57,6,154,60,181,234,251,90],1798150212228) else{return .None}
+    let .Ok(s)=kaspa.tn10_relay_intake.start(b,f,[0u64],1,400) else{return .None}
+    .Some(move s)
+}
+priv fn compare_offline(c:CapturePair)->bool {
+    // Actual independent current-era archive scheduler asks for known
+    // predecessor row7, NOT genesis. The route numbers intentionally overlap
+    // as a negative comparison of identical wire framing, different authority.
+    let .Some(s)=offline_session() else{return false}
+    let pending=kaspa.tn10_relay_intake.outstanding(s)
+    if pending.len()!=1 || pending[0].request_id!=400 || pending[0].id==genesis_hash(){return false}
+    let before=kaspa.tn10_frontier.plan_pin(kaspa.tn10_relay_intake.plan(s))
+    if !(kaspa.tn10_relay_intake.receive(mut s,c.relay400) is .Err(.WrongIdentity)) ||
+       !(kaspa.tn10_relay_intake.receive(mut s,c.relay401) is .Err(.WrongRoute)) ||
+       !(kaspa.tn10_relay_intake.receive(mut s,c.genesis.block) is .Err(.WrongResponseType)){return false}
+    if kaspa.tn10_relay_intake.staged(s).len()!=0 || kaspa.tn10_relay_intake.outstanding(s)[0].state!=.Awaiting{return false}
+    // Positive separate archived/protoc fixture: only this exact requested
+    // current-era predecessor can stage proof evidence. Not received from
+    // reference and deliberately never sent on the wire.
+    let .Ok(r)=kaspa.tn10_relay_intake.receive(mut s,good7()) else{return false}
+    if !r.passes_declared_target || !r.body_root_matched || r.historical_context_authenticated ||
+        r.revealed_in_scheduler || r.live_admission_allowed || r.id!=pending[0].id{return false}
+    if !(kaspa.tn10_relay_intake.receive(mut s,good7()) is .Err(.RouteClosed)){return false}
+    let plan=kaspa.tn10_relay_intake.plan(s)
+    kaspa.tn10_frontier.plan_pin(plan)==before &&
+        kaspa.tn10_frontier.summary(plan).live_admission_count==0 &&
+        kaspa.tn10_relay_intake.staged(s).len()==1
+}
+priv fn marker(field:u32,route:u32,raw:[u8]) needs {std.sys.Stdio} fails {std.sys.IoError} {
+    let b=std.text.Builder.new()
+    b.push_str("CAPTURE ${field} ${route} ")
+    for x in raw{b.push_hex(x.to_u64(),2,.Lower)}
+    b.push_str("\n");std.sys.Stdio.write_out(b.finish())?
+}
+priv fn run()->u8 needs {std.sys.Env,std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Random,http.HostLookup,std.sys.Stdio} fails {std.sys.IoError} {
+    let .Some(porttxt)=std.sys.Env.arg(0) else{return 3}
+    let .Some(ptxt)=std.sys.Env.arg(1) else{return 3}
+    if std.sys.Env.arg(2).is_some(){return 3}
+    let .Some(port)=local_port(porttxt) else{return 3}
+    let p:u32=if ptxt=="11"{11}else if ptxt=="10"{10}else{return 3}
+    let .Some(c)=retrieve(port,p) else{return 1}
+    // Actual P2P stream closed before the offline archive comparison. No
+    // transport handle exists in compare_offline.
+    if !compare_offline(c){std.sys.Stdio.eprintln("strict offline intake contrast failed");return 1}
+    marker(54,0,c.genesis.locator)?;marker(43,0,c.genesis.done)?
+    marker(13,23,c.genesis.block)?;marker(57,24,c.genesis.body)?
+    marker(2,400,c.relay400)?;marker(2,401,c.relay401)?
+    std.sys.Stdio.write_out("RELAY PASS protocol=${p} actual_genesis_body=match actual_route400=WrongIdentity actual_route401=WrongRoute actual_ibd=WrongResponseType archive_fixture=StagedOnly live_admission=false\n")?
+    0
+}
+pub fn main()->u8 needs {std.sys.Env} {
+    provide {http.LiteralLookup,std.sys.SystemStdio,std.sys.Net.Live,std.sys.Poll.Live,std.sys.Clock.Live,std.sys.Random.Live}{
+        try {run()?} catch {e=>{std.sys.Stdio.eprintln("local relay: $e");1}}
+    }
+}

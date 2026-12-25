@@ -1,0 +1,371 @@
+// Current captured TN10 producer-output and signature diagnostics. Header
+// declared-target PoW and exact body Merkle are not accepted-past membership.
+// No path returns an admitted transaction or mutates consensus state.
+namespace kaspa.tn10_tx_evidence
+
+pub const MAX_BODIES:u64=251
+pub const MAX_BODY_BYTES:u64=4194304
+pub const MAX_INPUT_REFS:u64=8192
+pub struct Body {row:u64,header:Vec<u8>,body:Vec<Vec<u8>>}
+@derive(Copy,Eq)
+pub struct Outpoint{id:[u8;32],index:u32}
+@derive(Eq)
+pub struct Consumer{row:u64,ordinal:u64,input:u64,txid:[u8;32],full_hash:[u8;32]}
+@derive(Eq)
+pub struct Occurrence{row:u64,ordinal:u64,block_id:[u8;32],full_hash:[u8;32]}
+pub struct Produced{
+    key:Outpoint,value:u64,version:u16,script:Vec<u8>,coinbase:bool,occurrences:Vec<Occurrence>
+}
+priv struct CheckedTx{id:[u8;32],full:[u8;32],tx:kaspa.txlab.Tx}
+priv struct CheckedBody{row:u64,id:[u8;32],header:kaspa.header.Header,txs:Vec<CheckedTx>}
+pub struct Capture{
+    priv bundle:kaspa.tn10_bundle.VerifiedBundle,
+    priv bodies:std.BTreeMap<u64,CheckedBody>,
+    priv producers:std.BTreeMap<Vec<u8>,Produced>,
+    priv transaction_count:u64,priv ordinary_count:u64,priv input_refs:u64
+}
+@derive(Copy,Eq)
+pub enum Error {
+    PinMismatch,Bounds,UnknownRow(u64),DuplicateRow(u64),HeaderMismatch(u64),MalformedBody(u64),
+    AmbiguousProducer,UnknownTx(u64,u64),UnknownInput(u64,u64,u64),Coinbase,
+    MissingProducer,ProducerPastUnknown,UnsupportedContext,UnsupportedWitness,DigestFailure,
+    InvalidSignature,ArithmeticFailure
+}
+@derive(Copy,Eq)
+pub enum ProducerStatus{Missing,PresentWithoutObservedPast,PresentObservedPast}
+pub struct Need {
+    consumer:Consumer,outpoint:Outpoint,status:ProducerStatus,
+    source:Option<Occurrence>,unspent_membership_verified:bool,accepting_daa_available:bool
+}
+pub struct MissingRequirement{outpoint:Outpoint,consumers:Vec<Consumer>}
+pub struct Summary{
+    bodies:u64,transactions:u64,ordinary:u64,input_refs:u64,
+    observed_producer_refs:u64,missing_producer_refs:u64,past_unknown_refs:u64,
+    unique_missing_outpoints:u64,distinct_spender_conflict_outpoints:u64,
+    authenticated_prestate_available:bool,live_admission_allowed:bool
+}
+pub struct SignatureProof{
+    consumer:Consumer,outpoint:Outpoint,source:Occurrence,value:u64,script:Vec<u8>,digest:Vec<u8>,
+    produced_output_verified:bool,observed_strict_ancestor:bool,
+    unspent_membership_verified:bool,accepting_daa_available:bool
+}
+@derive(Copy,Eq)
+pub enum Gate {AwaitingProducerOutputs,AwaitingAuthenticatedAcceptedPast,UnsupportedContext,SignatureContextFailed,MassMismatch}
+@derive(Copy)
+pub struct Economics{fee:u64,computed_storage:u64,declared_storage:u64,all_digests_cross_checked:bool}
+pub struct TxReport{
+    row:u64,ordinal:u64,id:[u8;32],full_hash:[u8;32],needs:Vec<Need>,
+    signatures:Vec<SignatureProof>,economics:Option<Economics>,gate:Gate,
+    required_accepted_past_root:Vec<u8>,declared_header_daa:u64,
+    authenticated_prestate_available:bool,coinbase_maturity_verified:bool,sequence_context_verified:bool,
+    historical_context_authenticated:bool,live_admission_allowed:bool
+}
+fn pin()->Vec<u8>{[246,236,228,193,191,27,156,18,29,115,144,81,93,119,26,199,209,33,89,72,252,140,184,245,105,127,13,95,29,96,207,161]}
+fn as32(a:[u8])->Option<[u8;32]>{
+    if a.len()!=32{return .None};let out:[u8;32]=[0u8;32];for i in 0..32{out[i]=a[i]};.Some(out)
+}
+fn as20(a:[u8])->Option<[u8;20]>{
+    if a.len()!=20{return .None};let out:[u8;20]=[0u8;20];for i in 0..20{out[i]=a[i]};.Some(out)
+}
+fn vbytes(a:[u8])->Vec<u8>{let r:Vec<u8>=[];r.push_bytes(a);move r}
+fn key(o:Outpoint)->Vec<u8>{let r:Vec<u8>=[];r.push_bytes(o.id);r.push_u32_le(o.index);move r}
+fn h(tag:[u8],a:[u8])->Option<[u8;32]>{
+    let r:[u8;32]=[0u8;32]
+    let c=try std.crypto.blake2b_keyed_into(tag,a,mut r)
+    if c is .Err{return .None};.Some(r)
+}
+fn op(i:kaspa.txlab.Input)->Option<Outpoint>{
+    let id=as32(i.transaction_id)?;.Some(Outpoint{id:id,index:i.index})
+}
+fn is_coinbase(t:kaspa.txlab.Tx)->bool{
+    let cb:[u8;20]=[0u8;20];cb[0]=1;t.subnet==cb
+}
+// Body content is tied to an actual pinned header preimage before this
+// private checker is called by open_capture. VM tests use it only as
+// explicit isolated body/producer diagnostics, not PoW/admission.
+fn checked(body:Body,claimed:[u8;32])->Result<CheckedBody,Error>{
+    let .Some(header)=kaspa.header.parse_preimage(body.header) else{return .Err(.HeaderMismatch(body.row))}
+    let .Some(id)=h(b"BlockHash",body.header) else{return .Err(.HeaderMismatch(body.row))}
+    if id!=claimed{return .Err(.HeaderMismatch(body.row))}
+    let lim=kaspa.block_body_validation.default_limits()
+    if !(kaspa.block_body_validation.validate_body(body.body,header.hash_merkle_root,lim) is .Accepted(_)){return .Err(.MalformedBody(body.row))}
+    let txs:Vec<CheckedTx>=[]
+    for pre in body.body{
+        let .Some(t)=kaspa.body.parse_full(pre) else{return .Err(.MalformedBody(body.row))}
+        let txid=if t.version==0{kaspa.txhash.txid_v0(t)}else{kaspa.txhash3.txid_v1(t)}
+        let .Some(x)=txid else{return .Err(.MalformedBody(body.row))}
+        let .Some(i)=as32(x) else{return .Err(.MalformedBody(body.row))}
+        let .Some(f)=h(b"TransactionHash",pre) else{return .Err(.MalformedBody(body.row))}
+        txs.push(CheckedTx{id:i,full:f,tx:move t})
+    }
+    .Ok(CheckedBody{row:body.row,id:id,header:move header,txs:move txs})
+}
+fn produced(b:CheckedBody,ordinal:u64,n:u64)->Option<Produced>{
+    if ordinal>=b.txs.len(){return .None};let t=b.txs[ordinal]
+    if n>=t.tx.outputs.len(){return .None};let o=t.tx.outputs[n]
+    if o.has_covenant{return .None}
+    .Some(Produced{key:Outpoint{id:t.id,index:n.to_u32()},value:o.value,version:o.script_version,
+        script:o.script.clone(),coinbase:is_coinbase(t.tx),
+        occurrences:[Occurrence{row:b.row,ordinal:ordinal,block_id:b.id,full_hash:t.full}]})
+}
+fn equal_output(a:Produced,b:Produced)->bool{
+    a.key==b.key&&a.value==b.value&&a.version==b.version&&a.script==b.script&&a.coinbase==b.coinbase
+}
+// Only the actual immutable 251-header fixed-proof bundle pin accepted.
+// A supplied subset of body evidence never extrapolates absence outside
+// the bodies passed. Exact canonical body hashing/isolation is rerun.
+pub fn open_capture(bundle:kaspa.tn10_bundle.VerifiedBundle,headers:[kaspa.tn10_bundle.Input],bodies:[Body])->Result<Capture,Error>{
+    if kaspa.tn10_bundle.count(bundle)!=251||headers.len()!=251||
+        kaspa.tn10_bundle.committed_pin(bundle)!=pin(){return .Err(.PinMismatch)}
+    let .Some(p)=kaspa.tn10_bundle.bundle_pin(headers) else{return .Err(.PinMismatch)}
+    if p!=pin(){return .Err(.PinMismatch)}
+    if bodies.len()==0||bodies.len()>MAX_BODIES{return .Err(.Bounds)}
+    let bs:std.BTreeMap<u64,CheckedBody>=std.BTreeMap.new()
+    let outputs:std.BTreeMap<Vec<u8>,Produced>=std.BTreeMap.new()
+    let total:u64=0;let tx_count:u64=0;let ordinary:u64=0;let refs:u64=0
+    for b in bodies{
+        if b.row>=headers.len(){return .Err(.UnknownRow(b.row))}
+        if bs.contains(b.row){return .Err(.DuplicateRow(b.row))}
+        if b.header!=headers[b.row].preimage{return .Err(.HeaderMismatch(b.row))}
+        let .Some(id)=as32(headers[b.row].id) else{return .Err(.HeaderMismatch(b.row))}
+        if b.header.len()>MAX_BODY_BYTES-total{return .Err(.Bounds)};total+=b.header.len()
+        for pre in b.body{if pre.len()>MAX_BODY_BYTES-total{return .Err(.Bounds)};total+=pre.len()}
+        let x=checked(b,id)?
+        tx_count+=x.txs.len()
+        for k in 0..x.txs.len(){
+            let tx=x.txs[k]
+            if k!=0{ordinary+=1;if tx.tx.inputs.len()>MAX_INPUT_REFS-refs{return .Err(.Bounds)};refs+=tx.tx.inputs.len()}
+            for n in 0..tx.tx.outputs.len(){
+                let .Some(o)=produced(x,k,n) else{return .Err(.MalformedBody(b.row))}
+                let k2=key(o.key)
+                if outputs.get_cloned(k2) is .Some(prev){
+                    if !equal_output(prev,o){return .Err(.AmbiguousProducer)}
+                    prev.occurrences.push(o.occurrences[0].clone())
+                    outputs.insert(move k2,move prev)
+                }else{outputs.insert(move k2,move o)}
+            }
+        }
+        bs.insert(b.row,move x)
+    }
+    .Ok(Capture{bundle:bundle.clone(),bodies:move bs,producers:move outputs,transaction_count:tx_count,ordinary_count:ordinary,input_refs:refs})
+}
+fn consumer(b:CheckedBody,k:u64,n:u64)->Consumer{
+    Consumer{row:b.row,ordinal:k,input:n,txid:b.txs[k].id,full_hash:b.txs[k].full}
+}
+fn past_source(c:Capture,b:CheckedBody,p:Produced)->Option<Occurrence>{
+    let selected:Option<Occurrence>=.None
+    for o in p.occurrences{
+        if o.row>=b.row||o.block_id==b.id{continue}
+        if kaspa.tn10_bundle.relation_ids(c.bundle,o.block_id,b.id)!=.Some(.KnownAncestor){continue}
+        if selected.is_none(){selected=.Some(o.clone())}
+        else if selected is .Some(s){if o.row<s.row||(o.row==s.row&&o.ordinal<s.ordinal){selected=.Some(o.clone())}}
+    };selected
+}
+fn need(c:Capture,b:CheckedBody,k:u64,n:u64)->Option<Need>{
+    let p=op(b.txs[k].tx.inputs[n])?
+    let who=consumer(b,k,n)
+    if c.producers.get_cloned(key(p)) is .Some(output){
+        let source=past_source(c,b,output)
+        .Some(Need{consumer:who,outpoint:p,status:if source.is_some(){.PresentObservedPast}else{.PresentWithoutObservedPast},
+            source:source,unspent_membership_verified:false,accepting_daa_available:false})
+    }else{.Some(Need{consumer:who,outpoint:p,status:.Missing,source:.None,unspent_membership_verified:false,accepting_daa_available:false})}
+}
+pub fn requirements(c:Capture)->Result<Vec<Need>,Error>{
+    let rs:Vec<Need>=[]
+    for pair in c.bodies.entries_cloned(){
+        let b=pair.1
+        for k in 1..b.txs.len(){
+            for n in 0..b.txs[k].tx.inputs.len(){
+                let .Some(w)=need(c,b,k,n) else{return .Err(.MalformedBody(b.row))}
+                rs.push(move w)
+            }
+        }
+    }
+    if rs.len()!=c.input_refs{return .Err(.Bounds)}
+    .Ok(move rs)
+}
+pub fn missing_requirements(c:Capture)->Result<Vec<MissingRequirement>,Error>{
+    let by_key:std.BTreeMap<Vec<u8>,MissingRequirement>=std.BTreeMap.new()
+    let req=requirements(c)?
+    for n in req{
+        if n.status==ProducerStatus.PresentObservedPast{continue}
+        let k=key(n.outpoint)
+        if by_key.get_cloned(k) is .Some(old){
+            old.consumers.push(n.consumer.clone());by_key.insert(move k,move old)
+        }else{by_key.insert(move k,MissingRequirement{outpoint:n.outpoint,consumers:[n.consumer.clone()]})}
+    }
+    let out:Vec<MissingRequirement>=[]
+    for p in by_key.entries_cloned(){out.push(p.1.clone())}
+    .Ok(move out)
+}
+pub fn summary(c:Capture)->Result<Summary,Error>{
+    let req=requirements(c)?
+    let observed:u64=0;let missing:u64=0;let unknown:u64=0
+    let absent:std.BTreeMap<Vec<u8>,bool>=std.BTreeMap.new()
+    let spenders:std.BTreeMap<Vec<u8>,Vec<Vec<u8>>>=std.BTreeMap.new()
+    for r in req{
+        if r.status==ProducerStatus.PresentObservedPast{observed+=1}
+        else{
+            if r.status==ProducerStatus.Missing{missing+=1}else{unknown+=1}
+            absent.insert(key(r.outpoint),true)
+        }
+        let k=key(r.outpoint);let tx=vbytes(r.consumer.txid)
+        if spenders.get_cloned(k) is .Some(prev){
+            let found=for it in prev{if it==tx{break true}}else{false}
+            if !found{prev.push(move tx);spenders.insert(move k,move prev)}
+        }else{spenders.insert(move k,[tx])}
+    }
+    let conflicts:u64=0
+    for p in spenders.entries_cloned(){if p.1.len()>1{conflicts+=1}}
+    .Ok(Summary{bodies:c.bodies.len(),transactions:c.transaction_count,ordinary:c.ordinary_count,input_refs:c.input_refs,
+      observed_producer_refs:observed,missing_producer_refs:missing,past_unknown_refs:unknown,
+      unique_missing_outpoints:absent.len(),distinct_spender_conflict_outpoints:conflicts,
+      authenticated_prestate_available:false,live_admission_allowed:false})
+}
+// Independent specialized v0 ALL digest path. Every OTHER input contributes
+// only its immutable transaction outpoint, sequence and sigop count, exactly
+// as the pinned v0 reference. No invented amount/script/state for unknown
+// other inputs is materialized or passed to a digest function.
+fn standard_digest(t:kaspa.txlab.Tx,j:u64,p:Produced)->Result<Vec<u8>,Error>{
+    if t.version!=0||t.subnet!=[0u8;20]||t.gas!=0||t.payload.len()!=0||
+       t.inputs.len()==0||t.inputs.len()>128||t.outputs.len()==0||t.outputs.len()>128||j>=t.inputs.len(){return .Err(.UnsupportedContext)}
+    let i=t.inputs[j]
+    let .Some(o)=op(i) else{return .Err(.UnsupportedContext)}
+    if o!=p.key||p.version!=0||p.value==0||p.value>kaspa.mass.max_sompi()||
+        p.script.len()!=34||p.script[0]!=32||p.script[33]!=0xac||i.sigops!=1{return .Err(.UnsupportedContext)}
+    let w=i.signature_script
+    if w.len()!=66||w[0]!=65||w[65]!=1{return .Err(.UnsupportedWitness)}
+    let prev:Vec<u8>=[];let seq:Vec<u8>=[];let commits:Vec<u8>=[];let out:Vec<u8>=[]
+    for row in t.inputs{
+        if row.transaction_id.len()!=32||row.budget!=0{return .Err(.UnsupportedContext)}
+        prev.push_bytes(row.transaction_id);prev.push_u32_le(row.index);seq.push_u64_le(row.sequence);commits.push(row.sigops)
+    }
+    for row in t.outputs{
+        if row.has_covenant||row.value==0||row.value>kaspa.mass.max_sompi(){return .Err(.UnsupportedContext)}
+        out.push_u64_le(row.value);out.push_u16_le(row.script_version);out.push_u64_le(row.script.len());out.push_bytes(row.script)
+    }
+    let tag=b"TransactionSigningHash"
+    let .Some(ph)=h(tag,prev) else{return .Err(.DigestFailure)}
+    let .Some(sh)=h(tag,seq) else{return .Err(.DigestFailure)}
+    let .Some(ch)=h(tag,commits) else{return .Err(.DigestFailure)}
+    let .Some(oh)=h(tag,out) else{return .Err(.DigestFailure)}
+    let pre:Vec<u8>=[]
+    pre.push_u16_le(0);pre.push_bytes(ph);pre.push_bytes(sh);pre.push_bytes(ch)
+    pre.push_bytes(i.transaction_id);pre.push_u32_le(i.index)
+    pre.push_u16_le(p.version);pre.push_u64_le(p.script.len());pre.push_bytes(p.script)
+    pre.push_u64_le(p.value);pre.push_u64_le(i.sequence);pre.push(i.sigops)
+    pre.push_bytes(oh);pre.push_u64_le(t.lock_time);pre.push_bytes(t.subnet);pre.push_u64_le(t.gas)
+    pre.push_bytes([0u8;32]);pre.push(1)
+    let .Some(d)=h(tag,pre) else{return .Err(.DigestFailure)}
+    .Ok(vbytes(d))
+}
+fn verify_produced(t:kaspa.txlab.Tx,j:u64,p:Produced)->Result<Vec<u8>,Error>{
+    let digest=standard_digest(t,j,p)?
+    let w=t.inputs[j].signature_script
+    let status=try{kaspa.sigverify.verify_schnorr(p.script[1..33],digest,w[1..65])?}
+        catch{std.DivByZero{..}=>return .Err(.ArithmeticFailure)}
+    if !(status is .Valid){return .Err(.InvalidSignature)}
+    .Ok(move digest)
+}
+pub fn verify_input(c:Capture,row:u64,ordinal:u64,input:u64)->Result<SignatureProof,Error>{
+    let .Some(b)=c.bodies.get_cloned(row) else{return .Err(.UnknownRow(row))}
+    if ordinal==0{return .Err(.Coinbase)}
+    if ordinal>=b.txs.len(){return .Err(.UnknownTx(row,ordinal))}
+    let t=b.txs[ordinal].tx
+    if input>=t.inputs.len(){return .Err(.UnknownInput(row,ordinal,input))}
+    let .Some(k)=op(t.inputs[input]) else{return .Err(.UnsupportedContext)}
+    let .Some(p)=c.producers.get_cloned(key(k)) else{return .Err(.MissingProducer)}
+    let .Some(source)=past_source(c,b,p) else{return .Err(.ProducerPastUnknown)}
+    let digest=verify_produced(t,input,p)?
+    .Ok(SignatureProof{consumer:consumer(b,ordinal,input),outpoint:k,source:source,value:p.value,script:p.script.clone(),
+        digest:move digest,produced_output_verified:true,observed_strict_ancestor:true,
+        unspent_membership_verified:false,accepting_daa_available:false})
+}
+// Full actual producer contexts only: cross-check each specialized ALL
+// digest against existing general signature-hash port and compute exact
+// fee/storage mass from all actual output preimages. Nothing about accepted
+// DAA, unspentness, or the block's contextual acceptance is inferred.
+fn economics(t:kaspa.txlab.Tx,proofs:[SignatureProof])->Result<Economics,Error>{
+    if proofs.len()!=t.inputs.len(){return .Err(.MissingProducer)}
+    let ins:Vec<kaspa.script_crypto.PopulatedInput>=[];let outs:Vec<kaspa.script_crypto.Output>=[]
+    let ic:Vec<kaspa.mass.Cell>=[];let oc:Vec<kaspa.mass.Cell>=[];let tin:u64=0;let tout:u64=0
+    for j in 0..t.inputs.len(){
+        let i=t.inputs[j];let p=proofs[j];let .Some(k)=op(i) else{return .Err(.UnsupportedContext)}
+        if p.outpoint!=k||p.consumer.input!=j||p.value>kaspa.mass.max_sompi()-tin{return .Err(.UnsupportedContext)}
+        tin+=p.value
+        let .Some(pl)=kaspa.mass.plurality(p.script.len(),false) else{return .Err(.UnsupportedContext)}
+        ic.push(kaspa.mass.Cell{amount:p.value,plurality:pl})
+        ins.push(kaspa.script_crypto.PopulatedInput{txid:k.id,index:k.index,sequence:i.sequence,commit:.Sigops(i.sigops),
+            utxo_value:p.value,utxo_script_version:0,utxo_script:p.script.clone()})
+    }
+    for o in t.outputs{
+        if o.value>tin-tout{return .Err(.UnsupportedContext)};tout+=o.value
+        let .Some(pl)=kaspa.mass.plurality(o.script.len(),false) else{return .Err(.UnsupportedContext)}
+        oc.push(kaspa.mass.Cell{amount:o.value,plurality:pl})
+        outs.push(kaspa.script_crypto.Output{value:o.value,script_version:o.script_version,script:o.script.clone(),covenant:.None})
+    }
+    let .Some(m)=kaspa.mass.calculate(false,ic,oc,kaspa.mass.storage_param()) else{return .Err(.UnsupportedContext)}
+    let .Some(sub)=as20(t.subnet) else{return .Err(.UnsupportedContext)}
+    let ctx=kaspa.script_crypto.DigestTx{version:t.version,inputs:move ins,outputs:move outs,lock_time:t.lock_time,subnet:sub,gas:t.gas,payload:t.payload.clone()}
+    for j in 0..proofs.len(){
+        let .Ok(d)=kaspa.script_crypto.schnorr_digest(ctx,j,1) else{return .Err(.DigestFailure)}
+        if d!=proofs[j].digest{return .Err(.DigestFailure)}
+    }
+    .Ok(Economics{fee:tin-tout,computed_storage:m,declared_storage:t.storage_mass,all_digests_cross_checked:true})
+}
+pub fn diagnose(c:Capture,row:u64,ordinal:u64)->Result<TxReport,Error>{
+    let .Some(b)=c.bodies.get_cloned(row) else{return .Err(.UnknownRow(row))}
+    if ordinal==0{return .Err(.Coinbase)}
+    if ordinal>=b.txs.len(){return .Err(.UnknownTx(row,ordinal))}
+    let t=b.txs[ordinal]
+    let needs:Vec<Need>=[];let proofs:Vec<SignatureProof>=[]
+    let gate=Gate.AwaitingAuthenticatedAcceptedPast
+    for j in 0..t.tx.inputs.len(){
+        let .Some(n)=need(c,b,ordinal,j) else{return .Err(.UnsupportedContext)}
+        if n.status!=ProducerStatus.PresentObservedPast{
+            if gate==Gate.AwaitingAuthenticatedAcceptedPast{gate=Gate.AwaitingProducerOutputs}
+        }else{
+            let v=verify_input(c,row,ordinal,j)
+            match v{
+                .Ok(p)=>{proofs.push(p.clone())},
+                .Err(.UnsupportedContext)|.Err(.UnsupportedWitness)=>{gate=Gate.UnsupportedContext},
+                .Err(_)=>{gate=Gate.SignatureContextFailed}
+            }
+        }
+        needs.push(move n)
+    }
+    let e:Option<Economics>=.None
+    if proofs.len()==needs.len(){
+        match economics(t.tx,proofs){
+            .Ok(v)=>{if v.computed_storage!=v.declared_storage{gate=Gate.MassMismatch};e=.Some(v)},
+            .Err(_)=>{gate=Gate.UnsupportedContext}
+        }
+    }
+    .Ok(TxReport{row:row,ordinal:ordinal,id:t.id,full_hash:t.full,needs:move needs,signatures:move proofs,economics:move e,
+        gate:gate,required_accepted_past_root:b.header.utxo_commitment.clone(),declared_header_daa:b.header.daa_score,
+        authenticated_prestate_available:false,coinbase_maturity_verified:false,sequence_context_verified:false,
+        historical_context_authenticated:false,live_admission_allowed:false})
+}
+// Canonical ordered requirement receipt: SHA256 domain and exact row / tx /
+// input / outpoint identities plus status. No producer evidence guessed.
+pub fn requirements_pin(c:Capture)->Result<Vec<u8>,Error>{
+    let req=requirements(c)?
+    let bytes:Vec<u8>=[];bytes.push_bytes(b"KBTN10TX1");bytes.push_u64_le(req.len())
+    for n in req{
+        bytes.push_u64_le(n.consumer.row);bytes.push_u64_le(n.consumer.ordinal);bytes.push_u64_le(n.consumer.input)
+        bytes.push_bytes(n.consumer.txid);bytes.push_bytes(n.consumer.full_hash);bytes.push_bytes(n.outpoint.id);bytes.push_u32_le(n.outpoint.index)
+        bytes.push(if n.status==ProducerStatus.Missing{0}else if n.status==ProducerStatus.PresentObservedPast{1}else{2})
+        if n.source is .Some(s){bytes.push_u64_le(s.row);bytes.push_u64_le(s.ordinal)}else{bytes.push_u64_le(std.u64.MAX);bytes.push_u64_le(std.u64.MAX)}
+    }
+    .Ok(vbytes(std.crypto.sha256(bytes)))
+}
+pub fn body_identity_pin(c:Capture)->Vec<u8>{
+    let bytes:Vec<u8>=[];bytes.push_bytes(b"KBTN10BODY1");bytes.push_u64_le(c.transaction_count)
+    for pair in c.bodies.entries_cloned(){
+        let b=pair.1
+        for k in 0..b.txs.len(){
+            bytes.push_u64_le(b.row);bytes.push_u64_le(k);bytes.push_bytes(b.txs[k].id);bytes.push_bytes(b.txs[k].full)
+        }
+    }
+    vbytes(std.crypto.sha256(bytes))
+}

@@ -1,0 +1,143 @@
+namespace kaspa.context_validation
+fn hex_bytes(s:str)->Vec<u8>{
+    let out:Vec<u8>=[]
+    for i in 0..s.len()/2{
+        let x=s.byte(2*i);let y=s.byte(2*i+1)
+        out.push((if x>=97{x-87}else{x-48})*16+(if y>=97{y-87}else{y-48}))
+    }
+    move out
+}
+fn same(a:[u8],b:[u8])->bool{
+    if a.len()!=b.len(){return false}
+    for i in 0..a.len(){if a[i]!=b[i]{return false}}
+    true
+}
+test "absolute locktime zero, DAA strict equality and final sequence" {
+    assert absolute_finalized(0,0,0,0)
+    assert !absolute_finalized(200,0,199,0)
+    assert !absolute_finalized(200,0,200,0)
+    assert absolute_finalized(200,0,201,0)
+    assert absolute_finalized(200,std.u64.MAX,1,0)
+    assert !absolute_finalized(200,0x8000000000000000,200,0)
+}
+test "absolute time threshold chooses median past timestamp not DAA" {
+    assert !absolute_finalized(500000000000,0,900000000000,500000000000)
+    assert absolute_finalized(500000000000,0,0,500000000001)
+    assert absolute_finalized(499999999999,0,500000000000,0)
+    assert !absolute_finalized(499999999999,0,499999999999,900000000000)
+}
+test "relative sequence exact edges and masked unused bits" {
+    assert relative_finalized(0,0,0) is .Ok(true)
+    assert relative_finalized(0,50,50) is .Ok(true)
+    assert relative_finalized(1,50,50) is .Ok(false)
+    assert relative_finalized(1,50,51) is .Ok(true)
+    assert relative_finalized(0x0000000100000001,50,50) is .Ok(false)
+    assert relative_finalized(0x0000000100000001,50,51) is .Ok(true)
+    assert relative_finalized(0xffffffff,0,4294967294) is .Ok(false)
+    assert relative_finalized(0xffffffff,0,4294967295) is .Ok(true)
+    assert relative_finalized(0x8000000000000001,100,0) is .Ok(true)
+}
+test "signed DAA range and overflow reject rather than wrap" {
+    assert relative_finalized(1,9223372036854775807,9223372036854775807) is .Err(.ContextRange)
+    assert relative_finalized(0,9223372036854775808,1) is .Err(.ContextRange)
+    assert relative_finalized(std.u64.MAX,1,9223372036854775808) is .Err(.ContextRange)
+    assert coinbase_mature(true,0,9223372036854775808) is .Err(.ContextRange)
+}
+test "pinned 10BPS coinbase maturity boundary" {
+    assert coinbase_mature(false,100,0) is .Ok(true)
+    assert coinbase_mature(true,100,99) is .Ok(false)
+    assert coinbase_mature(true,100,1099) is .Ok(false)
+    assert coinbase_mature(true,100,1100) is .Ok(true)
+    assert coinbase_mature(true,100,1101) is .Ok(true)
+}
+test "actual known signature rejected if synthetic coinbase metadata says immature" {
+    let t=public_ref_tx()
+    let e=public_ref_entry()
+    let h=public_ref_header()
+    e.is_coinbase=true
+    h.pov_daa_score=e.block_daa_score+999
+    assert validate_standard(t,[e.clone()],h) is .Err(.ImmatureCoinbase)
+    h.pov_daa_score+=1
+    assert validate_standard(t,[e.clone()],h) is .Ok(_)
+}
+test "missing spent and mismatched outpoint" {
+    let t=public_ref_tx()
+    let e=public_ref_entry()
+    let h=public_ref_header()
+    assert validate_standard(t,[],h) is .Err(.MissingOutpoint)
+    e.unspent=false
+    assert validate_standard(t,[e.clone()],h) is .Err(.MissingOutpoint)
+    e.unspent=true;e.index+=1
+    assert validate_standard(t,[e.clone()],h) is .Err(.MissingOutpoint)
+    e=public_ref_entry();e.transaction_id[0]=e.transaction_id[0]^1u8
+    assert validate_standard(t,[e.clone()],h) is .Err(.MissingOutpoint)
+}
+test "ambiguous outpoint and unspent entry located after unrelated one" {
+    let t=public_ref_tx();let h=public_ref_header()
+    assert validate_standard(t,[public_ref_entry(),public_ref_entry()],h) is .Err(.AmbiguousOutpoint)
+    let unrelated=public_ref_entry();unrelated.index+=1
+    let .Ok(v)=validate_standard(t,[unrelated,public_ref_entry()],h) else {assert false;return}
+    assert v.fee==10000
+}
+test "finality and relative lock checked in composed path" {
+    let t=synthetic_tx();let e=synthetic_entry();let h=synthetic_header()
+    t.lock_time=h.header_daa_score
+    assert check_context_rules(t,[e.clone()],h) is .Err(.NotFinalized)
+    t.lock_time=0;t.inputs[0].sequence=1001
+    assert check_context_rules(t,[e.clone()],h) is .Err(.SequenceLock)
+    h.pov_daa_score+=1
+    assert check_context_rules(t,[e.clone()],h) is .Ok(_)
+}
+test "fee conservation, wrong contextual mass and rejected zero input" {
+    let t=synthetic_tx();let e=synthetic_entry();let h=synthetic_header()
+    e.amount=0
+    assert check_context_rules(t,[e.clone()],h) is .Err(.InputAmountZero)
+    e.amount=2900000000000000001u64
+    assert check_context_rules(t,[e.clone()],h) is .Err(.InputAmountTooHigh)
+    e.amount=8999
+    assert check_context_rules(t,[e.clone()],h) is .Err(.SpendTooHigh(9000,8999))
+    e.amount=10000
+    let expected=t.storage_mass
+    t.storage_mass=expected+1
+    let .Err(err)=check_context_rules(t,[e.clone()],h) else {assert false;return}
+    assert err==Rule.WrongMass(expected,expected+1)
+}
+test "contextual check order: maturity before amount, mass before sequence" {
+    let t=synthetic_tx();let e=synthetic_entry();let h=synthetic_header()
+    e.is_coinbase=true;e.amount=0;h.pov_daa_score=e.block_daa_score
+    assert check_context_rules(t,[e.clone()],h) is .Err(.ImmatureCoinbase)
+    e.is_coinbase=false;e.amount=10000
+    t.inputs[0].sequence=1
+    let expected=t.storage_mass
+    t.storage_mass+=1
+    let .Err(err)=check_context_rules(t,[e.clone()],h) else{assert false;return}
+    assert err==Rule.WrongMass(expected,expected+1)
+    t.storage_mass=expected
+    assert check_context_rules(t,[e.clone()],h) is .Err(.SequenceLock)
+}
+test "contextual validation composes actual isolation rather than bypassing" {
+    let t=synthetic_tx();let e=synthetic_entry();let h=synthetic_header()
+    t.outputs[0].value=0
+    assert validate_standard(t,[e.clone()],h) is .Err(.Isolation(.TxOutZero(0)))
+    t.outputs[0].value=5000
+    t.inputs[0].commit=.Budget(1)
+    assert validate_standard(t,[e.clone()],h) is .Err(.Isolation(.ComputeBudgetInV0(0,1)))
+}
+test "unsupported version, commitment and covenant fail closed" {
+    let t=synthetic_tx();let e=synthetic_entry();let h=synthetic_header()
+    t.version=1;t.inputs[0].commit=.Budget(1)
+    assert validate_standard(t,[e.clone()],h) is .Err(.UnsupportedTxVersion(1))
+    t.version=0;t.inputs[0].commit=.Sigops(0)
+    assert validate_standard(t,[e.clone()],h) is .Err(.UnsupportedCommit)
+    t.inputs[0].commit=.Sigops(1);e.covenant_id=.Some([7u8;32])
+    assert validate_standard(t,[e.clone()],h) is .Err(.UnsupportedInputCovenant)
+}
+test "unsupported scripts and payload fail closed" {
+    let t=synthetic_tx();let e=synthetic_entry();let h=synthetic_header()
+    e.script_version=1
+    assert validate_standard(t,[e.clone()],h) is .Err(.UnsupportedInputScriptVersion(1))
+    e.script_version=0;e.script=[0x51]
+    assert validate_standard(t,[e.clone()],h) is .Err(.UnsupportedInputScript)
+    e=synthetic_entry();t.payload=[1]
+    assert validate_standard(t,[e.clone()],h) is .Err(.UnsupportedPayload)
+}

@@ -1,0 +1,89 @@
+namespace kaspa.archiveindex
+
+test "host actual original archive paged chain index durable checkpoint and selected branch reorg" {
+    provide {std.sys.Host} {
+        let dir=std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let cat=dir.join("archive.idx")?;let cp_path=dir.join("active.cp")?;let wal=dir.join("active.wal")?
+        let .Some(seed)=kaspa.genesis_bootstrap.bootstrap(.Devnet) else{assert false;return}
+        let verified=verify(seed,fixture())
+        let .Ok(v)=verified else{assert false;return}
+        let i=index(v)
+        assert index_digest(i)==f_catalogue_digest()&&index_bytes(i).len()==expected_catalogue_bytes()
+        assert version_count(i)==expected_versions()&&page_counts(i)==expected_page_counts()
+        assert row_for_hash(i,f_genesis())==.Some(0)
+        for row in 1..LAST+1{
+            let .Some(b)=block(i,row) else{assert false;return}
+            assert row_for_hash(i,b.id)==.Some(row)
+        }
+        let .Ok(saved)=publish_index(cat,v) else{assert false;return}
+        assert index_bytes(saved)==index_bytes(i)
+        let .Ok(reload)=reopen_index(cat,v) else{assert false;return}
+        assert index_digest(reload)==f_catalogue_digest()
+        let .Some(spent)=kaspa.utxokey.decode_key(f_spent_key()) else{assert false;return}
+        let .Ok(.Some(old))=lookup(reload,212,spent.tx_id,spent.index) else{assert false;return}
+        assert row_value(old)==.Some(f_spent_value())
+        assert lookup(reload,214,spent.tx_id,spent.index) is .Ok(.None) // original signed spend accepted only at child
+        let .Some(k)=kaspa.utxokey.decode_key(f_version_key()) else{assert false;return}
+        let q=version_rows()
+        let .Ok(.Some(a))=lookup(reload,q[0],k.tx_id,k.index) else{assert false;return}
+        let .Ok(.Some(b))=lookup(reload,q[1],k.tx_id,k.index) else{assert false;return}
+        assert row_value(a)==.Some(f_version_value0())&&row_value(b)==.Some(f_version_value1())&&a.daa_score!=b.daa_score
+        assert lookup(reload,210,k.tx_id,k.index) is .Err(.Unsupported)
+        let tips=fixture_tips();let paths=expected_paths();let images=expected_images();let expected_path=expected_path_digests();let roots=expected_roots()
+        let .Ok(initial)=initialize(cat,cp_path,wal,v,tips[0]) else{assert false;return}
+        assert initial.clean&&initial.revision==0&&initial.row==tips[0]&&initial.root==roots[0]&&initial.selected_path_digest==expected_path[0]
+        assert digest((std.sys.Fs.read(cp_path)?).view_of())==images[0]
+        let last_plan:Option<Plan>=.None
+        for j in 1..tips.len(){
+            let .Ok(p)=plan(v,tips[j-1],tips[j],j-1) else{assert false;return}
+            let path=plan_path(p)
+            assert path.common==paths[j-1].common&&path.removed==paths[j-1].removed&&path.added==paths[j-1].added
+            assert digest(before_image(p))==images[j-1]&&digest(after_image(p))==images[j]
+            let .Ok(done)=commit(cat,cp_path,wal,v,p) else{assert false;return}
+            assert done.clean&&done.revision==j&&done.row==tips[j]&&done.root==roots[j]&&done.selected_path_digest==expected_path[j]
+            let .Ok(reopened)=reopen(cat,cp_path,wal,v) else{assert false;return}
+            assert reopened.clean&&reopened.row==done.row&&reopened.root==done.root
+            if j==3{
+                let bytes=std.sys.Fs.read(wal)?
+                assert commit(cat,cp_path,wal,v,p) is .Ok
+                assert std.sys.Fs.read(wal)?==bytes
+                let .Ok(r)=checkpoint(cat,cp_path,wal,v,p) else{assert false;return}
+                assert r.revision==j&&digest((std.sys.Fs.read(cp_path)?).view_of())==images[j]
+            }
+            if last_plan is .Some(prev){assert commit(cat,cp_path,wal,v,prev) is .Err}
+            last_plan=.Some(p.clone())
+        }
+        let .Some(last)=last_plan else{assert false;return}
+        assert checkpoint(cat,cp_path,wal,v,last) is .Ok
+        // Fresh actual archive proof reconstruction from original public
+        // source (not retained process state) authenticates disk on reopen.
+        let .Ok(fresh)=verify(seed,fixture()) else{assert false;return}
+        let .Ok(resumed)=reopen_active(cat,cp_path,wal,fresh) else{assert false;return}
+        assert resumed.revision==8&&resumed.row==214&&resumed.root==roots[8]&&resumed.selected_path_digest==expected_path[8]
+        // Actual next divergent branch plan from committed row214 to row221,
+        // sampled prefix cuts relative to exact current physical checkpoint.
+        let .Ok(p)=plan(v,214,221,8) else{assert false;return}
+        let .Ok(base)=kaspa.persist.decode(before_image(p)) else{assert false;return}
+        let header=kaspa.journal.wal_header(base);let frame=planned_frame(p)
+        for c in 0..16{
+            let n=c*frame.len()/16
+            let torn=header.clone();put(mut torn,frame[0..n])
+            let .Ok(o)=kaspa.journalstate.classify(p.journal,base,torn) else{assert false;return}
+            assert kaspa.persist.encode(o.snapshot)==before_image(p)&&!(o.status is .AfterClean)
+        }
+        let bad=header.clone();put(mut bad,frame[0..frame.len()-1])
+        std.sys.Fs.write(wal,bad)?
+        let .Ok(torn)=reopen(cat,cp_path,wal,v) else{assert false;return}
+        assert !torn.clean&&torn.row==214&&torn.root==roots[8]
+        assert reopen_active(cat,cp_path,wal,v) is .Err(.IncompleteTail)
+        assert commit(cat,cp_path,wal,v,p) is .Err(.IncompleteTail)
+        assert std.sys.Fs.read(wal)?==bad
+        assert (std.sys.Fs.read(cat)?).view_of()==index_bytes(i)
+        let bytes=index_bytes(i);bytes[200]=bytes[200]^1
+        std.sys.Fs.write(cat,bytes)?
+        assert reopen(cat,cp_path,wal,v) is .Err(.Digest)
+        assert commit(cat,cp_path,wal,v,p) is .Err(.Digest)
+        assert std.sys.Fs.read(wal)?==bad
+    }
+}

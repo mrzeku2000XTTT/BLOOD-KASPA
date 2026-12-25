@@ -1,0 +1,162 @@
+// Current accepted state journal references immutable paged canonical
+// archive catalogue. No selected-tip election, live consensus or DB adoption.
+namespace kaspa.archiveindex
+pub struct View {
+    pub revision:u64,pub row:u64,pub hash:Vec<u8>,pub root:Vec<u8>,
+    pub sequence:Vec<u8>,pub selected_path_digest:Vec<u8>,pub count:u64,pub clean:bool
+}
+pub struct Plan {
+    priv digest:Vec<u8>,priv old:u64,priv new:u64,priv revision:u64,priv path:ChainPath,
+    priv journal:kaspa.journalstate.Plan,priv root0:Vec<u8>,priv root1:Vec<u8>
+}
+pub fn plan_path(p:Plan)->ChainPath{p.path.clone()}
+pub fn before_image(p:Plan)->Vec<u8>{kaspa.journalstate.before_image(p.journal)}
+pub fn after_image(p:Plan)->Vec<u8>{kaspa.journalstate.after_image(p.journal)}
+pub fn planned_frame(p:Plan)->Vec<u8>{kaspa.journalstate.planned_frame(p.journal)}
+priv fn pref(k:u8,x:[u8])->Vec<u8>{let b:Vec<u8>=[k];put(mut b,x);move b}
+priv fn idx(n:u64)->Vec<u8>{let a:Vec<u8>=[];le(mut a,n,8);move a}
+// Marker commits full actual selected chain path but stores only its
+// tip pair in active 256-row UTXO store. Path rows live in paged index.
+priv fn mark(i:Index,row:u64)->Option<Vec<u8>>{
+    let .Some(b)=block(i,row) else{return .None}
+    let .Some(h)=path_digest(i,row) else{return .None}
+    let out=cp(b"KBAMRK01");put(mut out,i.digest);le(mut out,row,4);put(mut out,h)
+    put(mut out,b.id);put(mut out,b.root);put(mut out,b.sequence);le(mut out,b.checkpoint_rows.to_u64(),2)
+    .Some(move out)
+}
+priv fn metadata(i:Index,row:u64)->Option<Vec<kaspa.persist.Row>>{
+    let .Some(b)=block(i,row) else{return .None}
+    let .Some(path)=selected_chain(i,row) else{return .None}
+    let .Some(m)=mark(i,row) else{return .None}
+    let t=idx(path.len()-1)
+    .Some([kaspa.persist.Row {key:pref(20,t),value:b.id.clone()},
+        kaspa.persist.Row {key:pref(21,b.id),value:t.clone()},kaspa.persist.Row {key:[22],value:t.clone()},
+        kaspa.persist.Row {key:[28,1],value:move m}])
+}
+priv fn witness(v:Verified,row:u64)->Option<kaspa.journalstate.Witness>{
+    let .Some(rows)=state_rows(v,row) else{return .None}
+    let .Some(meta)=metadata(v.index,row) else{return .None}
+    .Some(kaspa.journalstate.Witness {records:move rows,metadata:move meta})
+}
+// Rebuild exact canonical historical logical image at caller's requested
+// lab revision. Does not read/modify live state; journal checks exact
+// recovered bytes at before/after boundary before any mutation.
+priv fn image(v:Verified,row:u64,rev:u64)->Option<kaspa.persist.Snapshot>{
+    let .Some(w)=witness(v,row) else{return .None}
+    let .Ok(base)=kaspa.replay.open_initial(w.records,w.metadata) else{return .None}
+    let bytes=kaspa.persist.encode(base)
+    for i in 0..8{bytes[9+i]=((rev>>(8*i))&255).to_u8()}
+    let crc=std.hash.crc32(bytes[0..bytes.len()-4]).to_u64()
+    for i in 0..4{bytes[bytes.len()-4+i]=((crc>>(8*i))&255).to_u8()}
+    let .Ok(s)=kaspa.persist.decode(bytes) else{return .None}
+    .Some(move s)
+}
+priv fn view(v:Verified,s:kaspa.persist.Snapshot,clean:bool)->Result<View,Error>{
+    let .Some(marker)=kaspa.persist.get(s,[28,1]) else{return .Err(.Corrupt)}
+    if marker.len()!=174||marker[0..8]!=b"KBAMRK01"||marker[8..40]!=v.index.digest{return .Err(.Digest)}
+    let row=get(marker,40,4)
+    let .Some(b)=block(v.index,row) else{return .Err(.Identity)}
+    let .Some(w)=witness(v,row) else{return .Err(.Unsupported)}
+    let .Some(marker2)=mark(v.index,row) else{return .Err(.Identity)}
+    if marker!=marker2||!kaspa.replay.matches(s,w.records,w.metadata){return .Err(.Identity)}
+    let .Ok(m)=kaspa.utxocommitment.from_rows(w.records) else{return .Err(.Root)}
+    if kaspa.utxocommitment.root(m)!=.Some(b.root.clone()){return .Err(.Root)}
+    .Ok(View {revision:kaspa.persist.revision(s),row:row,hash:b.id.clone(),root:b.root.clone(),sequence:b.sequence.clone(),
+        selected_path_digest:cp(marker[44..76]),count:w.records.len(),clean:clean})
+}
+priv fn same(a:kaspa.utxostate.Record,b:kaspa.utxostate.Record)->bool{
+    kaspa.utxocommitment.utxo_bytes(a)==kaspa.utxocommitment.utxo_bytes(b)
+}
+pub fn plan(v:Verified,old:u64,new:u64,rev:u64)->Result<Plan,Error>{
+    if old==new||rev==std.u64.MAX{return .Err(.Stale)}
+    let .Some(a)=witness(v,old) else{return .Err(.Unsupported)}
+    let .Some(b)=witness(v,new) else{return .Err(.Unsupported)}
+    let .Some(base)=image(v,old,rev) else{return .Err(.Transition)}
+    let .Some(path)=reorg(v.index,old,new) else{return .Err(.Identity)}
+    let .Ok(old_state)=kaspa.utxostate.from_rows(a.records) else{return .Err(.Transition)}
+    let .Ok(new_state)=kaspa.utxostate.from_rows(b.records) else{return .Err(.Transition)}
+    let rem:Vec<kaspa.utxostate.Record>=[];let add:Vec<kaspa.utxostate.Record>=[]
+    for r in a.records{
+        if kaspa.utxostate.get(new_state,r.tx_id,r.index) is .Some(x){if same(r,x){continue}}
+        rem.push(r.clone())
+    }
+    for r in b.records{
+        if kaspa.utxostate.get(old_state,r.tx_id,r.index) is .Some(x){if same(r,x){continue}}
+        add.push(r.clone())
+    }
+    let diff=kaspa.utxostate.Diff {add:move add,remove:move rem}
+    let .Ok(m)=kaspa.utxocommitment.from_rows(a.records) else{return .Err(.Root)}
+    let .Some(r0)=kaspa.utxocommitment.root(m) else{return .Err(.Root)}
+    let .Ok(next)=kaspa.utxocommitment.apply(m,diff) else{return .Err(.Transition)}
+    let .Some(r1)=kaspa.utxocommitment.root(next) else{return .Err(.Root)}
+    let .Ok(full)=kaspa.utxocommitment.from_rows(b.records) else{return .Err(.Root)}
+    let .Some(oldblock)=block(v.index,old) else{return .Err(.Identity)}
+    let .Some(newblock)=block(v.index,new) else{return .Err(.Identity)}
+    if r0!=oldblock.root||r1!=newblock.root||kaspa.utxocommitment.root(full)!=.Some(r1.clone())||
+        !kaspa.utxostate.equal(kaspa.utxocommitment.current(next),new_state){return .Err(.Root)}
+    let .Ok(back)=kaspa.utxocommitment.revert(next,diff) else{return .Err(.Root)}
+    if kaspa.utxocommitment.root(back)!=.Some(r0.clone())||
+        !kaspa.utxostate.equal(kaspa.utxocommitment.current(back),old_state){return .Err(.Root)}
+    let .Ok(j)=kaspa.journalstate.plan(base,rev,a,diff,b.metadata,false) else{return .Err(.Journal)}
+    let .Some(exact)=image(v,new,rev+1) else{return .Err(.Transition)}
+    if kaspa.journalstate.after_image(j)!=kaspa.persist.encode(exact){return .Err(.Transition)}
+    .Ok(Plan {digest:v.index.digest.clone(),old:old,new:new,revision:rev,path:move path,journal:move j,root0:move r0,root1:move r1})
+}
+priv fn distinct(index_path:str,checkpoint:str,wal:str)->bool{
+    index_path!=checkpoint&&index_path!=wal&&checkpoint!=wal
+}
+pub fn initialize(index_path:str,checkpoint:str,wal:str,v:Verified,row:u64)->Result<View,Error> needs {std.sys.Fs}{
+    if !distinct(index_path,checkpoint,wal){return .Err(.Paths)}
+    if !(reopen_index(index_path,v) is .Ok){return .Err(.Digest)}
+    let .Some(w)=witness(v,row) else{return .Err(.Unsupported)}
+    let a=try std.sys.Fs.lstat(checkpoint);let b=try std.sys.Fs.lstat(wal)
+    if a is .Ok||b is .Ok{return .Err(.ExistingDifferent)}
+    if a is .Err(e){if !(e.kind is .NotFound){return .Err(.Missing)}}
+    if b is .Err(e){if !(e.kind is .NotFound){return .Err(.Missing)}}
+    let .Ok(s)=kaspa.journalstate.create(checkpoint,wal,w) else{return .Err(.CommitUnknown)}
+    let .Ok(r)=kaspa.journal.recover(checkpoint,wal) else{return .Err(.CommitUnknown)}
+    if r.incomplete_tail||kaspa.persist.encode(r.snapshot)!=kaspa.persist.encode(s){return .Err(.CommitUnknown)}
+    view(v,r.snapshot,true)
+}
+pub fn reopen(index_path:str,checkpoint:str,wal:str,v:Verified)->Result<View,Error> needs {std.sys.Fs}{
+    if !distinct(index_path,checkpoint,wal){return .Err(.Paths)}
+    if !(reopen_index(index_path,v) is .Ok){return .Err(.Digest)}
+    let .Ok(r)=kaspa.journal.recover(checkpoint,wal) else{return .Err(.Journal)}
+    view(v,r.snapshot,!r.incomplete_tail)
+}
+// Only a clean recovered image qualifies as the offline active tip.
+// reopen() is a diagnostic view even when an incomplete suffix exists.
+pub fn reopen_active(index_path:str,checkpoint:str,wal:str,v:Verified)->Result<View,Error> needs {std.sys.Fs}{
+    let r=reopen(index_path,checkpoint,wal,v)
+    if r is .Err(e){return .Err(e)}
+    let .Ok(o)=r else{return .Err(.Journal)}
+    if !o.clean{return .Err(.IncompleteTail)}
+    .Ok(move o)
+}
+priv fn map(e:kaspa.journalstate.Error)->Error{
+    match e{
+        .IncompleteTail=>.IncompleteTail,.Diverged|.Stale=>.Stale,.CommitUnknown=>.CommitUnknown,_=>.Journal
+    }
+}
+pub fn commit(index_path:str,checkpoint:str,wal:str,v:Verified,p:Plan)->Result<View,Error> needs {std.sys.Fs}{
+    if !distinct(index_path,checkpoint,wal){return .Err(.Paths)}
+    if !(reopen_index(index_path,v) is .Ok)||p.digest!=v.index.digest{return .Err(.Digest)}
+    let r=kaspa.journalstate.commit(checkpoint,wal,p.journal)
+    if r is .Err(e){return .Err(map(e))}
+    let .Ok(o)=r else{return .Err(.Journal)}
+    if !(o.status is .AfterClean)||kaspa.persist.encode(o.snapshot)!=after_image(p){return .Err(.CommitUnknown)}
+    let .Ok(vv)=view(v,o.snapshot,true) else{return .Err(.CommitUnknown)}
+    if vv.row!=p.new||vv.root!=p.root1||vv.revision!=p.revision+1{return .Err(.CommitUnknown)}
+    .Ok(move vv)
+}
+pub fn checkpoint(index_path:str,cp_path:str,wal:str,v:Verified,p:Plan)->Result<View,Error> needs {std.sys.Fs}{
+    if !distinct(index_path,cp_path,wal){return .Err(.Paths)}
+    if !(reopen_index(index_path,v) is .Ok)||p.digest!=v.index.digest{return .Err(.Digest)}
+    let .Ok(before)=kaspa.journalstate.inspect(cp_path,wal,p.journal) else{return .Err(.Journal)}
+    if !(before.status is .AfterClean){return .Err(.IncompleteTail)}
+    let r=kaspa.journalstate.checkpoint(cp_path,wal,p.journal)
+    if r is .Err(e){return .Err(map(e))}
+    let .Ok(o)=r else{return .Err(.Journal)}
+    if !(o.status is .AfterClean)||kaspa.persist.encode(o.snapshot)!=after_image(p){return .Err(.CommitUnknown)}
+    view(v,o.snapshot,true)
+}

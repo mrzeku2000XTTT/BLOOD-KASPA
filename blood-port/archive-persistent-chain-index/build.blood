@@ -1,0 +1,117 @@
+namespace kaspa.archiveindex
+pub fn verify(seed:kaspa.genesis_bootstrap.Bootstrap,source:Vec<kaspa.archive_context.SourceBlock>)->Result<Verified,Error>{
+    if source.len()!=LAST{return .Err(.Unsupported)}
+    let .Ok(proof)=kaspa.archive_ordinary_extended.replay(seed,source) else{return .Err(.Archive)}
+    if !(kaspa.archive_ordinary_extended.proof_scope(proof) is .CustomArchiveSkipPowOnly){return .Err(.Archive)}
+    let .Ok(context)=kaspa.archive_context.reconstruct(seed,source) else{return .Err(.Archive)}
+    let rows=kaspa.archive_context.rows(context)
+    let genesis=kaspa.genesis_bootstrap.metadata(seed).genesis_hash
+    if rows.len()!=LAST||genesis.len()!=32{return .Err(.Archive)}
+    let states:Vec<Vec<kaspa.utxostate.Record>>=[]
+    let versions:Vec<OutputVersion>=[]
+    // Build deduplicated exact value versions by hash-map of length-
+    // separated key/value; sort once for paged lookup, no copied snapshots
+    // in catalogue. Checkpoint bit membership distinguishes same outpoint
+    // accepted with different DAA across real branches.
+    let positions:Map<Vec<u8>,u64>=Map.new<Vec<u8>,u64>()
+    for row in FIRST_STATE..FIRST_STATE+STATES{
+        let .Some(s)=kaspa.archive_ordinary_extended.state_rows(proof,row) else{return .Err(.Archive)}
+        let .Ok(m)=kaspa.utxocommitment.from_rows(s) else{return .Err(.Root)}
+        let .Some(root)=kaspa.utxocommitment.root(m) else{return .Err(.Root)}
+        if root!=rows[row-1].declared_utxo_root{return .Err(.Root)}
+        let bit=1u16<<(row-FIRST_STATE).to_u16()
+        for r in s{
+            let .Some(v)=output_version(r,bit) else{return .Err(.Archive)}
+            let key:Vec<u8>=[v.key.len().to_u8()]
+            put(mut key,v.key);put(mut key,v.value)
+            if positions.get_view(key) is .Some(pos){
+                if versions[pos].mask&bit!=0{return .Err(.Archive)}
+                versions[pos].mask=versions[pos].mask|bit
+            }else{
+                if versions.len()>=MAX_OUTPUT_VERSIONS{return .Err(.Bounds)}
+                positions.insert(key.clone(),versions.len())
+                versions.push(move v)
+            }
+        }
+        states.push(move s)
+    }
+    let bp:Vec<Page>=[];let rp:Vec<Page>=[];let op:Vec<Page>=[]
+    let raw=cp(b"KBASRC01")
+    let b:Vec<u8>=[];let count:u64=0
+    let rev:Vec<Reverse>=[]
+    for j in 0..LAST{
+        let s=source[j];let c=rows[j];let row=j+1
+        if c.row!=row||c.id!=s.id||s.id.len()!=32||c.window.selected>=row||c.blue_work.len()!=24{return .Err(.Identity)}
+        let .Some(h)=kaspa.header.parse_preimage(s.header_preimage) else{return .Err(.Archive)}
+        if h.hash_merkle_root.len()!=32||h.utxo_commitment!=c.declared_utxo_root||
+            h.accepted_id_merkle_root!=c.declared_sequence_root{return .Err(.Identity)}
+        if raw.len()>MAX_BYTES-40||s.header_preimage.len()>MAX_BYTES-40-raw.len()||
+            s.body_wire.len()>MAX_BYTES-40-raw.len()-s.header_preimage.len(){return .Err(.Bounds)}
+        put(mut raw,s.id);le(mut raw,s.header_preimage.len(),4);put(mut raw,s.header_preimage)
+        le(mut raw,s.body_wire.len(),4);put(mut raw,s.body_wire)
+        let state_count=if row<FIRST_STATE{65535u16}else{states[row-FIRST_STATE].len().to_u16()}
+        append_block(mut b,Block {row:row,parent:c.window.selected,id:s.id.clone(),root:c.declared_utxo_root.clone(),
+            sequence:c.declared_sequence_root.clone(),merkle:h.hash_merkle_root.clone(),header_digest:digest(s.header_preimage),
+            body_digest:digest(s.body_wire),daa:c.window.daa_score,blue:c.blue_score,work:c.blue_work.clone(),checkpoint_rows:state_count})
+        rev.push(Reverse {id:s.id.clone(),row:row})
+        count+=1
+        if count==PAGE||row==LAST{
+            bp.push(Page {kind:1,number:bp.len().to_u16(),count:count.to_u16(),payload:std.mem.take(mut b)})
+            count=0
+        }
+    }
+    // Bounded construction sort; paged immutable binary lookup on disk.
+    for i in 1..rev.len(){
+        let j=i
+        while j>0&&cmp(rev[j].id,rev[j-1].id)<0{rev.swap(j,j-1);j-=1}
+    }
+    for i in 1..rev.len(){if rev[i].id==rev[i-1].id{return .Err(.Archive)}}
+    for j in 0..rev.len(){
+        add_rev(mut b,rev[j]);count+=1
+        if count==PAGE||j+1==rev.len(){
+            rp.push(Page {kind:2,number:rp.len().to_u16(),count:count.to_u16(),payload:std.mem.take(mut b)});count=0
+        }
+    }
+    for i in 1..versions.len(){
+        let j=i
+        while j>0{
+            let c=cmp(versions[j].key,versions[j-1].key)
+            if c>0||(c==0&&cmp(versions[j].value,versions[j-1].value)>=0){break}
+            versions.swap(j,j-1);j-=1
+        }
+    }
+    for j in 0..versions.len(){
+        if j>0 && versions[j].key==versions[j-1].key && versions[j].mask&versions[j-1].mask!=0{return .Err(.Archive)}
+        encode_out(mut b,versions[j]);count+=1
+        if count==PAGE||j+1==versions.len(){
+            op.push(Page {kind:3,number:op.len().to_u16(),count:count.to_u16(),payload:std.mem.take(mut b)});count=0
+        }
+    }
+    let encoded=encode(genesis,digest(raw),bp,rp,op)
+    let .Some(i)=decode(encoded) else{return .Err(.Corrupt)}
+    // Cross-check every actual state membership from pages. Exact value
+    // version, not merely outpoint presence, is material to branches.
+    for row in FIRST_STATE..FIRST_STATE+STATES{
+        for r in states[row-FIRST_STATE]{
+            let .Ok(.Some(v))=lookup(i,row,r.tx_id,r.index) else{return .Err(.Archive)}
+            if row_value(v)!=row_value(r){return .Err(.Archive)}
+        }
+    }
+    .Ok(Verified {index:move i,states:move states})
+}
+pub fn reopen_index(path:str,v:Verified)->Result<Index,Error> needs {std.sys.Fs}{
+    let .Ok(raw)=try std.sys.Fs.read_regular_bounded_nofollow(path,MAX_BYTES) else{return .Err(.Missing)}
+    let .Some(i)=decode(raw.view_of()) else{return .Err(.Corrupt)}
+    if i.bytes!=v.index.bytes||i.digest!=v.index.digest{return .Err(.Digest)}
+    .Ok(move i)
+}
+pub fn publish_index(path:str,v:Verified)->Result<Index,Error> needs {std.sys.Fs}{
+    let stat=try std.sys.Fs.lstat(path)
+    if stat is .Ok{
+        let .Ok(i)=reopen_index(path,v) else{return .Err(.ExistingDifferent)}
+        return .Ok(move i)
+    }else if stat is .Err(e){if !(e.kind is .NotFound){return .Err(.Missing)}}
+    if (try std.sys.Fs.write_durable(path,v.index.bytes,std.os.SyncMode.Stable)) is .Err{return .Err(.CommitUnknown)}
+    let .Ok(i)=reopen_index(path,v) else{return .Err(.CommitUnknown)}
+    .Ok(move i)
+}

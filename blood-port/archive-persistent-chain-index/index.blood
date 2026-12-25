@@ -1,0 +1,250 @@
+// Immutable paged index of actual verified public Custom450 archival
+// blocks and materialized accepted-past output checkpoints. Not live state.
+namespace kaspa.archiveindex
+
+pub const PAGE:u64=32
+pub const LAST:u64=221
+pub const FIRST_STATE:u64=211
+pub const STATES:u64=11
+pub const BLOCK_BYTES:u64=242
+pub const REVERSE_BYTES:u64=36
+pub const MAX_BYTES:u64=2097152
+pub const MAX_PAGES:u64=128
+pub const MAX_OUTPUT_VERSIONS:u64=4096
+@derive(Copy,Eq,std.Show)
+pub enum Error {Archive,Bounds,Identity,Root,Corrupt,Digest,Unsupported,
+    Missing,ExistingDifferent,CommitUnknown,Journal,IncompleteTail,Stale,Transition,Paths}
+pub struct Block {
+    pub row:u64,pub parent:u64,pub id:Vec<u8>,pub root:Vec<u8>,pub sequence:Vec<u8>,
+    pub merkle:Vec<u8>,pub header_digest:Vec<u8>,pub body_digest:Vec<u8>,
+    pub daa:u64,pub blue:u64,pub work:Vec<u8>,pub checkpoint_rows:u16
+}
+priv struct Reverse {id:Vec<u8>,row:u64}
+pub struct OutputVersion {pub key:Vec<u8>,pub value:Vec<u8>,pub mask:u16}
+priv struct Page {kind:u8,number:u16,count:u16,payload:Vec<u8>}
+pub struct Index {
+    priv genesis:Vec<u8>,priv source_digest:Vec<u8>,priv blocks:Vec<Page>,priv reverse:Vec<Page>,
+    priv outputs:Vec<Page>,priv bytes:Vec<u8>,priv digest:Vec<u8>
+}
+pub struct Verified {
+    priv index:Index,priv states:Vec<Vec<kaspa.utxostate.Record>>
+}
+pub fn index(v:Verified)->Index {v.index.clone()}
+pub fn index_bytes(i:Index)->Vec<u8>{i.bytes.clone()}
+pub fn index_digest(i:Index)->Vec<u8>{i.digest.clone()}
+pub fn page_counts(i:Index)->[u64;3]{[i.blocks.len(),i.reverse.len(),i.outputs.len()]}
+pub fn version_count(i:Index)->u64{
+    let n:u64=0
+    for p in i.outputs{n+=p.count.to_u64()}
+    n
+}
+pub fn state_rows(v:Verified,row:u64)->Option<Vec<kaspa.utxostate.Record>>{
+    if row<FIRST_STATE||row>=FIRST_STATE+STATES{return .None}
+    .Some(v.states[row-FIRST_STATE].clone())
+}
+priv fn cp(data:[u8])->Vec<u8>{let a:Vec<u8>=[];for b in data {a.push(b)};move a}
+priv fn put(mut a:Vec<u8>,data:[u8]){for b in data{a.push(b)}}
+priv fn le(mut a:Vec<u8>,n:u64,w:u64){for i in 0..w{a.push(((n>>(8*i))&255).to_u8())}}
+priv fn get(data:[u8],at:u64,w:u64)->u64{let n:u64=0;for i in 0..w{n=n|(data[at+i].to_u64()<<(8*i))};n}
+priv fn digest(data:[u8])->Vec<u8>{cp(std.crypto.sha256(data))}
+priv fn cmp(a:[u8],b:[u8])->i32{
+    let n=if a.len()<b.len(){a.len()}else{b.len()}
+    for i in 0..n{if a[i]<b[i]{return -1};if a[i]>b[i]{return 1}}
+    if a.len()<b.len(){-1}else if a.len()>b.len(){1}else{0}
+}
+priv fn archive_sha()->Vec<u8>{
+    [181,46,22,174,125,136,212,87,66,110,209,233,24,14,43,61,152,246,98,147,49,176,227,215,219,87,210,182,45,40,105,112]
+}
+priv fn append_block(mut b:Vec<u8>,r:Block){
+    le(mut b,r.row,4);le(mut b,r.parent,4)
+    for x in [r.id.clone(),r.root.clone(),r.sequence.clone(),r.merkle.clone(),r.header_digest.clone(),r.body_digest.clone()]{put(mut b,x)}
+    le(mut b,r.daa,8);le(mut b,r.blue,8);put(mut b,r.work);le(mut b,r.checkpoint_rows.to_u64(),2)
+}
+priv fn read_block(data:[u8])->Option<Block>{
+    if data.len()!=BLOCK_BYTES{return .None}
+    let row=get(data,0,4);let parent=get(data,4,4);let count=get(data,240,2)
+    if row==0 || row>LAST || parent>=row ||
+        (row<FIRST_STATE && count!=65535) || (row>=FIRST_STATE && count>kaspa.utxostate.MAX_STATE_ROWS){return .None}
+    .Some(Block {row:row,parent:parent,id:cp(data[8..40]),root:cp(data[40..72]),sequence:cp(data[72..104]),
+        merkle:cp(data[104..136]),header_digest:cp(data[136..168]),body_digest:cp(data[168..200]),
+        daa:get(data,200,8),blue:get(data,208,8),work:cp(data[216..240]),checkpoint_rows:count.to_u16()})
+}
+priv fn add_rev(mut b:Vec<u8>,r:Reverse){put(mut b,r.id);le(mut b,r.row,4)}
+priv fn read_rev(data:[u8])->Option<Reverse>{
+    if data.len()!=REVERSE_BYTES{return .None}
+    let r=get(data,32,4)
+    if r==0||r>LAST{return .None}
+    .Some(Reverse {id:cp(data[0..32]),row:r})
+}
+priv fn row_value(r:kaspa.utxostate.Record)->Option<Vec<u8>>{
+    kaspa.utxovalue.encode_entry(kaspa.utxovalue.Entry {amount:r.amount,version:r.script_version,script:r.script.clone(),
+        block_daa_score:r.daa_score,is_coinbase:r.coinbase,covenant_id:r.covenant_id.clone()},false)
+}
+priv fn output_version(r:kaspa.utxostate.Record,mask:u16)->Option<OutputVersion>{
+    let .Some(k)=kaspa.utxokey.encode_key(r.tx_id,r.index) else{return .None}
+    let .Some(v)=row_value(r) else{return .None}
+    .Some(OutputVersion {key:move k,value:move v,mask:mask})
+}
+priv fn encode_out(mut b:Vec<u8>,r:OutputVersion){
+    b.push(r.key.len().to_u8());le(mut b,r.value.len(),4);le(mut b,r.mask.to_u64(),2)
+    put(mut b,r.key);put(mut b,r.value)
+}
+priv fn decode_outputs(p:Page)->Option<Vec<OutputVersion>>{
+    if p.kind!=3 || p.count==0 || p.count.to_u64()>PAGE{return .None}
+    let at:u64=0;let out:Vec<OutputVersion>=[]
+    for i in 0..p.count.to_u64(){
+        if p.payload.len()-at<7{return .None}
+        let n=p.payload[at].to_u64();let m=get(p.payload,at+1,4);let mask=get(p.payload,at+5,2);at+=7
+        if n<33||n>36||m>kaspa.persist.MAX_VALUE_BYTES||mask==0||mask>2047||n>p.payload.len()-at||m>p.payload.len()-at-n{return .None}
+        let key=cp(p.payload[at..at+n]);let value=cp(p.payload[at+n..at+n+m]);at+=n+m
+        let .Some(k)=kaspa.utxokey.decode_key(key) else{return .None}
+        let .Some(v)=kaspa.utxovalue.decode_entry(value,false) else{return .None}
+        if kaspa.utxokey.encode_key(k.tx_id,k.index)!=.Some(key.clone()) ||
+            kaspa.utxovalue.encode_entry(v.entry,false)!=.Some(value.clone()){return .None}
+        if out.len()>0{
+            let last=out[out.len()-1]
+            if cmp(last.key,key)>0 || (last.key==key && cmp(last.value,value)>=0){return .None}
+        }
+        out.push(OutputVersion {key:move key,value:move value,mask:mask.to_u16()})
+    }
+    if at!=p.payload.len(){return .None}
+    .Some(move out)
+}
+priv fn add_page(mut out:Vec<u8>,p:Page){
+    out.push(p.kind);le(mut out,p.number.to_u64(),2);le(mut out,p.count.to_u64(),2)
+    le(mut out,p.payload.len(),4);put(mut out,digest(p.payload));put(mut out,p.payload)
+}
+priv fn encode(genesis:[u8],source:[u8],a:[Page],b:[Page],c:[Page])->Vec<u8>{
+    let out=cp(b"KBAIDX01");out.push(1);put(mut out,genesis);put(mut out,archive_sha());put(mut out,source)
+    le(mut out,LAST,4);le(mut out,FIRST_STATE,4);le(mut out,STATES,4);le(mut out,a.len()+b.len()+c.len(),4)
+    for p in a{add_page(mut out,p)}
+    for p in b{add_page(mut out,p)}
+    for p in c{add_page(mut out,p)}
+    let h=digest(out);put(mut out,h);move out
+}
+priv fn decode(data:[u8])->Option<Index>{
+    if data.len()<153||data.len()>MAX_BYTES||data[0..8]!=b"KBAIDX01"||data[8]!=1||data[41..73]!=archive_sha(){return .None}
+    let end=data.len()-32
+    if digest(data[0..end])!=data[end..data.len()]||get(data,105,4)!=LAST||get(data,109,4)!=FIRST_STATE||
+        get(data,113,4)!=STATES{return .None}
+    let n=get(data,117,4)
+    if n==0||n>MAX_PAGES{return .None}
+    let pos:u64=121
+    let blocks:Vec<Page>=[];let reverse:Vec<Page>=[];let outputs:Vec<Page>=[]
+    let last_kind:u8=1
+    let count_b:u64=0;let count_r:u64=0;let count_o:u64=0
+    for _ in 0..n{
+        if end-pos<41{return .None}
+        let k=data[pos];let no=get(data,pos+1,2);let count=get(data,pos+3,2);let len=get(data,pos+5,4)
+        let d=cp(data[pos+9..pos+41]);pos+=41
+        if len>end-pos||count==0||count>PAGE||k<last_kind||k>3{return .None}
+        let payload=cp(data[pos..pos+len]);pos+=len
+        if digest(payload)!=d{return .None}
+        let p=Page {kind:k,number:no.to_u16(),count:count.to_u16(),payload:move payload}
+        if k==1{
+            if no!=blocks.len()||len!=count*BLOCK_BYTES||count_b+count>LAST{return .None}
+            if blocks.len()>0{if blocks[blocks.len()-1].count.to_u64()!=PAGE{return .None}}
+            for i in 0..count{
+                let .Some(x)=read_block(p.payload[i*BLOCK_BYTES..(i+1)*BLOCK_BYTES]) else{return .None}
+                if x.row!=count_b+i+1{return .None}
+            }
+            count_b+=count;blocks.push(move p)
+        }else if k==2{
+            if no!=reverse.len()||len!=count*REVERSE_BYTES||count_r+count>LAST{return .None}
+            if reverse.len()>0{if reverse[reverse.len()-1].count.to_u64()!=PAGE{return .None}}
+            for i in 0..count{if read_rev(p.payload[i*REVERSE_BYTES..(i+1)*REVERSE_BYTES]).is_none(){return .None}}
+            count_r+=count;reverse.push(move p)
+        }else{
+            if no!=outputs.len()||count_o+count>MAX_OUTPUT_VERSIONS{return .None}
+            if outputs.len()>0{if outputs[outputs.len()-1].count.to_u64()!=PAGE{return .None}}
+            if decode_outputs(p).is_none(){return .None}
+            count_o+=count;outputs.push(move p)
+        }
+        last_kind=k
+    }
+    if pos!=end||count_b!=LAST||count_r!=LAST||count_o==0{return .None}
+    .Some(Index {genesis:cp(data[9..41]),source_digest:cp(data[73..105]),blocks:move blocks,reverse:move reverse,
+        outputs:move outputs,bytes:cp(data),digest:cp(data[end..data.len()])})
+}
+pub fn block(i:Index,row:u64)->Option<Block>{
+    if row==0||row>LAST{return .None}
+    let p=i.blocks[(row-1)/PAGE];let at=((row-1)%PAGE)*BLOCK_BYTES
+    read_block(p.payload[at..at+BLOCK_BYTES])
+}
+priv fn rev_at(i:Index,n:u64)->Option<Reverse>{
+    if n>=LAST{return .None}
+    let p=i.reverse[n/PAGE];let at=(n%PAGE)*REVERSE_BYTES
+    read_rev(p.payload[at..at+REVERSE_BYTES])
+}
+pub fn row_for_hash(i:Index,id:[u8])->Option<u64>{
+    if id==i.genesis{return .Some(0)}
+    let lo:u64=0;let hi=LAST
+    while lo<hi{
+        let m=(lo+hi)/2
+        let .Some(r)=rev_at(i,m) else{return .None}
+        let c=cmp(r.id,id)
+        if c<0{lo=m+1}else if c>0{hi=m}else{return .Some(r.row)}
+    }
+    .None
+}
+pub fn lookup(i:Index,row:u64,id:[u8],outpoint:u32)->Result<Option<kaspa.utxostate.Record>,Error>{
+    if row<FIRST_STATE||row>=FIRST_STATE+STATES{return .Err(.Unsupported)}
+    let .Some(key)=kaspa.utxokey.encode_key(id,outpoint) else{return .Err(.Identity)}
+    let bit=(1u16<<(row-FIRST_STATE).to_u16())
+    let lo:u64=0;let hi=i.outputs.len()
+    while lo<hi{
+        let m=(lo+hi)/2
+        let .Some(p)=decode_outputs(i.outputs[m]) else{return .Err(.Corrupt)}
+        if cmp(p[p.len()-1].key,key)<0{lo=m+1}else{hi=m}
+    }
+    let page=lo;let found:Option<kaspa.utxostate.Record>=.None
+    while page<i.outputs.len(){
+        let .Some(p)=decode_outputs(i.outputs[page]) else{return .Err(.Corrupt)}
+        if cmp(p[0].key,key)>0{break}
+        for r in p{
+            if r.key==key && r.mask&bit!=0{
+                if found.is_some(){return .Err(.Corrupt)}
+                let .Some(v)=kaspa.utxovalue.decode_entry(r.value,false) else{return .Err(.Corrupt)}
+                found=.Some(kaspa.utxostate.Record {tx_id:cp(id),index:outpoint,amount:v.entry.amount,
+                    script_version:v.entry.version,script:v.entry.script.clone(),daa_score:v.entry.block_daa_score,
+                    coinbase:v.entry.is_coinbase,covenant_id:v.entry.covenant_id.clone()})
+            }
+        }
+        if cmp(p[p.len()-1].key,key)>0{break}
+        page+=1
+    }
+    .Ok(move found)
+}
+pub fn selected_chain(i:Index,row:u64)->Option<Vec<u64>>{
+    if row>LAST{return .None}
+    let r=row;let rev:Vec<u64>=[]
+    while r!=0{
+        let .Some(b)=block(i,r) else{return .None}
+        rev.push(r);r=b.parent
+    }
+    let out:Vec<u64>=[0]
+    for j in 0..rev.len(){out.push(rev[rev.len()-1-j])}
+    .Some(move out)
+}
+pub struct ChainPath {pub common:u64,pub removed:Vec<u64>,pub added:Vec<u64>}
+pub fn reorg(i:Index,old:u64,new:u64)->Option<ChainPath>{
+    let .Some(a)=selected_chain(i,old) else{return .None}
+    let .Some(b)=selected_chain(i,new) else{return .None}
+    let n:u64=0
+    while n<a.len()&&n<b.len()&&a[n]==b[n]{n+=1}
+    if n==0{return .None}
+    let removed:Vec<u64>=[];let added:Vec<u64>=[]
+    for j in 0..a.len()-n{removed.push(a[a.len()-1-j])}
+    for j in n..b.len(){added.push(b[j])}
+    .Some(ChainPath {common:a[n-1],removed:move removed,added:move added})
+}
+pub fn path_digest(i:Index,row:u64)->Option<Vec<u8>>{
+    let .Some(path)=selected_chain(i,row) else{return .None}
+    let raw=cp(b"KBAPATH1");le(mut raw,path.len(),4)
+    for r in path{
+        if r==0{put(mut raw,i.genesis)}else{
+            let .Some(b)=block(i,r) else{return .None};put(mut raw,b.id)
+        }
+    }
+    .Some(digest(raw))
+}

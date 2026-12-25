@@ -1,0 +1,362 @@
+// Canonical TN10 public capture: actual non-skip PoW, *partial* observed
+// ancestry, no assumed unseen predecessor state or live admission.
+namespace kaspa.tn10_bundle
+
+pub const MAX_ROWS:u64=512
+pub const MAX_IDS:u64=4096
+pub const MAX_PREIMAGE:u64=16384
+pub const MAX_BYTES:u64=2097152
+
+pub struct Input{pub id:Vec<u8>,pub preimage:Vec<u8>}
+@derive(Copy,Eq)
+pub enum Error{Bounds,MissingPin,PinMismatch,BadHeader(u64),Identity(u64),
+    Isolation(u64,kaspa.block_validation.Outcome),ProofUnavailable(u64),InvalidProof(u64),
+    BadTopology(u64),UnknownHeader,NonCurrentScope(u64)}
+@derive(Copy,Eq)
+pub enum Relation{KnownAncestor,KnownNotAncestor,MissingHistory}
+@derive(Copy,Eq)
+pub enum LevelState{
+    // Exact local relation reduction among captured candidate headers,
+    // conditional on their previously validated status (not established).
+    LocalReductionMatch,
+    // Reference builder's all-inherit-same-set optimization, conditional
+    // on already validated parent lists and actual processing PP future.
+    InheritedSetMatch,
+    MissingDirectParent,
+    MissingRelations,
+    StructuralMismatch
+}
+pub struct LevelReport{
+    pub level:u64,pub state:LevelState,pub candidates:Vec<Vec<u8>>,
+    pub declared:Vec<Vec<u8>>,pub derived_if_known:Vec<Vec<u8>>
+}
+pub struct ProofEvidence{
+    pub hash:Vec<u8>,pub pre_pow:Vec<u8>,pub pow_le:Vec<u8>,pub block_level:u8,
+    pub passed_declared_target:bool
+}
+struct Row {
+    header:kaspa.header.Header,levels:Vec<Vec<u64>>,
+    proof:ProofEvidence,own_work_be:Vec<u8>
+}
+pub struct VerifiedBundle{
+    priv pin:Vec<u8>,priv clock_ms:u64,priv ids:Vec<Vec<u8>>,priv rows:Vec<Row>,
+    priv words:u64,priv past:Vec<u64>,priv frontier:Vec<u64>,priv genesis:u64
+}
+pub struct LocalNumbers {
+    pub selected_parent:Vec<u8>,pub exact_members:Vec<Vec<u8>>,
+    pub expected_daa_if_parent_and_blue_valid:u64,pub daa_matches:bool,
+    pub blue_score_min:u64,pub blue_score_max:u64,pub blue_work_min:Vec<u8>,pub blue_work_max:Vec<u8>,
+    pub blue_bounds_match:bool,pub single_parent_blue_exact:bool,
+    pub local_daa_samples:Vec<Vec<u8>>,pub local_median_samples:Vec<Vec<u8>>,
+    pub complete_daa_window_available:bool,pub complete_median_window_available:bool,
+    pub prior_numeric_backend_refused_incomplete:bool
+}
+pub struct ContextReport{
+    pub row:u64,pub proof:ProofEvidence,pub missing_direct:Vec<Vec<u8>>,
+    pub unresolved_frontier:Vec<Vec<u8>>,pub declared_pruning_point:Vec<u8>,
+    pub known_level_matches:u64,pub inherited_level_matches:u64,pub unresolved_levels:u64,
+    pub structural_mismatches:u64,pub numbers:Option<LocalNumbers>,
+    pub replay_clock_ms:u64,pub historical_wallclock_verified:bool,
+    pub current_processing_pruning_known:bool,pub predecessor_status_authenticated:bool,
+    pub history_wait_required:bool,pub live_admission_allowed:bool
+}
+fn genesis_hash()->Vec<u8>{
+    [248, 150, 163, 3, 72, 115, 190, 23, 57, 252, 67, 89, 35, 104, 153, 253, 61, 101, 210, 188, 148, 249, 120, 13, 240, 208, 218, 62, 177, 204, 67, 112]
+}
+fn bytes(a:[u8])->Vec<u8>{let out:Vec<u8>=[];for b in a{out.push(b)};out}
+fn append64(mut v:Vec<u8>,x:u64){for i in 0..8{v.push(((x>>(8*i))&255).to_u8())}}
+// Expected digest must be obtained independently. It commits canonical
+// capture byte order; not a proof of remote issuer or historical status.
+pub fn bundle_pin(input:[Input])->Option<Vec<u8>>{
+    if input.len()==0||input.len()>MAX_ROWS{return .None}
+    let b:Vec<u8>=[75,66,84,78,49,48,48,49] // KBTN1001
+    append64(mut b,input.len())
+    let t:u64=0
+    for r in input{
+        if r.id.len()!=32||r.preimage.len()<182||r.preimage.len()>MAX_PREIMAGE||r.preimage.len()>MAX_BYTES-t{return .None}
+        t+=r.preimage.len()
+        for x in r.id{b.push(x)}
+        append64(mut b,r.preimage.len())
+        for x in r.preimage{b.push(x)}
+    }
+    .Some(bytes(std.crypto.sha256(b)))
+}
+fn lookup(ids:[Vec<u8>],x:[u8])->Option<u64>{
+    if x.len()!=32{return .None}
+    for j in 0..ids.len(){if ids[j]==x{return .Some(j)}}
+    .None
+}
+fn intern(mut ids:Vec<Vec<u8>>,x:[u8])->Option<u64>{
+    if lookup(ids,x) is .Some(i){return .Some(i)}
+    if ids.len()>=MAX_IDS{return .None}
+    let k=ids.len();ids.push(bytes(x));.Some(k)
+}
+fn has(past:[u64],words:u64,a:u64,b:u64)->bool{
+    past[b*words+a/64]&(1u64<<(a%64))!=0
+}
+pub fn open_bundle(input:Vec<Input>,expected:[u8],clock:u64)->Result<VerifiedBundle,Error>{
+    if expected.len()!=32{return .Err(.MissingPin)}
+    let .Some(pin)=bundle_pin(input) else{return .Err(.Bounds)}
+    if pin!=expected{return .Err(.PinMismatch)}
+    let n=input.len();let ids:Vec<Vec<u8>>=[]
+    for i in 0..n{
+        if lookup(ids,input[i].id).is_some()||input[i].id==genesis_hash()||
+            input[i].id==Vec.filled(32,0u8)||input[i].id==Vec.filled(32,254u8){return .Err(.BadTopology(i))}
+        ids.push(input[i].id.clone())
+    }
+    let .Some(gen)=intern(mut ids,genesis_hash()) else{return .Err(.Bounds)}
+    let rows:Vec<Row>=[];let frontier:Vec<u64>=[]
+    for i in 0..n{
+        let x=input[i]
+        let .Some(h)=kaspa.header.parse_preimage(x.preimage) else{return .Err(.BadHeader(i))}
+        if h.level_counts.len()>251||h.level_counts.len()==0{return .Err(.BadHeader(i))}
+        // Current TN10 post-Crescendo scope only. Not transitional history.
+        if h.daa_score<88657000{return .Err(.NonCurrentScope(i))}
+        let digest=try {std.crypto.blake2b_keyed([66u8,108,111,99,107,72,97,115,104],x.preimage,32)?}catch{
+            std.crypto.Blake2bError.InvalidKeyLength=>[],std.crypto.Blake2bError.InvalidOutputLength=>[]
+        }
+        if digest!=x.id{return .Err(.Identity(i))}
+        if kaspa.block_validation.tn10_metadata_only(h,clock) is .Some(e){return .Err(.Isolation(i,e))}
+        let .Some(p)=kaspa.pow_validation.check_claimed_header(h,x.id) else{return .Err(.ProofUnavailable(i))}
+        // No skip-PoW path. Only self-declared target validated here; current
+        // expected target requires authentic DAA history, not available.
+        if !p.passed{return .Err(.InvalidProof(i))}
+        let .Some(bl)=kaspa.block_validation.tn10_measured_level(p.pow_le) else{return .Err(.ProofUnavailable(i))}
+        let .Some(target)=kaspa.difficulty.decode_compact_be(h.bits) else{return .Err(.BadHeader(i))}
+        if target[0]>=128||target==Vec.filled(32,0u8){return .Err(.BadHeader(i))}
+        let .Some(own)=kaspa.blockwork.calc_work_be(h.bits) else{return .Err(.BadHeader(i))}
+        let levs:Vec<Vec<u64>>=[];let pos:u64=0
+        for level in 0..h.level_counts.len(){
+            let count=h.level_counts[level]
+            if count==0||count>128{return .Err(.BadHeader(i))}
+            let refs:Vec<u64>=[]
+            for j in pos..pos+count{
+                let .Some(k)=intern(mut ids,h.parents[j*32..(j+1)*32]) else{return .Err(.Bounds)}
+                if refs.contains(k)||(k<n&&k>=i){return .Err(.BadTopology(i))}
+                refs.push(k)
+                if level==0&&k>=n&&!frontier.contains(k){frontier.push(k)}
+            }
+            pos+=count;levs.push(move refs)
+        }
+        rows.push(Row{header:move h,levels:move levs,
+            proof:ProofEvidence{hash:x.id.clone(),pre_pow:p.pre_pow.clone(),pow_le:p.pow_le.clone(),block_level:bl,passed_declared_target:true},
+            own_work_be:move own})
+    }
+    let total=ids.len();let words=(total+63)/64
+    let past=Vec.filled(total*words,0u64)
+    for i in 0..total{past[i*words+i/64]=1u64<<(i%64)}
+    for row in 0..n{
+        let parents=rows[row].levels[0]
+        for j in 0..parents.len(){
+            let x=parents[j]
+            for k in 0..j{
+                let y=parents[k]
+                if has(past,words,x,y)||has(past,words,y,x){return .Err(.BadTopology(row))}
+            }
+            for w in 0..words{past[row*words+w]=past[row*words+w]|past[x*words+w]}
+        }
+    }
+    .Ok(VerifiedBundle{pin:move pin,clock_ms:clock,ids:move ids,rows:move rows,words:words,past:move past,frontier:move frontier,genesis:gen})
+}
+pub fn count(b:VerifiedBundle)->u64{b.rows.len()}
+pub fn committed_pin(b:VerifiedBundle)->Vec<u8>{b.pin.clone()}
+pub fn external_id_count(b:VerifiedBundle)->u64{b.ids.len()-b.rows.len()}
+fn names(b:VerifiedBundle,items:[u64])->Vec<Vec<u8>>{
+    let out:Vec<Vec<u8>>=[]
+    for i in items{out.push(b.ids[i].clone())}
+    out
+}
+// In a complete underlying acyclic graph, known direct edges prove ancestry.
+// A negative is safe only if inverse ancestry is witnessed, or each unseen
+// direct-past frontier of target is already an ancestor of proposed source
+// (a hidden path through it would close a cycle). Missing data is never
+// silently treated as nonancestor; arbitrary higher refs have no true edges.
+fn relation(b:VerifiedBundle,a:u64,c:u64)->Relation{
+    if has(b.past,b.words,a,c){return .KnownAncestor}
+    if has(b.past,b.words,c,a){return .KnownNotAncestor}
+    if c>=b.rows.len(){return .MissingHistory}
+    for f in b.frontier{
+        if has(b.past,b.words,f,c)&&!has(b.past,b.words,f,a){return .MissingHistory}
+    }
+    .KnownNotAncestor
+}
+pub fn relation_ids(b:VerifiedBundle,a:[u8],c:[u8])->Option<Relation>{
+    let .Some(x)=lookup(b.ids,a) else{return .None}
+    let .Some(y)=lookup(b.ids,c) else{return .None}
+    .Some(relation(b,x,y))
+}
+fn refs_at(b:VerifiedBundle,row:u64,level:u64)->Vec<u64>{
+    if level<b.rows[row].levels.len(){return b.rows[row].levels[level].clone()}
+    [b.genesis]
+}
+fn set_equal(x:[u64],y:[u64])->bool{
+    if x.len()!=y.len(){return false}
+    for j in x{
+        let hit=for z in y{if z==j{break true}}else{false}
+        if !hit{return false}
+    }
+    true
+}
+fn mk_level(b:VerifiedBundle,lev:u64,state:LevelState,cand:[u64],decl:[u64],derived:[u64])->LevelReport{
+    LevelReport{level:lev,state:state,candidates:names(b,cand),declared:names(b,decl),derived_if_known:names(b,derived)}
+}
+// Conditional reproduction of the pinned richer-level candidates.
+// No authenticated pruning/retention context: don't synthesize origin
+// children, prune unavailable references, or assert the result as admission.
+pub fn level_at(b:VerifiedBundle,row:u64,lev:u64)->Option<LevelReport>{
+    if row>=b.rows.len()||lev==0||lev>250{return .None}
+    let decl=refs_at(b,row,lev)
+    let parents=b.rows[row].levels[0]
+    for p in parents{if p>=b.rows.len(){return .Some(mk_level(b,lev,.MissingDirectParent,[],decl,[]))}}
+    let cand:Vec<u64>=[]
+    let all_inherited=true;let same_list=true
+    let first:Vec<u64>=[]
+    for j in 0..parents.len(){
+        let p=parents[j]
+        let v:Vec<u64>=if lev<=b.rows[p].proof.block_level.to_u64(){all_inherited=false;[p]}else{refs_at(b,p,lev)}
+        if j==0{first=v.clone()}else{if !set_equal(first,v){same_list=false}}
+        for q in v{if !cand.contains(q){cand.push(q)}}
+    }
+    // No possible upstream candidate outside union, regardless missing origin
+    // reference optimization. Conditional mismatch on supplied parent lists.
+    for q in decl{
+        if !cand.contains(q){return .Some(mk_level(b,lev,.StructuralMismatch,cand,decl,[]))}
+    }
+    if all_inherited&&same_list{
+        let ok=set_equal(first,decl)&&!(lev<b.rows[row].levels.len()&&first==[b.genesis])
+        return .Some(mk_level(b,lev,if ok{.InheritedSetMatch}else{.StructuralMismatch},cand,decl,first))
+    }
+    // A true retained-known level is reducible only if no unknown candidate
+    // possible and each survivor is provably incomparable from direct graph.
+    for q in cand{if q>=b.rows.len(){return .Some(mk_level(b,lev,.MissingRelations,cand,decl,[]))}}
+    let max:Vec<u64>=[]
+    for q in cand{
+        let dominated=for z in cand{
+            if z!=q&&relation(b,q,z) is .KnownAncestor{break true}
+        }else{false}
+        if !dominated{max.push(q)}
+    }
+    for q in max{for z in max{
+        if q!=z&&!(relation(b,q,z) is .KnownNotAncestor){return .Some(mk_level(b,lev,.MissingRelations,cand,decl,[]))}
+    }}
+    let ok=set_equal(max,decl)&&!(lev<b.rows[row].levels.len()&&max==[b.genesis])
+    .Some(mk_level(b,lev,if ok{.LocalReductionMatch}else{.StructuralMismatch},cand,decl,max))
+}
+fn cmp(b:VerifiedBundle,a:u64,c:u64)->std.Ordering{
+    for j in 0..24{
+        if b.rows[a].header.blue_work_be[j]<b.rows[c].header.blue_work_be[j]{return .Less}
+        if b.rows[a].header.blue_work_be[j]>b.rows[c].header.blue_work_be[j]{return .Greater}
+    }
+    for j in 0..32{
+        if b.ids[a][j]<b.ids[c][j]{return .Less}
+        if b.ids[a][j]>b.ids[c][j]{return .Greater}
+    }
+    .Equal
+}
+fn add_be(a:[u8],c:[u8])->Option<Vec<u8>>{
+    let out=Vec.filled(24,0u8);let carry:u64=0
+    for j in 0..24{
+        let i=23-j;let sum=a[i].to_u64()+c[i].to_u64()+carry
+        out[i]=(sum&255).to_u8();carry=sum>>8
+    }
+    if carry!=0{return .None}
+    .Some(move out)
+}
+fn leq(a:[u8],c:[u8])->bool{
+    for j in 0..24{
+        if a[j]<c[j]{return true}
+        if a[j]>c[j]{return false}
+    }
+    true
+}
+fn record(b:VerifiedBundle,i:u64)->kaspa.daa_consensus.TrustedRecord{
+    let h=b.rows[i].header
+    kaspa.daa_consensus.TrustedRecord{block_id:b.ids[i].clone(),blue_work_be:h.blue_work_be.clone(),
+        blue_score:h.blue_score,daa_score:h.daa_score,timestamp_ms:h.timestamp,bits:h.bits}
+}
+// Strict-past difference complete only if the candidate's missing direct
+// frontier is also selected-parent past, and all local candidates outside
+// that observed past can be proven not hidden ancestors of selected parent.
+pub fn local_numbers(b:VerifiedBundle,row:u64)->Option<LocalNumbers>{
+    if row>=b.rows.len(){return .None}
+    let p=b.rows[row].levels[0]
+    for i in p{if i>=b.rows.len(){return .None}}
+    let sp=p[0]
+    for i in p{if cmp(b,i,sp) is .Greater{sp=i}}
+    for f in b.frontier{
+        if has(b.past,b.words,f,row)&&!has(b.past,b.words,f,sp){return .None}
+    }
+    let extra:Vec<u64>=[]
+    for j in 0..row{
+        if has(b.past,b.words,j,row)&&!has(b.past,b.words,j,sp){
+            if !(relation(b,j,sp) is .KnownNotAncestor){return .None}
+            extra.push(j)
+        }
+    }
+    extra.sort_by{a,c=>cmp(b,c,a)}
+    let merge:Vec<u64>=[sp]
+    for i in extra{merge.push(i)}
+    if merge.len()>248{return .None}
+    let h=b.rows[row].header;let ph=b.rows[sp].header
+    if ph.blue_score>18446744073709551615u64-merge.len(){return .None}
+    let minscore=ph.blue_score+1;let maxscore=ph.blue_score+merge.len()
+    let .Some(minwork)=add_be(ph.blue_work_be,b.rows[sp].own_work_be) else{return .None}
+    let maxwork=minwork.clone()
+    for j in extra{
+        let .Some(w)=add_be(maxwork,b.rows[j].own_work_be) else{return .None}
+        maxwork=w
+    }
+    let blueok=h.blue_score>=minscore&&h.blue_score<=maxscore&&leq(minwork,h.blue_work_be)&&leq(h.blue_work_be,maxwork)
+    let threshold=if h.blue_score>26440{h.blue_score-26440}else{0}
+    let daa=ph.daa_score
+    let ds:Vec<u64>=[];let ms:Vec<u64>=[]
+    for j in merge{
+        if b.rows[j].header.blue_score<threshold{continue}
+        if daa==18446744073709551615u64{return .None}
+        daa+=1
+        if daa%40==0{ds.push(j)}
+        if daa%100==0{ms.push(j)}
+    }
+    let others:Vec<kaspa.daa_consensus.TrustedRecord>=[]
+    for j in extra{others.push(record(b,j))}
+    // Do not infer complete historical cache: existing TN10 numeric checker
+    // must refuse this explicit unknown-cache request, not return fallback.
+    let blocked=kaspa.daa_consensus.check_tn10(h.blue_score,h.daa_score,h.bits,record(b,sp),others,[],false).is_none()
+    .Some(LocalNumbers{selected_parent:b.ids[sp].clone(),exact_members:names(b,merge),
+        expected_daa_if_parent_and_blue_valid:daa,daa_matches:daa==h.daa_score,
+        blue_score_min:minscore,blue_score_max:maxscore,blue_work_min:minwork,blue_work_max:move maxwork,
+        blue_bounds_match:blueok,single_parent_blue_exact:merge.len()==1,
+        local_daa_samples:names(b,ds),local_median_samples:names(b,ms),
+        complete_daa_window_available:false,complete_median_window_available:false,prior_numeric_backend_refused_incomplete:blocked})
+}
+pub fn context_at(b:VerifiedBundle,row:u64)->Option<ContextReport>{
+    if row>=b.rows.len(){return .None}
+    let r=b.rows[row];let missing:Vec<u64>=[]
+    for p in r.levels[0]{if p>=b.rows.len(){missing.push(p)}}
+    let f:Vec<u64>=[]
+    for p in b.frontier{if has(b.past,b.words,p,row){f.push(p)}}
+    let local:u64=0;let inherit:u64=0;let unresolved:u64=0;let mismatch:u64=0
+    // Compare exactly every explicit higher level and the first omitted
+    // implicit genesis level (except max250 boundary). No redundant suffix.
+    let end=if r.levels.len()>250{251}else{r.levels.len()+1}
+    for lev in 1..end{
+        let .Some(l)=level_at(b,row,lev) else{return .None}
+        if l.state is .LocalReductionMatch{local+=1}
+        else if l.state is .InheritedSetMatch{inherit+=1}
+        else if l.state is .StructuralMismatch{mismatch+=1}
+        else{unresolved+=1}
+    }
+    .Some(ContextReport{row:row,proof:r.proof.clone(),missing_direct:names(b,missing),
+        unresolved_frontier:names(b,f),declared_pruning_point:r.header.pruning_point.clone(),
+        known_level_matches:local,inherited_level_matches:inherit,unresolved_levels:unresolved,structural_mismatches:mismatch,
+        numbers:local_numbers(b,row),replay_clock_ms:b.clock_ms,historical_wallclock_verified:false,current_processing_pruning_known:false,
+        predecessor_status_authenticated:false,history_wait_required:true,live_admission_allowed:false})
+}
+pub fn context_for(b:VerifiedBundle,source:Input)->Result<ContextReport,Error>{
+    let .Some(i)=lookup(b.ids,source.id) else{return .Err(.UnknownHeader)}
+    if i>=b.rows.len(){return .Err(.UnknownHeader)}
+    let .Some(p)=kaspa.header.preimage(b.rows[i].header) else{return .Err(.BadHeader(i))}
+    if p!=source.preimage{return .Err(.Identity(i))}
+    let .Some(r)=context_at(b,i) else{return .Err(.BadHeader(i))}
+    .Ok(move r)
+}

@@ -1,0 +1,133 @@
+namespace kaspa.context_header
+
+fn id(x:u8) -> [u8;32] {
+    let h:[u8;32]=[0u8;32]; h[0]=x; h
+}
+fn work(x:u8) -> [u8;24] {
+    let w:[u8;24]=[0u8;24]; w[0]=x; w
+}
+fn rows() -> Vec<Row> {
+    [Row {id:id(0),status:.HeaderOnly,blue_work_le:work(1),timestamp_ms:100},
+     Row {id:id(1),status:.UtxoValid,blue_work_le:work(5),timestamp_ms:200},
+     Row {id:id(2),status:.UtxoPendingVerification,blue_work_le:work(6),timestamp_ms:300},
+     Row {id:id(3),status:.DisqualifiedFromChain,blue_work_le:work(8),timestamp_ms:400},
+     Row {id:id(4),status:.HeaderOnly,blue_work_le:work(1),timestamp_ms:500}]
+}
+fn small_snapshot(src:[Row]) -> Option<Snapshot> {
+    // 0 root; 1,2 fork from 0; 3 merges 1,2; 4 disconnected root.
+    snapshot(src,[0,0,1,2,4,4],[0,0,1,2])
+}
+fn candidate(parents:[[u8;32]]) -> kaspa.header.Header {
+    let flat:Vec<u8>=[]
+    for hash in parents { for b in hash { flat.push(b) } }
+    kaspa.header.Header {version:2,level_counts:[parents.len()],parents:move flat,
+        hash_merkle_root:Vec.filled(32,0u8),accepted_id_merkle_root:Vec.filled(32,0u8),
+        utxo_commitment:Vec.filled(32,0u8),timestamp:350,bits:314159,nonce:0,daa_score:10,
+        blue_score:3,blue_work_be:Vec.filled(24,0u8),pruning_point:Vec.filled(32,0u8)}
+}
+fn expect() -> Expectations {
+    Expectations {daa_score:10,bits:314159,blue_score:3,blue_work_be:[0u8;24],mergeset_size:2,mergeset_size_limit:2}
+}
+
+fn parent_error(h:kaspa.header.Header,s:Snapshot,want:Outcome) -> bool {
+    if validate_parent_relations(h,s) is .Err(actual) { return actual==want }
+    false
+}
+
+test "parent status invalid overrides earlier missing and missing list retains order" {
+    let rs=rows()
+    rs[1].status=.Missing
+    rs[2].status=.Invalid
+    let .Some(s)=small_snapshot(rs) else { assert false; return }
+    assert parent_error(candidate([id(1),id(2)]),s,.Rejected(.InvalidParent(id(2))))
+    rs[2].status=.HeaderOnly
+    let .Some(t)=small_snapshot(rs) else { assert false; return }
+    assert parent_error(candidate([id(9),id(1),id(8)]),t,.Rejected(.MissingParents([id(9),id(1),id(8)])))
+    // All other known statuses (including disqualified) can satisfy relation existence.
+    assert validate_parent_relations(candidate([id(2),id(4)]),t) is .Ok(_)
+    assert validate_parent_relations(candidate([id(3),id(4)]),t) is .Ok(_)
+}
+test "parent ancestor relation exact ordered rejection and equal comparison skipped" {
+    let .Some(s)=small_snapshot(rows()) else { assert false; return }
+    assert parent_error(candidate([id(0),id(1)]),s,.Rejected(.InvalidParentsRelation(id(0),id(1))))
+    assert parent_error(candidate([id(1),id(0)]),s,.Rejected(.InvalidParentsRelation(id(0),id(1))))
+    assert validate_parent_relations(candidate([id(1),id(2)]),s) is .Ok(_)
+    assert validate_parent_relations(candidate([id(1),id(1)]),s) is .Ok(_)
+}
+test "selected parent work winner tie raw hash and chain scope only" {
+    let rs=rows()
+    let .Some(s)=small_snapshot(rs) else { assert false; return }
+    let h=candidate([id(1),id(2)])
+    assert selected_parent(h,s)==.Ok(id(2))
+    assert selected_parent_order(h,s,.HeaderOnly)==.NotApplicable
+    assert selected_parent_order(h,s,.ToccataChainQualification)==.WrongSelectedParentOrder(id(2),id(1))
+    assert selected_parent_order(candidate([id(2),id(1)]),s,.ToccataChainQualification)==.Matched
+    rs[1].blue_work_le=work(6)
+    let .Some(t)=small_snapshot(rs) else { assert false; return }
+    assert selected_parent(h,t)==.Ok(id(2))
+    rs[1].blue_work_le[23]=1
+    let .Some(u)=small_snapshot(rs) else { assert false; return }
+    assert selected_parent(h,u)==.Ok(id(1))
+}
+test "header context subset passes regardless first selected order" {
+    let .Some(s)=small_snapshot(rows()) else { assert false; return }
+    let h=candidate([id(1),id(2)])
+    assert check_header_subset(h,s,id(0),expect(),[id(2),id(0),id(1)])==.PartialPass(id(2),200)
+    // Inclusive pruning point equals one direct parent.
+    assert check_header_subset(h,s,id(1),expect(),[])==.PartialPass(id(2),300)
+    assert check_header_subset(h,s,id(4),expect(),[])==.Rejected(.PruningViolation(id(4)))
+    assert check_header_subset(h,s,id(3),expect(),[])==.Rejected(.PruningViolation(id(3)))
+}
+test "context first-error order with supplied expected values" {
+    let .Some(s)=small_snapshot(rows()) else { assert false; return }
+    let h=candidate([id(1),id(2)])
+    let e=expect()
+    h.daa_score=11; h.bits=9; h.blue_score=4; h.blue_work_be[23]=1; h.timestamp=200
+    e.mergeset_size=3
+    assert check_header_subset(h,s,id(4),e,[])==.Rejected(.PruningViolation(id(4)))
+    assert check_header_subset(h,s,id(0),e,[])==.Rejected(.UnexpectedHeaderDaaScore(10,11))
+    h.daa_score=10
+    assert check_header_subset(h,s,id(0),e,[])==.Rejected(.UnexpectedDifficulty(9,314159))
+    h.bits=314159
+    assert check_header_subset(h,s,id(0),e,[])==.Rejected(.UnexpectedHeaderBlueScore(3,4))
+    h.blue_score=3
+    let bad:[u8;24]=[0u8;24]; bad[23]=1
+    assert check_header_subset(h,s,id(0),e,[])==.Rejected(.UnexpectedHeaderBlueWork([0u8;24],bad))
+    h.blue_work_be[23]=0
+    assert check_header_subset(h,s,id(0),e,[id(0),id(1),id(2)])==.Rejected(.TimeTooOld(200,200))
+    h.timestamp=201
+    assert check_header_subset(h,s,id(0),e,[id(0),id(1),id(2)])==.Rejected(.MergeSetTooBig(3,2))
+    e.mergeset_size=2
+    assert check_header_subset(h,s,id(0),e,[id(0),id(1),id(2)])==.PartialPass(id(2),200)
+}
+test "window aggregation average center, upper even frame and empty selected parent fallback" {
+    assert past_median_time([],876)==.Some(876u64)
+    assert past_median_time([2,1],0)==.Some(2u64)
+    assert past_median_time([1,5,10],0)==.Some(5u64)
+    // Sorted 0..10,100 -> 11-value upper center excludes zero: (155+5)/11 = 14.
+    assert past_median_time([100,0,3,4,5,6,7,8,9,10,1,2],0)==.Some(14u64)
+    assert past_median_time([0,1,2,3,4,5,6,7,8,9,10,11,12,13],0)==.Some(7u64)
+    assert past_median_time([std.u64.MAX,std.u64.MAX],0).is_none()
+    assert past_median_time(Vec.filled(257,0u64),0).is_none()
+}
+test "unknown wrong-past duplicate sample and missing pruning context fail closed" {
+    let .Some(s)=small_snapshot(rows()) else { assert false; return }
+    let h=candidate([id(1),id(2)])
+    assert check_header_subset(h,s,id(9),expect(),[])==.UnavailableContext
+    assert check_header_subset(h,s,id(0),expect(),[id(9)])==.UnavailableContext
+    assert check_header_subset(h,s,id(0),expect(),[id(4)])==.UnavailableContext
+    assert check_header_subset(h,s,id(0),expect(),[id(3)])==.UnavailableContext
+    assert check_header_subset(h,s,id(0),expect(),[id(1),id(1)])==.UnavailableContext
+}
+test "reject ambiguous snapshot and invalid header shapes" {
+    let rs=rows()
+    rs[4].id=id(0)
+    assert small_snapshot(rs).is_none()
+    assert snapshot(rows(),[0,0],[]).is_none()
+    assert snapshot(rows(),[0,0,1,2,4,4],[1,0,1,2]).is_none()
+    let .Some(s)=small_snapshot(rows()) else { assert false; return }
+    assert parent_error(candidate([]),s,.MalformedHeader)
+    let h=candidate([id(1)])
+    h.parents=[0]
+    assert parent_error(h,s,.MalformedHeader)
+}

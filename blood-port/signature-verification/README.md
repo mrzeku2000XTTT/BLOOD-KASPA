@@ -1,0 +1,29 @@
+# Public secp256k1 signature verification — experimental
+
+This is an independent **Blood-language verification-only** implementation for pinned Rusty Kaspa v2.3.0's digest verification boundary. It contains no signing, nonce generation, secret-key loading, public-key generation from private keys, wallet access, RPC, or network dependency.
+
+## Scope
+- `verify_schnorr(key, digest, signature)`: 32-byte x-only public key, exactly 32-byte digest, 64-byte BIP340 signature (big-endian r,s). X coordinate lifts to the even-Y curve point; accepted when computed R = sG − eP is finite, has the expected X, and has even Y. Challenge is the SHA256 tagged hash of the original r || public key || digest, reduced mod n. We do not reduce the message itself.
+- `verify_ecdsa(key, digest, signature)`: 33-byte compressed public key (02/03), 32-byte digest, 64-byte compact signature. Strict r,s range and low-S rule; reject rather than normalize high-S. Compute the public verification equation and compare the projective X against r or r+n where in field range. No DER or recovery support.
+- Both return a typed `Verification` (Valid, Invalid or malformed-input categories). Arithmetic failure is an explicit `fails { std.DivByZero }` result and must never be converted to Valid; internal moduli are fixed nonzero public p/n. Length and encoding validation occur before processing signature scalars. Digest length is checked first. Empty/raw 65-byte signatures (including a trailing sighash mode) are not accepted.
+- `verify.blood` uses shipped Blood 0.0.22 `std.bigint.BigInt` and SHA256; no foreign crypto bindings. Modular field multiplication/squaring, Fermat exponentiation, standard Jacobian doubling and mixed affine addition use public data. Scalar loop bounded to 256 iterations; key/digest/signature sizes fixed. ECDSA uses scalar-order inverse by exponentiation. All arithmetic is variable-time; **never use this code for secret arithmetic**.
+- Shipped package API inventory lists `secp256k1.Context.verify` for ECDSA via native capability, but does not list BIP340 or Schnorr. That native package is not used here.
+
+This is a cryptographic correctness research milestone, **not an audited cryptographic library, production validator, or transaction acceptance implementation**. It is not integrated into the standalone script interpreter or transaction digest package. A future caller must obtain the correct Kaspa digest from script-crypto, handle signature hash type and opcode/covenant activation/stack/NULLFAIL/error and metering rules, limit total verification work, enforce context, then make the acceptance decision. This module does not reproduce multiple-invalid-field error precedence for all full opcodes. No claim of side-channel hardening, fuzz-complete coverage, proof, DoS resistance, constant-time behavior, Rust executable differential coverage, or independently accepted blocks/transactions.
+
+## References and public fixtures
+- Pinned source: Rusty Kaspa v2.3.0 `crypto/txscript/src/lib.rs` functions `check_schnorr_signature_with_msg_hash`, `check_ecdsa_signature_with_msg_hash`; `crypto/txscript/src/opcodes/mod.rs` 0xd7/0xd8; `Cargo.lock` secp256k1 0.29.1 + secp256k1-sys 0.10.1. Source in parent archive. https://github.com/kaspanet/rusty-kaspa/tree/v2.3.0/crypto/txscript
+- BIP340 verification algorithm: https://github.com/bitcoin/bips/blob/master/bip-0340.mediawiki
+- Public columns only (index/public_key/digest/signature/valid) of the official https://github.com/bitcoin/bips/blob/master/bip-0340/test-vectors.csv for indices **0–14** (fixed 32-byte message; vectors 15–18 are variable-length messages outside Kaspa's digest API). Retained CSV is frozen SHA256 e72994d7cb4f35951135bff8f4ddbe381e0551828180ceb626380aa68ab39345. BIP340 vectors are published test data; no secret/auxiliary fields copied.
+- Pinned Kaspa `crypto/txscript/test-data/script_tests.json` SHA256 be49304b40f56e83240f73be088626aa8e441a0b319372239bb5fe4911dc99aa. Zero-based rows 678–694 and 704 (18 cases). Remaining 699–703/705 duplicate those rows; 695–698/706–707 test stack underflow and are outside this crypto boundary. Reuse existing synthetic public signatures, not live transaction/funds. Seven public encoding negatives test high-S rejection, scalar order boundaries, invalid compressed prefix/field coordinate and unwanted signature type suffixes.
+- `generate_vectors.py` is an independent affine Python verifier (not the Blood Jacobian implementation); checks all 40 frozen expected outcomes before emitting `public_vectors_tests.blood` SHA256 900293fa84cb586b8068d4be06150f83b9b3f99bc0a68a52a831580faec52dab. No signing or secret-input paths. Additional four Blood tests cover base-point group order, cancellation, coordinate parity, input length. Official negatives exercise non-curve keys, odd R, infinite R (including r=0/r=1), altered message/scalar, r equals p and s equals n.
+- OpenSSL 3.5.10 independently accepted the pinned Kaspa synthetic ECDSA row 679 with `pkeyutl -verify -pubin -keyform DER -pkeyopt digest:sha256` after public key/SPKI and compact signature/DER encoding and rejected the same signature with the row 687 changed digest. That check verifies existing public data only; OpenSSL is not required by Blood code.
+
+## Reproduce
+From this module, put Blood 0.0.22 on PATH (set correct local toolchain paths for a native test), use a disk-backed TMPDIR with enough space, and run:
+```sh
+./test.sh            # vector fixture check, Blood check/lint and VM
+./test.sh --native   # additionally native lane
+```
+
+Verified with pinned Blood 0.0.22: **44/44 VM and 44/44 native**, no failed/skipped/refused tests, check passed, zero lint findings. The public CSV was compared byte-for-byte (after extracting only public fields) with the upstream official data; the Python generator reproduced the frozen Blood fixtures. See `verification.log`.

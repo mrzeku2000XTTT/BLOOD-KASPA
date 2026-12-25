@@ -1,0 +1,185 @@
+namespace kaspa.sigverify
+
+// Independent public verification only. Variable-time arithmetic; never for signing.
+@derive(Copy,Eq)
+pub enum Verification {
+    Valid
+    Invalid
+    InvalidPublicKeyLength
+    InvalidSignatureLength
+    InvalidDigestLength
+    InvalidPublicKey
+    InvalidSignatureEncoding
+}
+
+struct Point { x: std.bigint.BigInt, y: std.bigint.BigInt }
+struct Jacobian { x: std.bigint.BigInt, y: std.bigint.BigInt, z: std.bigint.BigInt }
+
+fn small(x:u64)->std.bigint.BigInt { std.bigint.BigInt.from_u64(x) }
+
+// These are public secp256k1 constants. The caller cannot supply group parameters.
+fn field()->std.bigint.BigInt {
+    small(0xffffffffffffffff).shl(192)
+      .add(small(0xffffffffffffffff).shl(128))
+      .add(small(0xffffffffffffffff).shl(64))
+      .add(small(0xfffffffefffffc2f))
+}
+fn order()->std.bigint.BigInt {
+    small(0xffffffffffffffff).shl(192)
+      .add(small(0xfffffffffffffffe).shl(128))
+      .add(small(0xbaaedce6af48a03b).shl(64))
+      .add(small(0xbfd25e8cd0364141))
+}
+fn generator()->Point {
+    Point {
+      x: small(0x79be667ef9dcbbac).shl(192).add(small(0x55a06295ce870b07).shl(128)).add(small(0x029bfcdb2dce28d9).shl(64)).add(small(0x59f2815b16f81798)),
+      y: small(0x483ada7726a3c465).shl(192).add(small(0x5da4fbfc0e1108a8).shl(128)).add(small(0xfd17b448a6855419).shl(64)).add(small(0x9c47d08ffb10d4b8))
+    }
+}
+fn parse_num(data:[u8])->std.bigint.BigInt {
+    let result=std.bigint.BigInt.zero()
+    for b in data { result=result.shl(8).add(small(b.to_u64())) }
+    move result
+}
+fn odd(a:std.bigint.BigInt)->bool { (a.to_u64_wrapping()&1u64)==1u64 }
+fn bit(a:std.bigint.BigInt,i:u64)->bool { odd(a.shr(i)) }
+fn mod_add(a:std.bigint.BigInt,b:std.bigint.BigInt,p:std.bigint.BigInt)->std.bigint.BigInt {
+    let r=a.add(b)
+    if r>=p {return r.sub(p)}
+    move r
+}
+fn mod_sub(a:std.bigint.BigInt,b:std.bigint.BigInt,p:std.bigint.BigInt)->std.bigint.BigInt {
+    if a>=b {return a.sub(b)}
+    a.add(p).sub(b)
+}
+fn mod_mul(a:std.bigint.BigInt,b:std.bigint.BigInt,p:std.bigint.BigInt)->std.bigint.BigInt fails { std.DivByZero } { a.mul(b).rem(p)? }
+fn square(a:std.bigint.BigInt,p:std.bigint.BigInt)->std.bigint.BigInt fails { std.DivByZero } { mod_mul(a,a,p)? }
+fn twice(a:std.bigint.BigInt,p:std.bigint.BigInt)->std.bigint.BigInt {mod_add(a,a,p)}
+fn pow_mod(a:std.bigint.BigInt,exponent:std.bigint.BigInt,m:std.bigint.BigInt)->std.bigint.BigInt fails { std.DivByZero } {
+    let r=std.bigint.BigInt.one()
+    let i=exponent.bit_len()
+    while i>0 {
+        i-=1
+        r=square(r,m)?
+        if bit(exponent,i) {r=mod_mul(r,a,m)?}
+    }
+    move r
+}
+fn lift_x(x:std.bigint.BigInt,want_odd:bool,p:std.bigint.BigInt)->Option<Point> fails { std.DivByZero } {
+    if x>=p {return .None}
+    let c=mod_add(mod_mul(square(x,p)?,x,p)?,small(7),p)
+    let y=pow_mod(c,p.add(small(1)).shr(2),p)?
+    if square(y,p)?!=c {return .None}
+    if odd(y)!=want_odd {y=mod_sub(small(0),y,p)}
+    if odd(y)!=want_odd {return .None}
+    .Some(Point {x:x.clone(),y:move y})
+}
+fn infinity()->Jacobian {
+    Jacobian {x:small(0),y:small(1),z:small(0)}
+}
+fn double(a:Jacobian,p:std.bigint.BigInt)->Jacobian fails { std.DivByZero } {
+    if a.z.is_zero()||a.y.is_zero() {return infinity()}
+    let xx=square(a.x,p)?
+    let yy=square(a.y,p)?
+    let yyyy=square(yy,p)?
+    let d=twice(mod_sub(mod_sub(square(mod_add(a.x,yy,p),p)?,xx,p),yyyy,p),p)
+    let e=mod_add(twice(xx,p),xx,p)
+    let f=square(e,p)?
+    let x3=mod_sub(f,twice(d,p),p)
+    let y3=mod_sub(mod_mul(e,mod_sub(d,x3,p),p)?,twice(twice(twice(yyyy,p),p),p),p)
+    let z3=twice(mod_mul(a.y,a.z,p)?,p)
+    Jacobian {x:move x3,y:move y3,z:move z3}
+}
+fn add_mixed(a:Jacobian,b:Point,p:std.bigint.BigInt)->Jacobian fails { std.DivByZero } {
+    if a.z.is_zero(){return Jacobian{x:b.x.clone(),y:b.y.clone(),z:small(1)}}
+    let zz=square(a.z,p)?
+    let u=mod_mul(b.x,zz,p)?
+    let s=mod_mul(b.y,mod_mul(zz,a.z,p)?,p)?
+    let h=mod_sub(u,a.x,p)
+    let r=mod_sub(s,a.y,p)
+    if h.is_zero() {
+        if r.is_zero() {return double(a,p)?}
+        return infinity()
+    }
+    let hh=square(h,p)?
+    let hhh=mod_mul(h,hh,p)?
+    let v=mod_mul(a.x,hh,p)?
+    let x3=mod_sub(mod_sub(square(r,p)?,hhh,p),twice(v,p),p)
+    let y3=mod_sub(mod_mul(r,mod_sub(v,x3,p),p)?,mod_mul(a.y,hhh,p)?,p)
+    let z3=mod_mul(a.z,h,p)?
+    Jacobian {x:move x3,y:move y3,z:move z3}
+}
+// a*G+b*Q, only public scalars from signature/digest. At most 256 iterations.
+fn combine(a:std.bigint.BigInt,b:std.bigint.BigInt,q:Point,p:std.bigint.BigInt)->Jacobian fails { std.DivByZero } {
+    let g=generator()
+    let r=infinity()
+    let i:u64=256
+    while i>0 {
+        i-=1
+        r=double(r,p)?
+        if bit(a,i) {r=add_mixed(r,g,p)?}
+        if bit(b,i) {r=add_mixed(r,q,p)?}
+    }
+    move r
+}
+fn challenge(key:[u8],r:[u8],digest:[u8],n:std.bigint.BigInt)->std.bigint.BigInt fails { std.DivByZero } {
+    let tag=std.crypto.sha256(std.bytes.of_str("BIP0340/challenge"))
+    let data:Vec<u8>=[]
+    for b in tag {data.push(b)}
+    for b in tag {data.push(b)}
+    for b in r {data.push(b)}
+    for b in key {data.push(b)}
+    for b in digest {data.push(b)}
+    parse_num(std.crypto.sha256(data)).rem(n)?
+}
+// Digest-only (exactly 32 bytes) per pinned Kaspa txscript call to Message::from_digest.
+// Raw signatures have no trailing sighash type. The caller must calculate correct digest.
+pub fn verify_schnorr(key:[u8],digest:[u8],signature:[u8])->Verification fails { std.DivByZero } {
+    if digest.len()!=32 {return .InvalidDigestLength}
+    if key.len()!=32 {return .InvalidPublicKeyLength}
+    let p=field()
+    let n=order()
+    let .Some(q)=lift_x(parse_num(key),false,p)? else {return .InvalidPublicKey}
+    if signature.len()!=64 {return .InvalidSignatureLength}
+    let r=parse_num(signature[0..32])
+    let s=parse_num(signature[32..64])
+    if r>=p||s>=n {return .Invalid}
+    let e=challenge(key,signature[0..32],digest,n)?
+    // s*G-e*P == s*G+e*(-P)
+    let qneg=Point{x:q.x.clone(),y:mod_sub(small(0),q.y,p)}
+    let result=combine(s,e,qneg,p)?
+    if result.z.is_zero(){return .Invalid}
+    if result.x!=mod_mul(r,square(result.z,p)?,p)? {return .Invalid}
+    let inv=pow_mod(result.z,p.sub(small(2)),p)?
+    let y=mod_mul(result.y,mod_mul(square(inv,p)?,inv,p)?,p)?
+    if odd(y){return .Invalid}
+    .Valid
+}
+// Pinned libsecp compact ECDSA verifier accepts compressed keys and low S only.
+// Overflowed compact scalars are an encoding error; zero and high-S are invalid.
+// No DER, recovery, normalization, signing or arbitrary digest lengths.
+pub fn verify_ecdsa(key:[u8],digest:[u8],signature:[u8])->Verification fails { std.DivByZero } {
+    if digest.len()!=32 {return .InvalidDigestLength}
+    if key.len()!=33 {return .InvalidPublicKeyLength}
+    if key[0]!=2&&key[0]!=3 {return .InvalidPublicKey}
+    let p=field()
+    let n=order()
+    let .Some(q)=lift_x(parse_num(key[1..33]),key[0]==3,p)? else {return .InvalidPublicKey}
+    if signature.len()!=64 {return .InvalidSignatureLength}
+    let r=parse_num(signature[0..32])
+    let s=parse_num(signature[32..64])
+    if r>=n||s>=n {return .InvalidSignatureEncoding}
+    if r.is_zero()||s.is_zero()||s>n.shr(1){return .Invalid}
+    let inverse=pow_mod(s,n.sub(small(2)),n)?
+    let z=parse_num(digest).rem(n)?
+    let u1=mod_mul(z,inverse,n)?
+    let u2=mod_mul(r,inverse,n)?
+    let result=combine(u1,u2,q,p)?
+    if result.z.is_zero(){return .Invalid}
+    let zz=square(result.z,p)?
+    // x affine mod n, but p<2*n. Compare projectively to r and r+n.
+    if result.x==mod_mul(r,zz,p)? {return .Valid}
+    let other=r.add(n)
+    if other<p&&result.x==mod_mul(other,zz,p)? {return .Valid}
+    .Invalid
+}

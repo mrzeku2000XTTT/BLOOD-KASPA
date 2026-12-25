@@ -1,0 +1,145 @@
+// Offline cache-miss reconstruction from supplied linked GHOSTDAG snapshots.
+// The reused candidate.blood file remains byte-identical to its prior package.
+namespace kaspa.daa_candidates
+
+pub struct Snapshot {
+    pub block: Candidate,
+    pub block_daa_score: u64,
+    pub selected_parent: Candidate,
+    pub parent_daa_score: u64,
+    pub mergeset_without_parent: Vec<Candidate>
+}
+@derive(Copy)
+pub enum StopReason { Genesis, FullAtOrigin, WorkCutoff }
+pub struct RebuiltWindow {
+    pub daa_score: u64,
+    pub current_sampled_ids: Vec<Vec<u8>>,
+    pub non_daa_ids: Vec<Vec<u8>>,
+    pub window: Vec<Candidate>,
+    pub visited_snapshots: u64,
+    pub processed_rows: u64,
+    pub reason: StopReason
+}
+
+fn same_candidate(a: Candidate,b: Candidate) -> bool {
+    a.block_id==b.block_id && a.blue_score==b.blue_score && a.blue_work_be==b.blue_work_be
+}
+fn is_origin(c: Candidate) -> bool {
+    c.block_id==Vec.filled(32,254u8)
+}
+fn better(a: Candidate,b: Candidate) -> bool { descending(a,b) is .Less }
+fn can_retain(window: Vec<Candidate>,c: Candidate,limit:u64) -> bool {
+    window.len()<limit || !(descending(c,window[window.len()-1]) is .Greater)
+}
+fn valid_genesis_edge(s: Snapshot,genesis: Vec<u8>,genesis_score: u64) -> bool {
+    s.selected_parent.block_id==genesis && s.selected_parent.blue_score==0 &&
+        s.selected_parent.blue_work_be==Vec.filled(24,0u8) &&
+        s.parent_daa_score==genesis_score && s.block_daa_score==genesis_score &&
+        s.block.blue_score==1 && s.mergeset_without_parent.len()==0
+}
+fn valid_ordinary_edge(s: Snapshot) -> bool {
+    if !valid(s.block) || !valid(s.selected_parent) ||
+        s.mergeset_without_parent.len()>247 || s.block.block_id==s.selected_parent.block_id ||
+        s.block.blue_score<=s.selected_parent.blue_score ||
+        !(compare_be(s.block.blue_work_be,s.selected_parent.blue_work_be) is .Greater) { return false }
+    for c in s.mergeset_without_parent {
+        if !valid(c) || descending(s.selected_parent,c) is .Greater { return false }
+    }
+    true
+}
+
+// Track disjoint merged blocks across ancestor steps, including non-samples.
+fn mark_rows(mut seen: Set<Vec<u8>>,s: Snapshot) -> bool {
+    if !seen.insert(bytes_copy(s.selected_parent.block_id)) { return false }
+    for c in s.mergeset_without_parent {
+        if !seen.insert(bytes_copy(c.block_id)) { return false }
+    }
+    true
+}
+
+fn rebuild(steps: Vec<Snapshot>,genesis: Vec<u8>,genesis_score: u64,limit:u64) -> Option<RebuiltWindow> {
+    if limit==0 || limit>661 { return .None }
+    if steps.len()==0 || steps.len()>32768 { return .None }
+    let start=steps[0]
+    if !valid(start.block) || start.block.block_id==genesis || is_origin(start.selected_parent) { return .None }
+    if start.selected_parent.block_id==genesis {
+        if !valid_genesis_edge(start,genesis,genesis_score) { return .None }
+        return .Some(RebuiltWindow {daa_score:genesis_score,current_sampled_ids:[],non_daa_ids:[bytes_copy(genesis)],
+            window:[],visited_snapshots:1,processed_rows:1,reason:.Genesis})
+    }
+    if !valid_ordinary_edge(start) { return .None }
+    let seen: Set<Vec<u8>>=Set.new<Vec<u8>>()
+    if !seen.insert(bytes_copy(start.block.block_id)) || !mark_rows(mut seen,start) { return .None }
+    let .Some(first)=update(start.block.blue_score,start.parent_daa_score,start.selected_parent,
+                     start.mergeset_without_parent,[],genesis,genesis_score) else { return .None }
+    if first.daa_score!=start.block_daa_score { return .None }
+    let window: Vec<Candidate>=[]
+    for c in first.window { if window.len()<limit { window.push(duplicate(c)) } }
+    let current_samples: Vec<Vec<u8>>=[]
+    for d in first.sampled_ids { current_samples.push(bytes_copy(d)) }
+    let non_daa: Vec<Vec<u8>>=[]
+    for d in first.non_daa_ids { non_daa.push(bytes_copy(d)) }
+    let rows=start.mergeset_without_parent.len()+1
+    let visits:u64=1
+    let reason: StopReason=.Genesis
+
+    // Upstream enters selected-parent traversal even if the first mergeset
+    // already produced samples; every ancestor step must be present until a
+    // proven terminating boundary. This version has no cache merge shortcuts.
+    for i in 1..steps.len() {
+        let prev=steps[i-1]
+        let cur=steps[i]
+        if !valid(cur.block) || !same_candidate(prev.selected_parent,cur.block) ||
+            prev.parent_daa_score!=cur.block_daa_score { return .None }
+        visits+=1
+        if is_origin(cur.selected_parent) {
+            // Upstream allows origin boundary only when enough samples already
+            // collected. This sentinel is not a real merge candidate.
+            if cur.selected_parent.blue_work_be.len()!=24 || cur.mergeset_without_parent.len()!=0 || window.len()!=limit { return .None }
+            reason=.FullAtOrigin
+            return .Some(RebuiltWindow {daa_score:first.daa_score,current_sampled_ids:move current_samples,
+                 non_daa_ids:move non_daa,window:move window,visited_snapshots:visits,processed_rows:rows,reason:reason})
+        }
+        if cur.selected_parent.block_id==genesis {
+            if !valid_genesis_edge(cur,genesis,genesis_score) { return .None }
+            reason=.Genesis
+            return .Some(RebuiltWindow {daa_score:first.daa_score,current_sampled_ids:move current_samples,
+                 non_daa_ids:move non_daa,window:move window,visited_snapshots:visits,processed_rows:rows,reason:reason})
+        }
+        if !valid_ordinary_edge(cur) || seen.contains(cur.selected_parent.block_id) { return .None }
+        // Reference stops before processing this ancestor's mergeset when its
+        // selected parent cannot enter the already-full reverse heap.
+        if !can_retain(window,cur.selected_parent,limit) {
+            reason=.WorkCutoff
+            return .Some(RebuiltWindow {daa_score:first.daa_score,current_sampled_ids:move current_samples,
+                 non_daa_ids:move non_daa,window:move window,visited_snapshots:visits,processed_rows:rows,reason:reason})
+        }
+        let add=cur.mergeset_without_parent.len()+1
+        if add>65536-rows || !mark_rows(mut seen,cur) { return .None }
+        rows+=add
+        let .Some(r)=update(cur.block.blue_score,cur.parent_daa_score,cur.selected_parent,
+                      cur.mergeset_without_parent,[],genesis,genesis_score) else { return .None }
+        if r.daa_score!=cur.block_daa_score { return .None }
+        // Preserve sample iterator order and stop on the first sample that
+        // cannot enter the heap, as the ancestor path of push_mergeset does.
+        for id in r.sampled_ids {
+            let found:u64=0
+            while found<r.window.len() && r.window[found].block_id!=id { found+=1 }
+            if found==r.window.len() { return .None }
+            let sampled=r.window[found]
+            if !can_retain(window,sampled,limit) { break }
+            window.insert_top_k(duplicate(sampled),limit,better)
+        }
+    }
+    // Supplied history ended before a genesis/origin/work boundary.
+    .None
+}
+
+// Supplied linked snapshots may include unused older suffix, but the exact
+// number actually visited is returned. Missing history never implies genesis.
+pub fn mainnet_reconstruct(steps: Vec<Snapshot>) -> Option<RebuiltWindow> {
+    rebuild(steps,main_genesis(),1312860,661)
+}
+pub fn testnet10_reconstruct(steps: Vec<Snapshot>) -> Option<RebuiltWindow> {
+    rebuild(steps,tn_genesis(),0,661)
+}

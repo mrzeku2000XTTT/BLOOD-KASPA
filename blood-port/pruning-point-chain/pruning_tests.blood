@@ -1,0 +1,125 @@
+namespace kaspa.pruningchain
+
+fn is_reply(t:Table,row:u64,s:u64,p:u64) -> bool {
+    if row_reply(t,row) is .Some(r) {r.sample==s && r.point==p} else {false}
+}
+fn is_pov(t:Table,parent:u64,score:u64,s:u64,p:u64) -> bool {
+    if expected_pov(t,parent,score) is .Some(r) {r.sample==s && r.point==p} else {false}
+}
+fn linear(n:u64,p:u64,f:u64) -> Option<Table> {
+    let selected:Vec<u64>=[kaspa.dagstate.GENESIS_PARENT]
+    let scores:Vec<u64>=[0]
+    for i in 1..n {selected.push(i-1);scores.push(i)}
+    derive(selected,scores,p,f)
+}
+fn claims(t:Table,n:u64) -> Option<Vec<u64>> {
+    let out:Vec<u64>=[]
+    for i in 0..n {
+        let .Some(r)=row_reply(t,i) else {return .None}
+        out.push(r.point)
+    }
+    .Some(move out)
+}
+
+test "fixed P=6 F=2 chain sampling moved points and shallow sink early exit" {
+    let .Some(t)=linear(21,6,2) else {assert false;return}
+    assert is_reply(t,0,0,0)
+    assert is_reply(t,2,0,0)
+    assert is_reply(t,3,2,0)
+    assert is_reply(t,7,6,0)
+    assert is_reply(t,8,6,2)
+    assert is_reply(t,20,18,14)
+    assert next_points(t,20,0)==.Some([2,4,6,8,10,12,14])
+    assert next_points(t,20,4)==.Some([6,8,10,12,14])
+    assert next_points(t,20,14)==.Some([])
+    assert next_points(t,20,18)==.Some([])
+    assert next_points(t,5,0)==.Some([])
+    assert next_points(t,0,0)==.Some([])
+    assert valid_point(t,3,20)==.Some(true) // Depth/chain predicate does not require a sample.
+    assert valid_point(t,18,20)==.Some(false)
+    assert next_points(t,20,3).is_none() // But advancing global sample history does.
+}
+
+test "score epochs skip heights, self sample clamp and parent point clamp" {
+    // P=F=8; row 8 crosses epoch, sampling row 3 at score 10.
+    // Its POV score 16 is only 6 work-score units above row 3, below P,
+    // but ceil(P/F)=1 triggers upstream self-sample clamp.
+    // Row 9 remains in same epoch and keeps row 3 via parent-point clamp.
+    let scores=[0u64,3u64,6u64,10u64,11u64,13u64,14u64,15u64,16u64,17u64]
+    let selected=[kaspa.dagstate.GENESIS_PARENT,0,1,2,3,4,5,6,7,8]
+    let .Some(t)=derive(selected,scores,8,8) else {assert false;return}
+    assert is_reply(t,3,0,0)
+    assert is_reply(t,7,3,0)
+    assert is_reply(t,8,3,3)
+    assert is_reply(t,9,8,3)
+    assert is_pov(t,7,16,3,3)
+    assert is_pov(t,8,17,8,3)
+    assert valid_point(t,3,8)==.Some(false)  // Expected POV clamp is not the standalone depth predicate.
+    assert next_points(t,8,0)==.Some([3])
+    assert next_points(t,9,3)==.Some([])
+}
+
+test "branch pruning-point validity is selected chain not any unrelated prior score" {
+    // Branch 1 ->3 ->5 and branch 2 ->4 ->6.
+    let .Some(t)=derive([kaspa.dagstate.GENESIS_PARENT,0,0,1,2,3,4],[0,1,1,3,3,5,5],2,1) else {assert false;return}
+    assert valid_point(t,1,6)==.Some(false)
+    assert valid_point(t,2,6)==.Some(true)
+    assert valid_point(t,0,6)==.Some(true)
+    assert next_points(t,6,1).is_none()
+    assert is_reply(t,5,3,3)
+    assert is_reply(t,6,4,4)
+    assert next_points(t,5,0)==.Some([1,3])
+    assert next_points(t,6,0)==.Some([2,4])
+}
+
+test "local header claim/history boundary success and missing wrong unpointed failures" {
+    let .Some(t)=linear(21,6,2) else {assert false;return}
+    let .Some(c)=claims(t,21) else {assert false;return}
+    let path=path_points(t,14,20,c)
+    let .Ok(rows)=path else {assert false;return}
+    assert rows==[14,12,10,8]
+    assert check_history(t,14,20,c,[0,2,4,6,8,10,12,14]).is_ok()
+    assert check_history(t,14,20,c,[0,2,4,6,8,12,14]) is .Err(.WrongPointedPruningPoint)
+    assert check_history(t,14,20,c,[2,4,6,8,10,12,14]) is .Err(.UnpointedPruningPoint)
+    assert check_history(t,0,0,c,[0]) is .Err(.MissingPointedPruningPoint)
+    assert check_history(t,14,19,c,[0,2,4,6,8,10,12,14]) is .Err(.InvalidInput)
+    c[16]=8
+    assert path_points(t,14,20,c) is .Err(.WrongHeaderPruningPoint(16))
+    assert check_history(t,14,20,c,[0,2,4,6,8,10,12,14]) is .Err(.WrongHeaderPruningPoint(16))
+}
+
+test "history claim for earlier local sample also recomputed; no trust bypass" {
+    let .Some(t)=linear(21,6,2) else {assert false;return}
+    let .Some(c)=claims(t,21) else {assert false;return}
+    c[10]=2
+    assert path_points(t,14,20,c).is_ok()
+    assert check_history(t,14,20,c,[0,2,4,6,8,10,12,14]) is .Err(.WrongHeaderPruningPoint(10))
+    assert check_history(t,14,20,c,[0,0,2,4,6,8,10,12,14]) is .Err(.InvalidInput)
+    assert path_points(t,14,20,[0]).is_err()
+}
+
+test "validate bounded selected links score increments and nonzero depths" {
+    assert derive([],[],1,1).is_none()
+    assert derive([0],[0],1,1).is_none()
+    assert derive([kaspa.dagstate.GENESIS_PARENT],[1],1,1).is_none()
+    assert derive([kaspa.dagstate.GENESIS_PARENT,1],[0,1],1,1).is_none()
+    assert derive([kaspa.dagstate.GENESIS_PARENT,0],[0,0],1,1).is_none()
+    assert derive([kaspa.dagstate.GENESIS_PARENT,0],[0,1],0,1).is_none()
+    assert derive([kaspa.dagstate.GENESIS_PARENT,0],[0,1],1,0).is_none()
+    assert linear(MAX_VERTICES+1,2,1).is_none()
+    let .Some(t)=linear(MAX_VERTICES,20,5) else {assert false;return}
+    assert is_reply(t,MAX_VERTICES-1,125,105)
+    assert row_reply(t,MAX_VERTICES).is_none()
+    assert expected_pov(t,0,0).is_none()
+    assert expected_pov(t,MAX_VERTICES,1000).is_none()
+    assert valid_point(t,MAX_VERTICES,0).is_none()
+}
+
+test "wide u64 depths and scores do not overflow arithmetic" {
+    let max=std.u64.MAX
+    let .Some(t)=derive([kaspa.dagstate.GENESIS_PARENT,0,1],[0,max-1,max],max,max) else {assert false;return}
+    assert is_reply(t,1,0,0)
+    assert is_reply(t,2,0,0)
+    assert valid_point(t,1,2)==.Some(false)
+    assert next_points(t,2,0)==.Some([])
+}

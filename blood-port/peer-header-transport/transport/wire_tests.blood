@@ -1,0 +1,155 @@
+namespace kaspa.peerheader
+
+fn fixture(wire:Vec<u8>, canonical:Vec<u8>, expected:Vec<u8>)->bool {
+    let .Some(w)=decode_header(wire) else { return false }
+    if w.canonical!=canonical || w.hash!=expected { return false }
+    let .Some(parsed)=kaspa.header.parse_preimage(w.canonical) else { return false }
+    let .Some(reencoded)=kaspa.header.preimage(parsed) else { return false }
+    reencoded==canonical
+}
+
+fn varint(mut data:Vec<u8>,value:u64) {
+    let n=value
+    while n>=128 { data.push(((n&127)|128).to_u8()); n=n>>7 }
+    data.push(n.to_u8())
+}
+fn nested(mut data:Vec<u8>,tag:u8,body:[u8]) {
+    data.push(tag)
+    varint(mut data,body.len())
+    for i in 0..body.len() { data.push(body[i]) }
+}
+fn make_hash(b:u8)->Vec<u8> {
+    let hash:Vec<u8>=[10,32]
+    for i in 0..32 { hash.push(b) }
+    move hash
+}
+fn base()->Vec<u8> {
+    let data:Vec<u8>=[]
+    for tag in [26u8,34u8,42u8,114u8] {
+        let hash=make_hash(0)
+        nested(mut data,tag,hash)
+    }
+    move data
+}
+fn append_run(mut wire:Vec<u8>,level:u64,count:u64,value:u8) {
+    let run:Vec<u8>=[]
+    let hash=make_hash(value)
+    for i in 0..count { nested(mut run,10,hash) }
+    run.push(16)
+    varint(mut run,level)
+    nested(mut wire,98,run)
+}
+
+test "public pinned TN10 genesis wire -> canonical preimage -> known hash" {
+    assert fixture(genesis_wire(),genesis_preimage(),genesis_hash())
+    assert matches_header_hash(genesis_wire(),genesis_hash())
+    assert !matches_header_hash(genesis_wire(),zeros(32))
+}
+test "all partial prefixes of genesis wire are structurally incomplete" {
+    let wire=genesis_wire()
+    let prefix:Vec<u8>=[]
+    for i in 0..wire.len() {
+        assert decode_header(prefix).is_none()
+        prefix.push(wire[i])
+    }
+    assert decode_header(prefix).is_some()
+}
+test "compressed parents expand cumulative levels exactly" {
+    let data=base()
+    append_run(mut data,3,2,1)
+    append_run(mut data,5,1,2)
+    append_run(mut data,6,2,3)
+    let .Some(w)=decode_header(data) else { assert false; return }
+    assert w.header.level_counts==[2,2,2,1,1,2]
+    let expected:Vec<u8>=[]
+    for i in 0..192 { expected.push(1) }
+    for i in 0..64 { expected.push(2) }
+    for i in 0..64 { expected.push(3) }
+    assert w.header.parents==expected
+}
+test "zero, descending, duplicate and overwide run levels rejected" {
+    let a=base()
+    append_run(mut a,0,1,1)
+    assert decode_header(a).is_none()
+    let b=base()
+    append_run(mut b,2,1,1)
+    append_run(mut b,1,1,2)
+    assert decode_header(b).is_none()
+    let c=base()
+    append_run(mut c,1,1,1)
+    append_run(mut c,1,1,2)
+    assert decode_header(c).is_none()
+    let d=base()
+    append_run(mut d,256,1,1)
+    assert decode_header(d).is_none()
+}
+test "consecutive identical parent runs must be maximally compressed" {
+    let wire=base()
+    append_run(mut wire,1,1,1)
+    append_run(mut wire,2,1,1)
+    assert decode_header(wire).is_none()
+}
+test "expanded parent budget checked before amplification" {
+    let data=base()
+    append_run(mut data,255,2049,1)
+    assert decode_header(data).is_none()
+}
+test "negative timestamp and width overflow rejected" {
+    let a=base()
+    a.push(48)
+    varint(mut a,18446744073709551615)
+    assert decode_header(a).is_none()
+    let b=base()
+    b.push(8)
+    varint(mut b,65536)
+    assert decode_header(b).is_none()
+    let c=base()
+    c.push(56)
+    varint(mut c,4294967296)
+    assert decode_header(c).is_none()
+}
+test "variable BE work accepts padding and refuses values above Uint192" {
+    let a=base()
+    nested(mut a,82,[0,0,7])
+    let .Some(w)=decode_header(a) else { assert false; return }
+    let expected=zeros(24)
+    expected[23]=7
+    assert w.header.blue_work_be==expected
+    let b=base()
+    nested(mut b,82,zeros(25))
+    assert decode_header(b).is_none()
+}
+test "mandatory hash, duplicate scalar, unknown field, invalid nested width" {
+    assert decode_header([]).is_none()
+    let data=base()
+    let end=data.len()
+    assert decode_header(data[0..end-36]).is_none()
+    data.push(8)
+    data.push(1)
+    data.push(8)
+    data.push(2)
+    assert decode_header(data).is_none()
+    let unknown=base()
+    unknown.push(16)
+    unknown.push(0)
+    assert decode_header(unknown).is_none()
+    let bad:Vec<u8>=[]
+    nested(mut bad,26,[10,1,0])
+    for tag in [34u8,42u8,114u8] { nested(mut bad,tag,make_hash(0)) }
+    assert decode_header(bad).is_none()
+}
+test "BlockHeaders chunk preserves exact ordering and requires nonempty" {
+    let chunk:Vec<u8>=[]
+    nested(mut chunk,10,genesis_wire())
+    nested(mut chunk,10,base())
+    let .Some(decoded)=decode_headers_chunk(chunk) else { assert false; return }
+    assert decoded.len()==2
+    assert decoded[0].hash==genesis_hash()
+    let .Some(other)=decode_header(base()) else { assert false; return }
+    assert decoded[1].hash==other.hash
+    assert decode_headers_chunk([]).is_none()
+    assert decode_headers_chunk([10,0]).is_none()
+    chunk.push(10)
+    chunk.push(0)
+    assert decode_headers_chunk(chunk).is_none()
+}

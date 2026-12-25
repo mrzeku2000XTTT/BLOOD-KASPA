@@ -1,0 +1,255 @@
+// Complete local selected-chain sample/pruning-point model for fixed P,F.
+// No pruning proof verification, node pruning, IBD or UTXO import.
+namespace kaspa.pruningchain
+
+pub const MAX_VERTICES: u64 = kaspa.dagstate.MAX_VERTICES
+
+@derive(Copy)
+pub struct Reply {
+    sample: u64,
+    point: u64
+}
+
+@derive(Copy)
+pub enum BoundaryFailure {
+    InvalidInput,
+    WrongHeaderPruningPoint(u64),
+    MissingPointedPruningPoint,
+    WrongPointedPruningPoint,
+    UnpointedPruningPoint
+}
+
+pub struct Table {
+    priv pruning_depth: u64,
+    priv finality_depth: u64,
+    priv selected: Vec<u64>,
+    priv scores: Vec<u64>,
+    priv samples: Vec<u64>,
+    priv points: Vec<u64>
+}
+
+fn enough_depth(score:u64,ancestor_score:u64,depth:u64) -> bool {
+    // Exact mathematical equivalent of score >= ancestor_score + depth
+    // without unsigned addition overflow.
+    score>=ancestor_score && score-ancestor_score>=depth
+}
+
+fn sample_epoch(score:u64,ancestor_score:u64,f:u64) -> bool {
+    ancestor_score/f < score/f
+}
+
+fn ceil_steps(p:u64,f:u64) -> u64 {
+    if p%f==0 { p/f } else { p/f+1 }
+}
+
+// Same decision order as expected_header_pruning_point. Scores include
+// selected parent, and samples/points already computed for prior rows.
+fn expected(scores:[u64],samples:[u64],points:[u64],parent:u64,pov_score:u64,p:u64,f:u64) -> Option<Reply> {
+    if p==0 || f==0 || parent>=samples.len() || parent>=points.len() ||
+        parent>=scores.len() || pov_score<=scores[parent] { return .None }
+    let sp_score=scores[parent]
+    let parent_sample=samples[parent]
+    let selected_point=points[parent]
+    let sample=0u64
+    if parent!=0 {
+        if sample_epoch(sp_score,scores[parent_sample],f) { sample=parent }
+        else { sample=parent_sample }
+    }
+    let self_sample=sample_epoch(pov_score,sp_score,f)
+    let cap=ceil_steps(p,f)
+    let current=sample
+    let steps:u64=1
+    for i in 0..scores.len() {
+        // Source order: genesis, sufficient depth, self epoch clamp, then
+        // previous point clamp to maintain monotonicity.
+        if current==0 || enough_depth(pov_score,scores[current],p) ||
+            (self_sample && steps==cap) || current==selected_point {
+            return .Some(Reply {sample:sample,point:current})
+        }
+        let next=samples[current]
+        if next>=current { return .None }
+        current=next
+        steps+=1
+    }
+    .None
+}
+
+// Model entry for synthetic selected-chain tables, with fixed depths.
+// Root row 0 has zero score and sentinel selected parent. All subsequent
+// selected links must point backward and blue score must strictly increase
+// from selected parent. Scores may jump and may differ between branches.
+pub fn derive(selected:[u64],scores:[u64],p:u64,f:u64) -> Option<Table> {
+    let n=scores.len()
+    if p==0 || f==0 || n==0 || n>MAX_VERTICES || selected.len()!=n ||
+        selected[0]!=kaspa.dagstate.GENESIS_PARENT || scores[0]!=0 { return .None }
+    let sp:Vec<u64>=[selected[0]]
+    let bs:Vec<u64>=[0]
+    let samples:Vec<u64>=[0]
+    let points:Vec<u64>=[0]
+    for row in 1..n {
+        let parent=selected[row]
+        if parent>=row || scores[row]<=scores[parent] { return .None }
+        let .Some(reply)=expected(scores,samples,points,parent,scores[row],p,f) else {return .None}
+        // The point cannot regress relative to its selected parent's
+        // computed point, including when the self-sample clamp fires.
+        if scores[reply.point]<scores[points[parent]] { return .None }
+        sp.push(parent)
+        bs.push(scores[row])
+        samples.push(reply.sample)
+        points.push(reply.point)
+    }
+    .Some(Table {pruning_depth:p,finality_depth:f,selected:move sp,scores:move bs,samples:move samples,points:move points})
+}
+
+// Integrate actual local reviewed bounded GHOSTDAG results. Does not accept
+// caller-supplied blue scores as if node validation had certified them.
+pub fn from_dag(s:kaspa.dagstate.DagState,p:u64,f:u64) -> Option<Table> {
+    let selected:Vec<u64>=[]
+    let scores:Vec<u64>=[]
+    for i in 0..kaspa.dagstate.count(s) {
+        let c=kaspa.dagstate.result(s,i)?
+        selected.push(c.selected_parent)
+        scores.push(c.blue_score)
+    }
+    derive(selected,scores,p,f)
+}
+
+pub fn row_reply(t:Table,row:u64) -> Option<Reply> {
+    if row>=t.scores.len() {return .None}
+    .Some(Reply {sample:t.samples[row],point:t.points[row]})
+}
+
+pub fn expected_pov(t:Table,parent:u64,pov_score:u64) -> Option<Reply> {
+    expected(t.scores,t.samples,t.points,parent,pov_score,t.pruning_depth,t.finality_depth)
+}
+
+fn is_chain_ancestor(t:Table,ancestor:u64,tip:u64) -> bool {
+    let cur=tip
+    while true {
+        if cur==ancestor {return true}
+        if cur==0 {return false}
+        cur=t.selected[cur]
+    }
+    false
+}
+
+fn is_sample_row(t:Table,row:u64) -> bool {
+    row==0 || sample_epoch(t.scores[row],t.scores[t.selected[row]],t.finality_depth)
+}
+
+// Original is_valid_pruning_point checks chain/depth; a non-genesis
+// candidate is not additionally required to be an epoch sample here.
+pub fn valid_point(t:Table,candidate:u64,tip:u64) -> Option<bool> {
+    if candidate>=t.scores.len() || tip>=t.scores.len() {return .None}
+    if candidate==0 {return .Some(true)}
+    .Some(is_chain_ancestor(t,candidate,tip) &&
+        enough_depth(t.scores[tip],t.scores[candidate],t.pruning_depth))
+}
+
+// Source next_pruning_points returns points oldest-to-newest, excluding
+// current. Extra lab preconditions check the caller's current point is a
+// sample on the sink's selected chain before following its sample links.
+pub fn next_points(t:Table,sink:u64,current:u64) -> Option<Vec<u64>> {
+    let n=t.scores.len()
+    if sink>=n || current>=n || !is_sample_row(t,current) || !is_chain_ancestor(t,current,sink) {return .None}
+    let out:Vec<u64>=[]
+    if sink==0 || !enough_depth(t.scores[sink],t.scores[current],t.pruning_depth) {
+        return .Some(move out)
+    }
+    let tip_point=t.points[sink]
+    if t.scores[tip_point]<=t.scores[current] {return .Some(move out)}
+    let back:Vec<u64>=[]
+    let at=tip_point
+    for i in 0..n {
+        if at==current {
+            for j in 0..back.len() {out.push(back[back.len()-1-j])}
+            return .Some(move out)
+        }
+        if at==0 || at<current {return .None}
+        back.push(at)
+        let next=t.samples[at]
+        if next>=at {return .None}
+        at=next
+    }
+    .None
+}
+
+// Local complete-chain proof boundary, not an MLS pruning proof.
+fn forward(t:Table,ancestor:u64,tip:u64) -> Option<Vec<u64>> {
+    if ancestor>=t.scores.len() || tip>=t.scores.len() {return .None}
+    let at=tip
+    let back:Vec<u64>=[]
+    while at!=ancestor {
+        if at==0 {return .None}
+        back.push(at)
+        at=t.selected[at]
+    }
+    let out:Vec<u64>=[]
+    for i in 0..back.len() {out.push(back[back.len()-1-i])}
+    .Some(move out)
+}
+
+fn claim_shape(t:Table,claims:[u64]) -> bool {
+    if claims.len()!=t.scores.len() {return false}
+    for x in claims {if x>=t.scores.len() {return false}}
+    true
+}
+
+// Pinned pruning_points_on_path_to_syncer_sink: verify header pruning point
+// claims on the actual selected-chain path after synced point and collect
+// unique consecutive claims, newest first. Source stores samples; this full
+// local model already calculated them without trusting claims.
+pub fn path_points(t:Table,synced:u64,sink:u64,claims:[u64]) -> Result<Vec<u64>,BoundaryFailure> {
+    if !claim_shape(t,claims) {return .Err(.InvalidInput)}
+    let .Some(path)=forward(t,synced,sink) else {return .Err(.InvalidInput)}
+    let chron:Vec<u64>=[]
+    for row in path {
+        if claims[row]!=t.points[row] {return .Err(.WrongHeaderPruningPoint(row))}
+        if chron.len()==0 || chron[chron.len()-1]!=claims[row] {chron.push(claims[row])}
+    }
+    let out:Vec<u64>=[]
+    for i in 0..chron.len() {out.push(chron[chron.len()-1-i])}
+    .Ok(move out)
+}
+
+// Local subset of are_pruning_points_in_valid_chain: trim expected queue to
+// synced point; compare provided history newest-first and require genesis.
+// Header claims for each historical point are recomputed too in this fully
+// retained local model; a truly pruned proof would require much more state.
+pub fn check_history(t:Table,synced:u64,sink:u64,claims:[u64],history_oldest:[u64]) -> Result<(),BoundaryFailure> {
+    let n=t.scores.len()
+    if synced>=n || sink>=n || !claim_shape(t,claims) || history_oldest.len()==0 ||
+        history_oldest.len()>n || history_oldest[history_oldest.len()-1]!=synced ||
+        !is_chain_ancestor(t,synced,sink) || !is_sample_row(t,synced) {return .Err(.InvalidInput)}
+    let .Some(deep)=valid_point(t,synced,sink) else {return .Err(.InvalidInput)}
+    if !deep {return .Err(.InvalidInput)}
+    for i in 0..history_oldest.len() {
+        let row=history_oldest[i]
+        if row>=n || !is_sample_row(t,row) {return .Err(.InvalidInput)}
+        if claims[row]!=t.points[row] {return .Err(.WrongHeaderPruningPoint(row))}
+        if i>0 && (row==history_oldest[i-1] || !is_chain_ancestor(t,history_oldest[i-1],row)) {
+            return .Err(.InvalidInput)
+        }
+    }
+    let queue=match path_points(t,synced,sink,claims) {
+        .Ok(q)=>q,
+        .Err(e)=>return .Err(e)
+    }
+    let head:u64=0
+    while head<queue.len() && queue[head]!=synced {head+=1}
+    if head==queue.len() {return .Err(.MissingPointedPruningPoint)}
+    for step in 0..history_oldest.len() {
+        let idx=history_oldest.len()-1-step
+        let pp=history_oldest[idx]
+        if head>=queue.len() {return .Err(.MissingPointedPruningPoint)}
+        if queue[head]!=pp {return .Err(.WrongPointedPruningPoint)}
+        head+=1
+        if idx==0 {
+            if head!=queue.len() || pp!=0 {return .Err(.UnpointedPruningPoint)}
+            return .Ok(())
+        }
+        if head>=queue.len() {return .Err(.MissingPointedPruningPoint)}
+        if queue[queue.len()-1]!=claims[pp] {queue.push(claims[pp])}
+    }
+    .Err(.MissingPointedPruningPoint)
+}

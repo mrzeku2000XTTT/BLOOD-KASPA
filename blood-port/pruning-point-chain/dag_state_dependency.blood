@@ -1,0 +1,256 @@
+// Hash-indexed bounded state admission, canonical snapshot replay.
+// Laboratory format, never a Kaspa wire or DB format.
+namespace kaspa.dagstate
+
+pub const GENESIS_PARENT: u64 = 65535
+pub const MAX_SNAPSHOT_BYTES: u64 = 131072
+pub const MAX_VERTICES: u64 = kaspa.ghostdag.MAX_LAB_VERTICES
+
+@derive(Copy)
+pub enum Admission {
+    Accepted(u64),
+    AlreadyKnown(u64),
+    ConflictingHash,
+    MissingParent(u64),
+    InvalidInput,
+    Capacity,
+    InvalidTopologyOrWork,
+    PrefixInvariant
+}
+
+// Authoritative state is private. Every mutation is staged and recomputed
+// from the same reviewed coloring implementation before any commit.
+pub struct DagState {
+    priv k: u64,
+    priv keys: Vec<kaspa.ghostdag.BlockKey>,
+    priv offsets: Vec<u64>,
+    priv edges: Vec<u64>,
+    priv colors: Vec<kaspa.ghostdag.Coloring>
+}
+
+fn bytes_copy(data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for b in data { out.push(b) }
+    move out
+}
+
+fn copy_keys(keys: [kaspa.ghostdag.BlockKey]) -> Vec<kaspa.ghostdag.BlockKey> {
+    let out: Vec<kaspa.ghostdag.BlockKey> = []
+    for key in keys {
+        out.push(kaspa.ghostdag.BlockKey {hash: key.hash.clone(), own_work_le: key.own_work_le.clone()})
+    }
+    move out
+}
+
+fn copy_color(c: kaspa.ghostdag.Coloring) -> kaspa.ghostdag.Coloring {
+    kaspa.ghostdag.Coloring {
+        selected_parent: c.selected_parent,
+        blues: c.blues.clone(), reds: c.reds.clone(),
+        blue_score: c.blue_score, blue_work_le: c.blue_work_le.clone()
+    }
+}
+
+fn same_color(a: kaspa.ghostdag.Coloring, b: kaspa.ghostdag.Coloring) -> bool {
+    a.selected_parent == b.selected_parent && a.blues == b.blues && a.reds == b.reds &&
+    a.blue_score == b.blue_score && a.blue_work_le == b.blue_work_le
+}
+
+fn valid_key(hash: [u8], work: [u8]) -> bool {
+    if hash.len() != 32 || work.len() != 24 { return false }
+    for b in work { if b != 0 { return true } }
+    false
+}
+
+pub fn initialize(k: u64, genesis_hash: [u8], genesis_work: [u8]) -> Option<DagState> {
+    if !valid_key(genesis_hash,genesis_work) || k > kaspa.ghostdag.MAX_LAB_K { return .None }
+    let keys: Vec<kaspa.ghostdag.BlockKey> = [kaspa.ghostdag.BlockKey {hash: bytes_copy(genesis_hash), own_work_le: bytes_copy(genesis_work)}]
+    let offsets: Vec<u64> = [0,0]
+    let edges: Vec<u64> = []
+    let .Some(colors) = kaspa.ghostdag.color_dag(keys, offsets, edges, k) else { return .None }
+    // The underlying finite-table sentinel equals table size. Normalize to a
+    // stable snapshot sentinel so genesis does not change on append.
+    colors[0].selected_parent = GENESIS_PARENT
+    .Some(DagState {k:k, keys: move keys, offsets: move offsets, edges: move edges, colors: move colors})
+}
+
+pub fn count(s: DagState) -> u64 { s.keys.len() }
+
+pub fn lookup(s: DagState, hash: [u8]) -> Option<u64> {
+    if hash.len() != 32 { return .None }
+    for i in 0..s.keys.len() {
+        let matches = true
+        for p in 0..32 { if hash[p] != s.keys[i].hash[p] { matches = false } }
+        if matches { return .Some(i) }
+    }
+    .None
+}
+
+pub fn result(s: DagState, row: u64) -> Option<kaspa.ghostdag.Coloring> {
+    if row >= s.colors.len() { return .None }
+    .Some(copy_color(s.colors[row]))
+}
+
+fn duplicate_matches(s: DagState, row: u64, work: [u8], parent_hashes: [u8]) -> bool {
+    if work.len() != 24 { return false }
+    for p in 0..24 { if work[p] != s.keys[row].own_work_le[p] { return false } }
+    let first = s.offsets[row]
+    let size = s.offsets[row+1] - first
+    if parent_hashes.len() != size*32 { return false }
+    for i in 0..size {
+        for j in 0..32 {
+            if parent_hashes[i*32+j] != s.keys[s.edges[first+i]].hash[j] { return false }
+        }
+    }
+    true
+}
+
+// Parent list is flat 32-byte hash records in declared order. Missing parent
+// position references the caller's list, not a stored row. No orphan queue.
+pub fn admit(mut s: DagState, hash: [u8], work: [u8], parent_hashes: [u8]) -> Admission {
+    if !valid_key(hash,work) || parent_hashes.len() % 32 != 0 ||
+        parent_hashes.len()/32 >= MAX_VERTICES { return .InvalidInput }
+    if lookup(s,hash) is .Some(row) {
+        if duplicate_matches(s,row,work,parent_hashes) { return .AlreadyKnown(row) }
+        return .ConflictingHash
+    }
+    if parent_hashes.len() == 0 { return .InvalidInput }
+    if s.keys.len() == MAX_VERTICES { return .Capacity }
+    let parent_rows: Vec<u64> = []
+    for p in 0..parent_hashes.len()/32 {
+        let .Some(parent) = lookup(s, parent_hashes[p*32..(p+1)*32]) else { return .MissingParent(p) }
+        parent_rows.push(parent)
+    }
+    let staged_keys = copy_keys(s.keys)
+    let staged_offsets = s.offsets.clone()
+    let staged_edges = s.edges.clone()
+    staged_keys.push(kaspa.ghostdag.BlockKey {hash: bytes_copy(hash), own_work_le: bytes_copy(work)})
+    for parent in parent_rows { staged_edges.push(parent) }
+    staged_offsets.push(staged_edges.len())
+    let .Some(staged_colors) = kaspa.ghostdag.color_dag(staged_keys,staged_offsets,staged_edges,s.k)
+        else { return .InvalidTopologyOrWork }
+    staged_colors[0].selected_parent = GENESIS_PARENT
+    let row = s.keys.len()
+    if staged_colors.len() != row+1 { return .PrefixInvariant }
+    for i in 0..row {
+        if !same_color(staged_colors[i],s.colors[i]) { return .PrefixInvariant }
+    }
+    // No failure points after these in-memory assignments.
+    s.keys = move staged_keys
+    s.offsets = move staged_offsets
+    s.edges = move staged_edges
+    s.colors = move staged_colors
+    .Accepted(row)
+}
+
+fn put_u16(mut out: Vec<u8>, x: u64) {
+    out.push((x & 255).to_u8())
+    out.push(((x >> 8) & 255).to_u8())
+}
+fn put_u64(mut out: Vec<u8>, x: u64) {
+    for i in 0..8 { out.push(((x >> (8*i)) & 255).to_u8()) }
+}
+fn put_bytes(mut out: Vec<u8>, bytes: [u8]) {
+    for b in bytes { out.push(b) }
+}
+fn put_rows(mut out: Vec<u8>, rows: [u64]) {
+    put_u16(mut out, rows.len())
+    for row in rows { put_u16(mut out,row) }
+}
+
+// Version-tagged canonical local record stream. Stored coloring fields are
+// redundant witnesses, independently recomputed during restore. Not an
+// authenticated commitment or persisted Rust DB layout.
+pub fn snapshot(s: DagState) -> Vec<u8> {
+    let out: Vec<u8> = [66,71,68,65,71,48,49,48] // BGDAG010
+    put_u16(mut out,s.k)
+    put_u16(mut out,s.keys.len())
+    for i in 0..s.keys.len() {
+        put_bytes(mut out,s.keys[i].hash)
+        put_bytes(mut out,s.keys[i].own_work_le)
+        put_rows(mut out,s.edges[s.offsets[i]..s.offsets[i+1]])
+        let c = s.colors[i]
+        put_u16(mut out,c.selected_parent)
+        put_u64(mut out,c.blue_score)
+        put_rows(mut out,c.blues)
+        put_rows(mut out,c.reds)
+        put_bytes(mut out,c.blue_work_le)
+    }
+    move out
+}
+
+@derive(Copy)
+struct Cursor { pos: u64 }
+
+fn remaining(c: Cursor, data: [u8], n: u64) -> bool {
+    c.pos <= data.len() && n <= data.len()-c.pos
+}
+fn take_u16(mut c: Cursor, data: [u8]) -> Option<u64> {
+    if !remaining(c,data,2) { return .None }
+    let out = data[c.pos].to_u64() | (data[c.pos+1].to_u64()<<8)
+    c.pos += 2
+    .Some(out)
+}
+fn take_u64(mut c: Cursor, data: [u8]) -> Option<u64> {
+    if !remaining(c,data,8) { return .None }
+    let x: u64 = 0
+    for j in 0..8 { x = x | (data[c.pos+j].to_u64() << (8*j)) }
+    c.pos += 8
+    .Some(x)
+}
+fn take_bytes(mut c: Cursor, data: [u8], count: u64) -> Option<Vec<u8>> {
+    if !remaining(c,data,count) { return .None }
+    let out: Vec<u8> = []
+    for j in 0..count { out.push(data[c.pos+j]) }
+    c.pos += count
+    .Some(move out)
+}
+fn take_rows(mut c: Cursor, data: [u8], max: u64) -> Option<Vec<u64>> {
+    let n = take_u16(mut c,data)?
+    if n > max || !remaining(c,data,2*n) { return .None }
+    let out: Vec<u64> = []
+    for p in 0..n {
+        let row = take_u16(mut c,data)?
+        if row >= max { return .None }
+        out.push(row)
+    }
+    .Some(move out)
+}
+
+pub fn restore(data: [u8]) -> Option<DagState> {
+    if data.len() < 12 || data.len() > MAX_SNAPSHOT_BYTES { return .None }
+    let magic: Vec<u8> = [66,71,68,65,71,48,49,48]
+    for i in 0..8 { if data[i] != magic[i] { return .None } }
+    let c = Cursor {pos:8}
+    let k = take_u16(mut c,data)?
+    let n = take_u16(mut c,data)?
+    if k > kaspa.ghostdag.MAX_LAB_K || n == 0 || n > MAX_VERTICES { return .None }
+    let keys: Vec<kaspa.ghostdag.BlockKey> = []
+    let offsets: Vec<u64> = [0]
+    let edges: Vec<u64> = []
+    let witnesses: Vec<kaspa.ghostdag.Coloring> = []
+    for i in 0..n {
+        let hash = take_bytes(mut c,data,32)?
+        let own = take_bytes(mut c,data,24)?
+        if !valid_key(hash,own) { return .None }
+        keys.push(kaspa.ghostdag.BlockKey {hash: move hash, own_work_le: move own})
+        let parents = take_rows(mut c,data,i)?
+        for p in parents { edges.push(p) }
+        offsets.push(edges.len())
+        let selected = take_u16(mut c,data)?
+        if (i == 0 && selected != GENESIS_PARENT) || (i != 0 && selected >= i) { return .None }
+        let score = take_u64(mut c,data)?
+        if score > i { return .None }
+        let blue = take_rows(mut c,data,i)?
+        let red = take_rows(mut c,data,i)?
+        if blue.len()+red.len() > i { return .None }
+        let work = take_bytes(mut c,data,24)?
+        witnesses.push(kaspa.ghostdag.Coloring {selected_parent:selected, blues:move blue, reds:move red, blue_score:score, blue_work_le:move work})
+    }
+    if c.pos != data.len() { return .None }
+    let .Some(colors) = kaspa.ghostdag.color_dag(keys,offsets,edges,k) else { return .None }
+    colors[0].selected_parent = GENESIS_PARENT
+    for i in 0..n {
+        if !same_color(witnesses[i],colors[i]) { return .None }
+    }
+    .Some(DagState {k:k, keys:move keys, offsets:move offsets, edges:move edges, colors:move colors})
+}

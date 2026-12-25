@@ -1,0 +1,227 @@
+// Offline ordered standard-transaction preview and queued block gate.
+// No automatic acceptance, authority, status write, signing or broadcast.
+namespace kaspa.replay_orchestrator
+
+pub const MAX_PREVIEW_TX:u64=32
+
+// Explicit trust boundary: these are caller attestations, not validated by
+// this module. No local queue partial outcome sets any of them automatically.
+@derive(Copy)
+pub struct Trust {
+    utxo_view_complete:bool,
+    source_order_authenticated:bool,
+    remaining_source_rules_complete:bool,
+    coinbase_accounting_resolved:bool
+}
+pub struct BlockPlan {
+    trust:Trust,
+    // Indices of already authenticated accepted standard non-coinbase
+    // subrange in this exact body, in original increasing order.
+    accepted_slots:Vec<u64>,
+    // Independently trusted POV DAA, not inferred from the source header.
+    pov_daa_score:u64
+}
+@derive(Copy)
+pub enum Gate {
+    MissingUtxoView, MissingAcceptedOrder, MissingSourceContext, MissingCoinbaseContext,
+    ContextRange, Bounds, MalformedHeader,
+    MalformedOrUnsupportedWire(u64), CoinbasesUnsupported(u64), UnsupportedVersion(u64,u16),
+    UnsupportedInputCount(u64,u64), UnsupportedCovenant(u64), MalformedTyped(u64),
+    MissingInput(u64), DuplicateTransaction(u64),
+    ContextFailure(u64,kaspa.context_validation.Rule), AcceptedStateFailure(u64,kaspa.acceptedstate.Error),
+    AggregateStateFailure(kaspa.acceptedstate.Error), InconsistentPreview,
+    HeaderSubmission(kaspa.block_queue.Submission), BodySubmission(kaspa.block_queue.Submission),
+    QueuePending, QueueUnavailable, UnorderedSelection, EmptySelection
+}
+pub struct Preview {
+    // Returned new hypothetical state and reversible net diff only; base is
+    // read-only. Never a persisted consensus status or validated real spend.
+    staged:kaspa.acceptedstate.ResultState,
+    validated_transactions:u64
+}
+pub enum BlockOutcome {
+    BlockedQueue(kaspa.block_queue.Phase),
+    BlockedGate(Gate),
+    PartialPreview(Preview)
+}
+struct WireBatch {canonical:Vec<Vec<u8>>}
+
+fn bytes32(v:[u8])->[u8;32] {
+    let a:[u8;32]=[0u8;32]
+    for i in 0..32 {a[i]=v[i]}
+    a
+}
+fn bytes20(v:[u8])->[u8;20] {
+    let a:[u8;20]=[0u8;20]
+    for i in 0..20 {a[i]=v[i]}
+    a
+}
+fn coinbase(tx:kaspa.txlab.Tx)->bool {
+    if tx.subnet.len()!=20 || tx.subnet[0]!=1 {return false}
+    for i in 1..20 {if tx.subnet[i]!=0 {return false}}
+    true
+}
+fn normalized(wires:[Vec<u8>])->Result<WireBatch,Gate> {
+    if wires.len()==0 || wires.len()>128 {return .Err(.Bounds)}
+    let out:Vec<Vec<u8>>=[]
+    let total:u64=0
+    let canonical:u64=0
+    for i in 0..wires.len() {
+        if wires[i].len()>kaspa.peerblockbody.MAX_TX_WIRE || wires[i].len()>kaspa.peerblockbody.MAX_BODY_WIRE-total {
+            return .Err(.Bounds)
+        }
+        total+=wires[i].len()
+        let .Some(w)=kaspa.peerblockbody.decode_transaction(wires[i]) else {
+            return .Err(.MalformedOrUnsupportedWire(i))
+        }
+        if w.canonical.len()>65536 || w.canonical.len()>kaspa.peerblockbody.MAX_CANONICAL_BODY-canonical {
+            return .Err(.Bounds)
+        }
+        canonical+=w.canonical.len()
+        out.push(w.canonical.clone())
+    }
+    .Ok(WireBatch {canonical:move out})
+}
+fn typed(tx:kaspa.txlab.Tx)->Option<kaspa.validation.Tx> {
+    if tx.version!=0 || tx.inputs.len()!=1 || tx.subnet.len()!=20 {return .None}
+    let i=tx.inputs[0]
+    if i.transaction_id.len()!=32 || i.budget!=0 {return .None}
+    let outs:Vec<kaspa.validation.Output>=[]
+    for o in tx.outputs {
+        if o.has_covenant {return .None}
+        outs.push(kaspa.validation.Output {value:o.value,script_version:o.script_version,
+            script:o.script.clone(),covenant:.None})
+    }
+    .Some(kaspa.validation.Tx {version:tx.version,
+        inputs:[kaspa.validation.Input {transaction_id:bytes32(i.transaction_id),index:i.index,
+            signature_script:i.signature_script.clone(),sequence:i.sequence,commit:.Sigops(i.sigops)}],
+        outputs:move outs,lock_time:tx.lock_time,subnet:bytes20(tx.subnet),gas:tx.gas,
+        payload:tx.payload.clone(),storage_mass:tx.storage_mass})
+}
+fn entry(r:kaspa.utxostate.Record)->Option<kaspa.context_validation.UtxoEntry> {
+    if r.tx_id.len()!=32 || r.covenant_id.is_some() {return .None}
+    .Some(kaspa.context_validation.UtxoEntry {transaction_id:bytes32(r.tx_id),index:r.index,
+        unspent:true,amount:r.amount,script_version:r.script_version,script:r.script.clone(),
+        block_daa_score:r.daa_score,is_coinbase:r.coinbase,covenant_id:.None})
+}
+fn trust_gate(t:Trust)->Option<Gate> {
+    if !t.utxo_view_complete {return .Some(.MissingUtxoView)}
+    if !t.source_order_authenticated {return .Some(.MissingAcceptedOrder)}
+    if !t.remaining_source_rules_complete {return .Some(.MissingSourceContext)}
+    if !t.coinbase_accounting_resolved {return .Some(.MissingCoinbaseContext)}
+    .None
+}
+
+// All accepted-state witnesses below are constructed from actual decoded
+// bytes, actual current entries and real standard signature/context results.
+// Trusted source acceptance/order/coinbase context are still external, not
+// established by successful per-transaction standard checks. Common header
+// and POV context for this supplied standard non-coinbase subrange only.
+pub fn preview_standard_order(base:kaspa.utxostate.State,wires:[Vec<u8>],
+    header:kaspa.context_validation.HeaderContext,t:Trust)->Result<Preview,Gate> {
+    if trust_gate(t) is .Some(e) {return .Err(e)}
+    if header.header_daa_score>kaspa.acceptedstate.MAX_SIGNED_DAA ||
+        header.pov_daa_score>kaspa.acceptedstate.MAX_SIGNED_DAA {return .Err(.ContextRange)}
+    if wires.len()==0 || wires.len()>MAX_PREVIEW_TX {return .Err(.Bounds)}
+    let bytes:u64=0
+    for wire in wires {
+        if wire.len()>kaspa.peerblockbody.MAX_TX_WIRE || wire.len()>kaspa.acceptedstate.MAX_WIRE_TOTAL-bytes {return .Err(.Bounds)}
+        bytes+=wire.len()
+    }
+    let current=base.clone()
+    let claims:Vec<kaspa.acceptedstate.Accepted>=[]
+    let ctx=kaspa.acceptedstate.ten_bps_context(header.pov_daa_score)
+    for i in 0..wires.len() {
+        let .Some(w)=kaspa.peerblockbody.decode_transaction(wires[i]) else {
+            return .Err(.MalformedOrUnsupportedWire(i))
+        }
+        let tx=w.tx
+        if coinbase(tx) {return .Err(.CoinbasesUnsupported(i))}
+        if tx.version!=0 {return .Err(.UnsupportedVersion(i,tx.version))}
+        if tx.inputs.len()!=1 {return .Err(.UnsupportedInputCount(i,tx.inputs.len()))}
+        for prior in claims {if prior.id==w.id {return .Err(.DuplicateTransaction(i))}}
+        for o in tx.outputs {if o.has_covenant {return .Err(.UnsupportedCovenant(i))}}
+        let input=tx.inputs[0]
+        let .Some(prev)=kaspa.utxostate.get(current,input.transaction_id,input.index) else {
+            return .Err(.MissingInput(i))
+        }
+        if prev.covenant_id.is_some() {return .Err(.UnsupportedCovenant(i))}
+        let .Some(v)=typed(tx) else {return .Err(.MalformedTyped(i))}
+        let .Some(e)=entry(prev) else {return .Err(.MalformedTyped(i))}
+        let verified=kaspa.context_validation.validate_standard(v,[e],header)
+        if verified is .Err(err) {return .Err(.ContextFailure(i,err))}
+        let .Ok(ok)=verified else {return .Err(.MissingSourceContext)}
+        let claim=kaspa.acceptedstate.Accepted {wire:wires[i].clone(),id:w.id.clone(),
+            full_hash:w.full_hash.clone(),inputs:[prev.clone()],fee:ok.fee}
+        // Staged preview update, never expose partially advanced state. The
+        // accepted replay checks all input witnesses, amounts, fee and mass
+        // again before immutable state transition.
+        let step=kaspa.acceptedstate.replay(current,[claim.clone()],ctx)
+        if step is .Err(err) {return .Err(.AcceptedStateFailure(i,err))}
+        let .Ok(next)=step else {return .Err(.InconsistentPreview)}
+        current=next.state.clone()
+        claims.push(move claim)
+    }
+    // Re-run actual ordered accepted-state replay with the derived sequence
+    // to obtain its exact aggregate receipts and reversible net diff.
+    let whole=kaspa.acceptedstate.replay(base,claims,ctx)
+    if whole is .Err(e) {return .Err(.AggregateStateFailure(e))}
+    let .Ok(final)=whole else {return .Err(.InconsistentPreview)}
+    if !kaspa.utxostate.equal(final.state,current) {return .Err(.InconsistentPreview)}
+    .Ok(Preview {staged:final.clone(),validated_transactions:wires.len()})
+}
+
+fn submitted(s:kaspa.block_queue.Submission)->bool {
+    s==.Inserted || s==.Duplicate || s==.Replaced
+}
+fn select(wires:[Vec<u8>],slots:[u64])->Result<Vec<Vec<u8>>,Gate> {
+    if slots.len()==0 {return .Err(.EmptySelection)}
+    if slots.len()>MAX_PREVIEW_TX {return .Err(.Bounds)}
+    let out:Vec<Vec<u8>>=[]
+    for i in 0..slots.len() {
+        let slot=slots[i]
+        if slot==0 {return .Err(.CoinbasesUnsupported(0))}
+        if slot>=wires.len() || (i>0 && slot<=slots[i-1]) {return .Err(.UnorderedSelection)}
+        out.push(wires[slot].clone())
+    }
+    .Ok(move out)
+}
+
+// Queue the exact decoded wire body against its actual canonical header.
+// Only the queue's real AwaitingFurtherValidation phase can reach preview.
+// Even there, the caller must separately attest all external trust and
+// resolved coinbase/source/accepted-order gates. No local automatic
+// promotion to accepted status and no mutation of base UTXOs on refusal.
+pub fn stage_and_preview(mut q:kaspa.block_queue.Queue,raw_header:[u8],claimed:[u8],
+    wires:[Vec<u8>],now_ms:u64,anchor:kaspa.header_pipeline.Anchor,previous:[kaspa.header.Header],
+    pruning:[u8;32],base:kaspa.utxostate.State,plan:BlockPlan)->BlockOutcome {
+    if claimed.len()!=32 {return .BlockedGate(.MalformedHeader)}
+    let batch=normalized(wires)
+    if batch is .Err(e) {return .BlockedGate(e)}
+    let .Ok(b)=batch else {return .BlockedGate(.Bounds)}
+    let id=bytes32(claimed)
+    let h_submit=kaspa.block_queue.submit_header(mut q,raw_header,claimed)
+    if !submitted(h_submit) {return .BlockedGate(.HeaderSubmission(h_submit))}
+    let b_submit=kaspa.block_queue.submit_body(mut q,id,b.canonical)
+    // AlreadyBound is not duplicate: previous committed body exists and
+    // supplied bytes differ. Never reuse that result with different wires.
+    if !submitted(b_submit) {return .BlockedGate(.BodySubmission(b_submit))}
+    let .Some(phase)=kaspa.block_queue.attempt(mut q,id,now_ms,anchor,previous,pruning) else {
+        return .BlockedGate(.QueuePending)
+    }
+    if phase!=kaspa.block_queue.Phase.AwaitingFurtherValidation {return .BlockedQueue(phase)}
+    let .Some(s)=kaspa.block_queue.status(q,id) else {return .BlockedGate(.QueueUnavailable)}
+    let .Some(.PartialPass(_,h))=s.header else {return .BlockedGate(.QueueUnavailable)}
+    // Reuse actual checked header DAA and PMT, not independent caller
+    // expectations. Caller supplies only authenticated POV and order.
+    if trust_gate(plan.trust) is .Some(e) {return .BlockedGate(e)}
+    let selected=select(wires,plan.accepted_slots)
+    if selected is .Err(e) {return .BlockedGate(e)}
+    let .Ok(v)=selected else {return .BlockedGate(.UnorderedSelection)}
+    let context=kaspa.context_validation.HeaderContext {header_daa_score:h.daa_score,
+        past_median_time_ms:h.median_time,pov_daa_score:plan.pov_daa_score}
+    let staged=preview_standard_order(base,v,context,plan.trust)
+    if staged is .Err(e) {return .BlockedGate(e)}
+    let .Ok(p)=staged else {return .BlockedGate(.InconsistentPreview)}
+    .PartialPreview(p.clone())
+}

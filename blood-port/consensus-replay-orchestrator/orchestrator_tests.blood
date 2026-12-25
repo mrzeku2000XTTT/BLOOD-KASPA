@@ -1,0 +1,132 @@
+namespace kaspa.replay_orchestrator
+
+struct Fixture {pre:Vec<u8>,id:[u8;32],root:[u8;32],wires:Vec<Vec<u8>>,now_ms:u64}
+fn genesis()->[u8;32] {[0xf8,0x96,0xa3,0x03,0x48,0x73,0xbe,0x17,0x39,0xfc,0x43,0x59,0x23,0x68,0x99,0xfd,0x3d,0x65,0xd2,0xbc,0x94,0xf9,0x78,0x0d,0xf0,0xd0,0xda,0x3e,0xb1,0xcc,0x43,0x70]}
+fn vec32(x:[u8;32])->Vec<u8> {let out:Vec<u8>=[];for b in x {out.push(b)};move out}
+fn genesis_anchor()->kaspa.header_pipeline.Anchor {
+    kaspa.header_pipeline.Anchor {record:kaspa.daa_consensus.TrustedRecord {block_id:vec32(genesis()),
+        blue_work_be:Vec.filled(24,0u8),blue_score:0,daa_score:0,timestamp_ms:0x17c5f62fbb6,bits:0x1e7fffff},
+        difficulty_cache:[],median_cache:[],complete:true}
+}
+fn context()->kaspa.context_validation.HeaderContext {
+    kaspa.context_validation.HeaderContext {header_daa_score:32023768,past_median_time_ms:500000000000,pov_daa_score:32023768}
+}
+// Explicitly artificial trust assertion only for the published upstream
+// signature + fictional trusted state replay fixture. Not a real chain.
+fn synthetic_trust()->Trust {
+    Trust {utxo_view_complete:true,source_order_authenticated:true,
+        remaining_source_rules_complete:true,coinbase_accounting_resolved:true}
+}
+fn absent_trust()->Trust {
+    Trust {utxo_view_complete:false,source_order_authenticated:false,
+        remaining_source_rules_complete:false,coinbase_accounting_resolved:false}
+}
+fn no_plan()->BlockPlan {BlockPlan {trust:absent_trust(),accepted_slots:[],pov_daa_score:0}}
+fn untouched()->kaspa.utxostate.Record {
+    kaspa.utxostate.Record {tx_id:Vec.filled(32,99u8),index:0,amount:900000,
+        script_version:0,script:[81],daa_score:500,coinbase:false,covenant_id:.None}
+}
+fn same(a:kaspa.utxostate.Record,b:kaspa.utxostate.Record)->bool {
+    a.tx_id==b.tx_id && a.index==b.index && a.amount==b.amount && a.script_version==b.script_version &&
+        a.script==b.script && a.daa_score==b.daa_score && a.coinbase==b.coinbase && a.covenant_id==b.covenant_id
+}
+fn base()->Result<kaspa.utxostate.State,kaspa.utxostate.Error> {
+    kaspa.utxostate.from_rows([public_input(),untouched()])
+}
+fn unchanged(s:kaspa.utxostate.State)->bool {
+    let .Ok(expect)=base() else {return false}
+    kaspa.utxostate.equal(s,expect)
+}
+
+test "public signed upstream wire validates actual context and reversible staged accepted-state preview" {
+    let .Ok(s)=base() else {assert false;return}
+    let .Some(w)=kaspa.peerblockbody.decode_transaction(signed_wire()) else {assert false;return}
+    assert w.canonical==signed_canonical() && w.id==signed_id() && w.full_hash==signed_full_hash()
+    let .Ok(p)=preview_standard_order(s,[signed_wire()],context(),synthetic_trust()) else {assert false;return}
+    assert p.validated_transactions==1 && p.staged.total_fees==10000 && p.staged.total_storage==144
+    let totals=expected_mass_totals()
+    assert p.staged.total_compute==totals[0] && p.staged.total_transient==totals[1] && p.staged.total_storage==totals[2]
+    assert p.staged.receipts[0].id==signed_id() && p.staged.receipts[0].full_hash==signed_full_hash()
+    assert p.staged.net.remove.len()==1 && same(p.staged.net.remove[0],public_input())
+    assert p.staged.net.add.len()==2 && kaspa.utxostate.count(p.staged.state)==3
+    for r in expected_outputs() {
+        let .Some(actual)=kaspa.utxostate.get(p.staged.state,r.tx_id,r.index) else {assert false;return}
+        assert same(actual,r)
+    }
+    assert kaspa.utxostate.get(p.staged.state,public_input().tx_id,public_input().index).is_none()
+    let .Some(still)=kaspa.utxostate.get(s,public_input().tx_id,public_input().index) else {assert false;return}
+    assert same(still,public_input()) && kaspa.utxostate.count(s)==2
+    let .Ok(reverted)=kaspa.utxostate.revert(p.staged.state,p.staged.net) else {assert false;return}
+    assert kaspa.utxostate.equal(reverted,s)
+}
+test "duplicate after successful first check still returns no partial staged output" {
+    let .Ok(s)=base() else {assert false;return}
+    assert preview_standard_order(s,[signed_wire(),signed_wire()],context(),synthetic_trust()) is .Err(.DuplicateTransaction(1))
+    assert unchanged(s)
+}
+test "wrong actual populated previous-output script rejects real signature" {
+    let r=public_input()
+    r.script=wrong_key()
+    let .Ok(s)=kaspa.utxostate.from_rows([r]) else {assert false;return}
+    assert preview_standard_order(s,[signed_wire()],context(),synthetic_trust()) is .Err(.ContextFailure(0,.Signature(.InvalidSignature)))
+    assert kaspa.utxostate.count(s)==1
+}
+test "trust and unsupported source/UTXO/coinbase/covenant/version/input gates" {
+    let .Ok(s)=base() else {assert false;return};let t=absent_trust()
+    assert preview_standard_order(s,[signed_wire()],context(),t) is .Err(.MissingUtxoView)
+    t.utxo_view_complete=true
+    assert preview_standard_order(s,[signed_wire()],context(),t) is .Err(.MissingAcceptedOrder)
+    t.source_order_authenticated=true
+    assert preview_standard_order(s,[signed_wire()],context(),t) is .Err(.MissingSourceContext)
+    t.remaining_source_rules_complete=true
+    assert preview_standard_order(s,[signed_wire()],context(),t) is .Err(.MissingCoinbaseContext)
+    t.coinbase_accounting_resolved=true
+    let .Ok(empty)=kaspa.utxostate.from_rows([]) else {assert false;return}
+    assert preview_standard_order(empty,[signed_wire()],context(),t) is .Err(.MissingInput(0))
+    let r=public_input();r.covenant_id=.Some(Vec.filled(32,77u8))
+    let .Ok(covenant)=kaspa.utxostate.from_rows([r]) else {assert false;return}
+    assert preview_standard_order(covenant,[signed_wire()],context(),t) is .Err(.UnsupportedCovenant(0))
+    assert preview_standard_order(s,block_2().wires,context(),t) is .Err(.CoinbasesUnsupported(0))
+    assert preview_standard_order(s,[unsupported_v1()],context(),t) is .Err(.UnsupportedVersion(0,1))
+    assert preview_standard_order(s,[unsupported_multi()],context(),t) is .Err(.UnsupportedInputCount(0,2))
+    assert preview_standard_order(s,[[1,2,3]],context(),t) is .Err(.MalformedOrUnsupportedWire(0))
+    assert unchanged(s)
+}
+test "actual public wire body reaches queue partial gates but missing context blocks UTXO staging" {
+    let .Ok(s)=base() else {assert false;return};let f=block_2()
+    let q=kaspa.block_queue.new_queue()
+    assert kaspa.block_queue.note_trusted(mut q,genesis(),.Body)==.Inserted
+    let result=stage_and_preview(mut q,f.pre,f.id,f.wires,f.now_ms,genesis_anchor(),[],genesis(),s,no_plan())
+    assert result is .BlockedQueue(.WaitingHeaders)
+    let .Some(status)=kaspa.block_queue.status(q,f.id) else {assert false;return}
+    assert status.header is .Some(.ContextFailure(.Unavailable(.MissingParent))) && status.body is .Some(.Accepted(_))
+    assert unchanged(s)
+    // Same canonical header already owns verified root-bound body. Do not
+    // allow different wire-body inputs to reuse that queue outcome.
+    assert stage_and_preview(mut q,f.pre,f.id,block_3().wires,f.now_ms,genesis_anchor(),[],genesis(),s,no_plan()) is .BlockedGate(.BodySubmission(.AlreadyBound))
+    assert unchanged(s) && kaspa.block_queue.count(q)==1
+}
+test "body normalization and malformed wire guard do not mutate queue" {
+    let q=kaspa.block_queue.new_queue();let .Ok(s)=base() else {assert false;return};let f=block_2()
+    assert stage_and_preview(mut q,f.pre,f.id,[[1,2,3]],f.now_ms,genesis_anchor(),[],genesis(),s,no_plan()) is .BlockedGate(.MalformedOrUnsupportedWire(0))
+    assert kaspa.block_queue.count(q)==0 && unchanged(s)
+    let .Ok(batch)=normalized(f.wires) else {assert false;return}
+    let .Some(h)=kaspa.header.parse_preimage(f.pre) else {assert false;return}
+    assert h.hash_merkle_root==vec32(f.root)
+    // Atomic wire→canonical conversion followed by actual body validation.
+    assert kaspa.block_queue.submit_header(mut q,f.pre,f.id)==.Inserted
+    assert kaspa.block_queue.submit_body(mut q,f.id,batch.canonical)==.Inserted
+    let .Some(st)=kaspa.block_queue.status(q,f.id) else {assert false;return}
+    assert st.body is .Some(.Accepted(_))
+}
+test "subrange selection is ordered and cannot include coinbase or arbitrary index" {
+    let wires:Vec<Vec<u8>>=[[0],[1],[2],[3]]
+    assert select(wires,[]) is .Err(.EmptySelection)
+    assert select(wires,[0]) is .Err(.CoinbasesUnsupported(0))
+    assert select(wires,[2,1]) is .Err(.UnorderedSelection)
+    assert select(wires,[2,2]) is .Err(.UnorderedSelection)
+    assert select(wires,[4]) is .Err(.UnorderedSelection)
+    assert select(wires,[1,3]) is .Ok(_)
+    let .Ok(v)=select(wires,[1,3]) else {assert false;return}
+    assert v==[[1],[3]]
+}

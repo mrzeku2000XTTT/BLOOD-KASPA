@@ -1,0 +1,151 @@
+// Status transition projections for pinned Rust processors. Hypothetical
+// validator outcomes are diagnostic inputs only, not authority tokens.
+namespace kaspa.statustransition
+@derive(Copy,Eq)
+pub enum HeaderStep{Pass,IsolationFail,ParentRelationsFail,PrePowFail,PostPowFail}
+@derive(Copy,Eq)
+pub enum BodyStep{Pass,BadMerkleRoot,MissingParents,PrunedBlock,OtherFailure}
+@derive(Copy,Eq)
+pub enum Error{Scope,Malformed,MissingEvidence,CurrentAuthority}
+@derive(Copy)
+pub struct Prediction{
+ pub after:kaspa.candidatepipeline.Status,pub ok:bool,pub error_code:u8,
+ pub write_intent:bool,pub commit_intent:bool,pub ordinary_virtual_queue_intent:bool
+}
+priv fn p(s:kaspa.candidatepipeline.Status,ok:bool,e:u8,w:bool,c:bool,v:bool)->Prediction{Prediction{after:s,ok:ok,error_code:e,write_intent:w,commit_intent:c,ordinary_virtual_queue_intent:v}}
+// Error codes 1=KnownInvalid, 2=isolation, 3=parent relations,
+// 4=pre-PoW, 5=post-PoW. Trusted prediction models the upstream
+// already-authorized partial path; this module cannot authorize it.
+pub fn header_prediction(s:kaspa.candidatepipeline.Status,trusted:bool,at:HeaderStep)->Prediction{
+ if s==.Invalid{return p(s,false,1,false,false,false)}
+ if s!=.Unknown{return p(s,true,0,false,false,false)}
+ if at==.IsolationFail{return p(s,false,2,false,false,false)}
+ if !trusted{
+  if at==.ParentRelationsFail{return p(s,false,3,false,false,false)}
+  if at==.PrePowFail{return p(s,false,4,false,false,false)}
+  if at==.PostPowFail{return p(.Invalid,false,5,true,false,false)}
+ }
+ p(.HeaderOnly,true,0,true,true,false)
+}
+// Error codes 6=bad Merkle, 7=missing parents, 8=pruned body,
+// 9=other. An absent own header status is a local conservative
+// refusal; Rust expects it to exist and would panic on absent.
+pub fn body_prediction(s:kaspa.candidatepipeline.Status,trusted:bool,at:BodyStep)->Result<Prediction,Error>{
+ if s==.Unknown{return .Err(.MissingEvidence)}
+ if s==.Invalid{return .Ok(p(s,false,1,false,false,false))}
+ if s!=.HeaderOnly{return .Ok(p(s,true,0,false,false,!trusted))}
+ match at{
+  .Pass=>.Ok(p(.UtxoPending,true,0,true,true,!trusted)),
+  .BadMerkleRoot=>.Ok(p(s,false,6,false,false,false)),
+  .MissingParents=>.Ok(p(s,false,7,false,false,false)),
+  .PrunedBlock=>.Ok(p(s,false,8,false,false,false)),
+  .OtherFailure=>.Ok(p(.Invalid,false,9,true,false,false))
+ }
+}
+@derive(Copy,Eq)
+pub enum Verdict{FullPass,FullFailure,NotSupplied}
+pub struct Step{
+ pub id:Vec<u8>,pub selected_parent:Vec<u8>,pub status:kaspa.candidatepipeline.Status,
+ pub cached_diff:bool,pub verdict:Verdict
+}
+pub struct VirtualProjection{
+ pub projected_diff_point:Vec<u8>,pub after:Vec<kaspa.candidatepipeline.Status>,
+ pub status_write_intents:Vec<Vec<u8>>,pub cached_diffs_used:u64,pub verified_commits:u64,
+ pub disqualified_transitions:u64,pub target_reached:bool
+}
+// Bounded forward selected-chain relative-state projection. The starting
+// diff point is assumed certified only within the diagnostic fixture;
+// caller-supplied statuses and outcomes cannot become an authority receipt.
+// Reverse reorg diffs, pruning import, actual UTXO state and finality not here.
+pub fn virtual_prediction(from:[u8],from_status:kaspa.candidatepipeline.Status,steps:[Step])->Result<VirtualProjection,Error>{
+ if from.len()!=32||from_status!=.UtxoValid||steps.len()==0||steps.len()>128{return .Err(.Scope)}
+ let prev:Vec<u8>=[];for x in from{prev.push(x)}
+ let seen:Vec<Vec<u8>>=[prev.clone()];let after:Vec<kaspa.candidatepipeline.Status>=[]
+ for s in steps{
+  if s.id.len()!=32||s.selected_parent!=prev||seen.contains(s.id){return .Err(.Malformed)}
+  if s.status!=.UtxoPending&&s.status!=.UtxoValid&&s.status!=.Disqualified{return .Err(.MissingEvidence)}
+  if s.cached_diff!=(s.status==.UtxoValid){return .Err(.MissingEvidence)}
+  prev=s.id.clone();seen.push(s.id.clone());after.push(s.status)
+ }
+ let diff:Vec<u8>=[];for x in from{diff.push(x)}
+ let writes:Vec<Vec<u8>>=[];let cached:u64=0;let commits:u64=0;let failures:u64=0
+ // Upstream avoids reorging if target is already disqualified.
+ if steps[steps.len()-1].status!=.Disqualified{
+  for i in 0..steps.len(){
+   let s=steps[i]
+   if s.selected_parent!=diff{
+    if s.status!=.Disqualified{after[i]=.Disqualified;writes.push(s.id.clone());failures+=1}
+   }else{if s.cached_diff{
+    cached+=1;diff=s.id.clone()
+   }else{if s.status!=.Disqualified{
+    if s.verdict==.NotSupplied{return .Err(.MissingEvidence)}
+    if s.verdict==.FullFailure{after[i]=.Disqualified;writes.push(s.id.clone());failures+=1}
+    else{after[i]=.UtxoValid;writes.push(s.id.clone());commits+=1;diff=s.id.clone()}
+   }}}
+  }
+ }
+ .Ok(VirtualProjection{projected_diff_point:diff.clone(),after:move after,status_write_intents:move writes,
+  cached_diffs_used:cached,verified_commits:commits,disqualified_transitions:failures,target_reached:diff==steps[steps.len()-1].id})
+}
+fn hx(s:[u8])->Vec<u8>{let o:Vec<u8>=[];for j in 0..s.len()/2{let a=s[2*j];let b=s[2*j+1];o.push(((if a<=57{a-48}else{a-87})<<4)|(if b<=57{b-48}else{b-87}))};move o}
+fn sha(v:[u8])->Vec<u8>{let o:Vec<u8>=[];for x in std.crypto.sha256(v){o.push(x)};move o}
+fn n(mut b:Vec<u8>,v:u64){for j in 0..8{b.push(((v>>(8*j))&255).to_u8())}}
+fn blob(mut b:Vec<u8>,v:[u8]){n(mut b,v.len());for x in v{b.push(x)}}
+fn hashes(mut b:Vec<u8>,v:[Vec<u8>]){n(mut b,v.len());for x in v{blob(mut b,x)}}
+pub struct Row{
+ pub id:Vec<u8>,pub source_index:u64,pub returned_header:bool,pub observed_body:bool,
+ pub local_status:kaspa.candidatepipeline.Status,pub conditional_selected:Option<Vec<u8>>,
+ pub missing_authenticated_parent_headers:Vec<Vec<u8>>,pub missing_authenticated_parent_bodies:Vec<Vec<u8>>,
+ pub header_transition_blocked:bool,pub body_transition_blocked:bool,pub virtual_transition_blocked:bool
+}
+pub struct CurrentSummary{
+ pub digest:Vec<u8>,pub candidate_pipeline_pin:Vec<u8>,pub source_pin:Vec<u8>,pub generation:Vec<u8>,
+ pub rows:Vec<Row>,pub unknown_rows:u64,pub observed_body_rows:u64,pub missing_authenticated_parent_headers:u64,
+ pub missing_authenticated_parent_bodies:u64,pub actual_status_write_count:u64,
+ pub no_current_proof:bool,pub no_processing_pruning:bool,pub no_full_daa_pmt:bool,pub can_header_commit:bool,
+ pub can_body_commit:bool,pub can_virtual_commit:bool
+}
+pub struct Review{priv summary:CurrentSummary}
+pub fn summary(r:Review)->CurrentSummary{r.summary.clone()}
+pub fn current_authority(_r:Review)->Result<Vec<u8>,Error>{.Err(.CurrentAuthority)}
+// Consume only the previous verified opaque native current24 join.
+// No hypothetical outcomes/statuses enter this authority-facing gate.
+// Current scope has no authenticated non-genesis header/body statuses.
+pub fn review_join(joined:kaspa.candidatepipeline.Receipt,expected:[u8])->Result<Review,Error>{
+ let j=kaspa.candidatepipeline.summary(joined)
+ if j.digest!=hx(b"374e82b8f08c67bad4e1a3f438a656e5c8c1df48bfca81e7d42fcbaf8f6bdb0f")||
+  j.source_pin!=hx(b"19c65ac72d3315d322f8900d7b04e527a4eabe5e582981f5b0e73e1c575a37e2")||
+  j.generation!=hx(b"df5c3b9a607e034b99043092e793b56826d1d3fbacf7a3902f9cbfbabf06f33e")||
+  j.headers.len()!=24||j.bodies.len()!=4||j.live_authority||j.can_import||j.can_request_bodies_as_ibd||!j.no_current_proof||
+  !j.no_processing_pruning||!j.no_full_daa_pmt||!j.reconstructed_wire_only{return .Err(.Scope)}
+ let rows:Vec<Row>=[];let hmiss:u64=0;let bmiss:u64=0
+ for i in 0..j.headers.len(){
+  let h=j.headers[i]
+  if h.index!=i||h.parents.len()==0||h.missing_authenticated_header_status!=h.parents||h.unresolved_frontier.len()==0{return .Err(.MissingEvidence)}
+  let found=false;let bm:Vec<Vec<u8>>=[]
+  for b in j.bodies{if b.index==i{
+   if found||b.id!=h.id||b.missing_authenticated_parent_body_status!=h.parents||b.conditional_selected!=h.conditional_selected{return .Err(.Scope)}
+   found=true;bm=b.missing_authenticated_parent_body_status.clone();bmiss+=bm.len()
+  }}
+  hmiss+=h.missing_authenticated_header_status.len()
+  rows.push(Row{id:h.id.clone(),source_index:i,returned_header:h.returned_on_range,observed_body:found,local_status:.Unknown,
+   conditional_selected:h.conditional_selected.clone(),missing_authenticated_parent_headers:h.missing_authenticated_header_status.clone(),
+   missing_authenticated_parent_bodies:move bm,header_transition_blocked:true,body_transition_blocked:true,virtual_transition_blocked:true})
+ }
+ if bmiss!=j.missing_authenticated_body_status{return .Err(.Scope)}
+ let d:Vec<u8>=[75,66,83,84,65,84,48,49] // KBSTAT01
+ blob(mut d,j.digest);blob(mut d,j.source_pin);blob(mut d,j.generation)
+ blob(mut d,hx(b"71c5f6385ffb24ed0a2e457d93d10bbf16d0f8c8d1eb65f36223cbede27a5c0c"))
+ blob(mut d,hx(b"aa39ed16501b8d518dfeefe3f862ad7344fa958179964848ff7fb430e1ddfdd6"))
+ blob(mut d,hx(b"dbee4f3fcb30c0ed9f4bc27db3c208f6233bf4493e8e7e51a4de7d069e22c5bb"))
+ n(mut d,rows.len());for r in rows{
+  blob(mut d,r.id);n(mut d,r.source_index);d.push(if r.returned_header{1u8}else{0u8});d.push(if r.observed_body{1u8}else{0u8})
+  d.push(0) // Unknown, never status promotion
+  match r.conditional_selected{.None=>{d.push(0)},.Some(s)=>{d.push(1);blob(mut d,s)}}
+  hashes(mut d,r.missing_authenticated_parent_headers);hashes(mut d,r.missing_authenticated_parent_bodies)
+ }
+ let digest=sha(d);if digest!=expected{return .Err(.Scope)}
+ .Ok(Review{summary:CurrentSummary{digest:move digest,candidate_pipeline_pin:j.digest.clone(),source_pin:j.source_pin.clone(),generation:j.generation.clone(),
+ rows:move rows,unknown_rows:24,observed_body_rows:4,missing_authenticated_parent_headers:hmiss,missing_authenticated_parent_bodies:bmiss,actual_status_write_count:0,
+ no_current_proof:true,no_processing_pruning:true,no_full_daa_pmt:true,can_header_commit:false,can_body_commit:false,can_virtual_commit:false}})
+}

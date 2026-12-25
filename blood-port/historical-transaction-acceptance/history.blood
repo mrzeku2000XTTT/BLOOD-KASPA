@@ -1,0 +1,309 @@
+// Exact public Go-origin archive boundaries normalized in pinned Rust test data.
+// No general network admission. The selected paths and child rosters are
+// explicitly fixture-bound; archive Devnet settings are not TN10 parameters.
+namespace kaspa.historical_tx
+
+@derive(Copy,Eq)
+pub enum Corpus {Goref1060,Custom450}
+pub const MATURITY:u64=200
+pub const STORAGE_PARAM:u64=10000
+pub const MAX_PATH:u64=128
+pub const MAX_ROWS:u64=256
+pub struct ArchiveBlock {row:u64,header:Vec<u8>,body:Vec<Vec<u8>>}
+@derive(Copy)
+pub struct Group {id:[u8;32],score:u64,count:u64}
+priv struct CheckedBlock {
+    row:u64,id:[u8;32],header:kaspa.header.Header,txs:Vec<kaspa.validation.Tx>,ids:Vec<[u8;32]>,hashes:Vec<[u8;32]>
+}
+pub struct Bound {
+    priv corpus:Corpus,priv block:CheckedBlock,priv rows:Vec<kaspa.utxostate.Record>,priv state:kaspa.utxostate.State
+}
+@derive(Copy)
+pub enum Error {
+    UnknownArchiveRow(u64),Bounds,Header(u64),Identity(u64),Body(u64),ParentLink(u64),Profile,
+    Prestate(u64),RootMismatch(u64),InvalidPath,UnsupportedChild,InvalidMergeRoster,
+    UnsupportedOrdinary(u64,u64),InvalidOrdinal(u64,u64),MissingInput(u64,u64),
+    UnsupportedSpentScript(u64,u64),Immature(u64,u64),SequenceLock(u64,u64),Amount(u64,u64),
+    WrongMass(u64,u64,u64,u64),Signature(u64,u64,kaspa.script_signature_context.Error),
+    Mass(u64,u64),OutputCollision(u64,u64),StateRejected(u64),Overflow
+}
+pub struct Spend {
+    row:u64,ordinal:u64,id:[u8;32],full_hash:[u8;32],digest:Vec<u8>,
+    spent:kaspa.utxostate.Record,fee:u64,storage:u64,compute:u64,transient:u64,
+    used_script_units:u64,allowed_script_units:u64,diff:kaspa.utxostate.Diff
+}
+pub struct ChildProof {
+    priv child:Bound,priv accepted:Vec<Spend>,priv fees:u64,priv storage:u64,priv compute:u64,priv transient:u64
+}
+pub fn at(b:Bound)->u64{b.block.row}
+pub fn state(b:Bound)->kaspa.utxostate.State{b.state.clone()}
+pub fn rows(b:Bound)->Vec<kaspa.utxostate.Record>{b.rows.clone()}
+pub fn root(b:Bound)->Vec<u8>{b.block.header.utxo_commitment.clone()}
+pub fn daa(b:Bound)->u64{b.block.header.daa_score}
+pub fn child_bound(p:ChildProof)->Bound{p.child.clone()}
+pub fn accepted_count(p:ChildProof)->u64{p.accepted.len()}
+pub fn accepted_spend(p:ChildProof,i:u64)->Option<Spend>{
+    if i>=p.accepted.len(){return .None};.Some(p.accepted[i].clone())
+}
+pub fn fees(p:ChildProof)->u64{p.fees}
+pub fn masses(p:ChildProof)->[u64;3]{[p.storage,p.compute,p.transient]}
+priv fn a32(a:[u8])->Option<[u8;32]>{
+    if a.len()!=32{return .None}
+    let r:[u8;32]=[0u8;32];for i in 0..32{r[i]=a[i]};.Some(r)
+}
+priv fn a20(a:[u8])->Option<[u8;20]>{
+    if a.len()!=20{return .None}
+    let r:[u8;20]=[0u8;20];for i in 0..20{r[i]=a[i]};.Some(r)
+}
+priv fn vec(a:[u8])->Vec<u8>{let r:Vec<u8>=[];r.push_bytes(a);move r}
+priv fn hash32(tag:[u8],a:[u8])->Option<[u8;32]>{
+    let out:[u8;32]=[0u8;32]
+    let r=try std.crypto.blake2b_keyed_into(tag,a,mut out)
+    if r is .Err{return .None};.Some(out)
+}
+priv fn limits(c:Corpus)->kaspa.validation.Limits{
+    let l=kaspa.validation.default_limits()
+    l.ghostdag_k=if c==Corpus.Custom450{20}else{124};l
+}
+priv fn typed(t:kaspa.txlab.Tx)->Option<kaspa.validation.Tx>{
+    let subnet=a20(t.subnet)?
+    let ins:Vec<kaspa.validation.Input>=[];let outs:Vec<kaspa.validation.Output>=[]
+    for i in t.inputs{
+        let id=a32(i.transaction_id)?
+        let commit:kaspa.validation.Commit=if t.version==0{.Sigops(i.sigops)}else{.Budget(i.budget)}
+        ins.push(kaspa.validation.Input{transaction_id:id,index:i.index,signature_script:i.signature_script.clone(),sequence:i.sequence,commit:commit})
+    }
+    for o in t.outputs{
+        if o.has_covenant{return .None}
+        outs.push(kaspa.validation.Output{value:o.value,script_version:o.script_version,script:o.script.clone(),covenant:.None})
+    }
+    .Some(kaspa.validation.Tx{version:t.version,inputs:move ins,outputs:move outs,lock_time:t.lock_time,subnet:subnet,gas:t.gas,payload:t.payload.clone(),storage_mass:t.storage_mass})
+}
+// Only exact known archival identities. Header and every canonical tx are
+// recomputed; body isolation includes actual Merkle binding and body-level
+// duplicates, double spends, no intra-block chains, gas/lane and mass checks.
+priv fn check(c:Corpus,b:ArchiveBlock)->Result<CheckedBlock,Error>{
+    let .Some(want)=expected_hash(c,b.row) else{return .Err(.UnknownArchiveRow(b.row))}
+    if b.header.len()>32768||b.body.len()==0||b.body.len()>128{return .Err(.Bounds)}
+    let .Some(h)=kaspa.header.parse_preimage(b.header) else{return .Err(.Header(b.row))}
+    let .Some(header_id)=hash32(b"BlockHash",b.header) else{return .Err(.Header(b.row))}
+    if header_id!=want{return .Err(.Identity(b.row))}
+    let l=kaspa.block_body_validation.default_limits();l.tx_limits=limits(c)
+    if !(kaspa.block_body_validation.validate_body(b.body,h.hash_merkle_root,l) is .Accepted(_)){return .Err(.Body(b.row))}
+    let txs:Vec<kaspa.validation.Tx>=[];let ids:Vec<[u8;32]>=[];let hashes:Vec<[u8;32]>=[];let total:u64=0
+    for p in b.body{
+        if p.len()>1048576-total{return .Err(.Bounds)}
+        total+=p.len()
+        let .Some(t)=kaspa.body.parse_full(p) else{return .Err(.Body(b.row))}
+        let id=if t.version==0{kaspa.txhash.txid_v0(t)}else{kaspa.txhash3.txid_v1(t)}
+        let .Some(i)=id else{return .Err(.Body(b.row))}
+        let .Some(a)=a32(i) else{return .Err(.Body(b.row))}
+        let .Some(f)=hash32(b"TransactionHash",p) else{return .Err(.Body(b.row))}
+        let .Some(v)=typed(t) else{return .Err(.Body(b.row))}
+        ids.push(a);hashes.push(f);txs.push(move v)
+    }
+    .Ok(CheckedBlock{row:b.row,id:header_id,header:move h,txs:move txs,ids:move ids,hashes:move hashes})
+}
+priv fn first_parent(b:CheckedBlock)->Option<[u8;32]>{
+    if b.header.level_counts.len()==0||b.header.level_counts[0]==0||b.header.parents.len()<32{return .None}
+    a32(b.header.parents[0..32])
+}
+priv fn key(a:kaspa.utxostate.Record,b:kaspa.utxostate.Record)->bool{a.index==b.index&&a.tx_id==b.tx_id}
+priv fn same(a:kaspa.utxostate.Record,b:kaspa.utxostate.Record)->bool{
+    key(a,b)&&a.amount==b.amount&&a.script_version==b.script_version&&a.script==b.script&&a.daa_score==b.daa_score&&a.coinbase==b.coinbase&&a.covenant_id==b.covenant_id
+}
+priv fn find(rows:[kaspa.utxostate.Record],r:kaspa.utxostate.Record)->Option<u64>{
+    for i in 0..rows.len(){if key(rows[i],r){return .Some(i)}};.None
+}
+priv fn update_rows(old:[kaspa.utxostate.Record],d:kaspa.utxostate.Diff)->Option<Vec<kaspa.utxostate.Record>>{
+    for r in d.remove{let .Some(i)=find(old,r) else{return .None};if !same(old[i],r){return .None}}
+    let out:Vec<kaspa.utxostate.Record>=[]
+    for r in old{if find(d.remove,r).is_none(){out.push(r.clone())}}
+    for r in d.add{if find(out,r).is_some(){return .None};out.push(r.clone())}
+    if out.len()>MAX_ROWS{return .None};.Some(move out)
+}
+priv fn bounded(rows:[kaspa.utxostate.Record])->bool{
+    if rows.len()>MAX_ROWS{return false}
+    let n:u64=0
+    for r in rows{
+        if r.covenant_id.is_some()||r.amount==0||r.amount>kaspa.mass.max_sompi()||r.daa_score>std.i64.MAX.to_u64(){return false}
+        let .Some(p)=kaspa.utxocommitment.utxo_bytes(r) else{return false}
+        if p.len()>1048576-n{return false};n+=p.len()
+    };true
+}
+priv fn cb_diff(b:CheckedBlock,pov:u64)->Option<kaspa.utxostate.Diff>{
+    if b.txs.len()==0{return .None}
+    let cb=b.txs[0];let expect:[u8;20]=[0u8;20];expect[0]=1
+    if cb.inputs.len()!=0||cb.subnet!=expect||cb.storage_mass!=0||cb.gas!=0||cb.lock_time!=0{return .None}
+    // The exact archived configured genesis prior coinbase is v0, zero
+    // outputs. Every later selected archive coinbase is version1. Do not
+    // impose current coinbase encoding on the historical genesis boundary.
+    if b.row==0{
+        if cb.version!=0||cb.outputs.len()!=0{return .None}
+        return .Some(kaspa.utxostate.Diff{add:[],remove:[]})
+    }
+    if cb.version!=1{return .None}
+    let add:Vec<kaspa.utxostate.Record>=[]
+    for i in 0..cb.outputs.len(){
+        let o=cb.outputs[i]
+        if o.covenant.is_some()||o.value==0{return .None}
+        add.push(kaspa.utxostate.Record{tx_id:vec(b.ids[0]),index:i.to_u32(),amount:o.value,
+          script_version:o.script_version,script:o.script.clone(),daa_score:pov,coinbase:true,covenant_id:.None})
+    }
+    .Some(kaspa.utxostate.Diff{add:move add,remove:[]})
+}
+// External row witness cannot supply an arbitrary script/amount/DAA: its
+// COMPLETE multiset root must match the exact pinned archive header identity.
+// This proves fixture state, not consensus qualification on a live network.
+pub fn bind_source(c:Corpus,b:ArchiveBlock,rows:[kaspa.utxostate.Record])->Result<Bound,Error>{
+    let h=check(c,b)?
+    if !bounded(rows){return .Err(.Bounds)}
+    let .Ok(committed)=kaspa.utxocommitment.from_rows(rows) else{return .Err(.Prestate(h.row))}
+    let .Some(r)=kaspa.utxocommitment.root(committed) else{return .Err(.Prestate(h.row))}
+    if r!=h.header.utxo_commitment{return .Err(.RootMismatch(h.row))}
+    let owned:Vec<kaspa.utxostate.Record>=[]
+    for row in rows{owned.push(row.clone())}
+    .Ok(Bound{corpus:c,block:move h,rows:move owned,state:kaspa.utxocommitment.current(committed)})
+}
+// Rebuild complete prestate from original genesis and selected-parent path,
+// not a caller-created row witness. All prior selected bodies coinbase-only;
+// every accepting header root is matched along the path. The expected row
+// path roster comes from independent public archive, not arbitrary inputs.
+pub fn replay_path(c:Corpus,blocks:[ArchiveBlock])->Result<Bound,Error>{
+    if blocks.len()==0||blocks.len()>MAX_PATH{return .Err(.Bounds)}
+    let target=blocks[blocks.len()-1].row
+    let .Some(path)=expected_path(c,target) else{return .Err(.InvalidPath)}
+    if path.len()!=blocks.len(){return .Err(.InvalidPath)}
+    let result=kaspa.utxocommitment.from_rows([])
+    let .Ok(committed)=result else{return .Err(.Prestate(0))}
+    let rows:Vec<kaspa.utxostate.Record>=[]
+    let prior:Option<CheckedBlock>=.None
+    let last:Option<CheckedBlock>=.None
+    for i in 0..blocks.len(){
+        if blocks[i].row!=path[i]{return .Err(.InvalidPath)}
+        let b=check(c,blocks[i])?
+        if i==0{
+            if b.row!=0||b.header.level_counts.len()!=0||b.txs.len()!=1{return .Err(.InvalidPath)}
+        }else{
+            let .Some(prev)=prior else{return .Err(.InvalidPath)}
+            if first_parent(b)!=.Some(prev.id){return .Err(.ParentLink(b.row))}
+            if prev.txs.len()!=1{return .Err(.InvalidPath)}
+            let .Some(d)=cb_diff(prev,b.header.daa_score) else{return .Err(.Body(prev.row))}
+            let .Ok(next)=kaspa.utxocommitment.apply(committed,d) else{return .Err(.StateRejected(b.row))}
+            let .Some(w)=update_rows(rows,d) else{return .Err(.StateRejected(b.row))}
+            committed=move next;rows=move w
+        }
+        let .Some(r)=kaspa.utxocommitment.root(committed) else{return .Err(.Prestate(b.row))}
+        if r!=b.header.utxo_commitment{return .Err(.RootMismatch(b.row))}
+        if i+1<blocks.len(){prior=.Some(b.clone())}
+        else{last=.Some(move b)}
+    }
+    let .Some(h)=last else{return .Err(.InvalidPath)}
+    let .Ok(rebuilt)=kaspa.utxostate.from_rows(rows) else{return .Err(.Prestate(h.row))}
+    if !kaspa.utxostate.equal(rebuilt,kaspa.utxocommitment.current(committed)){return .Err(.Prestate(h.row))}
+    .Ok(Bound{corpus:c,block:move h,rows:move rows,state:move rebuilt})
+}
+// Exact supported archived ordinary v0 native standard single-input spends.
+// Their actual lock_time is always zero, so no invented PMT needed. Current
+// pinned archive loader uses Crescendo active at 0, maturity 200, storage
+// inverse parameter 10000, byte/script/sigop prices 1/10/1000.
+priv fn verify(c:Corpus,b:CheckedBlock,i:u64,s:kaspa.utxostate.State,pov:u64)->Result<Spend,Error>{
+    if i==0||i>=b.txs.len(){return .Err(.InvalidOrdinal(b.row,i))}
+    let t=b.txs[i]
+    if t.version!=0||t.inputs.len()!=1||t.subnet!=[0u8;20]||t.gas!=0||t.payload.len()!=0||t.lock_time!=0{return .Err(.UnsupportedOrdinary(b.row,i))}
+    let input=t.inputs[0]
+    if !(input.commit is .Sigops(1)){return .Err(.UnsupportedOrdinary(b.row,i))}
+    // Actual current UTXO record resolved from authenticated state.
+    let .Some(old)=kaspa.utxostate.get(s,input.transaction_id,input.index) else{return .Err(.MissingInput(b.row,i))}
+    if old.covenant_id.is_some()||old.script_version!=0||old.script.len()!=34||old.script[0]!=32||old.script[33]!=0xac{return .Err(.UnsupportedSpentScript(b.row,i))}
+    if pov>std.i64.MAX.to_u64()||old.daa_score>pov{return .Err(.SequenceLock(b.row,i))}
+    if old.coinbase&&pov-old.daa_score<MATURITY{return .Err(.Immature(b.row,i))}
+    let .Ok(ready)=kaspa.context_validation.relative_finalized(input.sequence,old.daa_score,pov) else{return .Err(.SequenceLock(b.row,i))}
+    if !ready{return .Err(.SequenceLock(b.row,i))}
+    if old.amount==0||old.amount>kaspa.mass.max_sompi(){return .Err(.Amount(b.row,i))}
+    let .Some(p)=kaspa.mass.plurality(old.script.len(),false) else{return .Err(.Mass(b.row,i))}
+    let ic=[kaspa.mass.Cell{amount:old.amount,plurality:p}]
+    let oc:Vec<kaspa.mass.Cell>=[];let total:u64=0
+    let outputs:Vec<kaspa.script_crypto.Output>=[];let add:Vec<kaspa.utxostate.Record>=[]
+    for j in 0..t.outputs.len(){
+        let o=t.outputs[j]
+        if o.covenant.is_some()||o.script_version!=0||o.value==0||o.value>old.amount-total{return .Err(.Amount(b.row,i))}
+        total+=o.value
+        let .Some(pl)=kaspa.mass.plurality(o.script.len(),false) else{return .Err(.Mass(b.row,i))}
+        oc.push(kaspa.mass.Cell{amount:o.value,plurality:pl})
+        if kaspa.utxostate.get(s,b.ids[i],j.to_u32()).is_some(){return .Err(.OutputCollision(b.row,i))}
+        outputs.push(kaspa.script_crypto.Output{value:o.value,script_version:o.script_version,script:o.script.clone(),covenant:.None})
+        add.push(kaspa.utxostate.Record{tx_id:vec(b.ids[i]),index:j.to_u32(),amount:o.value,script_version:o.script_version,
+            script:o.script.clone(),daa_score:pov,coinbase:false,covenant_id:.None})
+    }
+    let .Some(m)=kaspa.mass.calculate(false,ic,oc,STORAGE_PARAM) else{return .Err(.Mass(b.row,i))}
+    if m!=t.storage_mass{return .Err(.WrongMass(b.row,i,m,t.storage_mass))}
+    let nc=kaspa.validation.noncontextual_masses(t,limits(c),1,10)
+    let .Ok(n)=nc else{return .Err(.Mass(b.row,i))}
+    let dt=kaspa.script_crypto.DigestTx{version:0,inputs:[kaspa.script_crypto.PopulatedInput{txid:input.transaction_id,index:input.index,
+        sequence:input.sequence,commit:.Sigops(1),utxo_value:old.amount,utxo_script_version:old.script_version,utxo_script:old.script.clone()}],
+        outputs:move outputs,lock_time:t.lock_time,subnet:t.subnet,gas:t.gas,payload:t.payload.clone()}
+    // Actual canonical one-push witness and P2PK script, not a caller
+    // verdict/digest; this re-computes and validates the exact digest.
+    // No general or multisig historic script support claimed.
+    let r=kaspa.script_signature_context.verify_standard_spend(dt,input.signature_script)
+    if r is .Err(e){return .Err(.Signature(b.row,i,e))}
+    let .Ok(v)=r else{return .Err(.StateRejected(b.row))}
+    .Ok(Spend{row:b.row,ordinal:i,id:b.ids[i],full_hash:b.hashes[i],digest:v.digest.clone(),spent:old.clone(),
+        fee:old.amount-total,storage:m,compute:n.compute_mass,transient:n.transient_mass,used_script_units:100001,allowed_script_units:109999,
+        diff:kaspa.utxostate.Diff{add:move add,remove:[old.clone()]}})
+}
+pub fn verify_own_input(b:Bound,i:u64)->Result<Spend,Error>{
+    // Header's own DAA is the POV for its own noncoinbase transactions.
+    verify(b.corpus,b.block,i,b.state,b.block.header.daa_score)
+}
+pub fn verify_own_all(b:Bound)->Result<Vec<Spend>,Error>{
+    let out:Vec<Spend>=[]
+    for i in 1..b.block.txs.len(){out.push(verify_own_input(b,i)?)};.Ok(move out)
+}
+priv fn plus(a:u64,b:u64)->Result<u64,Error>{if b>std.u64.MAX-a{return .Err(.Overflow)};.Ok(a+b)}
+// Exact known child transitions. Chosen child has selected source and
+// complete known merge roster from archive, not a user-selected subset.
+// Full DAG qualification and coinbase subsidy/sequence rules are elsewhere.
+pub fn accept_child(selected:Bound,merged:[ArchiveBlock],child:ArchiveBlock)->Result<ChildProof,Error>{
+    let c=selected.corpus
+    let .Some(order)=expected_merges(c,selected.block.row,child.row) else{return .Err(.UnsupportedChild)}
+    if order.len()!=merged.len(){return .Err(.InvalidMergeRoster)}
+    let h=check(c,child)?
+    if first_parent(h)!=.Some(selected.block.id){return .Err(.ParentLink(h.row))}
+    let blocks:Vec<CheckedBlock>=[selected.block.clone()]
+    for i in 0..merged.len(){
+        if merged[i].row!=order[i]{return .Err(.InvalidMergeRoster)}
+        blocks.push(check(c,merged[i])?)
+    }
+    // Validate selected parent's own actual scripts at its source DAA;
+    // then check immutable current context at accepting child's POV.
+    let _=verify_own_all(selected)?
+    let pov=h.header.daa_score
+    let state=selected.state.clone();let rows=selected.rows.clone()
+    let .Some(cb)=cb_diff(selected.block,pov) else{return .Err(.Body(selected.block.row))}
+    let .Ok(next)=kaspa.utxostate.apply(state,cb) else{return .Err(.StateRejected(h.row))}
+    let .Some(new_rows)=update_rows(rows,cb) else{return .Err(.StateRejected(h.row))}
+    state=move next;rows=move new_rows
+    let receipts:Vec<Spend>=[]
+    let fees:u64=0;let storage:u64=0;let compute:u64=0;let transient:u64=0
+    for b in blocks{
+        for i in 1..b.txs.len(){
+            // This first proven roster has no conflicts or declined ordinary
+            // tx. Future broader archive replays need actual rejected-tx
+            // semantics rather than assuming all merge transactions succeed.
+            let r=verify(c,b,i,state,pov)?
+            let .Ok(s)=kaspa.utxostate.apply(state,r.diff) else{return .Err(.StateRejected(h.row))}
+            let .Some(w)=update_rows(rows,r.diff) else{return .Err(.StateRejected(h.row))}
+            state=move s;rows=move w
+            fees=plus(fees,r.fee)?;storage=plus(storage,r.storage)?;compute=plus(compute,r.compute)?;transient=plus(transient,r.transient)?
+            receipts.push(move r)
+        }
+    }
+    let .Ok(committed)=kaspa.utxocommitment.from_rows(rows) else{return .Err(.StateRejected(h.row))}
+    if !kaspa.utxostate.equal(kaspa.utxocommitment.current(committed),state){return .Err(.StateRejected(h.row))}
+    let .Some(actual)=kaspa.utxocommitment.root(committed) else{return .Err(.StateRejected(h.row))}
+    if actual!=h.header.utxo_commitment{return .Err(.RootMismatch(h.row))}
+    let b=Bound{corpus:c,block:move h,rows:move rows,state:move state}
+    .Ok(ChildProof{child:move b,accepted:move receipts,fees:fees,storage:storage,compute:compute,transient:transient})
+}

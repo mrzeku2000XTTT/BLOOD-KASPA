@@ -1,0 +1,114 @@
+// Offline immutable final pruning snapshot evidence. Hashes are bindings,
+// not authenticity. No real consensus database/storage import.
+namespace kaspa.pruningsnapshot
+pub const MAX_BUNDLE:u64=13631488
+pub const MAX_TRACE:u64=6291456
+pub const MAX_EVENTS:u64=512
+pub const MAX_MESSAGE:u64=2097184
+@derive(Copy,Eq)
+pub enum Error {
+    Bounds,Corrupt,Digest,Identity,Authority,Order,Trusted,Replay,Root,
+    Incomplete,ReadFailed,ExistingDifferent,CommitUnknown,Timeout
+}
+pub struct Authority {
+    pub proof_digest:Vec<u8>,pub trusted_digest:Vec<u8>,pub point:Vec<u8>,pub root:Vec<u8>,
+    pub trace_digest:Vec<u8>,pub bundle_digest:Vec<u8>,
+    pub ordinary_context_ready:bool,pub headers_validated:bool,pub relay_known:bool,
+    pub timestamps_checked:bool,pub smt_ready:bool,pub missing_headers_vetted:bool,
+    pub bodies_validated:bool,pub local_missing_exhausted:bool
+}
+pub struct Event {
+    pub kind:u8,pub now:u64,pub incoming:Vec<u8>,pub aux:Vec<u8>,pub outgoing:Vec<u8>
+}
+pub struct Trace {pub prepare_ms:u64,pub release_ms:u64,pub events:Vec<Event>}
+pub struct Layout {
+    priv trusted:Vec<u8>,priv trace:Vec<u8>,priv utxo:Vec<u8>
+}
+priv fn cp(data:[u8])->Vec<u8>{let out:Vec<u8>=[];for b in data {out.push(b)};move out}
+priv fn put(mut out:Vec<u8>,data:[u8]){for b in data {out.push(b)}}
+priv fn le(mut out:Vec<u8>,x:u64,n:u64){for i in 0..n {out.push(((x>>(8*i))&255).to_u8())}}
+priv fn get(data:[u8],at:u64,n:u64)->u64 {let x:u64=0;for i in 0..n {x=x|(data[at+i].to_u64()<<(8*i))};x}
+priv fn hash(data:[u8])->Vec<u8>{cp(std.crypto.sha256(data))}
+priv fn lp(mut out:Vec<u8>,data:[u8]) {le(mut out,data.len(),4);put(mut out,data)}
+priv fn authority_ok(a:Authority)->bool {
+    a.proof_digest.len()==32 && a.trusted_digest.len()==32 && a.point.len()==32 && a.root.len()==32 &&
+    a.trace_digest.len()==32 && a.bundle_digest.len()==32 && a.ordinary_context_ready && a.headers_validated &&
+    a.timestamps_checked && a.smt_ready && a.missing_headers_vetted && a.bodies_validated && a.local_missing_exhausted
+}
+pub fn encode_trace(t:Trace)->Option<Vec<u8>> {
+    if t.events.len()==0 || t.events.len()>MAX_EVENTS || t.release_ms<t.prepare_ms {return .None}
+    let out=cp(b"KBPPST01")
+    le(mut out,t.prepare_ms,8);le(mut out,t.release_ms,8);le(mut out,t.events.len(),4)
+    let now=t.release_ms
+    for e in t.events {
+        if e.kind<1 || e.kind>13 || e.now<now || e.incoming.len()>MAX_MESSAGE || e.outgoing.len()>MAX_MESSAGE ||
+           e.aux.len()>MAX_MESSAGE {return .None}
+        let n=e.incoming.len()+e.aux.len()+e.outgoing.len()+21
+        if n>MAX_TRACE-out.len() {return .None}
+        out.push(e.kind);le(mut out,e.now,8);lp(mut out,e.incoming);lp(mut out,e.aux);lp(mut out,e.outgoing)
+        now=e.now
+    }
+    .Some(move out)
+}
+priv struct Read {data:Vec<u8>,next:u64}
+priv fn read(data:[u8],at:u64)->Option<Read> {
+    if at>data.len() || data.len()-at<4 {return .None}
+    let n=get(data,at,4)
+    if n>MAX_MESSAGE || n>data.len()-at-4 {return .None}
+    .Some(Read {data:cp(data[at+4..at+4+n]),next:at+4+n})
+}
+pub fn decode_trace(data:[u8])->Option<Trace> {
+    if data.len()<28 || data.len()>MAX_TRACE || data[0..8]!=b"KBPPST01" {return .None}
+    let p=get(data,8,8);let r=get(data,16,8);let count=get(data,24,4)
+    if count==0 || count>MAX_EVENTS || r<p {return .None}
+    let at:u64=28
+    let now=r
+    let out:Vec<Event>=[]
+    for i in 0..count {
+        if data.len()-at<9 {return .None}
+        let k=data[at];let time=get(data,at+1,8);at+=9
+        if k<1 || k>13 || time<now {return .None}
+        let .Some(a)=read(data,at) else {return .None}
+        let .Some(b)=read(data,a.next) else {return .None}
+        let .Some(c)=read(data,b.next) else {return .None}
+        at=c.next;now=time
+        out.push(Event {kind:k,now:time,incoming:a.data.clone(),aux:b.data.clone(),outgoing:c.data.clone()})
+    }
+    if at!=data.len() {return .None}
+    let t=Trace {prepare_ms:p,release_ms:r,events:move out}
+    if encode_trace(t)!=.Some(cp(data)) {return .None}
+    .Some(move t)
+}
+pub fn trace_digest(t:Trace)->Option<Vec<u8>> {
+    let .Some(b)=encode_trace(t) else {return .None}
+    .Some(hash(b))
+}
+priv fn bundle(trusted:[u8],trace:[u8],utxo:[u8],a:Authority)->Option<Vec<u8>> {
+    if !authority_ok(a) || trusted.len()>kaspa.trustedstaging.MAX_ARTIFACT ||
+        trace.len()>MAX_TRACE || utxo.len()>kaspa.pruningimport.MAX_ARTIFACT_BYTES {return .None}
+    let out=cp(b"KBPSNP01")
+    out.push(1)
+    put(mut out,a.proof_digest);put(mut out,a.trusted_digest);put(mut out,a.point);put(mut out,a.root);put(mut out,a.trace_digest)
+    le(mut out,trusted.len(),4);le(mut out,trace.len(),4);le(mut out,utxo.len(),4)
+    put(mut out,trusted);put(mut out,trace);put(mut out,utxo)
+    let d=hash(out);put(mut out,d)
+    if out.len()>MAX_BUNDLE {return .None}
+    .Some(move out)
+}
+// Layout check intentionally does not return activation/evidence. All
+// component semantics are checked by actual prior replay in native path.
+pub fn layout(data:[u8],a:Authority)->Result<Layout,Error> {
+    if !authority_ok(a) {return .Err(.Authority)}
+    if data.len()<213 || data.len()>MAX_BUNDLE || data[0..8]!=b"KBPSNP01" || data[8]!=1 {return .Err(.Corrupt)}
+    let end=data.len()-32
+    if data[9..41]!=a.proof_digest || data[41..73]!=a.trusted_digest ||
+        data[73..105]!=a.point || data[105..137]!=a.root || data[137..169]!=a.trace_digest {return .Err(.Identity)}
+    let n=get(data,169,4);let m=get(data,173,4);let u=get(data,177,4)
+    if n<185 || m<28 || u<25 || n>kaspa.trustedstaging.MAX_ARTIFACT || m>MAX_TRACE ||
+        u>kaspa.pruningimport.MAX_ARTIFACT_BYTES || n>end-181 || m>end-181-n || u!=end-181-n-m {return .Err(.Bounds)}
+    if data[end..data.len()]!=a.bundle_digest || hash(data[0..end])!=a.bundle_digest {return .Err(.Digest)}
+    let trusted=cp(data[181..181+n]);let trace=cp(data[181+n..181+n+m]);let utxo=cp(data[181+n+m..end])
+    if trusted[trusted.len()-32..trusted.len()]!=a.trusted_digest || hash(trusted[0..trusted.len()-32])!=a.trusted_digest ||
+        hash(trace)!=a.trace_digest || decode_trace(trace).is_none() {return .Err(.Digest)}
+    .Ok(Layout {trusted:move trusted,trace:move trace,utxo:move utxo})
+}

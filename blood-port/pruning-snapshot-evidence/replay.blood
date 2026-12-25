@@ -1,0 +1,258 @@
+// Actual prior trusted stage and coordinator replay. No live peer/connect,
+// DB activation, transaction broadcast, or real consensus application.
+namespace kaspa.pruningsnapshot
+
+pub struct Prepared {
+    priv bytes:Vec<u8>,priv utxo:kaspa.pruningimport.Verified
+}
+pub struct Persisted {
+    priv verified:Prepared
+}
+pub fn prepared_bytes(p:Prepared)->Vec<u8>{p.bytes.clone()}
+pub fn persisted_bytes(p:Persisted)->Vec<u8>{p.verified.bytes.clone()}
+pub fn persisted_root(p:Persisted)->Vec<u8>{kaspa.pruningimport.root(p.verified.utxo)}
+pub fn persisted_count(p:Persisted)->u64{kaspa.pruningimport.verified_count(p.verified.utxo)}
+pub fn persisted_snapshot(p:Persisted)->Vec<u8> {kaspa.pruningimport.artifact(p.verified.utxo)}
+
+priv fn env(raw:[u8])->Option<kaspa.peerstream.Envelope> {
+    kaspa.peerstream.decode_envelope(raw,MAX_MESSAGE)
+}
+priv fn ibd_msg(raw:[u8])->Option<kaspa.ibd.Message> {
+    let .Some(m)=env(raw) else {return .None}
+    .Some(kaspa.ibd.Message {field:m.payload_field,request_id:m.request_id,response_id:m.response_id,payload:m.payload.clone()})
+}
+priv fn out_msg(m:kaspa.ibd.Message,expected:[u8])->bool {
+    out_env(kaspa.peerstream.Envelope {payload_field:m.field,request_id:m.request_id,response_id:m.response_id,payload:m.payload.clone()},expected)
+}
+priv fn out_env(m:kaspa.peerstream.Envelope,expected:[u8])->bool {
+    kaspa.peerstream.encode_envelope(m,MAX_MESSAGE)==.Some(cp(expected))
+}
+priv fn opt_msg(m:Option<kaspa.ibd.Message>,expected:[u8])->bool {
+    if m is .Some(x) {out_msg(x,expected)} else {expected.len()==0}
+}
+priv fn headers(data:[u8])->Option<Vec<Vec<u8>>> {
+    if data.len()<4 {return .None}
+    let count=get(data,0,4)
+    if count==0 || count>kaspa.ibd.MAX_BATCH {return .None}
+    let p:u64=4;let out:Vec<Vec<u8>>=[]
+    for i in 0..count {
+        let .Some(v)=read(data,p) else {return .None}
+        p=v.next;out.push(v.data.clone())
+    }
+    if p!=data.len() {return .None}
+    .Some(move out)
+}
+priv fn attestation_matches(a:Authority,t:kaspa.trustedstaging.Attestation,p:kaspa.trustedstaging.Binding)->bool {
+    authority_ok(a) && a.proof_digest==kaspa.trustedstaging.binding_digest(p) &&
+    a.point==kaspa.trustedstaging.binding_point(p) && a.root==kaspa.trustedstaging.binding_root(p) &&
+    a.proof_digest==t.expected_proof_binding && a.trusted_digest==t.expected_stage_digest &&
+    a.point==t.expected_point && a.root==t.expected_root && a.point==t.wire_authority.point &&
+    t.wire_authority.independent_finality_checked && t.wire_authority.independent_metadata_context_checked &&
+    t.wire_authority.independent_consensus_apply_ready && t.independently_applied_in_staging
+}
+// Start from a fresh real proof-accepted bridge (Streaming). Re-run every
+// prior trusted staging record from the already existing durable artifact,
+// through the actual previous bridge, not an invented trusted-data gate.
+// Trusted file must already exist byte-identically; no creation here (private
+// no-concurrent-writer contract). Parent API reopens that exact file.
+priv fn restore_base(seed:kaspa.trustedstaging.Bridge,path:str,t:kaspa.trustedstaging.Attestation,a:Authority,
+    trace:Trace)->Result<kaspa.pruningcoordinator.Coordinator,Error> needs {std.sys.Fs} {
+    if !(kaspa.trustedstaging.phase(seed) is .Streaming) {return .Err(.Trusted)}
+    let .Some(lock)=kaspa.trustedstaging.binding(seed) else {return .Err(.Trusted)}
+    if !attestation_matches(a,t,lock) {return .Err(.Authority)}
+    let .Ok(stage)=kaspa.trustedstaging.reopen(path,lock,a.trusted_digest) else {return .Err(.Trusted)}
+    let data=kaspa.trustedstaging.stage_bytes(stage)
+    // Prior KBTRST01 version 1 exact layout. Earlier reopen has already
+    // independently replayed/checksummed and bounds-checked all records.
+    let end=data.len()-32
+    let roots=get(data,145,4);let p=149+32*roots
+    let n=get(data,p,4);p+=4
+    let b=seed.clone()
+    for i in 0..n {
+        let k=data[p];let now=get(data,p+1,8);let count=get(data,p+9,4);p+=13
+        let raw=data[p..p+count];p+=count
+        if k==0 {
+            if !(kaspa.trustedstaging.receive(mut b,raw,a.point,now) is .Ok) {return .Err(.Trusted)}
+        } else if k==1 {
+            let .Ok(out)=kaspa.trustedstaging.next_batch(mut b,a.point,now) else {return .Err(.Trusted)}
+            if out!=raw {return .Err(.Trusted)}
+        } else {return .Err(.Trusted)}
+    }
+    if p!=end || !(kaspa.trustedstaging.phase(b) is .Review) {return .Err(.Trusted)}
+    let .Ok(review)=kaspa.trustedstaging.inspect_review(b) else {return .Err(.Trusted)}
+    if kaspa.trustedstaging.stage_bytes(review)!=data {return .Err(.Trusted)}
+    let .Ok(digest)=kaspa.trustedstaging.prepare(mut b,t,trace.prepare_ms) else {return .Err(.Authority)}
+    if digest!=a.trusted_digest {return .Err(.Trusted)}
+    // The existing exact file was just read; this is the earlier verified
+    // idempotent path, never write/create under serialized path contract.
+    let .Ok(msg)=kaspa.trustedstaging.durable_stage(path,mut b,trace.release_ms) else {return .Err(.Trusted)}
+    if msg.field!=53 || msg.request_id!=0 || msg.response_id!=0 || msg.payload.len()!=0 {return .Err(.Trusted)}
+    let .Some(c)=kaspa.trustedstaging.released_coordinator(b) else {return .Err(.Trusted)}
+    if kaspa.pruningcoordinator.selected_pruning_hash(c)!=.Some(a.point.clone()) {return .Err(.Identity)}
+    .Ok(move c)
+}
+
+priv fn step(mut c:kaspa.pruningcoordinator.Coordinator,e:Event,a:Authority,t:kaspa.trustedstaging.Attestation)->bool {
+    let x=e.incoming;let y=e.aux;let z=e.outgoing;let at=e.now
+    if e.kind==1 {
+        let .Some(m)=ibd_msg(x) else {return false}
+        let .Ok(r)=kaspa.pruningcoordinator.receive_locator(mut c,m,y,at) else {return false}
+        return opt_msg(r,z)
+    }
+    if e.kind==2 {
+        if x.len()!=0 || y.len()!=0 {return false}
+        let .Ok(r)=kaspa.pruningcoordinator.begin_headers(mut c,a.ordinary_context_ready,at) else {return false}
+        return out_msg(r,z)
+    }
+    if e.kind==3 {
+        if y.len()!=0 || z.len()!=0 {return false}
+        let .Some(m)=ibd_msg(x) else {return false}
+        return kaspa.pruningcoordinator.receive_headers(mut c,m,at) is .Ok
+    }
+    if e.kind==4 {
+        if x.len()!=0 || y.len()!=0 {return false}
+        let .Ok(r)=kaspa.pruningcoordinator.acknowledge_headers(mut c,at) else {return false}
+        return out_msg(r,z)
+    }
+    if e.kind==5 {
+        if x.len()!=0 || y.len()!=0 {return false}
+        let .Ok(r)=kaspa.pruningcoordinator.after_headers(mut c,kaspa.ibd.HeaderGate {
+            validated:a.headers_validated,relay_known:a.relay_known},at) else {return false}
+        return opt_msg(r,z)
+    }
+    if e.kind==6 {
+        if x.len()!=0 || z.len()!=0 || y!=a.point {return false}
+        return kaspa.pruningcoordinator.confirm_header_stage(mut c,kaspa.pruningcoordinator.HeaderStageGate {
+            all_headers_consensus_checked:a.headers_validated,staging_timestamps_checked:a.timestamps_checked,
+            staged_pruning_point:y.clone()},at) is .Ok
+    }
+    if e.kind==7 {
+        if x.len()!=0 || y!=a.point {return false}
+        // actual previous authorized staging and explicit independent
+        // proof/trusted readiness gates, never derive SMT from UTXO success.
+        let .Ok(r)=kaspa.pruningcoordinator.begin_utxo(mut c,kaspa.pruningstream.Ready {
+            proof_validated:t.expected_proof_binding==a.proof_digest && t.expected_point==a.point,
+            trusted_blocks_ready:t.wire_authority.independent_metadata_context_checked && t.independently_applied_in_staging,
+            smt_ready:a.smt_ready,local_pruning_point:y.clone()},at) else {return false}
+        return out_env(r,z)
+    }
+    if e.kind==8 {
+        if y.len()!=1 || z.len()!=0 {return false}
+        let .Some(m)=env(x) else {return false}
+        let .Ok(r)=kaspa.pruningcoordinator.receive_utxo(mut c,m,a.point,at) else {return false}
+        if r is .ChunkAccepted {return y[0]==0}
+        if r is .RequestNextWindow {return y[0]==1}
+        return r is .DoneEvidence && y[0]==2
+    }
+    if e.kind==9 {
+        if x.len()!=0 || y!=a.point {return false}
+        let .Ok(r)=kaspa.pruningcoordinator.next_utxo(mut c,a.point,at) else {return false}
+        return out_env(r,z)
+    }
+    if e.kind==10 {
+        if x.len()!=0 {return false}
+        let .Some(list)=headers(y) else {return false}
+        let .Ok(r)=kaspa.pruningcoordinator.begin_bodies(mut c,list,a.missing_headers_vetted,at) else {return false}
+        return out_msg(r,z)
+    }
+    if e.kind==11 {
+        if y.len()!=32 || z.len()!=0 {return false}
+        let .Some(m)=ibd_msg(x) else {return false}
+        let .Ok(h)=kaspa.pruningcoordinator.receive_body(mut c,m,at) else {return false}
+        return h==y
+    }
+    if e.kind==12 {
+        if x.len()!=0 || y.len()!=0 || z.len()!=0 {return false}
+        return kaspa.pruningcoordinator.complete_batch(mut c,a.bodies_validated,at) is .Ok
+    }
+    if e.kind==13 {
+        if x.len()!=0 || y!=a.point || z.len()!=0 {return false}
+        return kaspa.pruningcoordinator.finish(mut c,a.local_missing_exhausted,y,at) is .Ok
+    }
+    false
+}
+priv fn inspect_utxo(raw:[u8],trusted:kaspa.trustedstaging.Stage,a:Authority,t:kaspa.trustedstaging.Attestation)
+    ->Result<kaspa.pruningimport.Verified,Error> {
+    if raw.len()<25 || raw[0..8]!=b"KBPPRN01" {return .Err(.Root)}
+    let n=get(raw,9,4)
+    if n>raw.len()-25 || n>kaspa.pruningimport.MAX_HEADER_WIRE {return .Err(.Root)}
+    let h=cp(raw[21..21+n])
+    let .Some(w)=kaspa.peerheader.decode_header(h) else {return .Err(.Root)}
+    if w.hash!=a.point || w.header.utxo_commitment!=a.root {return .Err(.Root)}
+    let history=kaspa.trustedwire.review_history(kaspa.trustedstaging.stage_review(trusted))
+    if history.len()==0 || history[history.len()-1].witness.hash!=w.hash ||
+        history[history.len()-1].witness.canonical!=w.canonical {return .Err(.Root)}
+    let pin=kaspa.pruningimport.Pin {header_wire:move h,expected_hash:a.point.clone(),expected_commitment:a.root.clone(),
+        externally_authenticated:t.expected_proof_binding==a.proof_digest && t.expected_point==a.point}
+    let .Ok(v)=kaspa.pruningimport.inspect_artifact(raw,pin) else {return .Err(.Root)}
+    if kaspa.pruningimport.root(v)!=a.root || kaspa.pruningimport.pinned_hash(v)!=a.point {return .Err(.Root)}
+    .Ok(move v)
+}
+pub fn prepare(seed:kaspa.trustedstaging.Bridge,trusted_path:str,t:kaspa.trustedstaging.Attestation,
+    a:Authority,trace:Trace)->Result<Prepared,Error> needs {std.sys.Fs} {
+    let .Some(b)=kaspa.trustedstaging.binding(seed) else {return .Err(.Trusted)}
+    if !attestation_matches(a,t,b) {return .Err(.Authority)}
+    let .Some(raw_trace)=encode_trace(trace) else {return .Err(.Bounds)}
+    if hash(raw_trace)!=a.trace_digest {return .Err(.Digest)}
+    let .Ok(trusted)=kaspa.trustedstaging.reopen(trusted_path,b,a.trusted_digest) else {return .Err(.Trusted)}
+    let .Ok(c)=restore_base(seed,trusted_path,t,a,trace) else {return .Err(.Trusted)}
+    for e in trace.events {
+        if !step(mut c,e,a,t) {return .Err(.Replay)}
+    }
+    if !(kaspa.pruningcoordinator.phase(c) is .CompleteEvidence) {return .Err(.Incomplete)}
+    if kaspa.pruningcoordinator.imported_root(c)!=.Some(a.root.clone()) ||
+        kaspa.pruningcoordinator.selected_pruning_hash(c)!=.Some(a.point.clone()) {return .Err(.Root)}
+    let .Some(raw)=kaspa.pruningcoordinator.verified_artifact(c) else {return .Err(.Incomplete)}
+    let .Ok(v)=inspect_utxo(raw,trusted,a,t) else {return .Err(.Root)}
+    let .Some(bytes)=bundle(kaspa.trustedstaging.stage_bytes(trusted),raw_trace,raw,a) else {return .Err(.Bounds)}
+    if bytes[bytes.len()-32..bytes.len()]!=a.bundle_digest {return .Err(.Digest)}
+    .Ok(Prepared {bytes:move bytes,utxo:move v})
+}
+// Read-only semantic inspection, not persistence or activation.
+pub fn inspect(data:[u8],seed:kaspa.trustedstaging.Bridge,trusted_path:str,t:kaspa.trustedstaging.Attestation,a:Authority)
+    ->Result<Prepared,Error> needs {std.sys.Fs} {
+    let .Ok(l)=layout(data,a) else {return .Err(.Corrupt)}
+    let .Some(p)=kaspa.trustedstaging.binding(seed) else {return .Err(.Trusted)}
+    if !attestation_matches(a,t,p) {return .Err(.Authority)}
+    let .Ok(tr)=kaspa.trustedstaging.reopen(trusted_path,p,a.trusted_digest) else {return .Err(.Trusted)}
+    if kaspa.trustedstaging.stage_bytes(tr)!=l.trusted {return .Err(.Trusted)}
+    // A well-framed but substituted/corrupt embedded UTXO snapshot must
+    // itself validate before we spend time replaying the actual trace.
+    let .Ok(v)=inspect_utxo(l.utxo,tr,a,t) else {return .Err(.Root)}
+    let .Some(trace)=decode_trace(l.trace) else {return .Err(.Corrupt)}
+    let r=prepare(seed,trusted_path,t,a,trace)
+    if r is .Err(e) {return .Err(e)}
+    let .Ok(checked)=r else {return .Err(.Incomplete)}
+    if checked.bytes!=data || kaspa.pruningimport.artifact(checked.utxo)!=l.utxo ||
+        kaspa.pruningimport.artifact(v)!=l.utxo {return .Err(.Root)}
+    .Ok(move checked)
+}
+pub fn reopen(path:str,seed:kaspa.trustedstaging.Bridge,trusted_path:str,t:kaspa.trustedstaging.Attestation,a:Authority)
+    ->Result<Persisted,Error> needs {std.sys.Fs} {
+    let .Ok(raw)=try std.sys.Fs.read_regular_bounded_nofollow(path,MAX_BUNDLE) else {return .Err(.ReadFailed)}
+    let r=inspect(raw.view_of(),seed,trusted_path,t,a)
+    if r is .Err(e) {return .Err(e)}
+    let .Ok(v)=r else {return .Err(.Incomplete)}
+    .Ok(Persisted {verified:move v})
+}
+pub fn publish(path:str,p:Prepared,seed:kaspa.trustedstaging.Bridge,trusted_path:str,t:kaspa.trustedstaging.Attestation,a:Authority)
+    ->Result<Persisted,Error> needs {std.sys.Fs} {
+    if path==trusted_path {return .Err(.ExistingDifferent)}
+    // Revalidate candidate and prior file before any write. Content digest
+    // only qualifies evidence against independent expected references.
+    let r=inspect(p.bytes,seed,trusted_path,t,a)
+    if r is .Err(e) {return .Err(e)}
+    let .Ok(v)=r else {return .Err(.Incomplete)}
+    let status=try std.sys.Fs.lstat(path)
+    if status is .Ok {
+        let .Ok(old)=reopen(path,seed,trusted_path,t,a) else {return .Err(.ExistingDifferent)}
+        if old.verified.bytes!=v.bytes {return .Err(.ExistingDifferent)}
+        return .Ok(move old)
+    } else if status is .Err(e) {
+        if !(e.kind is .NotFound) {return .Err(.ReadFailed)}
+    }
+    if (try std.sys.Fs.write_durable(path,v.bytes,std.os.SyncMode.Stable)) is .Err {return .Err(.CommitUnknown)}
+    let .Ok(old)=reopen(path,seed,trusted_path,t,a) else {return .Err(.CommitUnknown)}
+    if old.verified.bytes!=v.bytes {return .Err(.CommitUnknown)}
+    .Ok(move old)
+}

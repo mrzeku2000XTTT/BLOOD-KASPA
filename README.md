@@ -44,6 +44,23 @@ Recent integration modules: [derived header consensus](blood-port/header-consens
 
 These are separately bounded implementations, not an integrated live node. See [full migration roadmap](blood-port/KIP1-BLOOD-ROADMAP.md) and [upstream 70-crate inventory](blood-port/upstream-crates-v2.3.0.json).
 
+## Latest verified development checkpoints
+
+The following checks are real Blood execution, with Rusty Kaspa v2.3.0 retained only as an independent reference. They do **not** establish an independently validating synced node.
+
+| Area | Verified milestone |
+| --- | --- |
+| Combined block isolation | 237 complete public Testnet-10 blocks and 576 transactions, zero failures on complete records; 14 incomplete API projections excluded before replay. |
+| Actual native gRPC | 6/6 native tests and 2/2 pure VM tests using pinned official Blood HTTP/2 h2c runtime; clean clone reproduced every selected upstream Git blob and test. |
+| Independent processes | Separate local native Blood client/server processes: 5/5 scenarios, distinct OS PIDs, real MessageStream handshakes and terminal statuses. Mixed Rusty Kaspa peer is a separate, unverified gate. |
+| Genesis and initial state | 29/29 VM/native; TN10/devnet/simnet empty commitment verified; mainnet historical checkpoint explicitly requires authenticated import. First-child archival checks 46/46 VM/native under pinned custom historical parameters, not live-network admission. |
+| UTXO commitments and persistence | Exact MuHash3072 roots, typed consensus serialization, durable journal, imported snapshot review, root-mismatch refusal, crash recovery and reversible state checkpoints. |
+| Linked state replay | 11/11 native and 10/10 default-VM selected tests; two genuine upstream historical signatures, second spends first output, 3 independently predicted MuHash commitments and exact reversible net diff. Combined two-signature VM test is explicitly resource-limited. |
+| Cryptographic scripts | Pure public Schnorr/ECDSA verification, genuine signed single-input context, genuine upstream 2-of-4 P2SH Schnorr native verification, bounded v1 and covenant context. Genuine signed v1 and fully signed multi-input standard positives remain outstanding. |
+| DAG/pruning | Integrated moving-root intervals with future-covering set, historical/synthetic independent ancestry checks, canonical local snapshot restore and safe pruning, proof structure and actual per-level derived GHOSTDAG with archived PoW checks. MLS comparison/full proof authentication and real pruning imports remain unverified. |
+
+Detailed source-specific scopes and reproducible checks live in each relevant module README. Local-only peer tests do not open public peer connections. All examples use public or synthetic fixtures; no production keys or wallet custody.
+
 ## Roadmap
 1. Extend bounded GHOSTDAG and reachability into consensus and persistent state.
 2. Match proof of work, DAA, mass, scripts, UTXO state and acceptance against independent Rust reference fixtures.

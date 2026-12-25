@@ -1,0 +1,153 @@
+// Offline archive-only relay and locator response planner.
+// Exact pinned canonical rows, never a current pruning point or live server.
+namespace kaspa.blockserving
+pub const MAX_WIRE:u64=2097152
+pub const MAX_REQUEST_BYTES:u64=8192
+pub const MAX_ROWS:u64=128
+pub const MAX_CATALOGUE_BYTES:u64=2097152
+@derive(Copy,Eq)
+pub enum Error{Source,Bounds,Content,Route,Malformed,ArchiveHistoryUnavailable,ArchiveUnknownHigh,Unsupported}
+@derive(Copy,Eq)
+pub enum Kind{RelayBlocks,Locator}
+@derive(Copy,Eq)
+pub enum Stop{Complete,ArchiveBodyUnavailable,ArchiveUnknown}
+pub struct Input{pub header:Vec<u8>,pub block_payload:Option<Vec<u8>>}
+priv struct Row{
+ header:kaspa.peerheader.HeaderWitness,block:Option<Vec<u8>>
+}
+pub struct Archive{priv pin:Vec<u8>,priv rows:Vec<Row>,priv low:Vec<u8>}
+pub struct RelayRow{pub id:Vec<u8>,pub raw:Vec<u8>}
+pub struct Plan{
+ priv source:Vec<u8>,priv request:Vec<u8>,priv kind:Kind,priv route:u32,priv requested:Vec<Vec<u8>>,
+ priv relay_rows:Vec<RelayRow>,priv locator:Vec<Vec<u8>>,priv locator_wire:Option<Vec<u8>>,
+ priv stop:Stop,priv missing:Option<Vec<u8>>,priv response_bytes:u64
+}
+@derive(Copy)
+pub struct Summary{
+ pub kind:Kind,pub route:u32,pub requested:u64,pub generated:u64,pub locator_rows:u64,
+ pub response_bytes:u64,pub stop:Stop,pub archive_diagnostic_only:bool,
+ pub actual_pruning_point_authenticated:bool,pub actual_block_status_authenticated:bool,pub actual_consensus_authenticated:bool,
+ pub may_send_responses:bool,pub admission_allowed:bool,pub broadcast_allowed:bool,pub synced:bool
+}
+priv fn cp(x:[u8])->Vec<u8>{let v:Vec<u8>=[];for b in x{v.push(b)};move v}
+priv fn add(mut v:Vec<u8>,x:[u8]){for b in x{v.push(b)}}
+priv fn frame(mut v:Vec<u8>,x:[u8]){v.push_u64_le(x.len());add(mut v,x)}
+priv fn nib(b:u8)->u8{if b>=48&&b<=57{b-48}else{b-87}}
+priv fn hx(s:[u8])->Vec<u8>{
+ let out:Vec<u8>=[];for i in 0..s.len()/2{out.push(nib(s[2*i])*16+nib(s[2*i+1]))};move out
+}
+pub fn header_source_pin()->Vec<u8>{hx(b"6b31af1832280d1e4c849e82da480234a4e8ad06e4b4563e7de1e95b3ea598ac")}
+pub fn body_source_pin()->Vec<u8>{hx(b"14ee3f2d5d64ebdab0d2a10c1ffc2b38e3eadcb6f1ed9f41e0c1b26e63cf3801")}
+pub fn archive_pin()->Vec<u8>{hx(b"dfd690686afb1a922c5963a993e6f3dacabc928058ea54e173dd3a676922f1f8")}
+pub fn archive_low()->Vec<u8>{hx(b"d549dbe1b191aa8edde06ca8bd319922722f081655ca7edb8be19913f86c72b9")}
+pub fn reviewed_pin(p:Plan)->Vec<u8>{p.source.clone()}
+pub fn reviewed_request(p:Plan)->Vec<u8>{p.request.clone()}
+pub fn reviewed_requests(p:Plan)->Vec<Vec<u8>>{p.requested.clone()}
+pub fn reviewed_relay_rows(p:Plan)->Vec<RelayRow>{p.relay_rows.clone()}
+pub fn reviewed_locator(p:Plan)->Vec<Vec<u8>>{p.locator.clone()}
+pub fn reviewed_locator_wire(p:Plan)->Option<Vec<u8>>{p.locator_wire.clone()}
+pub fn reviewed_missing(p:Plan)->Option<Vec<u8>>{p.missing.clone()}
+pub fn summary(p:Plan)->Summary{
+ Summary{kind:p.kind,route:p.route,requested:p.requested.len(),generated:p.relay_rows.len()+if p.locator_wire.is_some(){1}else{0},
+ locator_rows:p.locator.len(),response_bytes:p.response_bytes,stop:p.stop,archive_diagnostic_only:true,
+ actual_pruning_point_authenticated:false,actual_block_status_authenticated:false,actual_consensus_authenticated:false,
+ may_send_responses:false,admission_allowed:false,broadcast_allowed:false,synced:false}
+}
+priv fn index(rows:[Row],id:[u8])->Option<u64>{for i in 0..rows.len(){if rows[i].header.hash==id{return .Some(i)}};.None}
+// Static independently verified historical projection: all header
+// canonical hashes, and full bodies supplied only for designated rows.
+// Body omissions are archive omissions, not actual current header-only
+// status. The archived low is *not* the header's own pruning point.
+pub fn open(inputs:[Input],header_source:[u8],body_source:[u8])->Result<Archive,Error>{
+ if header_source!=header_source_pin()||body_source!=body_source_pin(){return .Err(.Source)}
+ if inputs.len()==0||inputs.len()>MAX_ROWS{return .Err(.Bounds)}
+ let serial:Vec<u8>=[];add(mut serial,b"KBLBSP01");add(mut serial,header_source);add(mut serial,body_source)
+ serial.push_u64_le(inputs.len())
+ let used:u64=0
+ for i in inputs{
+  if i.header.len()==0||i.header.len()>MAX_CATALOGUE_BYTES-used{return .Err(.Bounds)}
+  used+=i.header.len();frame(mut serial,i.header)
+  if i.block_payload is .Some(b){
+   if b.len()==0||b.len()>MAX_CATALOGUE_BYTES-used{return .Err(.Bounds)}
+   used+=b.len();serial.push(1);frame(mut serial,b)
+  }else{serial.push(0)}
+ }
+ let pin=cp(std.crypto.sha256(serial))
+ if pin!=archive_pin(){return .Err(.Source)}
+ let rows:Vec<Row>=[]
+ for i in inputs{
+  let .Some(h)=kaspa.peerheader.decode_header(i.header)else{return .Err(.Content)}
+  if index(rows,h.hash).is_some(){return .Err(.Content)}
+  if i.block_payload is .Some(b){
+   let .Some(w)=kaspa.peerblockbody.decode_block(b)else{return .Err(.Content)}
+   if w.header.hash!=h.hash||w.header.canonical!=h.canonical||w.body.hash_merkle_root!=h.header.hash_merkle_root{return .Err(.Content)}
+  }
+  rows.push(Row{header:move h,block:i.block_payload.clone()})
+ }
+ if rows[0].header.hash!=archive_low(){return .Err(.Source)}
+ .Ok(Archive{pin:move pin,rows:move rows,low:archive_low()})
+}
+priv fn emit(f:u32,route:u32,payload:[u8])->Option<Vec<u8>>{
+ kaspa.peerstream.encode_envelope(kaspa.peerstream.Envelope{payload_field:f,request_id:0,response_id:route,payload:cp(payload)},MAX_WIRE)
+}
+priv fn locator(a:Archive,high:[u8],limit:u32)->Result<Vec<Vec<u8>>,Error>{
+ let .Some(at)=index(a.rows,high)else{return .Err(.ArchiveUnknownHigh)}
+ let cur=at;let reverse:Vec<kaspa.peersync.ChainEntry>=[]
+ // For this exact archive, only a single direct-parent edge establishes
+ // conditional selected-parent linkage. Never infer missing multi-parent
+ // selection. Blue-score claims are canonical, not current consensus.
+ while reverse.len()<MAX_ROWS{
+  let r=a.rows[cur].header
+  reverse.push(kaspa.peersync.ChainEntry{hash:r.hash.clone(),blue_score:r.header.blue_score})
+  if r.hash==a.low{break}
+  if r.header.level_counts.len()==0||r.header.level_counts[0]!=1||r.header.parents.len()<32{return .Err(.ArchiveHistoryUnavailable)}
+  let .Some(parent)=index(a.rows,r.header.parents[0..32])else{return .Err(.ArchiveHistoryUnavailable)}
+  if a.rows[parent].header.header.blue_score>=r.header.blue_score{return .Err(.ArchiveHistoryUnavailable)}
+  cur=parent
+ }
+ if reverse.len()==0||reverse[reverse.len()-1].hash!=a.low{return .Err(.ArchiveHistoryUnavailable)}
+ let chain:Vec<kaspa.peersync.ChainEntry>=[]
+ for i in 0..reverse.len(){chain.push(reverse[reverse.len()-1-i].clone())}
+ // Reuse the existing exact upstream exponentially stepped target
+ // and lowest ancestor >= target blue-score algorithm, including zero
+ // limit (Some(0) never matches a nonempty locator length).
+ let .Some(out)=kaspa.peersync.build_locator(chain,limit)else{return .Err(.Bounds)}
+ .Ok(move out)
+}
+pub fn plan(a:Archive,raw:[u8])->Result<Plan,Error>{
+ if a.pin!=archive_pin(){return .Err(.Source)}
+ if raw.len()>MAX_REQUEST_BYTES{return .Err(.Bounds)}
+ let .Some(m)=kaspa.peerstream.decode_envelope(raw,MAX_REQUEST_BYTES)else{return .Err(.Malformed)}
+ if m.response_id!=0{return .Err(.Route)}
+ if m.payload_field!=10&&m.payload_field!=46{return .Err(.Unsupported)}
+ let .Some(request)=kaspa.peersync.decode_payload(m.payload_field,m.payload)else{return .Err(.Malformed)}
+ let .Some(canonical)=kaspa.peersync.encode_payload(request)else{return .Err(.Malformed)}
+ let .Some(w)=kaspa.peerstream.encode_envelope(m,MAX_REQUEST_BYTES)else{return .Err(.Malformed)}
+ if canonical!=m.payload||w!=raw{return .Err(.Malformed)}
+ let route=m.request_id
+ if request is .RequestRelayBlocks(ids){
+  if ids.len()>MAX_ROWS{return .Err(.Bounds)}
+  let rows:Vec<RelayRow>=[];let total:u64=0;let stop=Stop.Complete;let missing:Option<Vec<u8>>=.None
+  // Original relay handler sequentially gets a full block and enqueues.
+  // Missing status/body throws immediately; prior successful responses
+  // exist as a prefix, no NotFound message or fabricated continuation.
+  for id in ids{
+   let .Some(i)=index(a.rows,id)else{stop=.ArchiveUnknown;missing=.Some(id.clone());break}
+   let .Some(b)=a.rows[i].block else{stop=.ArchiveBodyUnavailable;missing=.Some(id.clone());break}
+   let .Some(response)=emit(2,route,b)else{return .Err(.Bounds)}
+   if response.len()>MAX_WIRE-total{return .Err(.Bounds)}
+   total+=response.len();rows.push(RelayRow{id:id.clone(),raw:move response})
+  }
+  return .Ok(Plan{source:a.pin.clone(),request:cp(raw),kind:.RelayBlocks,route:route,requested:ids.clone(),relay_rows:move rows,
+   locator:[],locator_wire:.None,stop:stop,missing:move missing,response_bytes:total})
+ }
+ if request is .RequestBlockLocator(r){
+  let hashes=match locator(a,r.high,r.limit){.Ok(v)=>v,.Err(e)=>return .Err(e)}
+  let .Some(payload)=kaspa.peersync.encode_payload(.BlockLocator(hashes.clone()))else{return .Err(.Bounds)}
+  let .Some(response)=emit(5,route,payload)else{return .Err(.Bounds)}
+  let total=response.len()
+  return .Ok(Plan{source:a.pin.clone(),request:cp(raw),kind:.Locator,route:route,requested:[r.high.clone()],relay_rows:[],
+   locator:move hashes,locator_wire:.Some(move response),stop:.Complete,missing:.None,response_bytes:total})
+ }
+ .Err(.Unsupported)
+}

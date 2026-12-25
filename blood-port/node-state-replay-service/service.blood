@@ -1,0 +1,390 @@
+// Callable offline replay service. No network, authentication provider,
+// wallet, signing, block admission, or full consensus authority.
+namespace kaspa.node_replay_service
+
+pub const MAX_INTENT:u64=4194304
+@derive(Copy)
+pub enum Error {
+    NotOffline,MissingCheckpointAuthority,MissingIntentAuthority,IntentDigestMismatch,
+    InvalidSnapshot,InvalidClaim,InvalidIntent,Bounds,ReceiptMismatch,
+    Persistence(kaspa.replay_persistence.Error),CommitUnknown
+}
+@derive(Copy,Eq)
+pub enum Scope {OfflineClaimOnly}
+pub struct Claim {
+    revision:u64,
+    checkpoint:[u8;32],
+    root:[u8;32],
+    marker_digest:[u8;32]
+}
+// Explicit external authority; never serialized into portable intent.
+// Caller is responsible for establishing it offline. These flags and a
+// matching digest are not cryptographic authorization or a consensus proof.
+@derive(Copy)
+pub struct OfflineAuthority {
+    offline_only:bool,
+    checkpoint_authenticated:bool
+}
+pub struct Authorization {
+    offline_only:bool,
+    intent_authenticated:bool,
+    expected_intent_digest:[u8;32],
+    start:OfflineAuthority,
+    chain:kaspa.chain_replay.Authority,
+    steps:Vec<kaspa.replay_driver.Authority>
+}
+pub struct ReplayStep {
+    predecessor:[u8;32],
+    checkpoint:[u8;32],
+    expected_before:[u8;32],
+    expected_after:[u8;32],
+    pov:u64,
+    sources:Vec<kaspa.replay_driver.Source>,
+    refs:Vec<kaspa.replay_driver.AcceptedRef>,
+    items:Vec<kaspa.replay_driver.Item>
+}
+pub struct Intent {
+    preimage:Vec<u8>,
+    claim:Claim,
+    steps:Vec<ReplayStep>,
+    roster:Vec<kaspa.chain_replay.SourceLink>
+}
+pub struct Status {
+    priv claim:Claim,
+    priv marker:kaspa.replay_persistence.Marker,
+    priv image_digest:[u8;32],
+    priv records:u64
+}
+pub fn evidence_scope(_s:Status)->Scope {.OfflineClaimOnly}
+pub fn claim(s:Status)->Claim {s.claim.clone()}
+pub fn persisted_receipt(s:Status)->Vec<u8>{s.marker.receipt.clone()}
+pub fn state_count(s:Status)->u64{s.records}
+pub fn snapshot_digest(s:Status)->[u8;32]{s.image_digest}
+
+fn push(mut v:Vec<u8>,s:[u8]){for b in s {v.push(b)}}
+fn copy_bytes(s:[u8])->Vec<u8>{let v:Vec<u8>=[];push(mut v,s);move v}
+fn bytes32(s:[u8])->[u8;32]{let a:[u8;32]=[0u8;32];for i in 0..32 {a[i]=s[i]};a}
+fn number(mut v:Vec<u8>,n:u64){for i in 0..8 {v.push(((n>>(8*i))&255).to_u8())}}
+fn read(v:[u8],p:u64,w:u64)->u64{
+    let n:u64=0;for i in 0..w {n=n|(v[p+i].to_u64()<<(8*i))};n
+}
+fn hash(domain:[u8],data:[u8])->Option<[u8;32]>{
+    let h:[u8;32]=[0u8;32]
+    if (try std.crypto.blake2b_keyed_into(domain,data,mut h)) is .Err {return .None}
+    .Some(h)
+}
+pub fn intent_digest(raw:[u8])->Option<[u8;32]>{
+    if raw.len()>MAX_INTENT{return .None}
+    hash(b"BloodReplayIntentV1",raw)
+}
+fn id_valid(v:[u8;32])->bool{v!=[0u8;32] && v!=[254u8;32]}
+fn same_claim(a:Claim,b:Claim)->bool{
+    a.revision==b.revision && a.checkpoint==b.checkpoint && a.root==b.root && a.marker_digest==b.marker_digest
+}
+fn authority(a:OfflineAuthority)->Option<Error>{
+    if !a.offline_only{return .Some(.NotOffline)}
+    if !a.checkpoint_authenticated{return .Some(.MissingCheckpointAuthority)}
+    .None
+}
+// Reconstruct a complete actual logical witness directly from canonical
+// physical snapshot bytes, independent of a previously retained witness.
+// The existing canonical snapshot decoder validates its own CRC/order/row
+// widths. The existing key/value decoders parse each actual UTXO entry.
+// No legacy record fallback or unknown metadata is admitted.
+pub fn snapshot_witness(s:kaspa.persist.Snapshot)->Result<kaspa.journalstate.Witness,Error>{
+    let raw=kaspa.persist.encode(s)
+    if raw.len()<25 || raw.len()>kaspa.persist.MAX_IMAGE_BYTES{return .Err(.InvalidSnapshot)}
+    let .Ok(reopened)=kaspa.persist.decode(raw) else{return .Err(.InvalidSnapshot)}
+    if kaspa.persist.encode(reopened)!=raw{return .Err(.InvalidSnapshot)}
+    let end=raw.len()-4;let n=read(raw,17,4)
+    if n>kaspa.persist.MAX_ROWS{return .Err(.Bounds)}
+    let at:u64=21
+    let rows:Vec<kaspa.utxostate.Record>=[]
+    let meta:Vec<kaspa.persist.Row>=[]
+    for _ in 0..n {
+        if end-at<6{return .Err(.InvalidSnapshot)}
+        let k=read(raw,at,2);let v=read(raw,at+2,4);at+=6
+        if k==0 || k>end-at || v>end-at-k{return .Err(.InvalidSnapshot)}
+        let key=raw[at..at+k];let value=raw[at+k..at+k+v]
+        at+=k+v
+        if key[0]==27{
+            let .Some(outpoint)=kaspa.utxokey.decode_key(key[1..k]) else{return .Err(.InvalidSnapshot)}
+            let .Some(enc)=kaspa.utxokey.encode_key(outpoint.tx_id,outpoint.index) else{return .Err(.InvalidSnapshot)}
+            if enc!=key[1..k]{return .Err(.InvalidSnapshot)}
+            let .Some(d)=kaspa.utxovalue.decode_entry(value,false) else{return .Err(.InvalidSnapshot)}
+            if d.legacy || kaspa.utxovalue.encode_entry(d.entry,false)!=.Some(copy_bytes(value)){
+                return .Err(.InvalidSnapshot)
+            }
+            let e=d.entry
+            rows.push(kaspa.utxostate.Record{tx_id:outpoint.tx_id.clone(),index:outpoint.index,amount:e.amount,
+                script_version:e.version,script:e.script.clone(),daa_score:e.block_daa_score,
+                coinbase:e.is_coinbase,covenant_id:e.covenant_id.clone()})
+        } else {
+            meta.push(kaspa.persist.Row{key:copy_bytes(key),value:copy_bytes(value)})
+        }
+    }
+    if at!=end{return .Err(.InvalidSnapshot)}
+    let w=kaspa.journalstate.Witness{records:move rows,metadata:move meta}
+    if !kaspa.journalstate.valid_witness(s,kaspa.persist.revision(s),w){return .Err(.InvalidSnapshot)}
+    .Ok(move w)
+}
+fn make_status(s:kaspa.persist.Snapshot,m:kaspa.replay_persistence.Marker,w:kaspa.journalstate.Witness)
+    ->Result<Status,Error>{
+    let .Some(h)=hash(b"BloodReplaySnapshotV1",kaspa.persist.encode(s)) else{return .Err(.ReceiptMismatch)}
+    .Ok(Status{claim:Claim{revision:kaspa.persist.revision(s),checkpoint:m.checkpoint,root:m.root,marker_digest:m.digest},
+        marker:m.clone(),image_digest:h,records:w.records.len()})
+}
+// Stable state status, independent of whether an exact replay had to append
+// or was idempotently observed. Never emits "admitted" or "consensus valid".
+pub fn status_bytes(s:Status)->Vec<u8>{
+    let out=copy_bytes(b"BRSERVICE01")
+    out.push(1) // OfflineClaimOnly; no other scope supported.
+    number(mut out,s.claim.revision)
+    push(mut out,s.claim.checkpoint);push(mut out,s.claim.root);push(mut out,s.claim.marker_digest)
+    push(mut out,s.image_digest);number(mut out,s.records)
+    let m=kaspa.replay_persistence.marker_bytes(s.marker)
+    number(mut out,m.len());push(mut out,m)
+    move out
+}
+pub fn inspect_snapshot(s:kaspa.persist.Snapshot,c:Claim,a:OfflineAuthority)->Result<Status,Error>{
+    if authority(a) is .Some(e){return .Err(e)}
+    if kaspa.persist.revision(s)!=c.revision || !id_valid(c.checkpoint){return .Err(.InvalidClaim)}
+    let w=snapshot_witness(s)
+    if w is .Err(e){return .Err(e)}
+    let .Ok(witness)=w else{return .Err(.InvalidSnapshot)}
+    let verified=kaspa.replay_persistence.verify_witness(s,c.revision,witness,c.checkpoint,c.root,a.checkpoint_authenticated)
+    if verified is .Err(e){return .Err(.Persistence(e))}
+    let .Ok(m)=verified else{return .Err(.InvalidSnapshot)}
+    if m.digest!=c.marker_digest{return .Err(.InvalidClaim)}
+    make_status(s,m,witness)
+}
+// Portable intent has no trust bits, candidate admission claim, filenames or
+// ability to cause I/O on decode. Its caller must retain and authenticate the
+// exact bytes and original external context before mutation/restart.
+fn proposal_ok(x:Intent)->bool{
+    if x.preimage.len()==0 || x.preimage.len()>kaspa.persist.MAX_IMAGE_BYTES ||
+        x.steps.len()==0 || x.steps.len()>kaspa.chain_replay.MAX_STEPS ||
+        x.roster.len()==0 || x.roster.len()>kaspa.chain_replay.MAX_TOTAL_SOURCES ||
+        !id_valid(x.claim.checkpoint){return false}
+    let .Ok(s)=kaspa.persist.decode(x.preimage) else{return false}
+    if kaspa.persist.revision(s)!=x.claim.revision || kaspa.persist.encode(s)!=x.preimage{return false}
+    let wire:u64=0;let tx:u64=0;let sources:u64=0
+    for step in x.steps {
+        if step.sources.len()==0 || step.sources.len()>kaspa.replay_driver.MAX_SOURCES ||
+            step.sources.len()>kaspa.chain_replay.MAX_TOTAL_SOURCES-sources ||
+            step.refs.len()==0 || step.refs.len()!=step.items.len() ||
+            step.items.len()>kaspa.chain_replay.MAX_TOTAL_TX-tx{return false}
+        tx+=step.items.len();sources+=step.sources.len()
+        for item in step.items{
+            if item.wire.len()==0 || item.wire.len()>kaspa.chain_replay.MAX_TOTAL_WIRE-wire{return false}
+            wire+=item.wire.len()
+        }
+    }
+    sources==x.roster.len()
+}
+pub fn encode_intent(x:Intent)->Result<Vec<u8>,Error>{
+    if !proposal_ok(x){return .Err(.InvalidIntent)}
+    let out=copy_bytes(b"BRSREQ001")
+    number(mut out,x.preimage.len());push(mut out,x.preimage)
+    number(mut out,x.claim.revision);push(mut out,x.claim.checkpoint);push(mut out,x.claim.root);push(mut out,x.claim.marker_digest)
+    number(mut out,x.steps.len())
+    for step in x.steps{
+        push(mut out,step.predecessor);push(mut out,step.checkpoint)
+        push(mut out,step.expected_before);push(mut out,step.expected_after);number(mut out,step.pov)
+        number(mut out,step.sources.len())
+        for s in step.sources{push(mut out,s.hash);number(mut out,s.header_daa);number(mut out,s.median_ms)}
+        number(mut out,step.refs.len())
+        for r in step.refs{number(mut out,r.source);number(mut out,r.ordinal);push(mut out,r.id);push(mut out,r.full_hash)}
+        number(mut out,step.items.len())
+        for i in step.items{
+            number(mut out,i.source);number(mut out,i.ordinal);number(mut out,i.wire.len());push(mut out,i.wire)
+        }
+    }
+    number(mut out,x.roster.len())
+    for l in x.roster{push(mut out,l.checkpoint);push(mut out,l.source)}
+    if out.len()>MAX_INTENT{return .Err(.Bounds)}
+    .Ok(move out)
+}
+struct Reader{raw:Vec<u8>,at:u64}
+fn take(mut r:Reader,n:u64)->Option<Vec<u8>>{
+    if n>r.raw.len()-r.at{return .None}
+    let b=copy_bytes(r.raw[r.at..r.at+n]);r.at+=n;.Some(move b)
+}
+fn u64_read(mut r:Reader)->Option<u64>{
+    let .Some(v)=take(mut r,8) else{return .None}
+    .Some(read(v,0,8))
+}
+fn h_read(mut r:Reader)->Option<[u8;32]>{
+    let .Some(v)=take(mut r,32) else{return .None}
+    .Some(bytes32(v))
+}
+fn read_step(mut r:Reader,tx_remaining:u64,src_remaining:u64,wire_remaining:u64)->Option<ReplayStep>{
+    let .Some(prev)=h_read(mut r) else{return .None}
+    let .Some(cp)=h_read(mut r) else{return .None}
+    let .Some(before)=h_read(mut r) else{return .None}
+    let .Some(after)=h_read(mut r) else{return .None}
+    let .Some(pov)=u64_read(mut r) else{return .None}
+    let .Some(n)=u64_read(mut r) else{return .None}
+    if n==0 || n>kaspa.replay_driver.MAX_SOURCES || n>src_remaining{return .None}
+    let src:Vec<kaspa.replay_driver.Source>=[]
+    for _ in 0..n{
+        let .Some(h)=h_read(mut r) else{return .None}
+        let .Some(d)=u64_read(mut r) else{return .None}
+        let .Some(m)=u64_read(mut r) else{return .None}
+        src.push(kaspa.replay_driver.Source{hash:h,header_daa:d,median_ms:m})
+    }
+    let .Some(nrefs)=u64_read(mut r) else{return .None}
+    if nrefs==0 || nrefs>tx_remaining{return .None}
+    let refs:Vec<kaspa.replay_driver.AcceptedRef>=[]
+    for _ in 0..nrefs{
+        let .Some(s)=u64_read(mut r) else{return .None}
+        let .Some(o)=u64_read(mut r) else{return .None}
+        let .Some(id)=h_read(mut r) else{return .None}
+        let .Some(full)=h_read(mut r) else{return .None}
+        refs.push(kaspa.replay_driver.AcceptedRef{source:s,ordinal:o,id:id,full_hash:full})
+    }
+    let .Some(ni)=u64_read(mut r) else{return .None}
+    if ni!=nrefs{return .None}
+    let items:Vec<kaspa.replay_driver.Item>=[]
+    let remaining=wire_remaining
+    for _ in 0..ni{
+        let .Some(s)=u64_read(mut r) else{return .None}
+        let .Some(o)=u64_read(mut r) else{return .None}
+        let .Some(len)=u64_read(mut r) else{return .None}
+        if len==0 || len>remaining{return .None}
+        let .Some(w)=take(mut r,len) else{return .None}
+        items.push(kaspa.replay_driver.Item{source:s,ordinal:o,wire:move w});remaining-=len
+    }
+    .Some(ReplayStep{predecessor:prev,checkpoint:cp,expected_before:before,expected_after:after,pov:pov,
+        sources:move src,refs:move refs,items:move items})
+}
+pub fn decode_intent(raw:[u8])->Result<Intent,Error>{
+    if raw.len()>MAX_INTENT || raw.len()<17 || raw[0..9]!=b"BRSREQ001"{return .Err(.InvalidIntent)}
+    let r=Reader{raw:copy_bytes(raw),at:9}
+    let .Some(n)=u64_read(mut r) else{return .Err(.InvalidIntent)}
+    if n==0 || n>kaspa.persist.MAX_IMAGE_BYTES{return .Err(.Bounds)}
+    let .Some(pre)=take(mut r,n) else{return .Err(.InvalidIntent)}
+    let .Some(rev)=u64_read(mut r) else{return .Err(.InvalidIntent)}
+    let .Some(cp)=h_read(mut r) else{return .Err(.InvalidIntent)}
+    let .Some(root)=h_read(mut r) else{return .Err(.InvalidIntent)}
+    let .Some(md)=h_read(mut r) else{return .Err(.InvalidIntent)}
+    let claim=Claim{revision:rev,checkpoint:cp,root:root,marker_digest:md}
+    let .Some(ns)=u64_read(mut r) else{return .Err(.InvalidIntent)}
+    if ns==0 || ns>kaspa.chain_replay.MAX_STEPS{return .Err(.Bounds)}
+    let tx=kaspa.chain_replay.MAX_TOTAL_TX;let sr=kaspa.chain_replay.MAX_TOTAL_SOURCES
+    let wire=kaspa.chain_replay.MAX_TOTAL_WIRE
+    let steps:Vec<ReplayStep>=[]
+    for _ in 0..ns{
+        let .Some(s)=read_step(mut r,tx,sr,wire) else{return .Err(.InvalidIntent)}
+        tx-=s.items.len();sr-=s.sources.len()
+        for item in s.items{wire-=item.wire.len()}
+        steps.push(move s)
+    }
+    let .Some(nr)=u64_read(mut r) else{return .Err(.InvalidIntent)}
+    if nr!=kaspa.chain_replay.MAX_TOTAL_SOURCES-sr{return .Err(.InvalidIntent)}
+    let roster:Vec<kaspa.chain_replay.SourceLink>=[]
+    for _ in 0..nr{
+        let .Some(c)=h_read(mut r) else{return .Err(.InvalidIntent)}
+        let .Some(s)=h_read(mut r) else{return .Err(.InvalidIntent)}
+        roster.push(kaspa.chain_replay.SourceLink{checkpoint:c,source:s})
+    }
+    if r.at!=raw.len(){return .Err(.InvalidIntent)}
+    let x=Intent{preimage:move pre,claim:move claim,steps:move steps,roster:move roster}
+    let .Ok(canonical)=encode_intent(x) else{return .Err(.InvalidIntent)}
+    if canonical!=raw{return .Err(.InvalidIntent)}
+    .Ok(move x)
+}
+fn authorize(raw:[u8],a:Authorization)->Result<Intent,Error>{
+    if !a.offline_only{return .Err(.NotOffline)}
+    if authority(a.start) is .Some(e){return .Err(e)}
+    if !a.intent_authenticated{return .Err(.MissingIntentAuthority)}
+    if intent_digest(raw)!=.Some(a.expected_intent_digest){return .Err(.IntentDigestMismatch)}
+    if !a.chain.predecessor_authenticated || !a.chain.checkpoint_path_authenticated ||
+        !a.chain.source_order_authenticated{return .Err(.MissingCheckpointAuthority)}
+    let decoded=decode_intent(raw)
+    if decoded is .Err(e){return .Err(e)}
+    let .Ok(x)=decoded else{return .Err(.InvalidIntent)}
+    if a.steps.len()!=x.steps.len(){return .Err(.MissingIntentAuthority)}
+    .Ok(move x)
+}
+// Reconstruct actual private checked plan from complete retained portable
+// preimage/intent. Authority is supplied independently at every retry.
+pub fn prepare_intent(raw:[u8],a:Authorization)->Result<kaspa.replay_persistence.Plan,Error>{
+    let x=authorize(raw,a)
+    if x is .Err(e){return .Err(e)}
+    let .Ok(intent)=x else{return .Err(.InvalidIntent)}
+    let .Ok(s)=kaspa.persist.decode(intent.preimage) else{return .Err(.InvalidSnapshot)}
+    let checked=inspect_snapshot(s,intent.claim,a.start)
+    if checked is .Err(e){return .Err(e)}
+    let .Ok(obs)=checked else{return .Err(.InvalidClaim)}
+    if !same_claim(claim(obs),intent.claim){return .Err(.InvalidClaim)}
+    let w=snapshot_witness(s)
+    let .Ok(witness)=w else{return .Err(.InvalidSnapshot)}
+    let steps:Vec<kaspa.chain_replay.Step>=[]
+    for i in 0..intent.steps.len(){
+        let step=intent.steps[i]
+        steps.push(kaspa.chain_replay.Step{predecessor:step.predecessor,checkpoint:step.checkpoint,
+            expected_before:step.expected_before,expected_after:step.expected_after,pov:step.pov,
+            sources:step.sources.clone(),refs:step.refs.clone(),items:step.items.clone(),authority:a.steps[i]})
+    }
+    let res=kaspa.replay_persistence.restore(intent.preimage,intent.claim.revision,witness,intent.claim.checkpoint,
+        intent.claim.root,steps,intent.roster,a.chain)
+    if res is .Err(e){return .Err(.Persistence(e))}
+    let .Ok(p)=res else{return .Err(.InvalidIntent)}
+    .Ok(move p)
+}
+// Service entry points all return the same canonical observed state status
+// format. No "accepted block" flag can be created by the API.
+pub fn initialize(cp_path:str,wal_path:str,rows:[kaspa.utxostate.Record],c:Claim,a:OfflineAuthority)
+    ->Result<Status,Error> needs {std.sys.Fs}{
+    if authority(a) is .Some(e){return .Err(e)}
+    if c.revision!=0 || c.marker_digest!=[0u8;32] || !id_valid(c.checkpoint){return .Err(.InvalidClaim)}
+    let r=kaspa.replay_persistence.create(cp_path,wal_path,rows,c.checkpoint,c.root,a.checkpoint_authenticated)
+    if r is .Err(e){return .Err(.Persistence(e))}
+    let .Ok(s)=r else{return .Err(.CommitUnknown)}
+    let .Ok(status)=inspect_snapshot(s,c,a) else{return .Err(.CommitUnknown)}
+    .Ok(move status)
+}
+// Actual clean fully revalidated state with no retained in-memory witness.
+// Caller must supply independent expected checkpoint/root/revision/receipt
+// digest: disk contents alone cannot generate the authoritative claim.
+pub fn reopen(cp_path:str,wal_path:str,c:Claim,a:OfflineAuthority)->Result<Status,Error> needs {std.sys.Fs}{
+    if authority(a) is .Some(e){return .Err(e)}
+    let .Ok(r)=kaspa.journal.recover(cp_path,wal_path) else{return .Err(.InvalidSnapshot)}
+    if r.incomplete_tail{return .Err(.Persistence(.IncompleteTail))}
+    inspect_snapshot(r.snapshot,c,a)
+}
+fn finish(o:kaspa.replay_persistence.Outcome)->Result<Status,Error>{
+    if !(o.status is .AfterClean){return .Err(.CommitUnknown)}
+    let .Ok(w)=snapshot_witness(o.snapshot) else{return .Err(.CommitUnknown)}
+    let .Ok(s)=make_status(o.snapshot,o.marker,w) else{return .Err(.CommitUnknown)}
+    .Ok(move s)
+}
+pub fn execute(cp:str,wal:str,raw:[u8],a:Authorization)->Result<Status,Error> needs {std.sys.Fs}{
+    let checked=prepare_intent(raw,a)
+    if checked is .Err(e){return .Err(e)}
+    let .Ok(p)=checked else{return .Err(.InvalidIntent)}
+    let r=kaspa.replay_persistence.commit(cp,wal,p)
+    if r is .Err(e){return .Err(.Persistence(e))}
+    let .Ok(o)=r else{return .Err(.CommitUnknown)}
+    finish(o)
+}
+pub fn inverse(cp:str,wal:str,raw:[u8],a:Authorization,
+    inverse_authorized:bool)->Result<Status,Error> needs {std.sys.Fs}{
+    // Explicit separate caller authorization mandatory for inverse; exact
+    // original request remains externally authenticated and fully replayed.
+    if !inverse_authorized{return .Err(.MissingIntentAuthority)}
+    let checked=prepare_intent(raw,a)
+    if checked is .Err(e){return .Err(e)}
+    let .Ok(p)=checked else{return .Err(.InvalidIntent)}
+    let .Ok(s)=kaspa.persist.decode(kaspa.replay_persistence.after_image(p)) else{return .Err(.InvalidSnapshot)}
+    let reverse=kaspa.replay_persistence.prepare_inverse(s,p)
+    if reverse is .Err(e){return .Err(.Persistence(e))}
+    let .Ok(inv)=reverse else{return .Err(.InvalidIntent)}
+    // Actual underlying journal compares exact before/after image. This
+    // allows an exact inverse retry but never rolls back a later generation.
+    let r=kaspa.replay_persistence.commit(cp,wal,inv)
+    if r is .Err(e){return .Err(.Persistence(e))}
+    let .Ok(o)=r else{return .Err(.CommitUnknown)}
+    finish(o)
+}

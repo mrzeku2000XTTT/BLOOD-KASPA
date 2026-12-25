@@ -1,0 +1,157 @@
+namespace kaspa.node_replay_service
+
+fn driver_authority()->kaspa.replay_driver.Authority{
+    kaspa.replay_driver.Authority{roots_authenticated:true,source_contexts_authenticated:true,
+        accepted_refs_authenticated:true,replay:kaspa.replay_orchestrator.Trust{
+        utxo_view_complete:true,source_order_authenticated:true,remaining_source_rules_complete:true,coinbase_accounting_resolved:true}}
+}
+fn offline()->OfflineAuthority {OfflineAuthority{offline_only:true,checkpoint_authenticated:true}}
+fn start()->Claim {Claim{revision:0,checkpoint:[1u8;32],root:bytes32(root_0()),marker_digest:[0u8;32]}}
+fn end()->Claim {Claim{revision:1,checkpoint:[3u8;32],root:bytes32(root_2()),marker_digest:bytes32(both_digest())}}
+fn old_at_new_revision()->Claim {Claim{revision:2,checkpoint:[1u8;32],root:bytes32(root_0()),marker_digest:[0u8;32]}}
+fn auth(raw:[u8])->Authorization{
+    let .Some(h)=intent_digest(raw) else {
+        return Authorization{offline_only:false,intent_authenticated:false,expected_intent_digest:[0u8;32],start:offline(),
+            chain:kaspa.chain_replay.Authority{predecessor_authenticated:false,checkpoint_path_authenticated:false,source_order_authenticated:false},steps:[]}
+    }
+    Authorization{offline_only:true,intent_authenticated:true,expected_intent_digest:h,start:offline(),
+        chain:kaspa.chain_replay.Authority{predecessor_authenticated:true,checkpoint_path_authenticated:true,source_order_authenticated:true},
+        steps:[driver_authority(),driver_authority()]}
+}
+fn step_view(s:kaspa.chain_replay.Step)->ReplayStep{
+    ReplayStep{predecessor:s.predecessor,checkpoint:s.checkpoint,expected_before:s.expected_before,expected_after:s.expected_after,
+        pov:s.pov,sources:s.sources.clone(),refs:s.refs.clone(),items:s.items.clone()}
+}
+fn proposal()->Intent{
+    Intent{preimage:expected_initial_snapshot(),claim:start(),steps:[step_view(step_0()),step_view(step_1())],
+        roster:[kaspa.chain_replay.SourceLink{checkpoint:[2u8;32],source:[9u8;32]},
+            kaspa.chain_replay.SourceLink{checkpoint:[3u8;32],source:[8u8;32]}]}
+}
+fn equivalent(w:kaspa.journalstate.Witness,expected:[kaspa.utxostate.Record])->bool{
+    let .Ok(a)=kaspa.utxostate.from_rows(w.records) else{return false}
+    let .Ok(b)=kaspa.utxostate.from_rows(expected) else{return false}
+    kaspa.utxostate.equal(a,b)
+}
+test "vm native fixture intent canonical exact Python bytes and bounded decode" {
+    let .Ok(enc)=encode_intent(proposal()) else{assert false;return}
+    assert enc==expected_request()
+    assert intent_digest(enc)==.Some(bytes32(expected_request_digest()))
+    let .Ok(decoded)=decode_intent(enc) else{assert false;return}
+    assert encode_intent(decoded) is .Ok
+    let .Ok(reencoded)=encode_intent(decoded) else{assert false;return}
+    assert enc==reencoded && same_claim(decoded.claim,start())
+    assert decoded.steps.len()==2 && decoded.steps[1].items[0].wire==step_1().items[0].wire
+    assert decode_intent(enc[0..enc.len()-1]) is .Err(.InvalidIntent)
+    enc.push(0)
+    assert decode_intent(enc) is .Err(.InvalidIntent)
+    let bad=expected_request()
+    for i in 9..17{bad[i]=255}
+    assert decode_intent(bad) is .Err(.Bounds)
+}
+test "vm raw physical witness and exact independent initial final inverse status" {
+    let .Ok(s0)=kaspa.persist.decode(expected_initial_snapshot()) else{assert false;return}
+    let .Ok(s1)=kaspa.persist.decode(expected_final_snapshot()) else{assert false;return}
+    let .Ok(s2)=kaspa.persist.decode(expected_inverse_snapshot()) else{assert false;return}
+    let .Ok(w0)=snapshot_witness(s0) else{assert false;return}
+    let .Ok(w1)=snapshot_witness(s1) else{assert false;return}
+    assert equivalent(w0,rows_0()) && equivalent(w1,rows_2())
+    let .Ok(a)=inspect_snapshot(s0,start(),offline()) else{assert false;return}
+    let .Ok(b)=inspect_snapshot(s1,end(),offline()) else{assert false;return}
+    let .Ok(c)=inspect_snapshot(s2,old_at_new_revision(),offline()) else{assert false;return}
+    assert evidence_scope(a)==.OfflineClaimOnly && evidence_scope(b)==.OfflineClaimOnly && evidence_scope(c)==.OfflineClaimOnly
+    assert status_bytes(a)==expected_initial_status() && status_bytes(b)==expected_final_status()
+    assert status_bytes(c)==expected_inverse_status()
+    assert persisted_receipt(a).len()==0 && persisted_receipt(b)==both_bytes()
+    assert state_count(a)==2 && state_count(b)==4
+}
+test "vm snapshot witness refuses legacy row even if physical checksum and shape valid" {
+    let r=rows_0()[0]
+    let .Some(key)=kaspa.utxokey.encode_key(r.tx_id,r.index) else{assert false;return}
+    let .Some(v)=kaspa.utxovalue.encode_entry(kaspa.utxovalue.Entry{amount:r.amount,version:r.script_version,
+        script:r.script.clone(),block_daa_score:r.daa_score,is_coinbase:r.coinbase,covenant_id:.None},true)
+        else{assert false;return}
+    let k:Vec<u8>=[27];push(mut k,key)
+    let .Ok(s)=kaspa.persist.initial([kaspa.persist.Row{key:move k,value:move v}]) else{assert false;return}
+    assert snapshot_witness(s) is .Err(.InvalidSnapshot)
+}
+test "vm independent offline checkpoint and exact externally approved intent gates" {
+    let .Ok(s)=kaspa.persist.decode(expected_initial_snapshot()) else{assert false;return}
+    let a=offline();a.offline_only=false
+    assert inspect_snapshot(s,start(),a) is .Err(.NotOffline)
+    a.offline_only=true;a.checkpoint_authenticated=false
+    assert inspect_snapshot(s,start(),a) is .Err(.MissingCheckpointAuthority)
+    let c=start();c.marker_digest=[5u8;32]
+    assert inspect_snapshot(s,c,offline()) is .Err(.InvalidClaim)
+    let raw=expected_request();let z=auth(raw);z.offline_only=false
+    assert prepare_intent(raw,z) is .Err(.NotOffline)
+    z.offline_only=true;z.intent_authenticated=false
+    assert prepare_intent(raw,z) is .Err(.MissingIntentAuthority)
+    z.intent_authenticated=true;z.expected_intent_digest=[8u8;32]
+    assert prepare_intent(raw,z) is .Err(.IntentDigestMismatch)
+    z.expected_intent_digest=bytes32(expected_request_digest());z.steps=[]
+    assert prepare_intent(raw,z) is .Err(.MissingIntentAuthority)
+}
+test "vm later missing coinbase source authority never yields a private plan" {
+    let raw=expected_request();let a=auth(raw)
+    a.steps[1].replay.coinbase_accounting_resolved=false
+    assert prepare_intent(raw,a) is .Err(.Persistence(.ChainRejected(.DriverFailure(1,.MissingCoinbaseContext))))
+}
+test "native offline service replay from retained portable intent reopen retry and inverse exact" {
+    provide {std.sys.Host} {
+        let dir=std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let cp=dir.join("node.snap")?;let wal=dir.join("node.wal")?;let intent_path=dir.join("intent")?
+        let c=start();c.root=[9u8;32]
+        assert initialize(cp,wal,rows_0(),c,offline()) is .Err(.Persistence(.BeforeRootMismatch))
+        assert (try std.sys.Fs.lstat(cp)) is .Err && (try std.sys.Fs.lstat(wal)) is .Err
+        let .Ok(s)=initialize(cp,wal,rows_0(),start(),offline()) else{assert false;return}
+        assert status_bytes(s)==expected_initial_status() && std.sys.Fs.read(cp)?==expected_initial_snapshot()
+        let .Ok(raw)=encode_intent(proposal()) else{assert false;return}
+        std.sys.Fs.write_durable(intent_path,raw,std.os.SyncMode.Stable)?
+        // Only canonical retained bytes plus independent expected digest and
+        // caller-supplied external authority are passed on each fresh call.
+        let renewed=std.sys.Fs.read(intent_path)?
+        let a=auth(renewed);a.expected_intent_digest=bytes32(expected_request_digest())
+        let .Ok(first)=execute(cp,wal,renewed,a) else{assert false;return}
+        assert evidence_scope(first)==.OfflineClaimOnly && status_bytes(first)==expected_final_status()
+        let recovered=kaspa.journal.recover(cp,wal)
+        let .Ok(r)=recovered else{assert false;return}
+        assert r.frames==1 && kaspa.persist.encode(r.snapshot)==expected_final_snapshot()
+        let saved=std.sys.Fs.read(wal)?
+        let .Ok(observed)=reopen(cp,wal,end(),offline()) else{assert false;return}
+        assert status_bytes(observed)==expected_final_status()
+        let .Ok(retry)=execute(cp,wal,std.sys.Fs.read(intent_path)?,a) else{assert false;return}
+        assert status_bytes(retry)==status_bytes(observed) && std.sys.Fs.read(wal)?==saved
+        assert inverse(cp,wal,renewed,a,false) is .Err(.MissingIntentAuthority)
+        assert std.sys.Fs.read(wal)?==saved
+        let .Ok(undo)=inverse(cp,wal,std.sys.Fs.read(intent_path)?,a,true) else{assert false;return}
+        assert status_bytes(undo)==expected_inverse_status()
+        let .Ok(reopened)=reopen(cp,wal,old_at_new_revision(),offline()) else{assert false;return}
+        assert status_bytes(reopened)==status_bytes(undo)
+        let .Ok(r2)=kaspa.journal.recover(cp,wal) else{assert false;return}
+        assert r2.frames==2 && kaspa.persist.encode(r2.snapshot)==expected_inverse_snapshot()
+        let after=std.sys.Fs.read(wal)?
+        let .Ok(again)=inverse(cp,wal,std.sys.Fs.read(intent_path)?,a,true) else{assert false;return}
+        assert status_bytes(again)==status_bytes(undo) && std.sys.Fs.read(wal)?==after
+        assert execute(cp,wal,renewed,a) is .Err(.Persistence(.Diverged))
+        assert std.sys.Fs.read(wal)?==after
+    }
+}
+test "native wrong later root or intent tamper no durable mutation under fresh service calls" {
+    provide {std.sys.Host} {
+        let dir=std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let cp=dir.join("node.snap")?;let wal=dir.join("node.wal")?
+        let .Ok(s)=initialize(cp,wal,rows_0(),start(),offline()) else{assert false;return}
+        assert status_bytes(s)==expected_initial_status()
+        let before_cp=std.sys.Fs.read(cp)?;let before_wal=std.sys.Fs.read(wal)?
+        let raw=expected_request();let a=auth(raw);raw[raw.len()-1]^=1
+        assert execute(cp,wal,raw,a) is .Err(.IntentDigestMismatch)
+        let p=proposal();p.steps[1].expected_after=[5u8;32]
+        let .Ok(bad)=encode_intent(p) else{assert false;return}
+        assert execute(cp,wal,bad,auth(bad)) is .Err(.Persistence(.ChainRejected(.DriverFailure(1,.AfterRootMismatch))))
+        assert std.sys.Fs.read(cp)?==before_cp && std.sys.Fs.read(wal)?==before_wal
+        let .Ok(clean)=reopen(cp,wal,start(),offline()) else{assert false;return}
+        assert status_bytes(clean)==expected_initial_status()
+    }
+}

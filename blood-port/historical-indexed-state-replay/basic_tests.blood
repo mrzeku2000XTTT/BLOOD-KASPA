@@ -1,0 +1,91 @@
+namespace kaspa.historical_indexed
+test "known validation declines, unsupported work is never a fabricated rejection" {
+    assert decline(.MissingInput(1,2,3))==.Some(DeclineReason.MissingOutpoint)
+    assert decline(.Immature(1,2))==.Some(DeclineReason.Immature)
+    assert decline(.WrongMass(1,2,3,4))==.Some(DeclineReason.MassCommitment)
+    assert decline(.InvalidSignature(1,2,0))==.Some(DeclineReason.InvalidSignature)
+    assert decline(.InvalidSignatureEncoding(1,2,0))==.Some(DeclineReason.InvalidSignatureEncoding)
+    assert decline(.UnsupportedSpentScript(1,2)).is_none()
+    assert decline(.SignatureArithmetic(1,2,0)).is_none()
+    assert decline(.Mass(1,2)).is_none()
+    assert decline(.OutputCollision(1,2)).is_none()
+}
+fn hex_bytes(s:str)->Vec<u8>{
+    let b:Vec<u8>=[]
+    for i in 0..s.len()/2{
+        let a=s.byte(2*i);let c=s.byte(2*i+1)
+        b.push((if a>=97{a-87}else{a-48})*16+(if c>=97{c-87}else{c-48}))
+    };move b
+}
+fn read_number(bytes:[u8],offset:u64,n:u64)->u64{
+    let result:u64=0
+    for i in 0..n{result=result|(bytes[offset+i].to_u64()<<(i*8))}
+    result
+}
+fn decode_seed(bytes:[u8])->Vec<kaspa.utxostate.Record>{
+    let result:Vec<kaspa.utxostate.Record>=[]
+    let pos:u64=0
+    while pos<bytes.len(){
+        if bytes.len()-pos<63{return []}
+        let len=read_number(bytes,pos+55,8)
+        if len>bytes.len()-pos-63||bytes[pos+52]>1{return []}
+        let a:Vec<u8>=[];a.push_bytes(bytes[pos..pos+32])
+        let script:Vec<u8>=[];script.push_bytes(bytes[pos+63..pos+63+len])
+        result.push(kaspa.utxostate.Record{tx_id:move a,index:read_number(bytes,pos+32,4).to_u32(),amount:read_number(bytes,pos+44,8),
+           script_version:read_number(bytes,pos+53,2).to_u16(),script:move script,daa_score:read_number(bytes,pos+36,8),coinbase:bytes[pos+52]==1,covenant_id:.None})
+        pos+=63+len
+    }
+    move result
+}
+test "packed fixture seed parser rejects truncated or invalid bool data" {
+    assert decode_seed([0u8;62]).len()==0
+    let b:[u8;63]=[0u8;63];b[52]=2
+    assert decode_seed(b).len()==0
+}
+fn synthetic_row(n:u64,index:u32,amount:u64)->kaspa.utxostate.Record{
+    let id:Vec<u8>=[]
+    for i in 0..8{id.push(((n>>(i*8))&255).to_u8())}
+    for _ in 0..24{id.push(0)}
+    kaspa.utxostate.Record{tx_id:move id,index:index,amount:amount,script_version:0,
+       script:vec([0x51]),daa_score:5,coinbase:false,covenant_id:.None}
+}
+test "exact indexed outpoint, independent clone and atomic checked update" {
+    let a=synthetic_row(1,0,10)
+    let b=synthetic_row(1,4294967295,20)
+    let c=synthetic_row(2,0,30)
+    let .Ok(s)=index_from_rows([b.clone(),a.clone(),c.clone()]) else{assert false;return}
+    assert index_count(s)==3 && index_payload(s)==192
+    let .Some(old)=index_lookup(s,a.tx_id,a.index) else{assert false;return}
+    assert exact(old,a)
+    let .Some(old_b)=index_lookup(s,b.tx_id,b.index) else{assert false;return}
+    assert old_b.amount==20
+    assert index_lookup(s,b.tx_id,1).is_none() && index_lookup(s,[0u8;31],0).is_none()
+    let d=synthetic_row(3,1,40)
+    let a2=synthetic_row(1,0,11)
+    let .Ok(next)=index_apply(s,kaspa.utxostate.Diff{remove:[a.clone()],add:[a2.clone(),d.clone()]}) else{assert false;return}
+    assert index_count(next)==4 && index_count(s)==3
+    let .Some(v)=index_lookup(next,a.tx_id,0) else{assert false;return}
+    assert v.amount==11
+    let .Some(v0)=index_lookup(s,a.tx_id,0) else{assert false;return}
+    assert v0.amount==10 && index_lookup(s,d.tx_id,d.index).is_none()
+    let .Ok(reversed)=index_apply(next,kaspa.utxostate.Diff{remove:[a2.clone(),d.clone()],add:[a.clone()]}) else{assert false;return}
+    assert index_count(reversed)==3 && index_payload(reversed)==192
+    let r=index_rows(reversed);let q=index_rows(s)
+    assert r.len()==q.len()
+    for i in 0..r.len(){assert exact(r[i],q[i])}
+}
+test "indexed malformed duplicate collision mismatch and missing removal fail closed" {
+    let a=synthetic_row(1,0,10)
+    let b=synthetic_row(2,0,20)
+    let a2=synthetic_row(1,0,11)
+    assert index_from_rows([a.clone(),a.clone()]) is .Err(.Duplicate)
+    let invalid=synthetic_row(3,1,0)
+    assert index_from_rows([invalid.clone()]) is .Err(.Malformed)
+    let .Ok(s)=index_from_rows([a.clone()]) else{assert false;return}
+    assert index_apply(s,kaspa.utxostate.Diff{remove:[a2.clone()],add:[]}) is .Err(.RemovalMismatch)
+    assert index_apply(s,kaspa.utxostate.Diff{remove:[b.clone()],add:[]}) is .Err(.MissingRemoval)
+    assert index_apply(s,kaspa.utxostate.Diff{remove:[a.clone(),a.clone()],add:[]}) is .Err(.Duplicate)
+    assert index_apply(s,kaspa.utxostate.Diff{remove:[],add:[b.clone(),b.clone()]}) is .Err(.Duplicate)
+    assert index_apply(s,kaspa.utxostate.Diff{remove:[],add:[a2.clone()]}) is .Err(.UnremovedOutput)
+    assert index_count(s)==1
+}

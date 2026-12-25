@@ -1,0 +1,274 @@
+// Offline bounded request planner. Only already pinned, real fixed-PoW
+// verified bundle rows can be revealed; no network or consensus admission.
+namespace kaspa.tn10_frontier
+
+pub const MAX_ROWS:u64=512
+pub const MAX_IDS:u64=4096
+pub const MAX_BATCH:u64=64
+@derive(Copy,Eq)
+pub enum Error{Binding,Bounds,Malformed(u64),UnknownVerifiedHeader,HistoryMismatch,Topology,Route,Encoding}
+@derive(Copy,Eq)
+pub enum Kind{DirectParent,HigherParent,DeclaredPruningReference}
+@derive(Copy,Eq)
+pub enum Wait{DirectReferences,AncestorFrontier,HigherReferences,AuthenticatedHistory}
+struct Row{ id:Vec<u8>,direct:Vec<u64>,higher:Vec<u64>,declared_pruning:u64 }
+pub struct Request{
+    pub id:Vec<u8>,pub kind:Kind,pub known_verified_not_visible:bool,
+    pub direct_occurrences:u64,pub higher_occurrences:u64,pub declared_pruning_occurrences:u64,
+    pub earliest_row:u64,pub affected_rows:Vec<u64>
+}
+pub struct RowWait{
+    pub row:u64,pub id:Vec<u8>,pub wait:Wait,
+    pub missing_direct:Vec<Vec<u8>>,pub missing_higher:Vec<Vec<u8>>,pub unresolved_direct_frontier:Vec<Vec<u8>>,
+    pub direct_parents_visible:bool,pub observed_ancestry_complete:bool,pub explicit_higher_visible:bool,
+    pub declared_pruning_reference_visible:bool,
+    pub proof_verified_in_bundle:bool,pub predecessor_status_authenticated:bool,
+    pub processing_pruning_authenticated:bool,pub historical_clock_verified:bool,
+    pub daa_window_authenticated:bool,pub pmt_window_authenticated:bool,
+    pub full_pool_window_hint_available:bool,pub conditional_window_anchor:u64,pub conditional_window_links:u64,
+    pub conditional_daa_capacity_deficit:u64,pub conditional_daa_minimum_deficit:u64,pub conditional_median_capacity_deficit:u64,
+    pub ibd_body_fetch_allowed:bool,pub live_admission_allowed:bool
+}
+pub struct DryRunBatch{
+    pub request_id:u32,pub payload_field:u32,pub ids:Vec<Vec<u8>>,
+    pub nested_payload:Vec<u8>,pub envelope:Vec<u8>,pub transmission_allowed:bool
+}
+pub struct Summary{
+    pub bundle_pin:Vec<u8>,
+    pub visible_count:u64,pub request_count:u64,pub external_direct_count:u64,
+    pub external_higher_only_count:u64,pub external_declared_pruning_only_count:u64,pub local_reveal_count:u64,
+    pub direct_ready_count:u64,pub ancestry_ready_count:u64,pub full_context_ready_count:u64,
+    pub ibd_body_ready_count:u64,pub live_admission_count:u64
+}
+pub struct Scheduler{
+    priv pin:Vec<u8>,priv rows:Vec<Row>,priv ids:Vec<Vec<u8>>,
+    priv visible:Vec<u8>,priv window:kaspa.tn10_window_history.History
+}
+pub struct Plan{
+    priv pin:Vec<u8>,priv requests:Vec<Request>,priv relative_topological_order:Vec<u64>,
+    priv rows:Vec<RowWait>,priv batches:Vec<DryRunBatch>,priv summary:Summary
+}
+fn lookup(ids:[Vec<u8>],h:[u8])->Option<u64>{
+    if h.len()!=32{return .None}
+    for j in 0..ids.len(){if ids[j]==h{return .Some(j)}}
+    .None
+}
+fn copy_bytes(h:[u8])->Vec<u8>{let out:Vec<u8>=[];for x in h{out.push(x)};out}
+fn intern(mut ids:Vec<Vec<u8>>,h:[u8])->Option<u64>{
+    if h.len()!=32||h==Vec.filled(32,0u8)||h==Vec.filled(32,254u8){return .None}
+    if lookup(ids,h) is .Some(j){return .Some(j)}
+    if ids.len()>=MAX_IDS{return .None}
+    let j=ids.len();ids.push(copy_bytes(h));.Some(j)
+}
+fn raw_cmp(a:[u8],b:[u8])->std.Ordering{
+    for j in 0..32{if a[j]<b[j]{return .Less};if a[j]>b[j]{return .Greater}}
+    .Equal
+}
+fn names(ids:[Vec<u8>],items:[u64])->Vec<Vec<u8>>{
+    let out:Vec<Vec<u8>>=[]
+    for j in items{out.push(ids[j].clone())}
+    out
+}
+fn absent(s:Scheduler,j:u64)->bool{
+    if j>=s.rows.len(){return true}
+    s.visible[j]==0
+}
+// Rebuild only reference indices from exact immutable committed inputs.
+// No proof, DAG coloring, or historical numeric reconstruction duplicated.
+pub fn prepare(bundle:kaspa.tn10_bundle.VerifiedBundle,
+    input:Vec<kaspa.tn10_bundle.Input>)->Result<Scheduler,Error>{
+    let n=input.len()
+    if n==0||n>MAX_ROWS||n!=kaspa.tn10_bundle.count(bundle){return .Err(.Bounds)}
+    let .Some(pin)=kaspa.tn10_bundle.bundle_pin(input) else{return .Err(.Binding)}
+    if pin!=kaspa.tn10_bundle.committed_pin(bundle){return .Err(.Binding)}
+    // Actual previous verified window adapter, not supplied public flags.
+    let .Ok(history)=kaspa.tn10_window_history.from_verified_bundle(bundle,input) else{return .Err(.HistoryMismatch)}
+    if history.rows.len()!=n||history.capture_id_count!=n||!history.fixed_proof_bundle_checked||
+        history.current_processing_pruning_known||history.predecessor_status_authenticated||history.live_admission_allowed{
+        return .Err(.HistoryMismatch)
+    }
+    let ids:Vec<Vec<u8>>=[]
+    for x in input{ids.push(x.id.clone())}
+    let rows:Vec<Row>=[]
+    for i in 0..n{
+        let .Some(h)=kaspa.header.parse_preimage(input[i].preimage) else{return .Err(.Malformed(i))}
+        if h.level_counts.len()==0||h.level_counts[0]==0||h.level_counts[0]>16{return .Err(.Malformed(i))}
+        let direct:Vec<u64>=[];let higher:Vec<u64>=[];let pos:u64=0
+        for lv in 0..h.level_counts.len(){
+            for j in pos..pos+h.level_counts[lv]{
+                let .Some(k)=intern(mut ids,h.parents[32*j..32*(j+1)]) else{return .Err(.Malformed(i))}
+                if k<n&&k>=i{return .Err(.Topology)}
+                if lv==0{direct.push(k)}else{higher.push(k)}
+            }
+            pos+=h.level_counts[lv]
+        }
+        let .Some(pp)=intern(mut ids,h.pruning_point) else{return .Err(.Malformed(i))}
+        let w=history.rows[i]
+        if w.row!=i||w.bits_verified||w.pmt_verified||w.history_authenticated{return .Err(.HistoryMismatch)}
+        rows.push(Row{id:input[i].id.clone(),direct:move direct,higher:move higher,declared_pruning:pp})
+    }
+    .Ok(Scheduler{pin:move pin,rows:move rows,ids:move ids,visible:Vec.filled(n,0u8),window:history.clone()})
+}
+pub fn committed_pin(s:Scheduler)->Vec<u8>{s.pin.clone()}
+pub fn verified_pool_count(s:Scheduler)->u64{s.rows.len()}
+// Idempotent offline reveal of an already checked source row. Cannot satisfy
+// any genuinely external missing reference or inject a proof/status claim.
+pub fn reveal(mut s:Scheduler,id:[u8])->Result<bool,Error>{
+    let .Some(row)=lookup(s.ids,id) else{return .Err(.UnknownVerifiedHeader)}
+    if row>=s.rows.len(){return .Err(.UnknownVerifiedHeader)}
+    let changed=s.visible[row]==0
+    s.visible[row]=1
+    .Ok(changed)
+}
+// Bulk reveal uses prevalidated row indices; entirely reject invalid input
+// before modifying any visibility, no partial state on error.
+pub fn reveal_rows(mut s:Scheduler,rows:[u64])->Result<u64,Error>{
+    if rows.len()>MAX_ROWS{return .Err(.Bounds)}
+    for i in rows{if i>=s.rows.len(){return .Err(.UnknownVerifiedHeader)}}
+    let count:u64=0
+    for i in rows{if s.visible[i]==0{s.visible[i]=1;count+=1}}
+    .Ok(count)
+}
+fn sort_ids(s:Scheduler,mut v:Vec<u64>){v.sort_by{a,b=>raw_cmp(s.ids[a],s.ids[b])}}
+fn tier(d:u64,h:u64)->u64{if d>0{0}else{if h>0{1}else{2}}}
+fn kind(d:u64,h:u64)->Kind{if d>0{.DirectParent}else{if h>0{.HigherParent}else{.DeclaredPruningReference}}}
+fn add_request(mut occurrences:Vec<u64>,mut affects:Vec<Vec<u64>>,r:u64,id:u64){
+    occurrences[id]+=1
+    let len=affects[id].len()
+    if len==0||affects[id][len-1]!=r{let z=affects[id].clone();z.push(r);affects[id]=move z}
+}
+// Canonical plan: all missing explicit references deduplicated by raw hash;
+// direct first, higher next, declared-pruning reference last, then earliest
+// dependent source row and lexical raw hash. Implicit genesis fallback not
+// fabricated as an historical request.
+pub fn make_plan(s:Scheduler,batch_size:u64,first_request_id:u32)->Result<Plan,Error>{
+    if batch_size==0||batch_size>MAX_BATCH{return .Err(.Bounds)}
+    if first_request_id==0{return .Err(.Route)}
+    let n=s.rows.len();let total=s.ids.len()
+    let dc=Vec.filled(total,0u64);let hc=Vec.filled(total,0u64);let pc=Vec.filled(total,0u64)
+    let affected:Vec<Vec<u64>>=[]
+    for _ in 0..total{affected.push([])}
+    let visible_count:u64=0
+    for i in 0..n{
+        if s.visible[i]==0{continue}
+        visible_count+=1
+        let r=s.rows[i]
+        for j in r.direct{if absent(s,j){add_request(mut dc,mut affected,i,j)}}
+        for j in r.higher{if absent(s,j){add_request(mut hc,mut affected,i,j)}}
+        if absent(s,r.declared_pruning){add_request(mut pc,mut affected,i,r.declared_pruning)}
+    }
+    let rq:Vec<u64>=[]
+    for j in 0..total{if dc[j]+hc[j]+pc[j]>0{rq.push(j)}}
+    rq.sort_by{a,b=>
+        if tier(dc[a],hc[a])<tier(dc[b],hc[b]){.Less}
+        else if tier(dc[a],hc[a])>tier(dc[b],hc[b]){.Greater}
+        else if affected[a][0]<affected[b][0]{.Less}
+        else if affected[a][0]>affected[b][0]{.Greater}
+        else{raw_cmp(s.ids[a],s.ids[b])}
+    }
+    let requests:Vec<Request>=[]
+    let wire_ids:Vec<Vec<u8>>=[]
+    let higher_only:u64=0;let pruning_only:u64=0;let local_reveal:u64=0
+    for j in rq{
+        let k=kind(dc[j],hc[j])
+        if j<n{local_reveal+=1}
+        else{
+            if k is .DirectParent{wire_ids.push(s.ids[j].clone())}
+            else if k is .HigherParent{higher_only+=1}
+            else{pruning_only+=1}
+        }
+        requests.push(Request{id:s.ids[j].clone(),kind:k,known_verified_not_visible:j<n,
+            direct_occurrences:dc[j],higher_occurrences:hc[j],declared_pruning_occurrences:pc[j],
+            earliest_row:affected[j][0],affected_rows:affected[j].clone()})
+    }
+    // Kahn relative topological queue over only disclosed verified vertices.
+    // Unavailable ancestors are separately propagated as explicit blockers.
+    let indeg=Vec.filled(n,0u64);let done=Vec.filled(n,0u8)
+    let inherited:Vec<Vec<u64>>=[];for _ in 0..n{inherited.push([])}
+    for i in 0..n{
+        if s.visible[i]==0{continue}
+        for p in s.rows[i].direct{if !absent(s,p){indeg[i]+=1}}
+    }
+    let order:Vec<u64>=[];let waits:Vec<RowWait>=[]
+    let ready:u64=0;let ancestry_ready:u64=0
+    while order.len()<visible_count{
+        let best=n
+        for i in 0..n{
+            if s.visible[i]!=0&&done[i]==0&&indeg[i]==0{
+                if best==n||raw_cmp(s.ids[i],s.ids[best]) is .Less{best=i}
+            }
+        }
+        if best==n{return .Err(.Topology)}
+        done[best]=1;order.push(best)
+        let row=s.rows[best]
+        let md:Vec<u64>=[];let mh:Vec<u64>=[];let frontier:Vec<u64>=[]
+        for p in row.direct{
+            if absent(s,p){md.push(p);if !frontier.contains(p){frontier.push(p)}}
+            else{
+                if done[p]==0{return .Err(.Topology)}
+                for x in inherited[p]{if !frontier.contains(x){frontier.push(x)}}
+            }
+        }
+        for p in row.higher{if absent(s,p)&&!mh.contains(p){mh.push(p)}}
+        sort_ids(s,mut md);sort_ids(s,mut mh);sort_ids(s,mut frontier)
+        inherited[best]=frontier.clone()
+        let dr=md.len()==0;let ar=frontier.len()==0;let hr=mh.len()==0
+        if dr{ready+=1};if ar{ancestry_ready+=1}
+        let wait:Wait=if !dr{.DirectReferences}else if !ar{.AncestorFrontier}else if !hr{.HigherReferences}else{.AuthenticatedHistory}
+        // Full-pool conditional historical diagnostics are shown only after
+        // all verified rows are visible; no hidden source suffix masquerades
+        // as known runtime history. No diagnostic grants authority.
+        let all=visible_count==n
+        let w=s.window.rows[best]
+        let hint_anchor=if all{w.anchor}else{n}
+        let hint_links=if all{w.links}else{0}
+        let dd=if all{w.daa_capacity_deficit}else{661}
+        let dm=if all{w.daa_minimum_deficit}else{150}
+        let pd=if all{w.median_capacity_deficit}else{27}
+        waits.push(RowWait{row:best,id:row.id.clone(),wait:wait,missing_direct:names(s.ids,md),
+            missing_higher:names(s.ids,mh),unresolved_direct_frontier:names(s.ids,frontier),
+            direct_parents_visible:dr,observed_ancestry_complete:ar,explicit_higher_visible:hr,
+            declared_pruning_reference_visible:!absent(s,row.declared_pruning),proof_verified_in_bundle:true,
+            predecessor_status_authenticated:false,processing_pruning_authenticated:false,historical_clock_verified:false,
+            daa_window_authenticated:false,pmt_window_authenticated:false,full_pool_window_hint_available:all,
+            conditional_window_anchor:hint_anchor,conditional_window_links:hint_links,conditional_daa_capacity_deficit:dd,
+            conditional_daa_minimum_deficit:dm,conditional_median_capacity_deficit:pd,
+            ibd_body_fetch_allowed:false,live_admission_allowed:false})
+        for j in 0..n{
+            if s.visible[j]!=0&&done[j]==0&&s.rows[j].direct.contains(best){
+                if indeg[j]==0{return .Err(.Topology)}
+                indeg[j]-=1
+            }
+        }
+    }
+    // Offline canonical relay candidate requests, only truly external
+    // missing direct hashes. Local hidden rows need reveal, and higher/
+    // pruning context uses genuine history protocol not fabricated relay
+    // requests. No transmission or IBD body-fetch approval here.
+    let batches:Vec<DryRunBatch>=[];let offset:u64=0
+    while offset<wire_ids.len(){
+        let size=if wire_ids.len()-offset>batch_size{batch_size}else{wire_ids.len()-offset}
+        if batches.len()>4294967295u64-first_request_id.to_u64(){return .Err(.Route)}
+        let route=(first_request_id.to_u64()+batches.len()).to_u32()
+        let group:Vec<Vec<u8>>=[]
+        for j in offset..offset+size{group.push(wire_ids[j].clone())}
+        let message=kaspa.peersync.SyncPayload.RequestRelayBlocks(group.clone())
+        let field=kaspa.peersync.payload_field(message)
+        let .Some(payload)=kaspa.peersync.encode_payload(message) else{return .Err(.Encoding)}
+        let .Some(env)=kaspa.peerstream.encode_envelope(kaspa.peerstream.Envelope{
+            payload_field:field,request_id:route,response_id:0,payload:payload.clone()},65536) else{return .Err(.Encoding)}
+        batches.push(DryRunBatch{request_id:route,payload_field:field,ids:move group,nested_payload:move payload,
+            envelope:move env,transmission_allowed:false})
+        offset+=size
+    }
+    let summary=Summary{bundle_pin:s.pin.clone(),visible_count:visible_count,request_count:requests.len(),external_direct_count:wire_ids.len(),
+        external_higher_only_count:higher_only,external_declared_pruning_only_count:pruning_only,local_reveal_count:local_reveal,
+        direct_ready_count:ready,ancestry_ready_count:ancestry_ready,full_context_ready_count:0,ibd_body_ready_count:0,live_admission_count:0}
+    .Ok(Plan{pin:s.pin.clone(),requests:move requests,relative_topological_order:move order,rows:move waits,batches:move batches,summary:move summary})
+}
+pub fn plan_pin(p:Plan)->Vec<u8>{p.pin.clone()}
+pub fn requests(p:Plan)->Vec<Request>{p.requests.clone()}
+pub fn relative_order(p:Plan)->Vec<u64>{p.relative_topological_order.clone()}
+pub fn row_waits(p:Plan)->Vec<RowWait>{p.rows.clone()}
+pub fn dry_run_batches(p:Plan)->Vec<DryRunBatch>{p.batches.clone()}
+pub fn summary(p:Plan)->Summary{p.summary.clone()}

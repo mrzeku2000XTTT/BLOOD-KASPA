@@ -1,0 +1,214 @@
+// Restart-safe canonical current TN10 partial-window evidence checkpoint.
+// A checkpoint records evidence; durable bytes never confer consensus trust.
+namespace kaspa.tn10_window_checkpoint
+pub const MAX_BYTES:u64=262144
+@derive(Copy,Eq)
+pub enum Kind { GenesisOnly, MetadataOnly, FixedProofBundle }
+@derive(Copy,Eq)
+pub enum Error { Bounds,Malformed,PinMismatch,SourceMismatch,History(kaspa.tn10_window_history.Error),MissingTrustedCurrentHistory }
+pub struct Summary {
+    pub kind:Kind,pub source_pin:Vec<u8>,pub checkpoint_pin:Vec<u8>,
+    pub row:u64,pub row_count:u64,pub id:Vec<u8>,pub anchor_id:Vec<u8>,
+    pub suffix_links:u64,pub daa_samples:Vec<Vec<u8>>,pub median_samples:Vec<Vec<u8>>,
+    pub frontier:Vec<Vec<u8>>,pub declared_pruning_point:Vec<u8>,
+    pub exact_genesis_empty_cache:bool,pub fixed_declared_target_proofs_checked:bool,
+    pub predecessor_history_authenticated:bool,pub processing_pruning_adopted:bool,
+    pub can_import_current_cache:bool,pub live_admission:bool
+}
+pub struct Checkpoint { priv wire:Vec<u8>,priv summary:Summary }
+pub fn summary(c:Checkpoint)->Summary{c.summary.clone()}
+pub fn serialize(c:Checkpoint)->Vec<u8>{c.wire.clone()}
+fn bytes(a:[u8])->Vec<u8>{let out:Vec<u8>=[];for b in a{out.push(b)};out}
+fn sha(a:[u8])->Vec<u8>{bytes(std.crypto.sha256(a))}
+fn append(mut out:Vec<u8>,data:[u8]){for b in data{out.push(b)}}
+fn le(mut b:Vec<u8>,v:u64){for i in 0..8{b.push(((v>>(i*8))&255).to_u8())}}
+fn tag(k:Kind)->u8{if k is .GenesisOnly{0}else if k is .MetadataOnly{1}else{2}}
+fn start(kind:Kind,pin:[u8],row:u64,count:u64)->Vec<u8>{
+    let b:Vec<u8>=[75,66,87,67,80,48,48,49] // KBWCP001
+    b.push(tag(kind));append(mut b,pin);le(mut b,row);le(mut b,count);b
+}
+fn record(mut out:Vec<u8>,r:kaspa.tn10_window_history.Observed){
+    append(mut out,r.id);append(mut out,r.work_be)
+    le(mut out,r.blue_score);le(mut out,r.daa_score);le(mut out,r.timestamp);le(mut out,r.bits.to_u64())
+    append(mut out,r.pruning_point);le(mut out,r.direct.len())
+    for p in r.direct{append(mut out,p)}
+}
+// Independent digest of the entire ordered supplied metadata evidence,
+// not just the lossy latest row. This is content addressing, never trust.
+pub fn observed_source_pin(rows:[kaspa.tn10_window_history.Observed])->Option<Vec<u8>>{
+    if rows.len()==0||rows.len()>512{return .None}
+    let b:Vec<u8>=[75,66,87,77,69,48,48,49] // KBWME001
+    le(mut b,rows.len())
+    for r in rows{
+        if r.id.len()!=32||r.work_be.len()!=24||r.pruning_point.len()!=32||
+            r.direct.len()==0||r.direct.len()>16{return .None}
+        for p in r.direct{if p.len()!=32{return .None}}
+        record(mut b,r)
+    }
+    .Some(sha(b))
+}
+fn append_rows(mut out:Vec<u8>,rows:[kaspa.tn10_window_history.Observed],idx:[u64]){
+    le(mut out,idx.len());for j in idx{le(mut out,j);record(mut out,rows[j])}
+}
+fn names(rows:[kaspa.tn10_window_history.Observed],idx:[u64])->Vec<Vec<u8>>{
+    let out:Vec<Vec<u8>>=[];for i in idx{out.push(rows[i].id.clone())};out
+}
+fn finish_partial(kind:Kind,pin:Vec<u8>,rows:[kaspa.tn10_window_history.Observed],
+    h:kaspa.tn10_window_history.History,i:u64)->Result<Checkpoint,Error>{
+    if pin.len()!=32||i>=rows.len()||h.rows.len()!=rows.len()||h.live_admission_allowed||
+        h.predecessor_status_authenticated||h.current_processing_pruning_known||
+        ((kind is .FixedProofBundle)!=h.fixed_proof_bundle_checked)||kind is .GenesisOnly{return .Err(.SourceMismatch)}
+    let r=h.rows[i];let meta=rows[i]
+    if r.history_authenticated||r.bits_verified||r.pmt_verified||r.anchor>=rows.len(){return .Err(.SourceMismatch)}
+    let b=start(kind,pin,i,rows.len())
+    record(mut b,meta)
+    // Include anchor and exact selected parent identity (when available).
+    le(mut b,r.anchor);record(mut b,rows[r.anchor]);le(mut b,r.links)
+    if r.selected_parent is .Some(sp){b.push(1);le(mut b,sp);record(mut b,rows[sp])}else{b.push(0)}
+    for idx in [r.exact_members_if_valid.clone(),r.local_daa.clone(),r.local_median.clone(),
+        r.observed_daa.clone(),r.observed_median.clone()]{append_rows(mut b,rows,idx)}
+    for v in [r.newer_daa,r.newer_median,r.daa_capacity_deficit,r.median_capacity_deficit,r.daa_minimum_deficit]{le(mut b,v)}
+    le(mut b,r.frontier.len());for f in r.frontier{append(mut b,f)}
+    le(mut b,h.missing_direct_ids.len());for f in h.missing_direct_ids{append(mut b,f)}
+    if b.len()>MAX_BYTES{return .Err(.Bounds)}
+    let sum=Summary{kind:kind,source_pin:pin.clone(),checkpoint_pin:sha(b),row:i,row_count:rows.len(),
+        id:meta.id.clone(),anchor_id:rows[r.anchor].id.clone(),suffix_links:r.links,
+        daa_samples:names(rows,r.observed_daa),median_samples:names(rows,r.observed_median),
+        frontier:r.frontier.clone(),declared_pruning_point:meta.pruning_point.clone(),
+        exact_genesis_empty_cache:false,fixed_declared_target_proofs_checked:kind is .FixedProofBundle,
+        predecessor_history_authenticated:false,processing_pruning_adopted:false,
+        can_import_current_cache:false,live_admission:false}
+    .Ok(Checkpoint{wire:move b,summary:move sum})
+}
+pub fn checkpoint_observed(rows:Vec<kaspa.tn10_window_history.Observed>,expected_source:[u8],row:u64)->Result<Checkpoint,Error>{
+    let .Some(pin)=observed_source_pin(rows) else{return .Err(.Bounds)}
+    if expected_source.len()!=32||expected_source!=pin{return .Err(.SourceMismatch)}
+    let h=kaspa.tn10_window_history.diagnose(rows)
+    if h is .Err(e){return .Err(.History(e))}
+    let .Ok(out)=move h else{return .Err(.Malformed)}
+    finish_partial(.MetadataOnly,pin,rows,out,row)
+}
+fn extract(input:[kaspa.tn10_bundle.Input])->Option<Vec<kaspa.tn10_window_history.Observed>>{
+    let rows:Vec<kaspa.tn10_window_history.Observed>=[]
+    for x in input{
+        let .Some(h)=kaspa.header.parse_preimage(x.preimage) else{return .None}
+        if h.level_counts.len()==0{return .None}
+        let d:Vec<Vec<u8>>=[]
+        for j in 0..h.level_counts[0]{let p:Vec<u8>=[];for b in h.parents[j*32..(j+1)*32]{p.push(b)};d.push(move p)}
+        rows.push(kaspa.tn10_window_history.Observed{id:x.id.clone(),work_be:h.blue_work_be.clone(),
+            blue_score:h.blue_score,daa_score:h.daa_score,timestamp:h.timestamp,bits:h.bits,
+            direct:move d,pruning_point:h.pruning_point.clone()})
+    }
+    .Some(rows)
+}
+// The previous VerifiedBundle already measured each real declared-target
+// proof and validated the immutable ordered bundle pin. No second PoW loop.
+pub fn checkpoint_fixed_bundle(bundle:kaspa.tn10_bundle.VerifiedBundle,input:Vec<kaspa.tn10_bundle.Input>,
+    expected_source:[u8],row:u64)->Result<Checkpoint,Error>{
+    let pin=kaspa.tn10_bundle.committed_pin(bundle)
+    if expected_source.len()!=32||pin!=expected_source{return .Err(.SourceMismatch)}
+    let .Some(actual)=kaspa.tn10_bundle.bundle_pin(input) else{return .Err(.Bounds)}
+    if actual!=pin{return .Err(.SourceMismatch)}
+    let .Some(rows)=extract(input) else{return .Err(.Malformed)}
+    let h=kaspa.tn10_window_history.from_verified_bundle(bundle,input)
+    if h is .Err(e){return .Err(.History(e))}
+    let .Ok(out)=move h else{return .Err(.Malformed)}
+    finish_partial(.FixedProofBundle,pin,rows,out,row)
+}
+pub fn checkpoint_genesis(seed:kaspa.genesis_bootstrap.Bootstrap)->Result<Checkpoint,Error>{
+    let g=kaspa.tn10_window_history.genesis_witness(seed)
+    if g is .Err(e){return .Err(.History(e))}
+    let .Ok(w)=move g else{return .Err(.Malformed)}
+    let meta=kaspa.genesis_bootstrap.metadata(seed)
+    // Genesis gets a distinct canonical tag, exact header identity, empty
+    // windows and immutable genesis seed commitments. No current-cache flag.
+    let b=start(.GenesisOnly,w.id,0,1)
+    append(mut b,w.id);le(mut b,w.daa_score);le(mut b,w.bits.to_u64());le(mut b,w.timestamp)
+    append(mut b,meta.genesis_blue_work);le(mut b,meta.genesis_blue_score)
+    append(mut b,meta.header_utxo_commitment);append(mut b,meta.sequence.virtual_seq_commit)
+    append(mut b,meta.genesis_header_pruning_point)
+    append(mut b,meta.local_pruning_point)
+    le(mut b,w.daa_cache.len());le(mut b,w.median_cache.len())
+    let sum=Summary{kind:.GenesisOnly,source_pin:w.id.clone(),checkpoint_pin:sha(b),row:0,row_count:1,
+        id:w.id.clone(),anchor_id:w.id.clone(),suffix_links:0,daa_samples:[],median_samples:[],frontier:[],
+        declared_pruning_point:meta.genesis_header_pruning_point.clone(),exact_genesis_empty_cache:true,
+        fixed_declared_target_proofs_checked:false,predecessor_history_authenticated:false,
+        processing_pruning_adopted:false,can_import_current_cache:false,live_admission:false}
+    .Ok(Checkpoint{wire:move b,summary:move sum})
+}
+fn read64(a:[u8],pos:u64)->u64{
+    let v:u64=0;for i in 0..8{v|=a[pos+i].to_u64()<<(i*8)};v
+}
+fn check_prefix(data:[u8],expected:[u8],kind:Kind,source:[u8])->Result<u64,Error>{
+    if data.len()<57||data.len()>MAX_BYTES||expected.len()!=32||source.len()!=32{return .Err(.Bounds)}
+    if sha(data)!=expected{return .Err(.PinMismatch)}
+    if data[0..8]!=[75u8,66,87,67,80,48,48,49]||data[8]!=tag(kind){return .Err(.Malformed)}
+    if data[9..41]!=source{return .Err(.SourceMismatch)}
+    let row=read64(data,41);let count=read64(data,49)
+    if count==0||count>512||row>=count{return .Err(.Bounds)}
+    .Ok(row)
+}
+fn exact(rebuilt:Result<Checkpoint,Error>,data:[u8])->Result<Checkpoint,Error>{
+    if rebuilt is .Err(e){return .Err(e)}
+    let .Ok(c)=rebuilt.clone() else{return .Err(.Malformed)}
+    // Never hydrate arbitrary deserialized values into trusted structs.
+    // Re-derive and compare every byte; reject trailing, truncated,
+    // mutated, noncanonical or re-pinned false window records.
+    if c.wire!=data{return .Err(.SourceMismatch)}
+    .Ok(move c)
+}
+pub fn restore_observed(data:[u8],expected_checkpoint:[u8],rows:Vec<kaspa.tn10_window_history.Observed>,
+    independent_expected_source:[u8])->Result<Checkpoint,Error>{
+    let x=check_prefix(data,expected_checkpoint,.MetadataOnly,independent_expected_source)
+    if x is .Err(e){return .Err(e)}
+    let .Ok(i)=x else{return .Err(.Malformed)}
+    exact(checkpoint_observed(rows,independent_expected_source,i),data)
+}
+pub fn restore_fixed_bundle(data:[u8],expected_checkpoint:[u8],bundle:kaspa.tn10_bundle.VerifiedBundle,
+    input:Vec<kaspa.tn10_bundle.Input>,independent_expected_source:[u8])->Result<Checkpoint,Error>{
+    let x=check_prefix(data,expected_checkpoint,.FixedProofBundle,independent_expected_source)
+    if x is .Err(e){return .Err(e)}
+    let .Ok(i)=x else{return .Err(.Malformed)}
+    exact(checkpoint_fixed_bundle(bundle,input,independent_expected_source,i),data)
+}
+pub fn restore_genesis(data:[u8],expected_checkpoint:[u8],seed:kaspa.genesis_bootstrap.Bootstrap)->Result<Checkpoint,Error>{
+    let m=kaspa.genesis_bootstrap.metadata(seed)
+    let x=check_prefix(data,expected_checkpoint,.GenesisOnly,m.genesis_hash)
+    if x is .Err(e){return .Err(e)}
+    let .Ok(i)=x else{return .Err(.Malformed)}
+    if i!=0{return .Err(.Malformed)}
+    exact(checkpoint_genesis(seed),data)
+}
+// A real MLS comparison receipt does not authenticate the current sampled
+// cache or a newly adopted processing pruning point. Current complete
+// predecessor-history authority remains unavailable in this implementation.
+// Neither a durable file, genesis witness, nor superior proof permits
+// elevation to current trusted window state.
+@derive(Copy)
+pub struct BridgeAssessment {
+    pub exact_genesis_seed:bool,pub fixed_declared_target_evidence:bool,pub comparison_receipt_supplied:bool,
+    pub needs_authenticated_selected_parent_ancestry:bool,pub needs_complete_current_daa_cache:bool,
+    pub needs_complete_current_pmt_cache:bool,pub needs_adopted_processing_pruning:bool,
+    pub can_import_current_cache:bool
+}
+pub fn assess_current_bridge(checkpoint:Checkpoint,receipt:kaspa.pruningproofstructure.AuthenticationReceipt)->BridgeAssessment {
+    let s=summary(checkpoint)
+    let dep=kaspa.tn10_window_history.pruning_dependency(receipt)
+    BridgeAssessment{exact_genesis_seed:s.exact_genesis_empty_cache,fixed_declared_target_evidence:s.fixed_declared_target_proofs_checked,
+        comparison_receipt_supplied:dep.proof_context_supplied,
+        needs_authenticated_selected_parent_ancestry:!s.predecessor_history_authenticated,
+        needs_complete_current_daa_cache:!dep.proof_covers_current_window_history,
+        needs_complete_current_pmt_cache:!dep.proof_covers_current_window_history,
+        needs_adopted_processing_pruning:!dep.processing_pruning_known,
+        can_import_current_cache:false}
+}
+pub fn attempt_current_import(checkpoint:Checkpoint,receipt:kaspa.pruningproofstructure.AuthenticationReceipt)->Result<Checkpoint,Error>{
+    let a=assess_current_bridge(checkpoint,receipt)
+    if a.needs_authenticated_selected_parent_ancestry||a.needs_complete_current_daa_cache||
+       a.needs_complete_current_pmt_cache||a.needs_adopted_processing_pruning||!a.can_import_current_cache{
+        return .Err(.MissingTrustedCurrentHistory)
+    }
+    // Future integration must require sealed consensus state, never replace
+    // this refusal with a caller-supplied bool or content hash.
+    .Err(.MissingTrustedCurrentHistory)
+}

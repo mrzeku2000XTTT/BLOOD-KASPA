@@ -1,0 +1,157 @@
+// Actual DAG reachability over moving selected-parent interval tree.
+namespace kaspa.reachabilitypersistence
+
+struct Cover {rows:Vec<u64>}
+pub struct DagIndex {
+    priv tree:Tree,
+    priv covers:Vec<Cover>,
+    priv past:Vec<u8> // admission/merge membership + differential verification, never query fallback
+}
+fn zeros(n:u64)->Vec<u8> {
+    let out:Vec<u8>=[]
+    for j in 0..n{out.push(0)}
+    move out
+}
+pub fn dag_initialize(iv:Interval,depth:u64,slack:u64)->Option<DagIndex> {
+    let .Some(tree)=initialize(iv,depth,slack) else {return .None}
+    let past=zeros(MAX_VERTICES*MAX_VERTICES)
+    past[0]=1
+    .Some(DagIndex {tree:move tree,covers:[Cover {rows:[]}],past:move past})
+}
+pub fn dag_count(s:DagIndex)->u64 {count(s.tree)}
+pub fn dag_root(s:DagIndex)->u64 {reindex_root(s.tree)}
+pub fn dag_interval(s:DagIndex,row:u64)->Option<Interval> {row_interval(s.tree,row)}
+pub fn dag_height(s:DagIndex,row:u64)->Option<u64> {row_height(s.tree,row)}
+pub fn dag_stats(s:DagIndex)->Stats {stats(s.tree)}
+pub fn dag_cover(s:DagIndex,row:u64)->Option<Vec<u64>> {
+    if row>=dag_count(s){return .None}
+    .Some(s.covers[row].rows.clone())
+}
+pub fn dag_next_root(s:DagIndex,h:u64)->Option<(u64,u64)> {next_root(s.tree,h)}
+fn clone_dag(s:DagIndex)->DagIndex {
+    let cov:Vec<Cover>=[]
+    for c in s.covers{cov.push(Cover {rows:c.rows.clone()})}
+    DagIndex {tree:clone_tree(s.tree),covers:move cov,past:s.past.clone()}
+}
+fn graph_past(s:DagIndex,a:u64,b:u64)->bool {s.past[b*MAX_VERTICES+a]!=0}
+@derive(Copy)
+struct Search {found:bool,position:u64}
+// Pinned binary_search_descendant: an exact match on start or the
+// predecessor containing descendant's interval.
+fn search(t:Tree,ordered:[u64],desc:u64)->Search {
+    let p=t.intervals[desc].end
+    let lo:u64=0
+    let hi=ordered.len()
+    while lo<hi {
+        let mid=lo+(hi-lo)/2
+        if t.intervals[ordered[mid]].start<p{lo=mid+1}
+        else {hi=mid}
+    }
+    if lo<ordered.len()&&t.intervals[ordered[lo]].start==p{return Search {found:true,position:lo}}
+    if lo>0&&contains_raw(t.intervals[ordered[lo-1]],t.intervals[desc]){
+        return Search {found:true,position:lo-1}
+    }
+    Search {found:false,position:lo}
+}
+pub fn dag_chain_ancestor(s:DagIndex,a:u64,b:u64)->Option<bool> {
+    if a>=dag_count(s)||b>=dag_count(s){return .None}
+    .Some(contains_raw(s.tree.intervals[a],s.tree.intervals[b]))
+}
+pub fn dag_strict_chain_ancestor(s:DagIndex,a:u64,b:u64)->Option<bool> {
+    if a>=dag_count(s)||b>=dag_count(s){return .None}
+    .Some(strict_raw(s.tree.intervals[a],s.tree.intervals[b]))
+}
+fn reach(s:DagIndex,a:u64,b:u64)->bool {
+    if contains_raw(s.tree.intervals[a],s.tree.intervals[b]){return true}
+    search(s.tree,s.covers[a].rows,b).found
+}
+pub fn dag_ancestor(s:DagIndex,a:u64,b:u64)->Option<bool> {
+    if a>=dag_count(s)||b>=dag_count(s){return .None}
+    .Some(reach(s,a,b))
+}
+pub fn dag_next_chain(s:DagIndex,a:u64,b:u64)->Option<u64> {
+    if a>=dag_count(s)||b>=dag_count(s)||!strict_raw(s.tree.intervals[a],s.tree.intervals[b]){return .None}
+    let cs=children(s.tree,a)
+    let f=search(s.tree,cs,b)
+    if f.found {.Some(cs[f.position])}else{.None}
+}
+pub fn dag_validate(s:DagIndex)->bool {
+    let n=dag_count(s)
+    if !validate(s.tree)||s.covers.len()!=n{return false}
+    for row in 0..n {
+        let rows=s.covers[row].rows
+        for j in 0..rows.len() {
+            let c=rows[j]
+            if c>=n||!graph_past(s,row,c)||contains_raw(s.tree.intervals[row],s.tree.intervals[c]){return false}
+            if j>0&&s.tree.intervals[rows[j-1]].end>=s.tree.intervals[c].start{return false}
+        }
+    }
+    true
+}
+pub fn dag_verify_all(s:DagIndex)->bool {
+    if !dag_validate(s)||!verify_all(s.tree){return false}
+    for a in 0..dag_count(s) {
+        for b in 0..dag_count(s) {
+            if reach(s,a,b)!=graph_past(s,a,b){return false}
+        }
+    }
+    true
+}
+fn insert_cover(mut s:DagIndex,member:u64,new_row:u64)->bool {
+    let existing=s.covers[member].rows
+    let f=search(s.tree,existing,new_row)
+    if f.found{return false}
+    let out:Vec<u64>=[]
+    for j in 0..f.position{out.push(existing[j])}
+    out.push(new_row)
+    for j in f.position..existing.len(){out.push(existing[j])}
+    s.covers[member].rows=move out
+    true
+}
+// Full known direct-parent list. No pruning/deletion, missing or forward
+// parents, duplicate/related parents, or unstated selected parent.
+pub fn dag_append(mut s:DagIndex,sp:u64,parents:[u64])->Option<u64> {
+    let n=dag_count(s)
+    if n>=MAX_VERTICES||sp>=n||parents.len()==0||parents.len()>n{return .None}
+    let seen=false
+    for j in 0..parents.len() {
+        let p=parents[j]
+        if p>=n{return .None}
+        if p==sp{seen=true}
+        for k in 0..j {
+            if graph_past(s,p,parents[k])||graph_past(s,parents[k],p){return .None}
+        }
+    }
+    if !seen{return .None}
+    let stage=clone_dag(s)
+    // Moving-tree append may reclaim or shift historical intervals.
+    let .Some(row)=append(mut stage.tree,sp) else {return .None}
+    if row!=n{return .None}
+    stage.covers.push(Cover {rows:[]})
+    stage.past[n*MAX_VERTICES+n]=1
+    for p in parents {
+        for a in 0..n{if graph_past(stage,a,p){stage.past[n*MAX_VERTICES+a]=1}}
+    }
+    // Complete mergeset excluding selected parent. Existing covering
+    // memberships are unchanged by reindex because chain order is unchanged.
+    for a in 0..n {
+        if graph_past(stage,a,n)&&!graph_past(stage,a,sp) {
+            if !insert_cover(mut stage,a,n){return .None}
+        }
+    }
+    if !dag_validate(stage){return .None}
+    for a in 0..n+1{if reach(stage,a,n)!=graph_past(stage,a,n){return .None}}
+    s=move stage
+    .Some(n)
+}
+pub fn dag_hint(mut s:DagIndex,h:u64)->Option<u64> {
+    let stage=clone_dag(s)
+    let .Some(root)=hint(mut stage.tree,h) else {return .None}
+    // Preserve all covering row IDs in their previous order; allocations
+    // preserve selected-tree shape. Check structural/covering invariants
+    // on every move. Exhaustive all-pairs differential validation is an
+    // explicit separate verifier (used at oracle midpoint/final).
+    if root!=s.tree.root&&!dag_validate(stage){return .None}
+    s=move stage
+    .Some(root)
+}

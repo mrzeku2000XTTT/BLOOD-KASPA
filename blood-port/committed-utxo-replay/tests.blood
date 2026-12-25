@@ -1,0 +1,134 @@
+namespace kaspa.committedreplay
+
+priv fn repeated(n:u64,b:u8)->Vec<u8> {
+    let out:Vec<u8>=[]
+    for _ in 0..n {out.push(b)}
+    move out
+}
+priv fn append(mut out:Vec<u8>,input:[u8]) {
+    for i in 0..input.len() {out.push(input[i])}
+}
+priv fn le_idx(n:u64)->Vec<u8> {
+    let out:Vec<u8>=[]
+    for i in 0..8 {out.push(((n>>(8*i))&255).to_u8())}
+    move out
+}
+priv fn chain_hash(n:u64,b:u8)->kaspa.persist.Row {
+    let key:Vec<u8>=[20]
+    append(mut key,le_idx(n))
+    kaspa.persist.Row {key:move key,value:repeated(32,b)}
+}
+priv fn chain_index(n:u64,b:u8)->kaspa.persist.Row {
+    let key:Vec<u8>=[21]
+    append(mut key,repeated(32,b))
+    kaspa.persist.Row {key:move key,value:le_idx(n)}
+}
+priv fn top(n:u64)->kaspa.persist.Row {kaspa.persist.Row {key:[22],value:le_idx(n)}}
+priv fn marker(n:u8)->kaspa.persist.Row {kaspa.persist.Row {key:[28,1],value:[n,5,7]}}
+priv fn metadata0()->Vec<kaspa.persist.Row> {
+    [chain_hash(255,8),chain_index(255,8),top(255),marker(1)]
+}
+priv fn metadata1()->Vec<kaspa.persist.Row> {
+    [chain_hash(255,8),chain_index(255,8),chain_hash(256,9),chain_index(256,9),top(256),marker(2)]
+}
+priv fn old()->kaspa.journalstate.Witness {
+    kaspa.journalstate.Witness {records:[row_old(),row_other()],metadata:metadata0()}
+}
+priv fn new_witness()->kaspa.journalstate.Witness {
+    kaspa.journalstate.Witness {records:[row_other(),row_last(),row_coinbase()],metadata:metadata1()}
+}
+priv fn claims()->Vec<kaspa.acceptedstate.Accepted> {[fixture_cb(),fixture_a(),fixture_b()]}
+priv fn context()->kaspa.acceptedstate.Context {kaspa.acceptedstate.ten_bps_context(2000)}
+priv fn initial()->Result<kaspa.persist.Snapshot,kaspa.replay.Error> {kaspa.replay.open_initial(old().records,old().metadata)}
+priv fn first(s:kaspa.persist.Snapshot)->Result<Plan,Error> {
+    prepare(s,0,old(),claims(),context(),metadata1(),prior_root(),next_root())
+}
+priv fn correct_new(s:kaspa.persist.Snapshot)->bool {
+    kaspa.journalstate.valid_witness(s,1,new_witness())
+}
+priv fn correct_old(s:kaspa.persist.Snapshot,rev:u64)->bool {
+    kaspa.journalstate.valid_witness(s,rev,old())
+}
+priv fn wal_bytes(s:kaspa.persist.Snapshot,p:Plan)->Vec<u8> {
+    let wal=kaspa.journal.wal_header(s)
+    append(mut wal,frame(p))
+    move wal
+}
+
+test "pure exact committed transition independently checked roots and replayable net" {
+    let .Ok(s)=initial() else {assert false;return}
+    let .Ok(p)=first(s) else {assert false;return}
+    assert claimed_before(p)==prior_root()
+    assert claimed_after(p)==next_root()
+    assert fee_total(p)==200000
+    assert mass_totals(p)==[250000,599,1356]
+    let .Ok(before)=classify(p,s,kaspa.journal.wal_header(s)) else {assert false;return}
+    assert before.status is .BeforeClean
+    assert before.root==prior_root()
+    assert correct_old(before.snapshot,0)
+    let .Ok(after)=classify(p,s,wal_bytes(s,p)) else {assert false;return}
+    assert after.status is .AfterClean
+    assert after.root==next_root()
+    assert correct_new(after.snapshot)
+    assert kaspa.persist.encode(after.snapshot)==after_image(p)
+}
+
+test "pure refuse wrong predecessor and wrong successor roots" {
+    let .Ok(s)=initial() else {assert false;return}
+    let bogus=prior_root()
+    bogus[0]=bogus[0]^1
+    assert prepare(s,0,old(),claims(),context(),metadata1(),bogus,next_root()) is .Err(.BeforeRootMismatch)
+    let wrong=next_root()
+    wrong[31]=wrong[31]^1
+    assert prepare(s,0,old(),claims(),context(),metadata1(),prior_root(),wrong) is .Err(.AfterRootMismatch)
+    assert correct_old(s,0)
+}
+
+test "pure refuse accepted-witness tampering despite correct root claims" {
+    let .Ok(s)=initial() else {assert false;return}
+    let malformed=claims()
+    malformed[1].full_hash[0]=malformed[1].full_hash[0]^1
+    assert prepare(s,0,old(),malformed,context(),metadata1(),prior_root(),next_root()) is .Err(.TransitionRejected)
+    let invalid_old=old()
+    invalid_old.records[0].daa_score=1001
+    assert prepare(s,0,invalid_old,claims(),context(),metadata1(),prior_root(),next_root()) is .Err(.InvalidWitness)
+    assert prepare(s,1,old(),claims(),context(),metadata1(),prior_root(),next_root()) is .Err(.Stale)
+    assert correct_old(s,0)
+}
+
+test "pure restore exact canonical preimage and classify checkpoint rollover" {
+    let .Ok(s)=initial() else {assert false;return}
+    let .Ok(p)=restore(kaspa.persist.encode(s),0,old(),claims(),context(),metadata1(),prior_root(),next_root()) else {assert false;return}
+    let .Ok(next)=kaspa.persist.decode(after_image(p)) else {assert false;return}
+    let .Ok(reopened)=classify(p,next,wal_bytes(s,p)) else {assert false;return}
+    assert reopened.status is .AfterClean
+    assert reopened.root==next_root()
+    assert correct_new(reopened.snapshot)
+    let bad=kaspa.persist.encode(s)
+    bad[10]=bad[10]^1
+    assert restore(bad,0,old(),claims(),context(),metadata1(),prior_root(),next_root()) is .Err(.InvalidWitness)
+}
+
+test "pure matching incomplete tail yields prior root not claimed successor" {
+    let .Ok(s)=initial() else {assert false;return}
+    let .Ok(p)=first(s) else {assert false;return}
+    let wal=kaspa.journal.wal_header(s)
+    let f=frame(p)
+    append(mut wal,f[0..f.len()-1])
+    let .Ok(r)=classify(p,s,wal) else {assert false;return}
+    assert r.status is .BeforeMatchingTail
+    assert r.root==prior_root()
+    assert correct_old(r.snapshot,0)
+}
+
+test "native exact inverse receipt restores previous root at next generation" {
+    let .Ok(s)=initial() else {assert false;return}
+    let .Ok(p)=first(s) else {assert false;return}
+    let .Ok(current)=kaspa.persist.decode(after_image(p)) else {assert false;return}
+    let .Ok(back)=prepare_inverse(current,p) else {assert false;return}
+    assert claimed_before(back)==next_root()
+    assert claimed_after(back)==prior_root()
+    let .Ok(restored)=kaspa.persist.decode(after_image(back)) else {assert false;return}
+    assert correct_old(restored,2)
+    assert prepare_inverse(s,p) is .Err(.Stale)
+}

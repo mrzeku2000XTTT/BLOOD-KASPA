@@ -1,0 +1,108 @@
+namespace kaspa.committedreplay
+
+test "host full durable commit exact root recovery idempotence and inverse" {
+    provide {std.sys.Host} {
+        let dir=std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let cp=dir.join("state.snap")?
+        let wal=dir.join("state.wal")?
+        let wrong=prior_root()
+        wrong[0]=wrong[0]^1
+        assert create(cp,wal,old(),wrong) is .Err(.BeforeRootMismatch)
+        assert (try std.sys.Fs.lstat(cp)) is .Err
+        assert (try std.sys.Fs.lstat(wal)) is .Err
+        let .Ok(base)=create(cp,wal,old(),prior_root()) else {assert false;return}
+        let before_cp=std.sys.Fs.read(cp)?
+        let before_wal=std.sys.Fs.read(wal)?
+        let bad=next_root()
+        bad[0]=bad[0]^1
+        assert prepare(base,0,old(),claims(),context(),metadata1(),prior_root(),bad) is .Err(.AfterRootMismatch)
+        assert std.sys.Fs.read(cp)?==before_cp
+        assert std.sys.Fs.read(wal)?==before_wal
+
+        let .Ok(p)=first(base) else {assert false;return}
+        let .Ok(saved)=commit(cp,wal,p) else {assert false;return}
+        assert saved.status is .AfterClean
+        assert saved.root==next_root()
+        assert correct_new(saved.snapshot)
+        let raw=std.sys.Fs.read(wal)?
+        let .Ok(reopened)=inspect(cp,wal,p) else {assert false;return}
+        assert reopened.status is .AfterClean && reopened.root==next_root()
+        let .Ok(retry)=commit(cp,wal,p) else {assert false;return}
+        assert retry.root==next_root()
+        assert std.sys.Fs.read(wal)?==raw
+        let .Ok(rolled)=checkpoint(cp,wal,p) else {assert false;return}
+        assert rolled.status is .AfterClean && rolled.root==next_root()
+        assert std.sys.Fs.read(wal)?.len()==kaspa.journal.HEADER_BYTES
+
+        let .Ok(back)=prepare_inverse(saved.snapshot,p) else {assert false;return}
+        let .Ok(undo)=commit(cp,wal,back) else {assert false;return}
+        assert undo.status is .AfterClean && undo.root==prior_root()
+        assert correct_old(undo.snapshot,2)
+        assert commit(cp,wal,p) is .Err(.Diverged)
+        let .Ok(restored)=inspect(cp,wal,back) else {assert false;return}
+        assert restored.status is .AfterClean && restored.root==prior_root()
+    }
+}
+
+test "host explicit uncertain tail handling never silently advances root" {
+    provide {std.sys.Host} {
+        let dir=std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let cp=dir.join("state.snap")?
+        let wal=dir.join("state.wal")?
+        let .Ok(base)=create(cp,wal,old(),prior_root()) else {assert false;return}
+        let .Ok(p)=first(base) else {assert false;return}
+        let partial=kaspa.journal.wal_header(base)
+        let f=frame(p)
+        append(mut partial,f[0..f.len()-1])
+        std.sys.Fs.write(wal,partial)?
+        assert commit(cp,wal,p) is .Err(.IncompleteTail)
+        assert checkpoint(cp,wal,p) is .Err(.IncompleteTail)
+        let .Ok(observed)=inspect(cp,wal,p) else {assert false;return}
+        assert observed.status is .BeforeMatchingTail
+        assert observed.root==prior_root()
+        assert std.sys.Fs.read(wal)?==partial
+        // This explicit call represents synthetic reconciliation in the test,
+        // not automatic permission to discard any live journal.
+        let .Ok(clean)=discard_candidate_tail(cp,wal,p) else {assert false;return}
+        assert clean.status is .BeforeClean
+        assert clean.root==prior_root()
+        let .Ok(saved)=commit(cp,wal,p) else {assert false;return}
+        assert saved.status is .AfterClean && saved.root==next_root()
+        let bad=std.sys.Fs.read(wal)?
+        bad[bad.len()-1]=bad[bad.len()-1]^1
+        std.sys.Fs.write(wal,bad)?
+        assert inspect(cp,wal,p) is .Err(.JournalRejected)
+        assert discard_candidate_tail(cp,wal,p) is .Err(.JournalRejected)
+        assert std.sys.Fs.read(wal)?==bad
+    }
+}
+
+priv layer CommitmentCrash: std.sim.CutSweepTarget needs {std.sys.Fs} {
+    fn setup() fails {std.sys.IoError} {
+        if !(create("/cp","/wal",old(),prior_root()) is .Ok) {fail std.sys.io(std.sys.IoKind.Invalid,"setup")}
+    }
+    fn run() fails {std.sys.IoError} {
+        let .Ok(s)=initial() else {fail std.sys.io(std.sys.IoKind.Invalid,"base")}
+        let .Ok(p)=first(s) else {fail std.sys.io(std.sys.IoKind.Invalid,"prepare")}
+        if !(commit("/cp","/wal",p) is .Ok) {fail std.sys.io(std.sys.IoKind.Other {code:91},"cut")}
+    }
+    fn verify()->bool fails {std.sys.IoError} {
+        let .Ok(s)=initial() else {return false}
+        let .Ok(p)=first(s) else {return false}
+        let .Ok(o)=inspect("/cp","/wal",p) else {return false}
+        if o.status is .AfterClean {return o.root==next_root() && correct_new(o.snapshot)}
+        if o.status is .BeforeClean || o.status is .BeforeMatchingTail {return o.root==prior_root() && correct_old(o.snapshot,0)}
+        false
+    }
+}
+
+test "host simulated committed accepted transition cut sweep" {
+    provide {std.sim.SimDisk,std.sys.SimFs,CommitmentCrash} {
+        let s=std.sim.sim_fs_cut_sweep()?
+        dbg(s.edges());dbg(s.checks());dbg(s.first_bad())
+        assert s.baseline()
+        assert s.passed()
+    }
+}

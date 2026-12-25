@@ -1,0 +1,194 @@
+// Offline composition: actual parsed accepted transaction state transition +
+// exact MuHash + exact canonical durable journal. Claims are trusted external
+// consensus inputs, not self-authenticating commitments or spend authority.
+namespace kaspa.committedreplay
+
+@derive(Copy)
+pub enum Error {
+    InvalidWitness, InvalidRoot, BeforeRootMismatch, AfterRootMismatch,
+    StateRejected, TransitionRejected, JournalRejected, Stale,
+    Diverged, IncompleteTail, NeedsCheckpoint, CommitUnknown
+}
+
+// Private plan holds only validated artifacts; raw external claims never enter
+// the durable mutation API without passing actual logical transition and root
+// comparison against the claimed before and after roots.
+pub struct Plan {
+    priv journal:kaspa.journalstate.Plan,
+    priv before:kaspa.journalstate.Witness,
+    priv before_root:Vec<u8>,
+    priv after_root:Vec<u8>,
+    priv before_revision:u64,
+    priv diff:kaspa.utxostate.Diff,
+    priv is_inverse:bool,
+    priv fees:u64,
+    priv compute:u64,
+    priv transient:u64,
+    priv storage:u64
+}
+pub struct Outcome {
+    pub status:kaspa.journalstate.Status,
+    pub snapshot:kaspa.persist.Snapshot,
+    pub root:Vec<u8>
+}
+
+pub fn before_image(p:Plan)->Vec<u8> {kaspa.journalstate.before_image(p.journal)}
+pub fn after_image(p:Plan)->Vec<u8> {kaspa.journalstate.after_image(p.journal)}
+pub fn next_witness(p:Plan)->kaspa.journalstate.Witness {kaspa.journalstate.next_witness(p.journal)}
+pub fn claimed_before(p:Plan)->Vec<u8> {p.before_root.clone()}
+pub fn claimed_after(p:Plan)->Vec<u8> {p.after_root.clone()}
+pub fn fee_total(p:Plan)->u64 {p.fees}
+pub fn mass_totals(p:Plan)->[u64;3] {[p.storage,p.compute,p.transient]}
+pub fn frame(p:Plan)->Vec<u8> {kaspa.journalstate.planned_frame(p.journal)}
+
+priv fn bytes(data:[u8])->Vec<u8> {
+    let out:Vec<u8>=[]
+    for i in 0..data.len() {out.push(data[i])}
+    move out
+}
+
+priv fn canonical_root(s:kaspa.persist.Snapshot,rev:u64,w:kaspa.journalstate.Witness)->Option<Vec<u8>> {
+    if !kaspa.journalstate.valid_witness(s,rev,w) {return .None}
+    let .Ok(committed)=kaspa.utxocommitment.from_rows(w.records) else {return .None}
+    kaspa.utxocommitment.root(committed)
+}
+
+pub fn prepare(base:kaspa.persist.Snapshot, expected:u64,
+    old:kaspa.journalstate.Witness, accepted:[kaspa.acceptedstate.Accepted],
+    ctx:kaspa.acceptedstate.Context, new_meta:[kaspa.persist.Row],
+    authenticated_predecessor_root:[u8], expected_new_root:[u8])->Result<Plan,Error> {
+    if authenticated_predecessor_root.len()!=32 || expected_new_root.len()!=32 {return .Err(.InvalidRoot)}
+    if kaspa.persist.revision(base)!=expected {return .Err(.Stale)}
+    if !kaspa.journalstate.valid_witness(base,expected,old) {return .Err(.InvalidWitness)}
+    let .Ok(start)=kaspa.utxocommitment.from_rows(old.records) else {return .Err(.InvalidWitness)}
+    let .Some(root0)=kaspa.utxocommitment.root(start) else {return .Err(.StateRejected)}
+    if root0!=authenticated_predecessor_root {return .Err(.BeforeRootMismatch)}
+    let .Ok(accepted_result)=kaspa.acceptedstate.replay(kaspa.utxocommitment.current(start),accepted,ctx) else {
+        return .Err(.TransitionRejected)
+    }
+    let .Ok(rolling)=kaspa.utxocommitment.apply(start,accepted_result.net) else {return .Err(.StateRejected)}
+    if !kaspa.utxostate.equal(kaspa.utxocommitment.current(rolling),accepted_result.state) {return .Err(.StateRejected)}
+    let .Some(root1)=kaspa.utxocommitment.root(rolling) else {return .Err(.StateRejected)}
+    if root1!=expected_new_root {return .Err(.AfterRootMismatch)}
+    let .Ok(journal)=kaspa.journalstate.plan(base,expected,old,accepted_result.net,new_meta,false) else {return .Err(.JournalRejected)}
+    let next=kaspa.journalstate.next_witness(journal)
+    let .Ok(rebuilt)=kaspa.utxocommitment.from_rows(next.records) else {return .Err(.StateRejected)}
+    if !kaspa.utxostate.equal(kaspa.utxocommitment.current(rebuilt),accepted_result.state) {return .Err(.StateRejected)}
+    let .Some(full)=kaspa.utxocommitment.root(rebuilt) else {return .Err(.StateRejected)}
+    if full!=root1 {return .Err(.AfterRootMismatch)}
+    .Ok(Plan {journal:move journal,before:old.clone(),before_root:move root0,after_root:move root1,
+        before_revision:expected,diff:accepted_result.net.clone(),is_inverse:false,
+        fees:accepted_result.total_fees,compute:accepted_result.total_compute,
+        transient:accepted_result.total_transient,storage:accepted_result.total_storage})
+}
+
+// Restore from caller-retained bytes and exact original validation intent.
+// The external predecessor/header trust must be reestablished by the caller;
+// the serialized preimage alone is not proof of consensus validity.
+pub fn restore(preimage:[u8],expected:u64,old:kaspa.journalstate.Witness,
+    accepted:[kaspa.acceptedstate.Accepted],ctx:kaspa.acceptedstate.Context,new_meta:[kaspa.persist.Row],
+    prior_root:[u8],next_root:[u8])->Result<Plan,Error> {
+    let .Ok(base)=kaspa.persist.decode(preimage) else {return .Err(.InvalidWitness)}
+    prepare(base,expected,old,accepted,ctx,new_meta,prior_root,next_root)
+}
+
+// Revert only an exact committed forward plan, at its actual next revision.
+// The logical original state/root are restored at a *fresh* durable revision.
+pub fn prepare_inverse(base:kaspa.persist.Snapshot,forward:Plan)->Result<Plan,Error> {
+    if forward.is_inverse {return .Err(.TransitionRejected)}
+    if kaspa.persist.encode(base)!=after_image(forward) {return .Err(.Stale)}
+    let expected=kaspa.persist.revision(base)
+    let before=next_witness(forward)
+    let .Ok(start)=kaspa.utxocommitment.from_rows(before.records) else {return .Err(.InvalidWitness)}
+    let .Some(root0)=kaspa.utxocommitment.root(start) else {return .Err(.StateRejected)}
+    if root0!=forward.after_root {return .Err(.BeforeRootMismatch)}
+    let .Ok(inverse)=kaspa.utxocommitment.revert(start,forward.diff) else {return .Err(.StateRejected)}
+    let .Some(root1)=kaspa.utxocommitment.root(inverse) else {return .Err(.StateRejected)}
+    if root1!=forward.before_root {return .Err(.AfterRootMismatch)}
+    let .Ok(journal)=kaspa.journalstate.plan(base,expected,before,forward.diff,forward.before.metadata,true) else {
+        return .Err(.JournalRejected)
+    }
+    let restored=kaspa.journalstate.next_witness(journal)
+    let .Ok(rebuilt)=kaspa.utxocommitment.from_rows(restored.records) else {return .Err(.StateRejected)}
+    let .Ok(original)=kaspa.utxostate.from_rows(forward.before.records) else {return .Err(.InvalidWitness)}
+    if !kaspa.utxostate.equal(kaspa.utxocommitment.current(inverse),original) ||
+       !kaspa.utxostate.equal(kaspa.utxocommitment.current(rebuilt),original) {return .Err(.StateRejected)}
+    let .Some(full)=kaspa.utxocommitment.root(rebuilt) else {return .Err(.StateRejected)}
+    if full!=root1 {return .Err(.AfterRootMismatch)}
+    .Ok(Plan {journal:move journal,before:move before,before_root:move root0,after_root:move root1,
+        before_revision:expected,diff:forward.diff.clone(),is_inverse:true,
+        fees:0,compute:0,transient:0,storage:0})
+}
+
+priv fn map_error(e:kaspa.journalstate.Error)->Error {
+    match e {
+        .CommitUnknown=>.CommitUnknown,
+        .NeedsCheckpoint=>.NeedsCheckpoint,
+        .IncompleteTail=>.IncompleteTail,
+        .Diverged=>.Diverged,
+        .Stale=>.Stale,
+        _=>.JournalRejected
+    }
+}
+
+// Actual recovered complete image is compared by underlying journal plan.
+// Independently rebuild its entire logical witness and root at the exact
+// boundary. AfterTail and foreign partial state remain explicit, not clean.
+priv fn verify(p:Plan,o:kaspa.journalstate.Outcome)->Result<Outcome,Error> {
+    if o.status is .Diverged {return .Err(.Diverged)}
+    let after=o.status is .AfterClean || o.status is .AfterTail
+    let w=if after {next_witness(p)} else {p.before.clone()}
+    let expected=if after {p.before_revision+1} else {p.before_revision}
+    let claim=if after {p.after_root.clone()} else {p.before_root.clone()}
+    let .Some(root)=canonical_root(o.snapshot,expected,w) else {return .Err(.InvalidWitness)}
+    if root!=claim {return .Err(.AfterRootMismatch)}
+    .Ok(Outcome {status:o.status,snapshot:o.snapshot.clone(),root:move root})
+}
+pub fn classify(p:Plan,checkpoint:kaspa.persist.Snapshot,wal:[u8])->Result<Outcome,Error> {
+    let observed=kaspa.journalstate.classify(p.journal,checkpoint,wal)
+    if observed is .Err(e) {return .Err(map_error(e))}
+    let .Ok(o)=observed else {return .Err(.JournalRejected)}
+    verify(p,o)
+}
+
+pub fn create(cp:str,wal:str,w:kaspa.journalstate.Witness,authenticated_root:[u8])->Result<kaspa.persist.Snapshot,Error> needs {std.sys.Fs} {
+    if authenticated_root.len()!=32 {return .Err(.InvalidRoot)}
+    let .Ok(base)=kaspa.replay.open_initial(w.records,w.metadata) else {return .Err(.InvalidWitness)}
+    let .Some(root)=canonical_root(base,0,w) else {return .Err(.InvalidWitness)}
+    if root!=authenticated_root {return .Err(.BeforeRootMismatch)}
+    let result=kaspa.journalstate.create(cp,wal,w)
+    if result is .Err(e) {return .Err(map_error(e))}
+    let .Ok(actual)=result else {return .Err(.JournalRejected)}
+    if kaspa.persist.encode(actual)!=kaspa.persist.encode(base) {return .Err(.CommitUnknown)}
+    .Ok(move actual)
+}
+pub fn inspect(cp:str,wal:str,p:Plan)->Result<Outcome,Error> needs {std.sys.Fs} {
+    let observed=kaspa.journalstate.inspect(cp,wal,p.journal)
+    if observed is .Err(e) {return .Err(map_error(e))}
+    let .Ok(o)=observed else {return .Err(.JournalRejected)}
+    verify(p,o)
+}
+pub fn commit(cp:str,wal:str,p:Plan)->Result<Outcome,Error> needs {std.sys.Fs} {
+    let result=kaspa.journalstate.commit(cp,wal,p.journal)
+    if result is .Err(e) {return .Err(map_error(e))}
+    let .Ok(actual)=result else {return .Err(.JournalRejected)}
+    let .Ok(checked)=verify(p,actual) else {return .Err(.CommitUnknown)}
+    if !(checked.status is .AfterClean) {return .Err(.CommitUnknown)}
+    .Ok(move checked)
+}
+pub fn checkpoint(cp:str,wal:str,p:Plan)->Result<Outcome,Error> needs {std.sys.Fs} {
+    let result=kaspa.journalstate.checkpoint(cp,wal,p.journal)
+    if result is .Err(e) {return .Err(map_error(e))}
+    let .Ok(actual)=result else {return .Err(.JournalRejected)}
+    let .Ok(checked)=verify(p,actual) else {return .Err(.CommitUnknown)}
+    .Ok(move checked)
+}
+pub fn discard_candidate_tail(cp:str,wal:str,p:Plan)->Result<Outcome,Error> needs {std.sys.Fs} {
+    // Requires caller-side external reconciliation; never invoked by commit.
+    let result=kaspa.journalstate.discard_candidate_tail(cp,wal,p.journal)
+    if result is .Err(e) {return .Err(map_error(e))}
+    let .Ok(actual)=result else {return .Err(.JournalRejected)}
+    let .Ok(checked)=verify(p,actual) else {return .Err(.CommitUnknown)}
+    if !(checked.status is .BeforeClean) {return .Err(.CommitUnknown)}
+    .Ok(move checked)
+}

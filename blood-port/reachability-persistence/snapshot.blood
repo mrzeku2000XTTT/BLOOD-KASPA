@@ -1,0 +1,169 @@
+// Canonical bounded local snapshot, authoritative history + derived witnesses.
+// No file, network, signing key, or credential access.
+namespace kaspa.reachabilitypersistence
+
+pub const MAX_EVENTS:u64=512
+pub const MAX_SNAPSHOT_BYTES:u64=65536
+const INSERT:u8=1
+const HINT:u8=2
+
+struct Event {kind:u8,row:u64,parents:Vec<u64>}
+pub struct Store {
+    priv initial:Interval,
+    priv depth:u64,
+    priv slack:u64,
+    priv index:DagIndex,
+    priv log:Vec<Event>
+}
+pub fn create(iv:Interval,depth:u64,slack:u64)->Option<Store> {
+    let .Some(index)=dag_initialize(iv,depth,slack) else {return .None}
+    .Some(Store {initial:iv,depth:depth,slack:slack,index:move index,log:[]})
+}
+pub fn row_count(s:Store)->u64 {dag_count(s.index)}
+pub fn event_count(s:Store)->u64 {s.log.len()}
+pub fn current_root(s:Store)->u64 {dag_root(s.index)}
+pub fn interval_at(s:Store,row:u64)->Option<Interval> {dag_interval(s.index,row)}
+pub fn cover_at(s:Store,row:u64)->Option<Vec<u64>> {dag_cover(s.index,row)}
+pub fn height_at(s:Store,row:u64)->Option<u64> {dag_height(s.index,row)}
+pub fn ancestry(s:Store,a:u64,b:u64)->Option<bool> {dag_ancestor(s.index,a,b)}
+pub fn chain_ancestry(s:Store,a:u64,b:u64)->Option<bool> {dag_chain_ancestor(s.index,a,b)}
+pub fn validate_store(s:Store)->bool {dag_verify_all(s.index)}
+pub fn store_stats(s:Store)->Stats {dag_stats(s.index)}
+pub fn selected_at(s:Store,row:u64)->Option<u64> {
+    if row>=row_count(s){return .None}
+    .Some(s.index.tree.parents[row])
+}
+pub fn parents_at(s:Store,row:u64)->Option<Vec<u64>> {
+    if row>=row_count(s){return .None}
+    if row==0{return .Some([])}
+    let current:u64=0
+    for event in s.log {
+        if event.kind==INSERT {
+            current+=1
+            if current==row{return .Some(event.parents.clone())}
+        }
+    }
+    .None
+}
+pub fn insert(mut s:Store,selected:u64,parents:[u64])->Option<u64> {
+    if s.log.len()>=MAX_EVENTS||parents.len()>MAX_VERTICES||row_count(s)>=MAX_VERTICES{return .None}
+    // Normalize direct-parent declaration order, which is immaterial to
+    // complete antichain membership, but preserve selected tree insertion order.
+    let ordered:Vec<u64>=[]
+    for p in parents{ordered.push(p)}
+    ordered.sort_by {a,b =>
+        if a<b {std.Ordering.Less}
+        else if a>b {std.Ordering.Greater}
+        else {std.Ordering.Equal}
+    }
+    let .Some(row)=dag_append(mut s.index,selected,ordered) else {return .None}
+    s.log.push(Event {kind:INSERT,row:selected,parents:move ordered})
+    .Some(row)
+}
+pub fn advance(mut s:Store,h:u64)->Option<u64> {
+    let .Some((_,next))=dag_next_root(s.index,h) else {return .None}
+    // A no-op is not part of the canonical event tape.
+    if next==current_root(s){return .Some(next)}
+    if s.log.len()>=MAX_EVENTS{return .None}
+    let .Some(root)=dag_hint(mut s.index,h) else {return .None}
+    s.log.push(Event {kind:HINT,row:h,parents:[]})
+    .Some(root)
+}
+fn put_le(mut out:Vec<u8>,v:u64,n:u64) {
+    for j in 0..n{out.push(((v>>(8*j))&255).to_u8())}
+}
+fn put_rows(mut out:Vec<u8>,rows:[u64]) {
+    out.push(rows.len().to_u8())
+    for row in rows{out.push(row.to_u8())}
+}
+fn body(s:Store)->Vec<u8> {
+    let out:Vec<u8>=[75,66,82,67,72,48,48,49] // KBRCH001
+    put_le(mut out,s.log.len(),2)
+    put_le(mut out,s.initial.start,8)
+    put_le(mut out,s.initial.end,8)
+    put_le(mut out,s.depth,2)
+    put_le(mut out,s.slack,4)
+    for event in s.log {
+        out.push(event.kind)
+        out.push(event.row.to_u8())
+        if event.kind==INSERT{put_rows(mut out,event.parents)}
+    }
+    out.push(row_count(s).to_u8())
+    out.push(current_root(s).to_u8())
+    let q=store_stats(s)
+    for v in [q.normal,q.before,q.after,q.root_reclaim,q.shifts,q.moved]{put_le(mut out,v,8)}
+    for row in 0..row_count(s) {
+        let selected:u64=255
+        if row!=0{selected=s.index.tree.parents[row]}
+        out.push(selected.to_u8())
+        out.push(s.index.tree.heights[row].to_u8())
+        let iv=s.index.tree.intervals[row]
+        put_le(mut out,iv.start,8)
+        put_le(mut out,iv.end,8)
+        put_rows(mut out,s.index.covers[row].rows)
+    }
+    move out
+}
+fn seal(mut out:Vec<u8>) {
+    let digest=std.crypto.sha256(out)
+    for b in digest{out.push(b)}
+}
+pub fn snapshot(s:Store)->Vec<u8> {
+    let out=body(s)
+    seal(mut out)
+    move out
+}
+
+@derive(Copy)
+struct Cursor {pos:u64}
+fn take(mut c:Cursor,data:[u8],n:u64)->Option<u64> {
+    if n>8||c.pos>data.len()||n>data.len()-c.pos{return .None}
+    let v:u64=0
+    for j in 0..n{v=v|(data[c.pos+j].to_u64()<<(8*j))}
+    c.pos+=n
+    .Some(v)
+}
+pub fn restore(data:[u8])->Option<Store> {
+    // Header (32), row-count/root/counters (50), one row (19), digest (32).
+    if data.len()<133||data.len()>MAX_SNAPSHOT_BYTES{return .None}
+    let end=data.len()-32
+    let payload=data[0..end]
+    if payload[0..8]!=b"KBRCH001"{return .None}
+    let digest=std.crypto.sha256(payload)
+    for j in 0..32{if data[end+j]!=digest[j]{return .None}}
+    let c=Cursor {pos:8}
+    let n=take(mut c,payload,2)?
+    if n>MAX_EVENTS{return .None}
+    let a=take(mut c,payload,8)?
+    let b=take(mut c,payload,8)?
+    let depth=take(mut c,payload,2)?
+    let slack=take(mut c,payload,4)?
+    let .Some(s)=create(Interval {start:a,end:b},depth,slack) else {return .None}
+    for j in 0..n {
+        let kind=take(mut c,payload,1)?
+        let row=take(mut c,payload,1)?
+        if kind==INSERT.to_u64() {
+            let num=take(mut c,payload,1)?
+            if num==0||num>row_count(s){return .None}
+            let ps:Vec<u64>=[]
+            for k in 0..num {
+                let p=take(mut c,payload,1)?
+                if p>=row_count(s)||k>0&&p<=ps[k-1]{return .None}
+                ps.push(p)
+            }
+            let .Some(_)=insert(mut s,row,ps) else {return .None}
+        } else if kind==HINT.to_u64() {
+            let prior=current_root(s)
+            let .Some(r)=advance(mut s,row) else {return .None}
+            if r==prior{return .None} // redundant no-op record is noncanonical
+        } else {return .None}
+    }
+    if event_count(s)!=n||!validate_store(s){return .None}
+    // The redundant witness section is never consulted as state. Byte-for-
+    // byte equality against regenerated canonical payload verifies every
+    // witness, its exact row count/order/width and all trailing bytes.
+    let actual=body(s)
+    if actual.len()!=payload.len(){return .None}
+    for j in 0..actual.len(){if actual[j]!=payload[j]{return .None}}
+    .Some(move s)
+}

@@ -1,0 +1,57 @@
+// Exact previous h2c reference/handshake helper stage. Only literal localhost.
+namespace kaspa.reference
+@derive(Copy,Eq)
+pub enum RetrievalError{Config,Handshake,Timeout,Bounds,Route,Transport,Incomplete,Proof}
+priv fn status_error(e:grpc.Status)->RetrievalError{
+ if e.code==.DeadlineExceeded{return .Timeout}
+ if e.code==.ResourceExhausted{return .Bounds}
+ .Transport
+}
+priv fn proof_client_exchange(mut ch:grpc.Channel,point:[u8],max_ms:u64,cap:u64,replay:bool)->Result<kaspa.pruningwire.ProofReview,RetrievalError> needs {std.sys.Net,std.sys.Poll,std.sys.Clock}{
+ let r:Result<(grpc.CallSender,grpc.CallReceiver),RetrievalError>=try{.Ok(grpc.Channel.bidi_stream(mut ch,PATH,grpc.CallOptions.default().with_timeout_ms(max_ms))?)}catch{e=>.Err(status_error(e))}
+ if r is .Err(e){return .Err(e)}
+ let .Ok(call)=r else{return .Err(.Transport)}
+ let tx=call.0;let rx=call.1
+ let hand:Result<(),RetrievalError>=try{budget_handshake(mut ch,tx,rx,11,replay)?;.Ok(())}catch{e=>{let k=status_error(e);.Err(if k==.Timeout{.Timeout}else{.Handshake})}}
+ if hand is .Err(e){grpc.Channel.cancel(mut ch,rx);grpc.Channel.release(mut ch,rx);return .Err(e)}
+ let .Ok(start)=kaspa.pruningwire.start_proof(11,71,point,0) else{return .Err(.Config)}
+ let .Some(w)=kaspa.peerstream.encode_envelope(start.request,128) else{return .Err(.Config)}
+ let .Ok(s)=kaspa.pruningwire.begin_budgeted(11,71,point,w,now(),cap,kaspa.pruningwire.MAX_PROOF_CHUNKS+1) else{return .Err(.Config)}
+ let result:Result<kaspa.pruningwire.ProofReview,RetrievalError>=try{
+  grpc.Channel.send(mut ch,tx,w)?
+  let found:Option<kaspa.pruningwire.ProofReview>=.None
+  let error:Option<RetrievalError>=.None
+  for _ in 0..kaspa.pruningwire.MAX_PROOF_CHUNKS+1{
+   let .Some(raw)=data(mut ch,tx,rx)? else{error=.Some(.Incomplete);break}
+   let step=kaspa.pruningwire.receive_budgeted(mut s,raw,now())
+   if step is .Err(e){
+    error=.Some(match e{
+     .FirstTimeout|.ChunkTimeout|.TotalTimeout=>.Timeout,.Bounds=>.Bounds,.Wire(.Route)=>.Route,
+     _=>.Proof
+    });break
+   }
+   if step is .Ok(.Done){found=kaspa.pruningwire.budget_review(s);break}
+  }
+  if found is .Some(proof){.Ok(move proof)}
+  else if error is .Some(e){.Err(e)}else{.Err(.Incomplete)}
+ }catch{e=>.Err(status_error(e))}
+ // Explicitly stop even a valid response; never send trusted/UTXO requests.
+ grpc.Channel.cancel(mut ch,rx);grpc.Channel.release(mut ch,rx);move result
+}
+pub fn retrieve_budgeted_result(port:u16,point:[u8],max_ms:u64,cap:u64,replay:bool)->Result<kaspa.pruningwire.ProofReview,RetrievalError> needs {std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Random,http.HostLookup}{
+ if port<1024||point.len()!=32||max_ms<100||max_ms>900000||cap<128||cap>kaspa.pruningwire.MAX_PROOF_WIRE{return .Err(.Config)}
+ let limit=if cap<2097152{cap}else{2097152}
+ let c:Result<grpc.Channel,RetrievalError>=try{
+  let cfg=grpc.ChannelConfig.cleartext("127.0.0.1",port)?.with_private_ips().with_connect_timeout_ms(2000).with_default_timeout_ms(max_ms).with_envelope_limits(grpc.EnvelopeLimits{max_send_message_bytes:limit,max_recv_message_bytes:limit}).with_queue_limits(512,16777216)
+  .Ok(grpc.Channel.open(move cfg)?)
+ }catch{e=>.Err(status_error(e))}
+ let .Ok(ch)=c else{return .Err(.Transport)}
+ let result=proof_client_exchange(mut ch,point,max_ms,cap,replay)
+ grpc.Channel.close(move ch);move result
+}
+pub fn retrieve_budgeted_proof(port:u16,point:[u8],max_ms:u64,cap:u64)->Option<kaspa.pruningwire.ProofReview> needs {std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Random,http.HostLookup}{
+ let .Ok(q)=retrieve_budgeted_result(port,point,max_ms,cap,false) else{return .None};.Some(move q)
+}
+pub fn retrieve_replayed_budgeted_proof(port:u16,point:[u8],max_ms:u64,cap:u64)->Option<kaspa.pruningwire.ProofReview> needs {std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Random,http.HostLookup}{
+ let .Ok(q)=retrieve_budgeted_result(port,point,max_ms,cap,true) else{return .None};.Some(move q)
+}

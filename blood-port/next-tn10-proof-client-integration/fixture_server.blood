@@ -1,0 +1,91 @@
+// Explicit fixture transport; never advertises the official Rust agent.
+namespace kaspa.reference
+const FIXTURE_LIMIT:u64=65536
+priv fn fixture_bytes(s:str)->Vec<u8>{let d:Vec<u8>=[];for i in 0..s.len(){d.push(s.byte(i))};move d}
+priv fn fixture_agent(a:[u8])->bool{a==b"/BloodProofReplayFixture:0.0.22/"}
+priv fn fixture_version(mode:str)->Option<Vec<u8>>{
+ let n:Vec<u8>=if mode=="network"{fixture_bytes("kaspa-testnet-14")}else{kaspa.peerhandshake.tn10_name()}
+ let p:u32=if mode=="version"{10}else{11}
+ kaspa.peerhandshake.encode_version(kaspa.peerhandshake.VersionInfo{protocol_version:p,services:0,timestamp_bits:123,address:.None,peer_id:Vec.filled(16,90u8),user_agent:fixture_bytes("/BloodProofReplayFixture:0.0.22/"),disable_relay_tx:true,subnetwork_id:.None,network:move n})
+}
+struct FixtureHandler{stage:u8=0,mode:str,requests:u64=0}
+impl grpc.ServerHandler for FixtureHandler{
+ fn start(mut h:Self,mut call:grpc.ServerCall) fails {grpc.Status}{
+  if h.stage!=0||!call.path_eq(PATH){fail grpc.Status.unimplemented("one fixture stream")}
+  call.negotiate_response_encoding(.IdentityOnly)
+  let .Some(v)=fixture_version(h.mode) else{fail grpc.Status.internal("fixture Version")}
+  call.send_message(v)?;h.stage=1
+ }
+ fn message(mut h:Self,mut call:grpc.ServerCall,payload:Vec<u8>) fails {grpc.Status}{
+  if h.stage==1{
+   let .Some(.Version(v))=kaspa.peerhandshake.decode_message(payload) else{fail grpc.Status.invalid_argument("Version expected")}
+   if !(kaspa.peerhandshake.gate(v,Vec.filled(16,90u8),[127,0,0,1],[]) is .Accepted(11)){fail grpc.Status.invalid_argument("Wrong peer")}
+   call.send_message(kaspa.peerhandshake.encode_verack())?;h.stage=2;return
+  }
+  if h.stage==2{
+   if !(kaspa.peerhandshake.decode_message(payload) is .Some(.Verack)){fail grpc.Status.invalid_argument("Verack expected")}
+   call.send_message(kaspa.peerhandshake.encode_ready())?;h.stage=3;return
+  }
+  if h.stage==3{
+   if !(kaspa.peerhandshake.decode_message(payload) is .Some(.Ready)){fail grpc.Status.invalid_argument("Ready expected")}
+   h.stage=4;return
+  }
+  if h.stage==4{
+   let .Some(v)=kaspa.p2pcodec.decode_keepalive(payload) else{fail grpc.Status.invalid_argument("Ping expected")}
+   if v.pong||v.nonce!=271{fail grpc.Status.invalid_argument("Ping mismatch")}
+   call.send_message(ping(true,271))?;h.stage=5;return
+  }
+  if h.stage==5{
+   let .Some(m)=kaspa.peerstream.decode_envelope(payload,128) else{fail grpc.Status.invalid_argument("Proof request")}
+   if m.payload_field!=48||m.request_id!=71||m.response_id!=0||m.payload.len()!=0{fail grpc.Status.invalid_argument("Unexpected proof route")}
+   h.requests+=1;h.stage=6
+   if h.mode=="timeout"{return}
+   if h.mode=="disconnect"{call.finish(grpc.Status.ok());return}
+   if h.mode=="oversize"{call.send_message(Vec.filled(513,0u8))?;return}
+   let frames=fixture_proof_frames()
+   if h.mode=="route"{
+    let .Some(m)=kaspa.peerstream.decode_envelope(frames[0],FIXTURE_LIMIT) else{fail grpc.Status.internal("Fixture decode")}
+    m.response_id=72
+    let .Some(w)=kaspa.peerstream.encode_envelope(m,FIXTURE_LIMIT) else{fail grpc.Status.internal("Fixture rewrite")}
+    call.send_message(w)?;return
+   }
+   for frame in frames{call.send_message(frame.clone())?}
+   return
+  }
+  fail grpc.Status.invalid_argument("No additional requests")
+ }
+ fn half_close(mut h:Self,mut call:grpc.ServerCall) fails {grpc.Status}{call.finish(grpc.Status.ok())}
+ fn cancel(mut h:Self,mut call:grpc.ServerCall,cause:grpc.CancelCause){}
+}
+priv fn fixture_port_wait(listener:std.os.Fd)->bool needs {std.sys.Poll} fails {std.sys.IoError}{
+ let p=std.sys.Poll.open()?
+ std.sys.Poll.register_fd(mut p,listener.borrow(),std.sys.Token{raw:1},std.sys.Interest.of(.Readable))?
+ let events:Vec<std.sys.PollEvent>=[]
+ let n=std.sys.Poll.wait(mut p,mut events,.Some(3000000000))?
+ std.sys.Poll.close(mut p)?
+ n>0&&events.len()>0&&events[0].readable
+}
+priv fn serve_fixture(mode:str)->u8 needs {std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Stdio} fails {std.sys.IoError}{
+ let l=std.sys.Net.listen(std.sys.SocketAddr.localhost(0),std.sys.ListenOptions{backlog:1,reuse_addr:false})?
+ defer std.sys.Net.close_quiet(move l)
+ let port=std.sys.Net.local_port(l)?
+ mark("READY ${port}\n")?
+ if !fixture_port_wait(l)?{mark("REPLAY END connections=0 requests=0\n")?;return 0}
+ let fd=std.sys.Net.accept_nonblocking(l)?
+ let cfg=http.H2Config{mode:.Streaming,max_streams:1,max_body:65536,max_send_body:65536,max_buffered:131072,max_send_buffered:131072}
+ let socket:http.H2Socket=try{http.H2Socket.accept(move fd,cfg)?}catch{_=>{mark("REPLAY END connections=1 requests=0\n")?;return 1}}
+ let h=grpc.ServerConnection.new_with_limits(move socket,FixtureHandler{mode:mode.clone()},grpc.EnvelopeLimits{max_recv_message_bytes:FIXTURE_LIMIT,max_send_message_bytes:FIXTURE_LIMIT})
+ defer h.close()
+ let started=std.sys.Clock.now()
+ let delayed=false
+ while !h.is_closed()&&std.sys.Clock.now()-started<8000000000{
+  h.poll(std.sys.Clock.now()+2000000)
+  let stage=grpc.ServerConnection.dual_read(h,|v:FixtureHandler|v.stage)
+  if mode=="delayed"&&!delayed&&stage==5{
+   mark("HANDSHAKE COMPLETE BEFORE PROOF RESPONSE\n")?
+   std.sys.Clock.sleep(std.time.nanos(2000000000));delayed=true
+  }
+ }
+ let n=grpc.ServerConnection.dual_read(h,|v:FixtureHandler|v.requests)
+ mark("REPLAY END connections=1 requests=${n}\n")?;0
+}

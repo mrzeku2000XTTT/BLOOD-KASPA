@@ -1,0 +1,241 @@
+// 64-prefix copy-on-write archive UTXO persistence. Uses existing Blood
+// UtxoIndex, physical snapshot and WAL primitives, never a live DB.
+namespace kaspa.archive_indexed_disk
+pub const SHARDS:u64=64
+pub const MAX_ROWS:u64=8192
+pub const MANIFEST_LEN:u64=3136
+pub const MAX_OBJECT:u64=8388608
+@derive(Copy)
+pub enum Error{Bounds,Authority,Root,Identity,Row,Journal,Corrupt,Missing,Stale,Existing,CommitUnknown,Path}
+pub struct Witness{
+    priv row:u64,priv id:Vec<u8>,priv root:Vec<u8>,priv sequence:Vec<u8>,
+    priv groups:Vec<Vec<kaspa.persist.Row>>,priv count:u64,priv acc:kaspa.utxocommitment.MuHash
+}
+pub struct Entry{pub revision:u64,pub count:u64,pub digest:Vec<u8>,pub length:u64}
+pub struct Marker{
+    pub revision:u64,pub row:u64,pub id:Vec<u8>,pub root:Vec<u8>,pub sequence:Vec<u8>,
+    pub count:u64,pub previous:Vec<u8>,pub entries:Vec<Entry>
+}
+pub struct Active{
+    priv marker:Marker,priv bytes:Vec<u8>,priv states:Vec<kaspa.persist.Snapshot>
+}
+pub struct Plan{
+    priv before:Option<Vec<u8>>,priv mark:Marker,priv manifest:Vec<u8>,
+    priv objects:Vec<Option<Vec<u8>>>,priv images:Vec<Vec<u8>>,priv changed:u64
+}
+fn cp(a:[u8])->Vec<u8>{let v:Vec<u8>=[];v.push_bytes(a);move v}
+fn put(mut a:Vec<u8>,x:[u8]){a.push_bytes(x)}
+fn le(mut a:Vec<u8>,n:u64,w:u64){for i in 0..w{a.push(((n>>(8*i))&255).to_u8())}}
+fn get(a:[u8],p:u64,w:u64)->u64{let n:u64=0;for i in 0..w{n=n|(a[p+i].to_u64()<<(8*i))};n}
+fn sha(a:[u8])->Vec<u8>{cp(std.crypto.sha256(a))}
+fn zero()->Vec<u8>{Vec.filled(32,0u8)}
+fn physical(r:kaspa.utxostate.Record)->Option<kaspa.persist.Row>{
+    let k=kaspa.utxokey.encode_key(r.tx_id,r.index)?
+    let key:Vec<u8>=[27];put(mut key,k)
+    let v=kaspa.utxovalue.encode_entry(kaspa.utxovalue.Entry{amount:r.amount,version:r.script_version,script:r.script.clone(),block_daa_score:r.daa_score,is_coinbase:r.coinbase,covenant_id:r.covenant_id.clone()},false)?
+    .Some(kaspa.persist.Row{key:move key,value:move v})
+}
+fn logical(r:kaspa.persist.Row)->Option<kaspa.utxostate.Record>{
+    if r.key.len()<34||r.key[0]!=27{return .None}
+    let k=kaspa.utxokey.decode_key(r.key[1..r.key.len()])?
+    let d=kaspa.utxovalue.decode_entry(r.value,false)?
+    let e=d.entry
+    .Some(kaspa.utxostate.Record{tx_id:k.tx_id.clone(),index:k.index,amount:e.amount,script_version:e.version,script:e.script.clone(),daa_score:e.block_daa_score,coinbase:e.is_coinbase,covenant_id:e.covenant_id.clone()})
+}
+fn order(a:kaspa.persist.Row,b:kaspa.persist.Row)->std.Ordering{
+    let n=if a.key.len()<b.key.len(){a.key.len()}else{b.key.len()}
+    for i in 0..n{if a.key[i]<b.key[i]{return .Less};if a.key[i]>b.key[i]{return .Greater}}
+    if a.key.len()<b.key.len(){.Less}else if a.key.len()>b.key.len(){.Greater}else{.Equal}
+}
+fn seal(row:u64,id:Vec<u8>,root:Vec<u8>,seq:Vec<u8>,records:[kaspa.utxostate.Record])->Result<Witness,Error>{
+    if records.len()>MAX_ROWS||id.len()!=32||root.len()!=32||seq.len()!=32{return .Err(.Bounds)}
+    let groups:Vec<Vec<kaspa.persist.Row>>=[];for _ in 0..SHARDS{groups.push([])}
+    for r in records{
+        let .Some(p)=physical(r) else{return .Err(.Row)}
+        let ix=(p.key[1]>>2).to_u64()
+        if groups[ix].len()>=kaspa.persist.MAX_ROWS{return .Err(.Bounds)}
+        groups[ix].push(move p)
+    }
+    for i in 0..SHARDS{
+        let g=groups[i].clone();g.sort_by(order)
+        if !(kaspa.persist.initial(g) is .Ok){return .Err(.Row)}
+        groups[i]=move g
+    }
+    let m=kaspa.utxocommitment.empty()
+    for r in records{
+        let .Some(next)=kaspa.utxocommitment.insert_utxo(m,r) else{return .Err(.Row)}
+        m=move next
+    }
+    if kaspa.utxocommitment.finalize(m)!=.Some(root.clone()){return .Err(.Root)}
+    .Ok(Witness{row:row,id:id.clone(),root:root.clone(),sequence:seq.clone(),groups:move groups,count:records.len(),acc:move m})
+}
+// The root and all rows must be from native indexed replay of known
+// archive blocks, not caller-supplied proof flags or arbitrary rows.
+pub fn bind(b:kaspa.historical_indexed.Bound,header:[u8])->Result<Witness,Error>{
+    let row=kaspa.historical_indexed.at(b)
+    if row!=4994&&row!=4996&&row!=5000{return .Err(.Authority)}
+    let id=cp(kaspa.historical_indexed.block_id(b))
+    if !kaspa.header.matches_preimage_hash(header,id){return .Err(.Authority)}
+    let .Some(h)=kaspa.header.parse_preimage(header) else{return .Err(.Authority)}
+    if h.utxo_commitment!=kaspa.historical_indexed.root(b){return .Err(.Root)}
+    seal(row,id,h.utxo_commitment,h.accepted_id_merkle_root,kaspa.historical_indexed.rows(b))
+}
+pub fn row_count(w:Witness)->u64{w.count}
+pub fn distribution(w:Witness)->Vec<u64>{let a:Vec<u64>=[];for g in w.groups{a.push(g.len())};move a}
+fn image(rows:[kaspa.persist.Row],rev:u64)->Option<kaspa.persist.Snapshot>{
+    let .Ok(s)=kaspa.persist.initial(rows) else{return .None}
+    let a=kaspa.persist.encode(s)
+    for i in 0..8{a[9+i]=((rev>>(8*i))&255).to_u8()}
+    let crc=std.hash.crc32(a[0..a.len()-4]).to_u64()
+    for i in 0..4{a[a.len()-4+i]=((crc>>(8*i))&255).to_u8()}
+    let .Ok(b)=kaspa.persist.decode(a) else{return .None}
+    .Some(move b)
+}
+fn manifest(m:Marker)->Vec<u8>{
+    let a=cp(b"KBBIDX64");le(mut a,m.revision,8);le(mut a,m.row,8)
+    put(mut a,m.id);put(mut a,m.root);put(mut a,m.sequence);le(mut a,m.count,8);put(mut a,m.previous)
+    for e in m.entries{le(mut a,e.revision,8);le(mut a,e.count,2);put(mut a,e.digest);le(mut a,e.length,4)}
+    let d=sha(a);put(mut a,d);move a
+}
+fn parse(a:[u8])->Option<Marker>{
+    if a.len()!=MANIFEST_LEN||a[0..8]!=b"KBBIDX64"||sha(a[0..3104])!=a[3104..3136]{return .None}
+    let rev=get(a,8,8);let row=get(a,16,8);let count=get(a,120,8);let prev=cp(a[128..160])
+    if count>MAX_ROWS||(rev==0)!=(prev==zero()){return .None}
+    let entries:Vec<Entry>=[];let n:u64=0
+    for i in 0..SHARDS{
+        let p=160+46*i;let r=get(a,p,8);let c=get(a,p+8,2);let len=get(a,p+42,4)
+        if r>rev||c>kaspa.persist.MAX_ROWS||len<65||len>MAX_OBJECT{return .None}
+        n+=c;entries.push(Entry{revision:r,count:c,digest:cp(a[p+10..p+42]),length:len})
+    }
+    if n!=count{return .None}
+    .Some(Marker{revision:rev,row:row,id:cp(a[24..56]),root:cp(a[56..88]),sequence:cp(a[88..120]),count:count,previous:move prev,entries:move entries})
+}
+fn matches(m:Marker,w:Witness)->bool{
+    if m.row!=w.row||m.id!=w.id||m.root!=w.root||m.sequence!=w.sequence||m.count!=w.count{return false}
+    for i in 0..SHARDS{if m.entries[i].count!=w.groups[i].len(){return false}}
+    true
+}
+fn same(a:Entry,b:Entry)->bool{a.revision==b.revision&&a.count==b.count&&a.length==b.length&&a.digest==b.digest}
+fn bundle(s:kaspa.persist.Snapshot,wal:[u8])->Vec<u8>{
+    let a=cp(b"KBBREDO1");let base=kaspa.persist.encode(s);le(mut a,base.len(),4);le(mut a,wal.len(),4);put(mut a,base);put(mut a,wal);move a
+}
+fn recover(a:[u8],rev:u64)->Option<kaspa.persist.Snapshot>{
+    if a.len()<65||a.len()>MAX_OBJECT||a[0..8]!=b"KBBREDO1"{return .None}
+    let n=get(a,8,4);let w=get(a,12,4)
+    if n>kaspa.persist.MAX_IMAGE_BYTES||n>a.len()-16||w!=a.len()-16-n||w>kaspa.journal.MAX_WAL{return .None}
+    let .Ok(s)=kaspa.persist.decode(a[16..16+n]) else{return .None}
+    let .Ok(r)=kaspa.journal.replay(s,a[16+n..a.len()]) else{return .None}
+    if r.incomplete_tail||r.valid_bytes!=w||kaspa.persist.revision(r.snapshot)!=rev||r.frames!=(if rev==0{0}else{1}){return .None}
+    .Some(move r.snapshot)
+}
+// Linear merge of sorted immutable physical groups; existing BTreeMap
+// index supplied all logically unique canonical source rows.
+fn batch(a:[kaspa.persist.Row],b:[kaspa.persist.Row])->kaspa.persist.Batch{
+    let ra:Vec<kaspa.persist.Row>=[];let rb:Vec<kaspa.persist.Row>=[];let i:u64=0;let j:u64=0
+    while i<a.len()&&j<b.len(){
+        let r=a[i];let s=b[j];let o=order(r,s)
+        if o is .Less{ra.push(r.clone());i+=1}
+        else if o is .Greater{rb.push(s.clone());j+=1}
+        else{if r.value!=s.value{ra.push(r.clone());rb.push(s.clone())};i+=1;j+=1}
+    }
+    while i<a.len(){ra.push(a[i].clone());i+=1}
+    while j<b.len(){rb.push(b[j].clone());j+=1}
+    kaspa.persist.Batch{remove:move ra,add:move rb}
+}
+fn delta(m:kaspa.utxocommitment.MuHash,d:kaspa.persist.Batch,reverse:bool)->Option<kaspa.utxocommitment.MuHash>{
+    let a=m.clone()
+    for p in d.remove{
+        let r=logical(p)?
+        a=if reverse{kaspa.utxocommitment.insert_utxo(a,r)?}else{kaspa.utxocommitment.remove_utxo(a,r)?}
+    }
+    for p in d.add{
+        let r=logical(p)?
+        a=if reverse{kaspa.utxocommitment.remove_utxo(a,r)?}else{kaspa.utxocommitment.insert_utxo(a,r)?}
+    }
+    .Some(move a)
+}
+fn make(old:Option<Witness>,current:Option<Active>,next:Witness)->Result<Plan,Error>{
+    let rev:u64=0;let prev=zero();let prior:Option<Vec<u8>>=.None
+    let a=next.acc.clone();let b=next.acc.clone()
+    if current is .Some(c){
+        let .Some(w)=old else{return .Err(.Authority)}
+        if !matches(c.marker,w)||w.row==next.row||c.marker.revision==std.u64.MAX{return .Err(.Identity)}
+        // Explicit two known selected-parent edges and their inverse.
+        if !((w.row==4994&&next.row==4996)||(w.row==4996&&next.row==4994)||(w.row==4996&&next.row==5000)||(w.row==5000&&next.row==4996)){return .Err(.Authority)}
+        rev=c.marker.revision+1;prev=sha(c.bytes);prior=.Some(c.bytes.clone());a=w.acc.clone()
+    }else if old.is_some(){return .Err(.Authority)}
+    let objects:Vec<Option<Vec<u8>>>=[];let images:Vec<Vec<u8>>=[];let entries:Vec<Entry>=[];let changed:u64=0
+    for i in 0..SHARDS{
+        let local:u64=0;let object:Vec<u8>=[]
+        if current is .Some(c){
+            let .Some(w)=old else{return .Err(.Authority)}
+            let d=batch(w.groups[i],next.groups[i]);let e=c.marker.entries[i]
+            let base=c.states[i]
+            if d.add.len()==0&&d.remove.len()==0{
+                let .Some(exact)=image(next.groups[i],e.revision) else{return .Err(.Row)}
+                let bytes=kaspa.persist.encode(base)
+                if bytes!=kaspa.persist.encode(exact){return .Err(.Identity)}
+                entries.push(e.clone());images.push(sha(bytes));objects.push(.None);continue
+            }
+            let .Some(fwd)=delta(a,d,false) else{return .Err(.Root)};a=move fwd
+            let .Some(back)=delta(b,d,true) else{return .Err(.Root)};b=move back
+            if e.revision==std.u64.MAX{return .Err(.Bounds)}
+            local=e.revision+1
+            let .Ok(f)=kaspa.journal.encode_frame(base,e.revision,d) else{return .Err(.Journal)}
+            let wal=kaspa.journal.wal_header(base);put(mut wal,f.frame)
+            object=bundle(base,wal)
+        }else{
+            let .Some(base)=image(next.groups[i],0) else{return .Err(.Row)}
+            object=bundle(base,kaspa.journal.wal_header(base))
+        }
+        let .Some(exact)=image(next.groups[i],local) else{return .Err(.Row)}
+        let .Some(s)=recover(object,local) else{return .Err(.Journal)}
+        let enc=kaspa.persist.encode(exact)
+        if kaspa.persist.encode(s)!=enc{return .Err(.Journal)}
+        entries.push(Entry{revision:local,count:next.groups[i].len(),digest:sha(object),length:object.len()})
+        images.push(sha(enc));objects.push(.Some(move object));changed+=1
+    }
+    if kaspa.utxocommitment.finalize(a)!=.Some(next.root.clone()){return .Err(.Root)}
+    if old is .Some(w){if kaspa.utxocommitment.finalize(b)!=.Some(w.root.clone()){return .Err(.Root)}}
+    let m=Marker{revision:rev,row:next.row,id:next.id.clone(),root:next.root.clone(),sequence:next.sequence.clone(),count:next.count,previous:move prev,entries:move entries}
+    let bytes=manifest(m)
+    .Ok(Plan{before:move prior,mark:move m,manifest:move bytes,objects:move objects,images:move images,changed:changed})
+}
+pub fn initial(w:Witness)->Result<Plan,Error>{make(.None,.None,w)}
+pub fn prepare(a:Active,old:Witness,next:Witness)->Result<Plan,Error>{make(.Some(old.clone()),.Some(a.clone()),next)}
+pub fn marker(a:Active)->Marker{a.marker.clone()}
+pub fn active_digest(a:Active)->Vec<u8>{sha(a.bytes)}
+pub fn plan_digest(p:Plan)->Vec<u8>{sha(p.manifest)}
+pub fn plan_changed(p:Plan)->u64{p.changed}
+pub fn plan_image_digests(p:Plan)->Vec<Vec<u8>>{p.images.clone()}
+pub fn plan_bytes(p:Plan)->u64{let n:u64=p.manifest.len();for o in p.objects{if o is .Some(v){n+=v.len()}};n}
+pub fn lookup(a:Active,id:[u8],index:u32)->Option<kaspa.utxovalue.Entry>{
+    let k=kaspa.utxokey.encode_key(id,index)?
+    let i=(k[0]>>2).to_u64();let key:Vec<u8>=[27];put(mut key,k)
+    let v=kaspa.persist.get(a.states[i],key)?
+    let e=kaspa.utxovalue.decode_entry(v,false)?
+    .Some(e.entry.clone())
+}
+// Recover all typed values from actual disk-replayed encoded pages,
+// not from the external witness, and rebuild existing native BTreeMap.
+// Callers can then independently bind its rows to canonical archive block.
+pub fn restore_index(a:Active)->Result<kaspa.historical_indexed.UtxoIndex,Error>{
+    let rows:Vec<kaspa.utxostate.Record>=[];let m=kaspa.utxocommitment.empty()
+    for i in 0..SHARDS{
+        let s=a.states[i];let raw=kaspa.persist.encode(s);let end=raw.len()-4;let pos:u64=21
+        for _ in 0..kaspa.persist.count(s){
+            if end-pos<6{return .Err(.Corrupt)}
+            let k=get(raw,pos,2);let n=get(raw,pos+2,4);pos+=6
+            if k>end-pos||n>end-pos-k||k<34{return .Err(.Corrupt)}
+            let p=kaspa.persist.Row{key:cp(raw[pos..pos+k]),value:cp(raw[pos+k..pos+k+n])};pos+=k+n
+            if (p.key[1]>>2).to_u64()!=i{return .Err(.Corrupt)}
+            let .Some(r)=logical(p) else{return .Err(.Row)}
+            let .Some(v)=kaspa.utxocommitment.insert_utxo(m,r) else{return .Err(.Root)}
+            m=move v;rows.push(move r)
+        }
+        if pos!=end{return .Err(.Corrupt)}
+    }
+    if rows.len()!=a.marker.count||kaspa.utxocommitment.finalize(m)!=.Some(a.marker.root.clone()){return .Err(.Root)}
+    let .Ok(idx)=kaspa.historical_indexed.index_from_rows(rows) else{return .Err(.Row)}
+    .Ok(move idx)
+}

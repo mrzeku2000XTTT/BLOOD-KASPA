@@ -1,0 +1,143 @@
+namespace kaspa.archive_indexed_disk
+fn sample(n:u8,idx:u32,daa:u64)->kaspa.utxostate.Record{
+    kaspa.utxostate.Record{tx_id:Vec.filled(32,n),index:idx,amount:100,script_version:0,script:[81u8],daa_score:daa,coinbase:true,covenant_id:.None}
+}
+fn sample_witness(row:u64,r:[kaspa.utxostate.Record])->Option<Witness>{
+    let .Ok(m)=kaspa.utxocommitment.from_rows(r) else{return .None}
+    let root=kaspa.utxocommitment.root(m)?
+    let .Ok(w)=seal(row,Vec.filled(32,(row&255).to_u8()),root,zero(),r) else{return .None}
+    .Some(move w)
+}
+test "vm compact generation manifest exact reuse and malformed refusal"{
+    let r=sample(255,0,1)
+    let .Some(w0)=sample_witness(4996,[r.clone()]) else{assert false;return}
+    let .Some(w1)=sample_witness(5000,[r.clone()]) else{assert false;return}
+    let .Ok(p)=initial(w0) else{assert false;return}
+    assert p.changed==64&&p.manifest.len()==MANIFEST_LEN
+    let .Some(m)=parse(p.manifest) else{assert false;return}
+    assert m.entries[63].count==1
+    let s:Vec<kaspa.persist.Snapshot>=[] 
+    for i in 0..SHARDS{
+        let .Some(raw)=p.objects[i] else{assert false;return}
+        let .Some(base)=recover(raw,0) else{assert false;return}
+        s.push(move base)
+    }
+    let a=Active{marker:m.clone(),bytes:p.manifest.clone(),states:move s}
+    let .Ok(q)=prepare(a,w0,w1) else{assert false;return}
+    assert q.changed==0&&plan_bytes(q)==MANIFEST_LEN&&q.mark.previous==sha(p.manifest)
+    for i in 0..SHARDS{assert same(p.mark.entries[i],q.mark.entries[i])&&q.objects[i].is_none()}
+    let bad=q.manifest.clone();bad[24]^=1;assert parse(bad).is_none()
+    let .Some(raw)=p.objects[63] else{assert false;return}
+    for i in 0..16{assert recover(raw[0..raw.len()*i/16],0).is_none()}
+}
+test "vm linear sorted diff same-key value replacement and concentrated shard bound"{
+    let r=sample(0,0,5);let s=sample(0,0,9);let t=sample(0,1,5)
+    let .Some(a)=physical(r) else{assert false;return}
+    let .Some(b)=physical(s) else{assert false;return}
+    let .Some(c)=physical(t) else{assert false;return}
+    let d=batch([a.clone(),c.clone()],[b.clone(),c.clone()])
+    assert d.add.len()==1&&d.remove.len()==1&&d.add[0].key==d.remove[0].key
+    let .Some(base)=image([a,c],0) else{assert false;return}
+    let .Ok(f)=kaspa.journal.encode_frame(base,0,d) else{assert false;return}
+    let log=kaspa.journal.wal_header(base);put(mut log,f.frame)
+    assert recover(bundle(base,log),1).is_some()
+    let many:Vec<kaspa.utxostate.Record>=[]
+    for i in 0..257{many.push(sample(0,i.to_u32(),1))}
+    assert seal(4996,zero(),zero(),zero(),many) is .Err(.Bounds)
+}
+fn verify_plan(p:Plan,j:u64)->bool{
+    if plan_digest(p)!=expected_manifest()[j]||p.images!=expected_images()[j]||plan_bytes(p)!=expected_staging_bytes()[j]||p.changed!=expected_changed()[j].len(){return false}
+    for i in 0..SHARDS{
+        if p.objects[i].is_some()!=expected_changed()[j].contains(i)||p.mark.entries[i].revision!=expected_local_revisions()[j][i]{return false}
+    }
+    true
+}
+fn verify_active(a:Active,j:u64)->bool{
+    if a.marker.revision!=j||a.marker.root!=expected_root()[j]||a.marker.count!=expected_count()[j]||active_digest(a)!=expected_manifest()[j]{return false}
+    for i in 0..SHARDS{
+        if a.marker.entries[i].count!=expected_counts()[j][i]||a.marker.entries[i].revision!=expected_local_revisions()[j][i]||sha(kaspa.persist.encode(a.states[i]))!=expected_images()[j][i]{return false}
+    }
+    true
+}
+test "native actual 6820-row copy-on-write indexed archive reorg restart and durable global activation"{
+    provide {std.sys.Host}{
+        let dir=std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let dst=dir.join("archive")?
+        let source=archived_4994();let mid=archived_4996();let final=archived_5000()
+        let .Ok(a0)=kaspa.historical_indexed.bind_source(.Custom450,source,seed_4994()) else{assert false;return}
+        let .Ok(p0)=kaspa.historical_indexed.accept_child(a0,[archived_4991(),archived_4992(),archived_4993()],mid) else{assert false;return}
+        assert kaspa.historical_indexed.accepted_count(p0)==4
+        let midb=kaspa.historical_indexed.child_bound(p0)
+        let .Ok(p1)=kaspa.historical_indexed.accept_child(midb,[archived_4995()],final) else{assert false;return}
+        assert kaspa.historical_indexed.accepted_count(p1)==2&&kaspa.historical_indexed.fees(p1)==2&&kaspa.historical_indexed.masses(p1)==[0,3248,2112]
+        let finalb=kaspa.historical_indexed.child_bound(p1)
+        let .Ok(w0)=bind(midb,mid.header) else{assert false;return}
+        let .Ok(w1)=bind(finalb,final.header) else{assert false;return}
+        assert bind(midb,final.header) is .Err(.Authority)
+        assert row_count(w0)==6816&&row_count(w1)==6820
+        let .Ok(p)=initial(w0) else{assert false;return}
+        assert verify_plan(p,0)
+        assert stage(dst,p,31) is .Ok&&reopen(dst,w0) is .Err(.Missing)
+        let .Ok(a)=initialize(dst,p,w0) else{assert false;return}
+        assert verify_active(a,0)
+        let .Some(s)=kaspa.historical_indexed.source_receipt(p1,0) else{assert false;return}
+        let spent=s.accepted[0].inputs[0].spent
+        let .Some(v)=lookup(a,spent.tx_id,spent.index) else{assert false;return}
+        assert v.amount==spent.amount&&v.block_daa_score==spent.daa_score
+        let ws=[w0.clone(),w1.clone(),w0.clone(),w1.clone()]
+        let old_plan:Option<Plan>=.None
+        for j in 1..4{
+            let .Ok(q)=prepare(a,ws[j-1],ws[j]) else{assert false;return}
+            assert verify_plan(q,j)&&q.changed==5
+            if j==1{old_plan=.Some(q.clone())}
+            assert stage(dst,q,2) is .Ok
+            let .Ok(still)=reopen(dst,ws[j-1]) else{assert false;return}
+            assert verify_active(still,j-1)&&reopen(dst,ws[j]) is .Err(.Identity)
+            assert stage(dst,q,5) is .Ok
+            let .Ok(unchanged)=reopen(dst,ws[j-1]) else{assert false;return}
+            assert active_digest(unchanged)==active_digest(a)
+            let .Ok(now)=commit(dst,q,ws[j-1],ws[j]) else{assert false;return}
+            assert verify_active(now,j)
+            let .Ok(retry)=commit(dst,q,ws[j-1],ws[j]) else{assert false;return}
+            assert active_digest(retry)==active_digest(now)
+            if j%2==1{assert lookup(now,spent.tx_id,spent.index).is_none()}
+            else{assert lookup(now,spent.tx_id,spent.index).is_some()}
+            a=move now
+        }
+        let .Some(stale)=old_plan else{assert false;return}
+        assert commit(dst,stale,w0,w1) is .Err(.Stale)
+        // Fresh index rebuilt only from persisted physical records; original
+        // canonical root is rechecked by both restore and independent bind.
+        let .Ok(loaded)=reopen(dst,w1) else{assert false;return}
+        let .Ok(idx)=restore_index(loaded) else{assert false;return}
+        assert kaspa.historical_indexed.index_count(idx)==6820
+        let .Ok(rebuilt)=kaspa.historical_indexed.bind_source(.Custom450,final,kaspa.historical_indexed.index_rows(idx)) else{assert false;return}
+        let .Ok(fresh)=bind(rebuilt,final.header) else{assert false;return}
+        let .Ok(cold)=reopen(dst,fresh) else{assert false;return}
+        assert verify_active(cold,3)
+        // Wrong staged bytes refuse without touching old active pointer.
+        let .Ok(q)=prepare(cold,w1,w0) else{assert false;return}
+        let i=expected_changed()[1][0]
+        let .Some(raw)=q.objects[i] else{assert false;return}
+        let .Some(f)=path(dst,"shard-",q.mark.entries[i].digest) else{assert false;return}
+        std.sys.Fs.write(f,cp(raw[0..raw.len()-1]))?
+        assert commit(dst,q,w1,w0) is .Err(.Existing)
+        let .Ok(clean)=reopen(dst,w1) else{assert false;return}
+        assert active_digest(clean)==active_digest(cold)
+        // Current changed shard base must match preceding physical object.
+        let .Some(prevname)=path(dst,"manifest-",cold.marker.previous) else{assert false;return}
+        let .Some(prev)=parse((std.sys.Fs.read(prevname)?).view_of()) else{assert false;return}
+        let .Some(prevobj)=path(dst,"shard-",prev.entries[i].digest) else{assert false;return}
+        let old=cp((std.sys.Fs.read(prevobj)?).view_of());let corrupt=old.clone();corrupt[20]^=1
+        std.sys.Fs.write(prevobj,corrupt)?
+        assert reopen(dst,w1) is .Err(.Corrupt)
+        std.sys.Fs.write(prevobj,old)?
+        assert reopen(dst,w1) is .Ok
+        // Corrupt shared live shard, no fallback to old manifest.
+        let .Some(activeobj)=path(dst,"shard-",cold.marker.entries[0].digest) else{assert false;return}
+        let bytes=cp((std.sys.Fs.read(activeobj)?).view_of());bytes[20]^=1
+        std.sys.Fs.write(activeobj,bytes)?
+        assert reopen(dst,w1) is .Err(.Corrupt)&&reopen(dst,w0) is .Err(.Identity)
+    }
+}

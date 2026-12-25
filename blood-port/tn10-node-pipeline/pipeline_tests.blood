@@ -1,0 +1,89 @@
+namespace kaspa.tn10_node_pipeline
+
+test "vm one real current header and body isolate without history authority" {
+ let input=one()
+ let .Ok(b)=kaspa.tn10_bundle.open_bundle(input,one_pin(),1798150238290) else{assert false;return}
+ let .Ok(s)=kaspa.tn10_frontier.prepare(b,input) else{assert false;return}
+ assert kaspa.tn10_frontier.reveal_rows(mut s,[0])==.Ok(1)
+ let .Ok(pl)=kaspa.tn10_frontier.make_plan(s,2,400) else{assert false;return}
+ let .Ok(p)=prepare(b,input,pl) else{assert false;return}
+ let .Ok(wrong)=offer_canonical(mut p,0,body3()) else{assert false;return}
+ assert wrong.outcome is .Rejected(.BadMerkleRoot(_,_))
+ let .Ok(good)=offer_canonical(mut p,0,body2()) else{assert false;return}
+ assert check2(good)
+ let .Ok(duplicate)=offer_canonical(mut p,0,body2()) else{assert false;return}
+ assert duplicate.body_digest==good.body_digest
+ assert offer_canonical(mut p,0,body3()) is .Err(.MalformedBody)
+ let .Ok(w)=prepare_write(p,0) else{assert false;return}
+ assert w.barriers.contains(.AuthenticatedPredecessorStatus)&&w.barriers.contains(.RootAuthenticatedAcceptedPastUtxos)&&w.barriers.contains(.DurableCurrentTn10Authority)
+ assert !w.barriers.contains(.BoundBody)&&summary(p).writable_candidates==0
+}
+
+test "native actual full current 251 frontier and ten same-block bodies join without forged history or writes" {
+ let input=full_inputs()
+ let pin=full_pin()
+ let .Ok(b)=kaspa.tn10_bundle.open_bundle(input,pin,1798150238290) else{assert false;return}
+ let .Ok(s)=kaspa.tn10_frontier.prepare(b,input) else{assert false;return}
+ assert kaspa.tn10_frontier.reveal_rows(mut s,[5,0])==.Ok(2)
+ let .Ok(small)=kaspa.tn10_frontier.make_plan(s,2,400) else{assert false;return}
+ let .Ok(p)=prepare(b,input,small) else{assert false;return}
+ assert summary(p).visible_headers==2
+ assert offer_canonical(mut p,1,body1()) is .Err(.HiddenRow)
+ let .Ok(ev5)=offer_canonical(mut p,5,body5()) else{assert false;return}
+ assert check5(ev5)
+ let .Some(r5)=report(p,5) else{assert false;return}
+ assert r5.barriers.contains(.MissingDirect)&&r5.phase==.BodyIsolatedWaitingConsensus
+ let .Ok(cp5)=kaspa.tn10_window_checkpoint.checkpoint_fixed_bundle(b,input,pin,5) else{assert false;return}
+ assert attach_window(mut p,5,cp5) is .Ok
+ let .Ok(cp1)=kaspa.tn10_window_checkpoint.checkpoint_fixed_bundle(b,input,pin,1) else{assert false;return}
+ assert attach_predecessor_window(mut p,5,cp1) is .Err(.WrongCheckpoint)
+ let all:Vec<u64>=[];for j in 0..251{all.push(j)}
+ assert kaspa.tn10_frontier.reveal_rows(mut s,all)==.Ok(249)
+ let .Ok(full)=kaspa.tn10_frontier.make_plan(s,2,400) else{assert false;return}
+ assert refresh(mut p,b,input,full) is .Ok
+ let .Some(r)=report(p,5) else{assert false;return}
+ assert !r.barriers.contains(.MissingDirect)&&r.barriers.contains(.UnknownAncestorFrontier)&&r.barriers.contains(.AuthenticatedPredecessorStatus)
+ assert r.own_window.is_some()
+ assert attach_predecessor_window(mut p,5,cp1) is .Ok
+ let .Some(parent_evidence)=selected_commitments(p,5) else{assert false;return}
+ assert parent_evidence.row==1&&parent_evidence.id==input[1].id&&!parent_evidence.predecessor_authenticated
+ assert attach_window(mut p,5,cp1) is .Err(.WrongCheckpoint)
+ let .Ok(wrong)=offer_canonical(mut p,0,body2()) else{assert false;return}
+ assert wrong.outcome is .Rejected(.BadMerkleRoot(_,_))
+ let .Ok(wire)=offer_wire(mut p,0,body_wire0()) else{assert false;return}
+ assert check_body(0,wire)
+ let .Some(canonical)=canonical_body(p,0) else{assert false;return}
+ assert canonical.canonical_body==body0()&&canonical.header==input[0].preimage&&!canonical.accepted_past_authenticated
+ let cases=actual_bodies()
+ for j in 1..10{
+  let .Ok(e)=offer_canonical(mut p,j,cases[j]) else{assert false;return}
+  assert check_body(j,e)
+ }
+ assert offer_canonical(mut p,0,body1()) is .Err(.MalformedBody)
+ let .Some(row)=report(p,5) else{assert false;return}
+ assert row.predecessor_window.is_some()&&!row.write_allowed&&!row.live_admission_allowed
+ assert row.barriers.contains(.AuthenticatedDaaWindow)&&row.barriers.contains(.AuthenticatedMedianWindow)
+ // Genuine earlier MLS genesis comparison receipt cannot authenticate
+ // these distant current predecessor windows.
+ let .Some(seed)=kaspa.genesis_bootstrap.bootstrap(.Testnet10) else{assert false;return}
+ let .Some(h)=kaspa.header.parse_preimage(kaspa.genesis_bootstrap.header_preimage(seed)) else{assert false;return}
+ let proof:Vec<kaspa.pruningproofstructure.ProofRows>=[]
+ for j in 0..251{proof.push(kaspa.pruningproofstructure.ProofRows{headers:[0]})}
+ let pb=kaspa.pruningproofstructure.Bundle{headers:[kaspa.pruningproofstructure.ClaimedHeader{header:move h,
+ claimed_hash:kaspa.genesis_bootstrap.metadata(seed).genesis_hash.clone()}],proof:move proof,daa_contexts:[],relay_work_be:Vec.filled(24,0u8)}
+ let .Ok(auth)=kaspa.pruningproofstructure.authenticate_compare(.Some(pb.clone()),pb,kaspa.pruningproofstructure.pinned_tn10(),.Some(.Genesis),.Some(.Genesis)) else{assert false;return}
+ assert attach_pruning_comparison(mut p,5,auth) is .Ok
+ let .Some(r)=report(p,5) else{assert false;return}
+ let .Some(a)=r.pruning_comparison else{assert false;return}
+ assert a.comparison_receipt_supplied&&a.needs_authenticated_selected_parent_ancestry&&a.needs_complete_current_daa_cache&&a.needs_complete_current_pmt_cache&&a.needs_adopted_processing_pruning&&!a.can_import_current_cache
+ let result=summary(p)
+ assert result.visible_headers==251&&result.staged_bodies==10&&result.isolated_bodies==10&&result.input_references==103
+ assert result.fully_authenticated_predecessors==0&&result.writable_candidates==0&&result.requests==42
+ for i in 0..251{
+  let .Some(z)=report(p,i) else{assert false;return}
+  let .Ok(w)=prepare_write(p,i) else{assert false;return}
+  assert w.id==z.id&&w.barriers.contains(.DurableCurrentTn10Authority)&&w.barriers.contains(.AuthenticatedParentSequenceLanes)
+  assert !z.write_allowed&&!z.live_admission_allowed
+ }
+ assert refresh(mut p,b,input,small) is .Err(.Binding)
+}

@@ -1,0 +1,39 @@
+# Actual Blood 0.0.22 final verification
+
+- Check passed and zero package lint findings; pinned toolchain.
+- VM 2/2 passed, native release 3/3 passed. Native real archival
+  source/child validation, 6,820-row persisted state, exact roots/sequence/
+  identity, four atomic generations and all 256 independent image hashes.
+- Native executable built with the actual Blood compiler, then real
+  subprocess crash and two independent process restarts succeeded.
+  The test runner kills only its own child **after 2 of 5 changed
+  shard objects have been stably written and before the sole pointer
+  changes**. Initial active pointer matched oracle before/after
+  SIGKILL; exactly 66 immutable shard objects remained. A fresh
+  process verified the old pointer, resumed remaining writes and
+  committed the precise row5000 manifest (69 objects). A second fresh
+  process reopened and decoded all 6,820 records, rebuilt actual
+  native BTreeMap and checked complete original canonical UTXO root.
+  No claim of physical power-loss recovery during a filesystem write.
+- No change to prior packages. Initial optional crash executable
+  attempts hit a manifest sed typo and direct entry service-wiring/
+  generics refusal; the explicit root `main` was corrected. Only
+  final successful tests counted.
+
+Final actual tool output:
+
+```
+ok: check
+ok: 0 lint findings
+ok listed=0 picked=2 executed=2 passed=2 failed=0 skipped=0 refused=0
+
+native actual 6820-row copy-on-write indexed archive reorg restart and durable global activation PASS
+vm compact generation manifest exact reuse and malformed refusal PASS
+vm linear sorted diff same-key value replacement and concentrated shard bound PASS
+ok listed=0 picked=3 executed=3 passed=3 failed=0 skipped=0 refused=0
+
+ok: built kaspa.archive_indexed_disk.main
+SIGKILL after 2/5 staged shards: old active pointer intact, 66 shard objects
+Fresh process resumed remaining immutable writes and activated exact row5000 manifest
+Second fresh process rebuilt all 6820 disk records and verified original root
+```

@@ -1,0 +1,197 @@
+// Offline relay evidence intake/rebind. No sends, status writes, body
+// admission, fabricated historical authority, or peer request authorization.
+namespace kaspa.tn10_relay_intake
+
+pub const MAX_ROWS:u64=512
+pub const MAX_OUTSTANDING:u64=4096
+pub const MAX_RELAY_BYTES:u64=2114560
+@derive(Copy,Eq)
+pub enum Error{
+    Bounds,InitialBinding,Plan,MalformedEnvelope,WrongResponseType,WrongRoute,RouteClosed,
+    MalformedBlockOrRoot,WrongIdentity,OutOfOrder,UnsupportedHeader,ProofUnavailable,InvalidProof,
+    NoStaged,MissingExpansionPin,ExpansionPinMismatch,ExpansionSourceMismatch,
+    ExpansionProofMismatch,ExpansionClockMismatch,RouteReuse,ContextRefused
+}
+@derive(Copy,Eq)
+pub enum State{Awaiting,Staged}
+pub struct Outstanding{pub request_id:u32,pub id:Vec<u8>,pub state:State}
+pub struct Receipt{
+    pub request_id:u32,pub id:Vec<u8>,pub canonical_header:Vec<u8>,pub body_merkle_root:Vec<u8>,
+    pub transaction_count:u64,pub response_sha256:Vec<u8>,pub pre_pow:Vec<u8>,pub pow_le:Vec<u8>,pub block_level:u8,
+    pub passes_declared_target:bool,pub body_root_matched:bool,
+    pub historical_context_authenticated:bool,pub revealed_in_scheduler:bool,pub live_admission_allowed:bool
+}
+pub struct Expansion{
+    pub prior_pin:Vec<u8>,pub expanded_pin:Vec<u8>,pub revealed:Vec<Vec<u8>>,
+    pub retained_old_rows:u64,pub new_rows:u64,pub retired_outstanding:u64,pub staged_receipts:Vec<Receipt>,
+    pub renewed_plan:kaspa.tn10_frontier.Plan,pub historical_context_authenticated:bool,pub live_admission_allowed:bool
+}
+pub struct Session{
+    priv source:Vec<kaspa.tn10_bundle.Input>,priv visible:Vec<Vec<u8>>,
+    priv plan:kaspa.tn10_frontier.Plan,priv pending:Vec<Outstanding>,priv receipts:Vec<Receipt>,
+    priv clock_ms:u64,priv batch_size:u64,priv route_high_water:u32
+}
+fn bytes(v:[u8])->Vec<u8>{let out:Vec<u8>=[];for x in v{out.push(x)};out}
+fn source_index(a:[kaspa.tn10_bundle.Input],id:[u8])->Option<u64>{
+    if id.len()!=32{return .None}
+    for i in 0..a.len(){if a[i].id==id{return .Some(i)}}
+    .None
+}
+fn receipt_index(a:[Receipt],id:[u8])->Option<u64>{
+    for i in 0..a.len(){if a[i].id==id{return .Some(i)}}
+    .None
+}
+// Register only exact externally-missing direct hash IDs from the genuine
+// opaque frontier plan, retaining per-route request order. No caller routes
+// or arbitrary ID lists inserted into production Session state.
+fn register(p:kaspa.tn10_frontier.Plan)->Option<Vec<Outstanding>>{
+    let out:Vec<Outstanding>=[]
+    let seen:Vec<Vec<u8>>=[]
+    let routes:Vec<u32>=[]
+    for batch in kaspa.tn10_frontier.dry_run_batches(p){
+        if batch.transmission_allowed||batch.payload_field!=10||batch.request_id==0||routes.contains(batch.request_id){return .None}
+        routes.push(batch.request_id)
+        let .Some(env)=kaspa.peerstream.decode_envelope(batch.envelope,65536) else{return .None}
+        if env.payload_field!=10||env.request_id!=batch.request_id||env.response_id!=0||env.payload!=batch.nested_payload{return .None}
+        let .Some(m)=kaspa.peersync.decode_payload(10,env.payload) else{return .None}
+        let .RequestRelayBlocks(ids)=m else{return .None}
+        if ids!=batch.ids||ids.len()==0||ids.len()>64{return .None}
+        for id in ids{
+            if id.len()!=32||seen.contains(id)||out.len()>=MAX_OUTSTANDING{return .None}
+            seen.push(id.clone())
+            out.push(Outstanding{request_id:batch.request_id,id:id.clone(),state:.Awaiting})
+        }
+    }
+    .Some(move out)
+}
+fn high_water(p:[Outstanding],prev:u32)->u32{
+    let high=prev
+    for r in p{if r.request_id>high{high=r.request_id}}
+    high
+}
+pub fn start(bundle:kaspa.tn10_bundle.VerifiedBundle,input:Vec<kaspa.tn10_bundle.Input>,
+    visible_rows:[u64],batch_size:u64,first_route:u32)->Result<Session,Error>{
+    if input.len()==0||input.len()>MAX_ROWS||visible_rows.len()>MAX_ROWS{return .Err(.Bounds)}
+    if first_route==0{return .Err(.RouteReuse)}
+    let .Some(anchor)=kaspa.tn10_bundle.context_at(bundle,0) else{return .Err(.InitialBinding)}
+    let .Ok(s)=kaspa.tn10_frontier.prepare(bundle,input) else{return .Err(.InitialBinding)}
+    if kaspa.tn10_frontier.reveal_rows(mut s,visible_rows) is .Err(_){return .Err(.InitialBinding)}
+    let .Ok(plan)=kaspa.tn10_frontier.make_plan(s,batch_size,first_route) else{return .Err(.Plan)}
+    let .Some(pending)=register(plan) else{return .Err(.Plan)}
+    let visible:Vec<Vec<u8>>=[]
+    for row in kaspa.tn10_frontier.relative_order(plan){visible.push(input[row].id.clone())}
+    let max=high_water(pending,first_route-1)
+    .Ok(Session{source:input.clone(),visible:move visible,plan:move plan,pending:move pending,receipts:[],
+        clock_ms:anchor.replay_clock_ms,batch_size:batch_size,route_high_water:max})
+}
+pub fn plan(s:Session)->kaspa.tn10_frontier.Plan{s.plan.clone()}
+pub fn outstanding(s:Session)->Vec<Outstanding>{s.pending.clone()}
+pub fn staged(s:Session)->Vec<Receipt>{s.receipts.clone()}
+pub fn route_high_water(s:Session)->u32{s.route_high_water}
+// Receive only the real pinned relay response type: field2 BlockMessage,
+// response_id echoes route, request_id=0. Header-only chunks (field41)
+// cannot satisfy a relay request; no fake IBD or body handling.
+pub fn receive(mut s:Session,wire:[u8])->Result<Receipt,Error>{
+    let .Some(env)=kaspa.peerstream.decode_envelope(wire,MAX_RELAY_BYTES) else{return .Err(.MalformedEnvelope)}
+    if env.payload_field!=2{return .Err(.WrongResponseType)}
+    if env.response_id==0||env.request_id!=0{return .Err(.WrongRoute)}
+    let route_seen=false;let next=s.pending.len()
+    for i in 0..s.pending.len(){
+        if s.pending[i].request_id==env.response_id{
+            route_seen=true
+            if s.pending[i].state is .Awaiting{next=i;break}
+        }
+    }
+    if !route_seen{return .Err(.WrongRoute)}
+    if next==s.pending.len(){return .Err(.RouteClosed)}
+    if s.source.len()+s.receipts.len()>=MAX_ROWS{return .Err(.Bounds)}
+    let .Some(block)=kaspa.peerblockbody.decode_block(env.payload) else{return .Err(.MalformedBlockOrRoot)}
+    let expected=s.pending[next].id
+    if block.header.hash!=expected{
+        for j in next+1..s.pending.len(){
+            let p=s.pending[j]
+            if p.request_id==env.response_id&&p.state is .Awaiting&&p.id==block.header.hash{return .Err(.OutOfOrder)}
+        }
+        return .Err(.WrongIdentity)
+    }
+    if source_index(s.source,expected).is_some()||receipt_index(s.receipts,expected).is_some(){return .Err(.WrongIdentity)}
+    let h=block.header.header
+    if block.header.canonical.len()>16384||h.daa_score<88657000||h.level_counts.len()>251{return .Err(.UnsupportedHeader)}
+    if kaspa.block_validation.tn10_metadata_only(h,s.clock_ms).is_some(){return .Err(.UnsupportedHeader)}
+    let .Some(target)=kaspa.difficulty.decode_compact_be(h.bits) else{return .Err(.ProofUnavailable)}
+    if target==Vec.filled(32,0u8)||target[0]>=128{return .Err(.ProofUnavailable)}
+    let .Some(proof)=kaspa.pow_validation.check_claimed_header(h,expected) else{return .Err(.ProofUnavailable)}
+    if !proof.passed{return .Err(.InvalidProof)}
+    let .Some(level)=kaspa.block_validation.tn10_measured_level(proof.pow_le) else{return .Err(.ProofUnavailable)}
+    // decode_block independently links actual transaction hash merkle root.
+    // No body isolation/context, UTXO, signature or accepted state here.
+    let r=Receipt{request_id:env.response_id,id:expected.clone(),canonical_header:block.header.canonical.clone(),
+        body_merkle_root:block.body.hash_merkle_root.clone(),transaction_count:block.body.transactions.len(),
+        response_sha256:bytes(std.crypto.sha256(wire)),pre_pow:proof.pre_pow.clone(),pow_le:proof.pow_le.clone(),block_level:level,
+        passes_declared_target:true,body_root_matched:true,historical_context_authenticated:false,revealed_in_scheduler:false,
+        live_admission_allowed:false}
+    s.receipts.push(r.clone())
+    s.pending[next].state=.Staged
+    .Ok(move r)
+}
+// Successful routed proof evidence is NOT revealed yet. Rebind against an
+// independently supplied expanded source commitment AND opaque verified
+// expanded bundle whose exact new rows are only staged requested responses.
+// Old source is preserved byte-for-byte and in relative order. No
+// externally attested historical status or self-issued pin promoted.
+pub fn apply_expansion(mut s:Session,bundle:kaspa.tn10_bundle.VerifiedBundle,
+    input:Vec<kaspa.tn10_bundle.Input>,independent_expected_pin:[u8],next_first_route:u32)->Result<Expansion,Error>{
+    if s.receipts.len()==0{return .Err(.NoStaged)}
+    if independent_expected_pin.len()!=32{return .Err(.MissingExpansionPin)}
+    if next_first_route==0||next_first_route<=s.route_high_water{return .Err(.RouteReuse)}
+    if input.len()!=s.source.len()+s.receipts.len()||input.len()>MAX_ROWS||input.len()!=kaspa.tn10_bundle.count(bundle){
+        return .Err(.ExpansionSourceMismatch)
+    }
+    let .Some(pin)=kaspa.tn10_bundle.bundle_pin(input) else{return .Err(.ExpansionPinMismatch)}
+    if pin!=independent_expected_pin||pin!=kaspa.tn10_bundle.committed_pin(bundle){return .Err(.ExpansionPinMismatch)}
+    let .Some(root)=kaspa.tn10_bundle.context_at(bundle,0) else{return .Err(.ExpansionSourceMismatch)}
+    if root.replay_clock_ms!=s.clock_ms{return .Err(.ExpansionClockMismatch)}
+    let old_pos:u64=0
+    let used:Vec<Vec<u8>>=[]
+    let revealed_rows:Vec<u64>=[]
+    let visible:Vec<Vec<u8>>=[]
+    for i in 0..input.len(){
+        let x=input[i]
+        if used.contains(x.id){return .Err(.ExpansionSourceMismatch)}
+        used.push(x.id.clone())
+        if source_index(s.source,x.id) is .Some(j){
+            if j!=old_pos||x.preimage!=s.source[j].preimage{return .Err(.ExpansionSourceMismatch)}
+            old_pos+=1
+            if s.visible.contains(x.id){revealed_rows.push(i);visible.push(x.id.clone())}
+        }else{
+            let .Some(j)=receipt_index(s.receipts,x.id) else{return .Err(.ExpansionSourceMismatch)}
+            let r=s.receipts[j]
+            if x.preimage!=r.canonical_header{return .Err(.ExpansionSourceMismatch)}
+            let .Ok(proof)=kaspa.tn10_bundle.context_for(bundle,x) else{return .Err(.ExpansionProofMismatch)}
+            if proof.proof.hash!=r.id||proof.proof.pre_pow!=r.pre_pow||proof.proof.pow_le!=r.pow_le||proof.proof.block_level!=r.block_level||
+                !proof.proof.passed_declared_target||!proof.history_wait_required||proof.live_admission_allowed{return .Err(.ExpansionProofMismatch)}
+            revealed_rows.push(i);visible.push(x.id.clone())
+        }
+    }
+    if old_pos!=s.source.len(){return .Err(.ExpansionSourceMismatch)}
+    let .Ok(news)=kaspa.tn10_frontier.prepare(bundle,input) else{return .Err(.ContextRefused)}
+    if kaspa.tn10_frontier.reveal_rows(mut news,revealed_rows) is .Err(_){return .Err(.ContextRefused)}
+    let .Ok(newplan)=kaspa.tn10_frontier.make_plan(news,s.batch_size,next_first_route) else{return .Err(.Plan)}
+    let .Some(pending)=register(newplan) else{return .Err(.Plan)}
+    let prior=kaspa.tn10_frontier.plan_pin(s.plan)
+    let previous_count=s.source.len()
+    let retired=s.pending.len()
+    let accepted:Vec<Vec<u8>>=[]
+    let rr:Vec<Receipt>=[]
+    for r in s.receipts{
+        accepted.push(r.id.clone())
+        let x=r.clone();x.revealed_in_scheduler=true
+        rr.push(move x)
+    }
+    let newmax=high_water(pending,next_first_route-1)
+    s.source=input.clone();s.visible=move visible;s.plan=newplan.clone()
+    s.pending=move pending;s.receipts=[];s.route_high_water=newmax
+    .Ok(Expansion{prior_pin:prior,expanded_pin:move pin,revealed:move accepted,
+        retained_old_rows:previous_count,new_rows:input.len(),retired_outstanding:retired,
+        staged_receipts:move rr,renewed_plan:move newplan,historical_context_authenticated:false,live_admission_allowed:false})
+}

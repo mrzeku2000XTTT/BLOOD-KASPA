@@ -1,0 +1,324 @@
+// Offline current TN10 node intake and authority gate. Actual fixed
+// proof bundle and isolated same-block body only; no fabricated known
+// statuses, complete caches, UTXO/sequence or persistent write authority.
+namespace kaspa.tn10_node_pipeline
+pub const MAX_STAGED:u64=64
+pub const MAX_BODY_BYTES:u64=1048576
+pub const MAX_TOTAL_BYTES:u64=16777216
+@derive(Copy,Eq)
+pub enum Scope {CurrentTn10OfflineEvidenceOnly}
+@derive(Copy,Eq)
+pub enum Error {Binding,UnknownRow,HiddenRow,Bounds,MalformedBody,Queue,WrongCheckpoint,MissingSelectedParent,MissingWindowEvidence}
+@derive(Copy,Eq)
+pub enum Barrier {
+ MissingDirect,UnknownAncestorFrontier,MissingHigherReference,MissingDeclaredPruningReference,
+ AuthenticatedPredecessorStatus,AdoptedProcessingPruning,AuthenticatedDaaWindow,AuthenticatedMedianWindow,
+ FullContextualHeaderValidation,HistoricalValidationClock,
+ BoundBody,RootAuthenticatedAcceptedPastUtxos,CompleteAcceptedMergeSources,ContextualTransactionRules,
+ ExactCoinbaseRewards,AuthenticatedParentSequenceLanes,RecomputedBodyStateCommitments,DurableCurrentTn10Authority
+}
+@derive(Copy,Eq)
+pub enum Phase {WaitingReferences,WaitingHistory,WaitingBody,BodyIsolatedWaitingConsensus,BodyRetryOrUnsupported}
+pub struct InputRef {
+ pub ordinal:u64,pub input_index:u64,pub spending_tx_id:Vec<u8>,pub previous_id:Vec<u8>,pub previous_index:u32
+}
+pub struct BodyEvidence {
+ pub block_id:Vec<u8>,pub root:Vec<u8>,pub transaction_count:u64,pub tx_ids:Vec<Vec<u8>>,
+ pub full_hashes:Vec<Vec<u8>>,pub references:Vec<InputRef>,pub body_digest:Vec<u8>,
+ pub outcome:kaspa.block_body_validation.Outcome,pub queue_phase:kaspa.block_queue.Phase,
+ pub queue_missing_authenticated_parent_ids:Vec<[u8;32]>
+}
+pub struct WindowEvidence {
+ pub checkpoint_pin:Vec<u8>,pub row:u64,pub id:Vec<u8>,pub suffix_links:u64,
+ pub observed_daa_samples:u64,pub observed_median_samples:u64,
+ pub fixed_declared_target_proofs_checked:bool,pub can_import_current_cache:bool
+}
+pub struct RowReport {
+ pub row:u64,pub id:Vec<u8>,pub frontier:kaspa.tn10_frontier.RowWait,
+ pub selected_parent:Option<Vec<u8>>,pub declared_utxo:Vec<u8>,pub declared_sequence:Vec<u8>,
+ pub body:Option<BodyEvidence>,pub own_window:Option<WindowEvidence>,pub predecessor_window:Option<WindowEvidence>,
+ pub pruning_comparison:Option<kaspa.tn10_window_checkpoint.BridgeAssessment>,
+ pub phase:Phase,pub barriers:Vec<Barrier>,pub write_allowed:bool,pub live_admission_allowed:bool
+}
+pub struct Summary {
+ pub scope:Scope,pub bundle_pin:Vec<u8>,pub visible_headers:u64,pub total_pool_headers:u64,
+ pub staged_bodies:u64,pub isolated_bodies:u64,pub input_references:u64,
+ pub requests:u64,pub fully_authenticated_predecessors:u64,pub writable_candidates:u64
+}
+pub struct WriteBlocked {pub row:u64,pub id:Vec<u8>,pub barriers:Vec<Barrier>}
+pub struct ParentCommitmentEvidence {
+ pub row:u64,pub id:Vec<u8>,pub declared_utxo:Vec<u8>,pub declared_sequence:Vec<u8>,
+ pub predecessor_authenticated:bool
+}
+pub struct CanonicalBodyEvidence {
+ pub row:u64,pub id:Vec<u8>,pub header:Vec<u8>,pub canonical_body:Vec<Vec<u8>>,
+ pub accepted_past_authenticated:bool
+}
+struct Row {
+ input:kaspa.tn10_bundle.Input,header:kaspa.header.Header,context:kaspa.tn10_bundle.ContextReport,
+ wait:kaspa.tn10_frontier.RowWait
+}
+struct Staged {
+ row:u64,queue:kaspa.block_queue.Queue,raw:Vec<Vec<u8>>,bytes:u64,evidence:BodyEvidence
+}
+struct WindowRow {row:u64,own:Option<kaspa.tn10_window_checkpoint.Checkpoint>,parent:Option<kaspa.tn10_window_checkpoint.Checkpoint>,
+ comparison:Option<kaspa.tn10_window_checkpoint.BridgeAssessment>}
+pub struct Pipeline {
+ priv pin:Vec<u8>,priv pool_count:u64,priv plan:kaspa.tn10_frontier.Plan,
+ priv rows:Vec<Row>,priv staged:Vec<Staged>,priv windows:Vec<WindowRow>,priv total_bytes:u64
+}
+fn vec(a:[u8])->Vec<u8>{let v:Vec<u8>=[];for b in a{v.push(b)};move v}
+fn id32(a:[u8])->Option<[u8;32]>{
+ if a.len()!=32{return .None};let v:[u8;32]=[0u8;32];for i in 0..32{v[i]=a[i]};.Some(v)
+}
+fn append(mut v:Vec<u8>,a:[u8]){for b in a{v.push(b)}}
+fn le(mut v:Vec<u8>,n:u64){for i in 0..8{v.push(((n>>(8*i))&255).to_u8())}}
+fn no_anchor()->kaspa.header_pipeline.Anchor{
+ kaspa.header_pipeline.Anchor{record:kaspa.daa_consensus.TrustedRecord{
+ block_id:[],blue_work_be:[],blue_score:0,daa_score:0,timestamp_ms:0,bits:0},difficulty_cache:[],median_cache:[],complete:false}
+}
+fn index(p:Pipeline,row:u64)->Option<u64>{for i in 0..p.rows.len(){if p.rows[i].wait.row==row{return .Some(i)}};.None}
+fn staged_index(p:Pipeline,row:u64)->Option<u64>{for i in 0..p.staged.len(){if p.staged[i].row==row{return .Some(i)}};.None}
+fn window_index(p:Pipeline,row:u64)->Option<u64>{for i in 0..p.windows.len(){if p.windows[i].row==row{return .Some(i)}};.None}
+fn selected(r:Row)->Option<Vec<u8>>{
+ if r.context.numbers is .Some(n){.Some(n.selected_parent.clone())}else{.None}
+}
+// Bind exact revealed reference waits to immutable actual proof-checked
+// bundle input. Plan visibility is not consensus known-header status.
+pub fn prepare(bundle:kaspa.tn10_bundle.VerifiedBundle,input:Vec<kaspa.tn10_bundle.Input>,
+ plan:kaspa.tn10_frontier.Plan)->Result<Pipeline,Error>{
+ let pin=kaspa.tn10_bundle.committed_pin(bundle);let n=kaspa.tn10_bundle.count(bundle)
+ let .Some(ip)=kaspa.tn10_bundle.bundle_pin(input) else{return .Err(.Binding)}
+ let ps=kaspa.tn10_frontier.summary(plan)
+ if ip!=pin||pin!=kaspa.tn10_frontier.plan_pin(plan)||ps.bundle_pin!=pin||input.len()!=n||
+    ps.live_admission_count!=0||ps.ibd_body_ready_count!=0||ps.full_context_ready_count!=0{return .Err(.Binding)}
+ let waits=kaspa.tn10_frontier.row_waits(plan)
+ let order=kaspa.tn10_frontier.relative_order(plan)
+ if order.len()!=waits.len()||waits.len()!=ps.visible_count{return .Err(.Binding)}
+ let rows:Vec<Row>=[];let seen:Vec<u64>=[]
+ for i in 0..waits.len(){
+  let w=waits[i];let j=w.row
+  if j>=n||order[i]!=j||seen.contains(j)||w.id!=input[j].id||
+     !w.proof_verified_in_bundle||w.predecessor_status_authenticated||w.processing_pruning_authenticated||
+     w.daa_window_authenticated||w.pmt_window_authenticated||w.historical_clock_verified||
+     w.live_admission_allowed||w.ibd_body_fetch_allowed{return .Err(.Binding)}
+  let .Some(h)=kaspa.header.parse_preimage(input[j].preimage) else{return .Err(.Binding)}
+  let .Ok(c)=kaspa.tn10_bundle.context_for(bundle,input[j]) else{return .Err(.Binding)}
+  if c.row!=j||c.proof.hash!=w.id||!c.proof.passed_declared_target||
+     c.predecessor_status_authenticated||c.current_processing_pruning_known||c.live_admission_allowed{return .Err(.Binding)}
+  rows.push(Row{input:input[j].clone(),header:move h,context:move c,wait:w.clone()})
+  seen.push(j)
+ }
+ .Ok(Pipeline{pin:move pin,pool_count:n,plan:plan.clone(),rows:move rows,staged:[],windows:[],total_bytes:0})
+}
+// Monotone refresh from the same immutable input bundle. Supply a fresh
+// sealed Plan after legitimate offline reveals, never mark missing refs
+// trusted because they became visible.
+pub fn refresh(mut p:Pipeline,bundle:kaspa.tn10_bundle.VerifiedBundle,input:Vec<kaspa.tn10_bundle.Input>,
+ plan:kaspa.tn10_frontier.Plan)->Result<(),Error>{
+ let .Ok(q)=prepare(bundle,input,plan) else{return .Err(.Binding)}
+ if q.pin!=p.pin||q.pool_count!=p.pool_count{return .Err(.Binding)}
+ for r in p.rows{
+  let .Some(i)=index(q,r.wait.row) else{return .Err(.Binding)}
+  if q.rows[i].input.id!=r.input.id{return .Err(.Binding)}
+ }
+ p.rows=q.rows.clone();p.plan=q.plan.clone()
+ .Ok(())
+}
+pub fn requests(p:Pipeline)->Vec<kaspa.tn10_frontier.Request>{kaspa.tn10_frontier.requests(p.plan)}
+pub fn dry_run_batches(p:Pipeline)->Vec<kaspa.tn10_frontier.DryRunBatch>{kaspa.tn10_frontier.dry_run_batches(p.plan)}
+fn bytes_used(body:[Vec<u8>])->Option<u64>{
+ if body.len()==0||body.len()>128{return .None}
+ let n:u64=0
+ for v in body{if v.len()>65536||v.len()>MAX_BODY_BYTES-n{return .None};n+=v.len()}
+ .Some(n)
+}
+fn ids_refs(body:[Vec<u8>])->Option<(Vec<Vec<u8>>,Vec<Vec<u8>>,Vec<InputRef>)>{
+ let ids:Vec<Vec<u8>>=[];let full:Vec<Vec<u8>>=[];let refs:Vec<InputRef>=[]
+ for i in 0..body.len(){
+  let t=kaspa.body.parse_full(body[i])?
+  let id=if t.version==0{kaspa.txhash.txid_v0(t)?}else{kaspa.txhash3.txid_v1(t)?}
+  let hash=kaspa.txhash.full_hash(t)?
+  for j in 0..t.inputs.len(){
+   if refs.len()>=16384{return .None}
+   let r=t.inputs[j]
+   refs.push(InputRef{ordinal:i,input_index:j,spending_tx_id:id.clone(),
+      previous_id:r.transaction_id.clone(),previous_index:r.index})
+  }
+  ids.push(id);full.push(hash)
+ }
+ .Some((move ids,move full,move refs))
+}
+fn body_digest(id:[u8],body:[Vec<u8>])->Vec<u8>{
+ let data=vec(b"BTN10BODY1");append(mut data,id);le(mut data,body.len())
+ for v in body{le(mut data,v.len());append(mut data,v)}
+ vec(std.crypto.sha256(data))
+}
+// Root-bound body intake only for a revealed exact header. Use the actual
+// existing queue and actual body isolation; no authenticated statuses are
+// inserted into it. Review repeats fixed header check but deliberately
+// fails closed on incomplete predecessor anchor.
+pub fn offer_canonical(mut p:Pipeline,row:u64,body:Vec<Vec<u8>>)->Result<BodyEvidence,Error>{
+ let .Some(i)=index(p,row) else{return .Err(if row<p.pool_count{.HiddenRow}else{.UnknownRow})}
+ let r=p.rows[i]
+ let .Some(n)=bytes_used(body) else{return .Err(.Bounds)}
+ let .Some(id)=id32(r.input.id) else{return .Err(.Binding)}
+ let old=staged_index(p,row)
+ let q=kaspa.block_queue.new_queue()
+ let retained=p.total_bytes
+ if old is .Some(j){
+  let s=p.staged[j]
+  if s.raw==body{return .Ok(s.evidence.clone())}
+  if s.evidence.outcome is .Accepted(_){return .Err(.MalformedBody)}
+  q=s.queue.clone();retained-=s.bytes
+ }else{
+  if p.staged.len()>=MAX_STAGED{return .Err(.Bounds)}
+  if kaspa.block_queue.submit_header(mut q,r.input.preimage,id)!=.Inserted{return .Err(.Queue)}
+ }
+ if n>MAX_TOTAL_BYTES-retained{return .Err(.Bounds)}
+ let sub=kaspa.block_queue.submit_body(mut q,id,body)
+ if sub!=.Inserted&&sub!=.Replaced{return .Err(.Queue)}
+ let .Some(phase)=kaspa.block_queue.attempt(mut q,id,r.context.replay_clock_ms,no_anchor(),[],[0u8;32]) else{return .Err(.Queue)}
+ let .Some(s)=kaspa.block_queue.status(q,id) else{return .Err(.Queue)}
+ let .Some(outcome)=s.body else{return .Err(.Queue)}
+ if phase==.AwaitingFurtherValidation||s.dependencies.missing_headers.len()==0{return .Err(.Binding)}
+ let txids:Vec<Vec<u8>>=[];let hashes:Vec<Vec<u8>>=[];let references:Vec<InputRef>=[]
+ if outcome is .Accepted(_){
+  let .Some((tid,full,refs))=ids_refs(body) else{return .Err(.MalformedBody)}
+  txids=move tid;hashes=move full;references=move refs
+ }
+ let ev=BodyEvidence{block_id:r.input.id.clone(),root:r.header.hash_merkle_root.clone(),
+  transaction_count:body.len(),tx_ids:move txids,full_hashes:move hashes,references:move references,
+  body_digest:body_digest(id,body),outcome:outcome,queue_phase:phase,
+  queue_missing_authenticated_parent_ids:s.dependencies.missing_headers.clone()}
+ let slot=Staged{row:row,queue:move q,raw:body.clone(),bytes:n,evidence:ev.clone()}
+ if old is .Some(j){p.staged[j]=slot}else{p.staged.push(slot)}
+ p.total_bytes=retained+n
+ .Ok(move ev)
+}
+pub fn offer_wire(mut p:Pipeline,row:u64,body_wire:[u8])->Result<BodyEvidence,Error>{
+ let .Some(b)=kaspa.peerblockbody.decode_body(body_wire) else{return .Err(.MalformedBody)}
+ let v:Vec<Vec<u8>>=[]
+ for t in b.transactions{v.push(t.canonical.clone())}
+ offer_canonical(mut p,row,v)
+}
+fn window_summary(c:kaspa.tn10_window_checkpoint.Checkpoint)->WindowEvidence{
+ let s=kaspa.tn10_window_checkpoint.summary(c)
+ WindowEvidence{checkpoint_pin:s.checkpoint_pin.clone(),row:s.row,id:s.id.clone(),suffix_links:s.suffix_links,
+ observed_daa_samples:s.daa_samples.len(),observed_median_samples:s.median_samples.len(),
+ fixed_declared_target_proofs_checked:s.fixed_declared_target_proofs_checked,can_import_current_cache:s.can_import_current_cache}
+}
+fn validate_window(p:Pipeline,c:kaspa.tn10_window_checkpoint.Checkpoint)->Option<kaspa.tn10_window_checkpoint.Summary>{
+ let s=kaspa.tn10_window_checkpoint.summary(c)
+ if !(s.kind is .FixedProofBundle)||s.source_pin!=p.pin||s.row_count!=p.pool_count||
+    s.predecessor_history_authenticated||s.processing_pruning_adopted||s.can_import_current_cache||
+    s.live_admission||!s.fixed_declared_target_proofs_checked{return .None}
+ let i=index(p,s.row)?
+ if p.rows[i].input.id!=s.id{return .None}
+ .Some(move s)
+}
+pub fn attach_window(mut p:Pipeline,row:u64,c:kaspa.tn10_window_checkpoint.Checkpoint)->Result<(),Error>{
+ if index(p,row).is_none(){return .Err(.UnknownRow)}
+ let .Some(s)=validate_window(p,c) else{return .Err(.WrongCheckpoint)}
+ if s.row!=row{return .Err(.WrongCheckpoint)}
+ if window_index(p,row) is .Some(j){
+  let w=p.windows[j].clone();w.own=.Some(c.clone());p.windows[j]=move w
+ }else{p.windows.push(WindowRow{row:row,own:.Some(c.clone()),parent:.None,comparison:.None})}
+ .Ok(())
+}
+pub fn attach_predecessor_window(mut p:Pipeline,row:u64,c:kaspa.tn10_window_checkpoint.Checkpoint)->Result<(),Error>{
+ let .Some(i)=index(p,row) else{return .Err(.UnknownRow)}
+ let .Some(s)=validate_window(p,c) else{return .Err(.WrongCheckpoint)}
+ let .Some(sp)=selected(p.rows[i]) else{return .Err(.MissingSelectedParent)}
+ if s.id!=sp||s.row>=row{return .Err(.WrongCheckpoint)}
+ if window_index(p,row) is .Some(j){
+  let w=p.windows[j].clone();w.parent=.Some(c.clone());p.windows[j]=move w
+ }else{p.windows.push(WindowRow{row:row,own:.None,parent:.Some(c.clone()),comparison:.None})}
+ .Ok(())
+}
+// Genuine pruning-proof comparison cannot manufacture current selected
+// parent history or imported window/state. Record the exact assessment.
+pub fn attach_pruning_comparison(mut p:Pipeline,row:u64,receipt:kaspa.pruningproofstructure.AuthenticationReceipt)->Result<(),Error>{
+ let .Some(j)=window_index(p,row) else{return .Err(.MissingWindowEvidence)}
+ let w=p.windows[j].clone()
+ let .Some(c)=w.own.clone() else{return .Err(.MissingWindowEvidence)}
+ let a=kaspa.tn10_window_checkpoint.assess_current_bridge(c,receipt)
+ if a.can_import_current_cache{return .Err(.Binding)}
+ w.comparison=.Some(a);p.windows[j]=move w;.Ok(())
+}
+fn gates(r:Row,b:Option<BodyEvidence>)->Vec<Barrier>{
+ let w=r.wait
+ let g:Vec<Barrier>=[]
+ if !w.direct_parents_visible{g.push(.MissingDirect)}
+ if !w.observed_ancestry_complete{g.push(.UnknownAncestorFrontier)}
+ if !w.explicit_higher_visible{g.push(.MissingHigherReference)}
+ if !w.declared_pruning_reference_visible{g.push(.MissingDeclaredPruningReference)}
+ g.push(.AuthenticatedPredecessorStatus);g.push(.AdoptedProcessingPruning)
+ g.push(.AuthenticatedDaaWindow);g.push(.AuthenticatedMedianWindow)
+ g.push(.FullContextualHeaderValidation);g.push(.HistoricalValidationClock)
+ let ready=false
+ if b is .Some(e){if e.outcome is .Accepted(_){ready=true}}
+ if !ready{g.push(.BoundBody)}
+ g.push(.RootAuthenticatedAcceptedPastUtxos);g.push(.CompleteAcceptedMergeSources)
+ g.push(.ContextualTransactionRules);g.push(.ExactCoinbaseRewards)
+ g.push(.AuthenticatedParentSequenceLanes);g.push(.RecomputedBodyStateCommitments)
+ g.push(.DurableCurrentTn10Authority)
+ move g
+}
+pub fn report(p:Pipeline,row:u64)->Option<RowReport>{
+ let i=index(p,row)?;let r=p.rows[i]
+ let b:Option<BodyEvidence>=if staged_index(p,row) is .Some(j){.Some(p.staged[j].evidence.clone())}else{.None}
+ let own:Option<WindowEvidence>=.None;let parent:Option<WindowEvidence>=.None
+ let comparison:Option<kaspa.tn10_window_checkpoint.BridgeAssessment>=.None
+ if window_index(p,row) is .Some(j){
+  let w=p.windows[j]
+  if w.own is .Some(c){own=.Some(window_summary(c))}
+  if w.parent is .Some(c){parent=.Some(window_summary(c))}
+  comparison=w.comparison
+ }
+ let phase:Phase=.WaitingBody
+ if b is .Some(e){phase=if e.outcome is .Accepted(_){.BodyIsolatedWaitingConsensus}else{.BodyRetryOrUnsupported}}
+ else if !r.wait.direct_parents_visible||!r.wait.observed_ancestry_complete||!r.wait.explicit_higher_visible{phase=.WaitingReferences}
+ else{phase=.WaitingHistory}
+ let g=gates(r,b)
+ .Some(RowReport{row:row,id:r.input.id.clone(),frontier:r.wait.clone(),
+ selected_parent:selected(r),declared_utxo:r.header.utxo_commitment.clone(),declared_sequence:r.header.accepted_id_merkle_root.clone(),
+ body:move b,own_window:move own,predecessor_window:move parent,pruning_comparison:move comparison,
+ phase:phase,barriers:move g,write_allowed:false,live_admission_allowed:false})
+}
+// Exact declared predecessor commitments from the visible conditional
+// selected-parent header; a caller can request the missing state for these
+// roots without inferring that the state or parent status is authenticated.
+pub fn selected_commitments(p:Pipeline,row:u64)->Option<ParentCommitmentEvidence>{
+ let i=index(p,row)?;let sp=selected(p.rows[i])?
+ for r in p.rows{if r.input.id==sp{
+  return .Some(ParentCommitmentEvidence{row:r.wait.row,id:r.input.id.clone(),
+   declared_utxo:r.header.utxo_commitment.clone(),declared_sequence:r.header.accepted_id_merkle_root.clone(),
+   predecessor_authenticated:false})
+ }}
+ .None
+}
+// Read-only exact canonical header/body evidence for a separate transaction
+// context adapter. Body isolation alone never authenticates accepted past.
+pub fn canonical_body(p:Pipeline,row:u64)->Option<CanonicalBodyEvidence>{
+ let i=index(p,row)?;let j=staged_index(p,row)?;let s=p.staged[j]
+ if !(s.evidence.outcome is .Accepted(_)){return .None}
+ .Some(CanonicalBodyEvidence{row:row,id:p.rows[i].input.id.clone(),header:p.rows[i].input.preimage.clone(),
+  canonical_body:s.raw.clone(),accepted_past_authenticated:false})
+}
+pub fn summary(p:Pipeline)->Summary{
+ let isolated:u64=0;let n:u64=0
+ for s in p.staged{if s.evidence.outcome is .Accepted(_){isolated+=1;n+=s.evidence.references.len()}}
+ Summary{scope:.CurrentTn10OfflineEvidenceOnly,bundle_pin:p.pin.clone(),visible_headers:p.rows.len(),total_pool_headers:p.pool_count,
+ staged_bodies:p.staged.len(),isolated_bodies:isolated,input_references:n,requests:kaspa.tn10_frontier.summary(p.plan).request_count,
+ fully_authenticated_predecessors:0,writable_candidates:0}
+}
+// Explicit storage gate result, not a synthetic writer or unconstructible
+// permit claiming successful current consensus. No Fs capability and no
+// "authenticated=true" bypass. A future real TN10 authority producer must
+// clear these gates using typed actual predecessor/history/UTXO/sequence
+// evidence before this can call a persistence adapter.
+pub fn prepare_write(p:Pipeline,row:u64)->Result<WriteBlocked,Error>{
+ let .Some(r)=report(p,row) else{return .Err(.UnknownRow)}
+ .Ok(WriteBlocked{row:row,id:r.id.clone(),barriers:r.barriers.clone()})
+}

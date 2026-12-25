@@ -1,0 +1,316 @@
+// External authority binding for bounded proof candidate comparison.
+// Requires genuinely trusted externally supplied anchor digest; locally
+// checks relation closure, exact context membership and relay ancestry.
+// No state adoption function; all receipts remain blocked for adoption.
+namespace kaspa.pruningproofstructure
+
+pub const MAX_AUTHORITY_ROWS:u64=256
+pub const MAX_AUTHORITY_EDGES:u64=4096
+pub const MAX_AUTHORITY_CACHE_REFS:u64=8192
+
+pub struct AuthorityRow {
+    record:kaspa.daa_consensus.TrustedRecord,
+    parents:Vec<u64>, // complete retained reachability relation parents
+    exact_header_parents:bool, // true if this row's parents are actual raw direct parents
+    cache:Vec<u64>, // independently authenticated parent window members
+    cache_complete:bool
+}
+pub struct AuthorityInput {
+    rows:Vec<AuthorityRow>,
+    defender_relay:u64,
+    challenger_relay:u64
+}
+struct Authority {
+    past:Vec<u8>,selected:Vec<u64>,pin:Vec<u8>
+}
+@derive(Copy)
+pub enum AuthorityError {
+    MissingAuthority,
+    MissingAuthorityPin,
+    AuthorityBound,
+    AuthorityPinMismatch,
+    AuthorityTopology,
+    AuthorityCache,
+    MissingDefender,
+    MissingHeaderAuthority,
+    HeaderRecordMismatch,
+    DirectParentMismatch,
+    IndirectParentMismatch,
+    MissingDaaContext,
+    DaaMembershipMismatch,
+    DaaRecordMismatch,
+    CacheMembershipMismatch,
+    RelayMismatch,
+    RelayAncestry,
+    DerivedCacheMismatch,
+    Authentication(AuthError)
+}
+@derive(Copy)
+pub enum AdoptionStatus {
+    CandidateNotSuperior,
+    LabOnly,
+    AwaitFullConsensusImport
+}
+pub struct CandidateReceipt {
+    authentication:AuthenticationReceipt,
+    authority_pin:Vec<u8>,
+    defender_relay_hash:Vec<u8>,
+    challenger_relay_hash:Vec<u8>,
+    verified_contexts:u64,
+    adoption_status:AdoptionStatus,
+    adoption_allowed:bool
+}
+// Bounded pin format for the exact supplied authority record set and
+// graph/cache relations. Not a signature or proof of issuer identity.
+pub fn authority_pin(a:AuthorityInput)->Option<Vec<u8>> {
+    let n=a.rows.len()
+    if n==0||n>MAX_AUTHORITY_ROWS||a.defender_relay>=n||a.challenger_relay>=n{return .None}
+    let edges:u64=0
+    let caches:u64=0
+    let out:Vec<u8>=[75,66,65,85,84,72,48,50] // KBAUTH02
+    append64(mut out,n)
+    append64(mut out,a.defender_relay)
+    append64(mut out,a.challenger_relay)
+    for r in a.rows {
+        if !record_ok(r.record)||r.parents.len()>MAX_AUTHORITY_EDGES-edges
+            ||r.cache.len()>661||r.cache.len()>MAX_AUTHORITY_CACHE_REFS-caches{return .None}
+        edges+=r.parents.len()
+        caches+=r.cache.len()
+        append_record(mut out,r.record)
+        if r.exact_header_parents{out.push(1)}else{out.push(0)}
+        if r.cache_complete{out.push(1)}else{out.push(0)}
+        append64s(mut out,r.parents)
+        append64s(mut out,r.cache)
+    }
+    .Some(copy_bytes(std.crypto.sha256(out)))
+}
+fn a_past(a:AuthorityInput,verified:Authority,x:u64,y:u64)->bool {
+    verified.past[y*a.rows.len()+x]!=0
+}
+fn authority_lookup(a:AuthorityInput,hash:[u8])->Option<u64> {
+    for j in 0..a.rows.len() {
+        if a.rows[j].record.block_id==hash{return .Some(j)}
+    }
+    .None
+}
+fn verify_authority(a:AuthorityInput,expected:[u8])->Result<Authority,AuthorityError> {
+    if expected.len()!=32{return .Err(.MissingAuthorityPin)}
+    let .Some(pin)=authority_pin(a) else {return .Err(.AuthorityBound)}
+    if pin!=expected{return .Err(.AuthorityPinMismatch)}
+    let n=a.rows.len()
+    let past=zeros(n*n)
+    let selected:Vec<u64>=[]
+    for row in 0..n {
+        let meta=a.rows[row]
+        for j in 0..row{if a.rows[j].record.block_id==meta.record.block_id{return .Err(.AuthorityTopology)}}
+        past[row*n+row]=1
+        if row==0 {
+            if meta.parents.len()!=0{return .Err(.AuthorityTopology)}
+            selected.push(ORIGIN_PARENT)
+        } else {
+            if meta.parents.len()==0||meta.parents.len()>row{return .Err(.AuthorityTopology)}
+            for j in 0..meta.parents.len() {
+                let p=meta.parents[j]
+                if p>=row{return .Err(.AuthorityTopology)}
+                if cmp(a.rows[p].record.blue_work_be,meta.record.blue_work_be)>=0{return .Err(.AuthorityTopology)}
+                for k in 0..j {
+                    let q=meta.parents[k]
+                    if past[p*n+q]!=0||past[q*n+p]!=0{return .Err(.AuthorityTopology)}
+                }
+                for x in 0..row{if past[p*n+x]!=0{past[row*n+x]=1}}
+            }
+            let sp=meta.parents[0]
+            for p in meta.parents{if better_record(a.rows[p].record,a.rows[sp].record){sp=p}}
+            if a.rows[sp].record.blue_score>=meta.record.blue_score{return .Err(.AuthorityTopology)}
+            selected.push(sp)
+        }
+        // Every authenticated cache member is a distinct strict DAG
+        // ancestor; no unrelated/header-self/future fabricated sample.
+        for j in 0..meta.cache.len() {
+            let p=meta.cache[j]
+            if p>=row||past[row*n+p]==0{return .Err(.AuthorityCache)}
+            for k in 0..j{if meta.cache[k]==p{return .Err(.AuthorityCache)}}
+        }
+        if !meta.cache_complete&&meta.cache.len()!=0{return .Err(.AuthorityCache)}
+    }
+    .Ok(Authority {past:move past,selected:move selected,pin:move pin})
+}
+fn selected_ancestor(a:AuthorityInput,v:Authority,ancestor:u64,b:u64)->bool {
+    let cur=b
+    for j in 0..a.rows.len() {
+        if cur==ancestor{return true}
+        if v.selected[cur]==ORIGIN_PARENT{return false}
+        cur=v.selected[cur]
+    }
+    false
+}
+fn exact_header_match(a:AuthorityInput,b:Bundle,row:u64)->Result<u64,AuthorityError> {
+    let h=b.headers[row].header
+    let hash=b.headers[row].claimed_hash
+    let .Some(r)=authority_lookup(a,hash) else {return .Err(.MissingHeaderAuthority)}
+    let known=a.rows[r]
+    if !same_record(known.record,canonical_record(b,row)){return .Err(.HeaderRecordMismatch)}
+    if !known.exact_header_parents{return .Err(.DirectParentMismatch)}
+    if h.level_counts.len()==0 {
+        if h.parents.len()!=0||known.parents.len()!=0{return .Err(.DirectParentMismatch)}
+        return .Ok(r)
+    }
+    let count=h.level_counts[0]
+    if count!=known.parents.len()||count>255||h.parents.len()<count*32{return .Err(.DirectParentMismatch)}
+    let seen:Vec<u64>=[]
+    for j in 0..count {
+        let .Some(p)=authority_lookup(a,h.parents[j*32..j*32+32]) else {return .Err(.MissingHeaderAuthority)}
+        if contains_row(seen,p)||!contains_row(known.parents,p){return .Err(.DirectParentMismatch)}
+        seen.push(p)
+    }
+    .Ok(r)
+}
+// Only active policy levels are authenticated. Raw expanded higher
+// parent hashes must be retained authority ancestors; cropped lab policy
+// deliberately has no higher levels. Missing levels default to genesis.
+fn verify_indirect(a:AuthorityInput,v:Authority,b:Bundle,row:u64,authority_row:u64,policy:Policy)->bool {
+    let h=b.headers[row].header
+    if h.level_counts.len()>255{return false}
+    let offset:u64=0
+    for l in 0..h.level_counts.len() {
+        let n=h.level_counts[l]
+        if n>MAX_PARENT_REFS-offset{return false}
+        if h.parents.len()<32*(offset+n){return false}
+        if l>0&&l<=policy.max_level {
+            for j in offset..offset+n {
+                let .Some(p)=authority_lookup(a,h.parents[j*32..j*32+32]) else {return false}
+                if p==authority_row||!a_past(a,v,p,authority_row){return false}
+            }
+        }
+        offset+=n
+    }
+    if h.parents.len()!=32*offset{return false}
+    if h.level_counts.len()!=0&&h.level_counts.len()<=policy.max_level {
+        let .Some(g)=authority_lookup(a,tn10_genesis_hash()) else {return false}
+        if g==authority_row||!a_past(a,v,g,authority_row){return false}
+    }
+    true
+}
+fn ctx_record(a:AuthorityInput,r:kaspa.daa_consensus.TrustedRecord)->Option<u64> {
+    let .Some(i)=authority_lookup(a,r.block_id) else {return .None}
+    if !same_record(a.rows[i].record,r){return .None}
+    .Some(i)
+}
+fn cache_set_matches(a:AuthorityInput,expected:[u64],actual:[kaspa.daa_consensus.TrustedRecord])->bool {
+    if expected.len()!=actual.len(){return false}
+    let seen:Vec<u64>=[]
+    for r in actual {
+        let .Some(x)=ctx_record(a,r) else {return false}
+        if !contains_row(expected,x)||contains_row(seen,x){return false}
+        seen.push(x)
+    }
+    true
+}
+fn verify_context(a:AuthorityInput,v:Authority,row:u64,d:DaaContext)->Result<(),AuthorityError> {
+    let sp=v.selected[row]
+    if sp==ORIGIN_PARENT{return .Err(.DaaMembershipMismatch)}
+    let .Some(p)=ctx_record(a,d.selected_parent) else {return .Err(.DaaRecordMismatch)}
+    if p!=sp||d.reconstructed_global_blue_score!=a.rows[row].record.blue_score{return .Err(.DaaMembershipMismatch)}
+    let expected:Vec<u64>=[]
+    // Exclude selected parent's inclusive past, not just declared raw
+    // direct others. Derive exact bounded surviving mergeset from the
+    // independently authenticated retained reachability graph.
+    for j in 0..row {
+        if a_past(a,v,j,row)&&!a_past(a,v,j,sp){expected.push(j)}
+    }
+    if expected.len()!=d.mergeset.len(){return .Err(.DaaMembershipMismatch)}
+    let seen:Vec<u64>=[]
+    for r in d.mergeset {
+        let .Some(j)=ctx_record(a,r) else {return .Err(.DaaRecordMismatch)}
+        if !contains_row(expected,j)||contains_row(seen,j){return .Err(.DaaMembershipMismatch)}
+        seen.push(j)
+    }
+    if !a.rows[sp].cache_complete||!d.cache_complete||!cache_set_matches(a,a.rows[sp].cache,d.parent_cache){
+        return .Err(.CacheMembershipMismatch)
+    }
+    // Header's resulting window must be pinned too; compare actual derived
+    // window after arithmetic, not merely input cache fields.
+    if !a.rows[row].cache_complete{return .Err(.CacheMembershipMismatch)}
+    .Ok(())
+}
+fn verify_bundle(a:AuthorityInput,v:Authority,b:Bundle,relay:u64,policy:Policy)->Result<u64,AuthorityError> {
+    if b.headers.len()==0||b.headers.len()>MAX_CANONICAL_HEADERS||b.proof.len()==0||b.proof[0].headers.len()==0
+        ||b.daa_contexts.len()>MAX_CANONICAL_HEADERS{return .Err(.AuthorityBound)}
+    let mapped:Vec<u64>=[]
+    let count:u64=0
+    for row in 0..b.headers.len() {
+        let matched=exact_header_match(a,b,row)
+        if matched is .Err(e){return .Err(e)}
+        let .Ok(r)=matched else {return .Err(.MissingHeaderAuthority)}
+        if !verify_indirect(a,v,b,row,r,policy){return .Err(.IndirectParentMismatch)}
+        mapped.push(r)
+        if b.headers[row].claimed_hash==tn10_genesis_hash(){continue}
+        let found=b.daa_contexts.len()
+        for j in 0..b.daa_contexts.len() {
+            if b.daa_contexts[j].header_hash==b.headers[row].claimed_hash {
+                if found!=b.daa_contexts.len(){return .Err(.DaaMembershipMismatch)}
+                found=j
+            }
+        }
+        if found==b.daa_contexts.len(){return .Err(.MissingDaaContext)}
+        let checked=verify_context(a,v,r,b.daa_contexts[found])
+        if checked is .Err(e){return .Err(e)}
+        count+=1
+    }
+    if count!=b.daa_contexts.len(){return .Err(.DaaMembershipMismatch)}
+    let last=b.proof[0].headers[b.proof[0].headers.len()-1]
+    if last>=mapped.len(){return .Err(.MissingHeaderAuthority)}
+    let pp=mapped[last]
+    if b.relay_work_be!=a.rows[relay].record.blue_work_be{return .Err(.RelayMismatch)}
+    // Conservative supported authority scope: relay on resolved selected
+    // chain above or equal to PP, not merely in unrelated high-work context.
+    if !a_past(a,v,pp,relay)||!selected_ancestor(a,v,pp,relay){return .Err(.RelayAncestry)}
+    .Ok(count)
+}
+fn verify_derived_cache(a:AuthorityInput,audits:[DaaAudit])->bool {
+    for d in audits {
+        let .Some(row)=authority_lookup(a,d.header_hash) else {return false}
+        let exp=a.rows[row].cache
+        if !a.rows[row].cache_complete||exp.len()!=d.window_ids.len(){return false}
+        let seen:Vec<u64>=[]
+        for hash in d.window_ids {
+            let .Some(p)=authority_lookup(a,hash) else {return false}
+            if !contains_row(exp,p)||contains_row(seen,p){return false}
+            seen.push(p)
+        }
+    }
+    true
+}
+// The externally supplied expected pin is required even for genesis, so
+// neither candidate nor authority can silently stand in for trusted local state.
+pub fn validate_candidate(authority:Option<AuthorityInput>,expected_pin:Option<Vec<u8>>,defender:Option<Bundle>,challenger:Bundle,
+    policy:Policy,base_anchor:Option<TrustedAnchor>,challenger_anchor:Option<TrustedAnchor>)->Result<CandidateReceipt,AuthorityError> {
+    let .Some(a)=authority else {return .Err(.MissingAuthority)}
+    let .Some(pin)=expected_pin else {return .Err(.MissingAuthorityPin)}
+    let .Some(base)=defender else {return .Err(.MissingDefender)}
+    let verified=verify_authority(a,pin)
+    if verified is .Err(e){return .Err(e)}
+    let .Ok(v)=move verified else {return .Err(.AuthorityTopology)}
+    let first=verify_bundle(a,v,base,a.defender_relay,policy)
+    if first is .Err(e){return .Err(e)}
+    let .Ok(d)=first else {return .Err(.DaaMembershipMismatch)}
+    let second=verify_bundle(a,v,challenger,a.challenger_relay,policy)
+    if second is .Err(e){return .Err(e)}
+    let .Ok(c)=second else {return .Err(.DaaMembershipMismatch)}
+    let checked=authenticate_compare(.Some(base.clone()),challenger,policy,base_anchor,challenger_anchor)
+    if checked is .Err(e){return .Err(.Authentication(e))}
+    let .Ok(r)=move checked else {return .Err(.DaaMembershipMismatch)}
+    if !verify_derived_cache(a,r.defender_daa)||!verify_derived_cache(a,r.challenger_daa){return .Err(.DerivedCacheMismatch)}
+    let state=AdoptionStatus.AwaitFullConsensusImport
+    if !r.comparison.superior{state=.CandidateNotSuperior}
+    else if r.lab_projection{state=.LabOnly}
+    .Ok(CandidateReceipt {authentication:move r,authority_pin:v.pin.clone(),
+        defender_relay_hash:a.rows[a.defender_relay].record.block_id.clone(),
+        challenger_relay_hash:a.rows[a.challenger_relay].record.block_id.clone(),
+        verified_contexts:d+c,adoption_status:state,adoption_allowed:false})
+}
+// Separate advisory adoption stage; can never mutate state or upgrade a
+// receipt into an import authorization in this bounded lab.
+pub fn adoption_review(candidate:CandidateReceipt)->AdoptionStatus {
+    candidate.adoption_status
+}

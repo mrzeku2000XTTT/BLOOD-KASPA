@@ -1,0 +1,125 @@
+// Offline bounded level-0 GHOSTDAG. Complete parent graph, authentic
+// per-block work supplied by caller; no live/PoW/transaction admission.
+namespace kaspa.ghostdag_archive
+
+pub const MAX_VERTICES:u64=512
+pub const MAX_K:u64=1024
+
+pub struct BlockKey {pub hash:Vec<u8>,pub own_work_le:Vec<u8>}
+pub struct Coloring {
+    pub selected_parent:u64,pub blues:Vec<u64>,pub reds:Vec<u64>,
+    pub blue_score:u64,pub blue_work_le:Vec<u8>
+}
+struct Context {
+    members:Vec<u64>,
+    // Anticone counts indexed by member slot, not row.
+    anticone:Vec<u64>
+}
+fn ancestor(past:[u64],words:u64,ancestor_row:u64,descendant_row:u64)->bool {
+    past[descendant_row*words+ancestor_row/64] & (1u64<<(ancestor_row%64)) !=0
+}
+fn checked_keys(keys:[BlockKey])->bool {
+    if keys.len()==0 || keys.len()>MAX_VERTICES {return false}
+    for i in 0..keys.len() {
+        let k=keys[i]
+        if k.hash.len()!=32 || k.own_work_le.len()!=24 {return false}
+        let positive=false
+        for b in k.own_work_le {if b!=0 {positive=true}}
+        if !positive {return false}
+        for j in 0..i {if keys[j].hash==k.hash {return false}}
+    }
+    true
+}
+fn checked_past(n:u64,offsets:[u64],edges:[u64])->Option<Vec<u64>> {
+    if offsets.len()!=n+1 || offsets[0]!=0 || offsets[1]!=0 || offsets[n]!=edges.len() || edges.len()>n*n {return .None}
+    let words=(n+63)/64
+    let p=Vec.filled(n*words,0u64)
+    for row in 0..n {
+        p[row*words+row/64]=1u64<<(row%64)
+        let start=offsets[row];let end=offsets[row+1]
+        if start>end || end>edges.len() || (row>0 && start==end) {return .None}
+        for q in start..end {
+            let parent=edges[q]
+            if parent>=row {return .None}
+            for k in start..q {
+                let other=edges[k]
+                if ancestor(p,words,parent,other) || ancestor(p,words,other,parent) {return .None}
+            }
+            for k in 0..words {p[row*words+k]=p[row*words+k]|p[parent*words+k]}
+        }
+    }
+    .Some(move p)
+}
+fn cmp(keys:[BlockKey],rows:[Coloring],a:u64,b:u64)->std.Ordering {
+    // Rust Uint192 unsigned numeric ordering, then raw digest lexical.
+    for i in 0..24 {
+        let j=23-i
+        if rows[a].blue_work_le[j]<rows[b].blue_work_le[j] {return .Less}
+        if rows[a].blue_work_le[j]>rows[b].blue_work_le[j] {return .Greater}
+    }
+    for i in 0..32 {
+        if keys[a].hash[i]<keys[b].hash[i] {return .Less}
+        if keys[a].hash[i]>keys[b].hash[i] {return .Greater}
+    }
+    .Equal
+}
+fn add_work(mut out:Vec<u8>,v:[u8])->bool {
+    let carry:u64=0
+    for i in 0..24 {
+        let x=out[i].to_u64()+v[i].to_u64()+carry
+        out[i]=(x&255).to_u8();carry=x>>8
+    }
+    carry==0
+}
+// Bit-packed inclusive ancestry O(n^2/64) storage; selected parent's blue
+// context lists cloned once per row. Candidate coloring checks only actual
+// inherited blue peers, not every possible vertex. Full graph still bounded.
+pub fn color_dag(keys:[BlockKey],offsets:[u64],edges:[u64],k:u64)->Option<Vec<Coloring>> {
+    let n=keys.len()
+    if k>MAX_K || !checked_keys(keys) {return .None}
+    let .Some(past)=checked_past(n,offsets,edges) else {return .None}
+    let words=(n+63)/64
+    let rows:Vec<Coloring>=[Coloring{selected_parent:n,blues:[],reds:[],blue_score:0,blue_work_le:Vec.filled(24,0u8)}]
+    let contexts:Vec<Context>=[Context{members:[],anticone:[]}]
+    for row in 1..n {
+        let first=offsets[row];let last=offsets[row+1]
+        let selected=edges[first]
+        for p in first+1..last {
+            let candidate=edges[p]
+            if cmp(keys,rows,candidate,selected) is .Greater {selected=candidate}
+        }
+        let ordered:Vec<u64>=[]
+        for candidate in 0..row {
+            if ancestor(past,words,candidate,row) && !ancestor(past,words,candidate,selected) {ordered.push(candidate)}
+        }
+        ordered.sort_by {a,b=>cmp(keys,rows,a,b)}
+        let ctx=contexts[selected].clone()
+        ctx.members.push(selected);ctx.anticone.push(0)
+        let blues:Vec<u64>=[selected];let reds:Vec<u64>=[]
+        let cumulative=rows[selected].blue_work_le.clone()
+        if !add_work(mut cumulative,keys[selected].own_work_le) {return .None}
+        for candidate in ordered {
+            if blues.len()==k+1 {reds.push(candidate);continue}
+            let affected:Vec<u64>=[]
+            let permitted=for i in 0..ctx.members.len() {
+                let peer=ctx.members[i]
+                if !ancestor(past,words,peer,candidate) && !ancestor(past,words,candidate,peer) {
+                    affected.push(i)
+                    if affected.len()>k || ctx.anticone[i]>=k {break false}
+                }
+            } else {true}
+            if !permitted {reds.push(candidate);continue}
+            for i in affected {ctx.anticone[i]+=1}
+            ctx.members.push(candidate);ctx.anticone.push(affected.len())
+            blues.push(candidate)
+            if !add_work(mut cumulative,keys[candidate].own_work_le) {return .None}
+        }
+        let score=rows[selected].blue_score+blues.len()
+        if ctx.members.len()!=score || ctx.anticone.len()!=score {return .None}
+        for c in ctx.anticone {if c>k {return .None}}
+        rows.push(Coloring{selected_parent:selected,blues:move blues,reds:move reds,
+            blue_score:score,blue_work_le:move cumulative})
+        contexts.push(move ctx)
+    }
+    .Some(move rows)
+}

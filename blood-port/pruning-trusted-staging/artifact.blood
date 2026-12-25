@@ -1,0 +1,159 @@
+// Deterministic local immutable trusted-data transcript. No live DB,
+// consensus import, or network. Integrity is not authority.
+namespace kaspa.trustedstaging
+
+pub const MAX_ARTIFACT:u64=3145728
+pub const MAX_EVENTS:u64=264
+pub const MAX_PROOF:u64=2097152
+
+pub struct Binding {
+    priv pin:kaspa.trustedwire.ProofPin,priv digest:Vec<u8>,priv started:u64
+}
+priv struct Record {kind:u8,now:u64,wire:Vec<u8>}
+pub struct Stage {
+    priv binding:Binding,priv bytes:Vec<u8>,priv digest:Vec<u8>,priv records:Vec<Record>,
+    priv review:kaspa.trustedwire.Review
+}
+pub fn binding_digest(b:Binding)->Vec<u8> {b.digest.clone()}
+pub fn binding_point(b:Binding)->Vec<u8> {b.pin.point.clone()}
+pub fn binding_root(b:Binding)->Vec<u8> {b.pin.commitment.clone()}
+pub fn stage_digest(s:Stage)->Vec<u8> {s.digest.clone()}
+pub fn stage_bytes(s:Stage)->Vec<u8> {s.bytes.clone()}
+pub fn stage_review(s:Stage)->kaspa.trustedwire.Review {s.review.clone()}
+priv fn cp(data:[u8])->Vec<u8> {let b:Vec<u8>=[];for x in data {b.push(x)};move b}
+priv fn put(mut b:Vec<u8>,data:[u8]) {for x in data {b.push(x)}}
+priv fn le(mut b:Vec<u8>,x:u64,n:u64) {
+    for i in 0..n {b.push(((x>>(8*i))&255).to_u8())}
+}
+priv fn get(data:[u8],at:u64,n:u64)->u64 {
+    let x:u64=0
+    for i in 0..n {x=x|(data[at+i].to_u64()<<(8*i))}
+    x
+}
+priv fn hash(data:[u8])->Vec<u8> {cp(std.crypto.sha256(data))}
+priv fn lp(mut b:Vec<u8>,data:[u8]) {le(mut b,data.len(),4);put(mut b,data)}
+priv fn proof_pack(mut out:Vec<u8>,proof:kaspa.pruningcoordinator.CanonicalProof)->bool {
+    if proof.headers.len()>kaspa.pruningproofstructure.MAX_CANONICAL_HEADERS || proof.rows.len()>256 || out.len()>MAX_PROOF-4 {return false}
+    le(mut out,proof.headers.len(),4)
+    for h in proof.headers {
+        if h.hash.len()!=32 || out.len()>MAX_PROOF-36 || h.wire.len()>MAX_PROOF-out.len()-36 {return false}
+        put(mut out,h.hash);lp(mut out,h.wire)
+    }
+    if out.len()>MAX_PROOF-4 {return false}
+    le(mut out,proof.rows.len(),4)
+    for r in proof.rows {
+        if r.headers.len()>kaspa.pruningproofstructure.MAX_CANONICAL_HEADERS || 4+8*r.headers.len()>MAX_PROOF-out.len() {return false}
+        le(mut out,r.headers.len(),4)
+        for i in r.headers {le(mut out,i,8)}
+    }
+    true
+}
+// Binds *exact* accepted proof bytes and row mapping, relay, external
+// defender binding/DAA values and consensus settings. A digest cannot
+// authenticate its own input; coordinator independently checked first.
+priv fn proof_binding(a:kaspa.pruningcoordinator.CanonicalProof,b:kaspa.pruningcoordinator.CanonicalProof,
+    g:kaspa.pruningcoordinator.ProofGate,selected:[u8],now:u64)->Option<Binding> {
+    if !g.independently_authenticated || b.rows.len()==0 || b.rows[0].headers.len()==0 {return .None}
+    let level=b.rows[0].headers
+    let idx=level[level.len()-1]
+    if idx>=b.headers.len() {return .None}
+    let p=b.headers[idx]
+    let .Some(w)=kaspa.peerheader.decode_header(p.wire) else {return .None}
+    if w.hash!=p.hash || w.hash!=selected || w.hash!=g.expected_pruning_hash {return .None}
+    let roots:Vec<Vec<u8>>=[]
+    for r in b.rows {
+        if r.headers.len()==0 || r.headers[0]>=b.headers.len() {return .None}
+        let h=b.headers[r.headers[0]]
+        let .Some(x)=kaspa.peerheader.decode_header(h.wire) else {return .None}
+        if x.hash!=h.hash {return .None}
+        if x.hash!=g.context.genesis_hash {roots.push(x.header.pruning_point.clone())}
+    }
+    let ctx=g.context
+    if ctx.genesis_hash.len()!=32 || ctx.defender_pruning_point.len()!=32 || ctx.defender_proof_digest.len()!=32 ||
+        g.relay.hash.len()!=32 || g.relay.wire.len()>MAX_PROOF ||
+        ctx.defender_relay_work_be.len()!=24 || ctx.challenger_claimed_relay_work_be.len()!=24 ||
+        ctx.defender_daa.len()>kaspa.pruningproofstructure.MAX_CANONICAL_HEADERS ||
+        ctx.challenger_daa.len()>kaspa.pruningproofstructure.MAX_CANONICAL_HEADERS {return .None}
+    let bytes=cp(b"KBPRBND1")
+    put(mut bytes,ctx.genesis_hash);put(mut bytes,ctx.defender_pruning_point);put(mut bytes,ctx.defender_proof_digest)
+    put(mut bytes,w.hash);put(mut bytes,w.header.utxo_commitment)
+    put(mut bytes,g.relay.hash);lp(mut bytes,g.relay.wire)
+    put(mut bytes,ctx.defender_relay_work_be);put(mut bytes,ctx.challenger_claimed_relay_work_be)
+    for v in [ctx.max_level,ctx.m,ctx.max_parents,ctx.k] {le(mut bytes,v,8)}
+    le(mut bytes,ctx.defender_daa.len(),4)
+    for d in ctx.defender_daa {
+        if d.hash.len()!=32 {return .None}
+        put(mut bytes,d.hash);le(mut bytes,d.expected_bits.to_u64(),4)
+    }
+    le(mut bytes,ctx.challenger_daa.len(),4)
+    for d in ctx.challenger_daa {
+        if d.hash.len()!=32 {return .None}
+        put(mut bytes,d.hash);le(mut bytes,d.expected_bits.to_u64(),4)
+    }
+    if bytes.len()>=MAX_PROOF || !proof_pack(mut bytes,a) || !proof_pack(mut bytes,b) {return .None}
+    if roots.len()>kaspa.trustedwire.MAX_ITEMS {return .None}
+    .Some(Binding {digest:hash(bytes),started:now,pin:kaspa.trustedwire.ProofPin {
+        genesis:ctx.genesis_hash.clone(),point:w.hash.clone(),commitment:w.header.utxo_commitment.clone(),
+        proof_roots:move roots,independently_authenticated:g.independently_authenticated}})
+}
+priv fn pin_equal(a:kaspa.trustedwire.ProofPin,b:kaspa.trustedwire.ProofPin)->bool {
+    a.genesis==b.genesis && a.point==b.point && a.commitment==b.commitment &&
+    a.proof_roots==b.proof_roots && a.independently_authenticated && b.independently_authenticated
+}
+priv fn artifact(b:Binding,records:[Record])->Option<Vec<u8>> {
+    if records.len()>MAX_EVENTS {return .None}
+    let out=cp(b"KBTRST01")
+    out.push(1)
+    put(mut out,b.digest);put(mut out,b.pin.genesis);put(mut out,b.pin.point);put(mut out,b.pin.commitment)
+    le(mut out,b.started,8);le(mut out,b.pin.proof_roots.len(),4)
+    for root in b.pin.proof_roots {put(mut out,root)}
+    le(mut out,records.len(),4)
+    for r in records {
+        if out.len()>MAX_ARTIFACT-45 || r.wire.len()>MAX_ARTIFACT-out.len()-45 {return .None}
+        out.push(r.kind);le(mut out,r.now,8);lp(mut out,r.wire)
+    }
+    let h=hash(out);put(mut out,h)
+    .Some(move out)
+}
+pub fn inspect(data:[u8],b:Binding,expected:[u8])->Result<Stage,Error> {
+    if data.len()<185 || data.len()>MAX_ARTIFACT || data[0..8]!=b"KBTRST01" || data[8]!=1 ||
+        expected.len()!=32 {return .Err(.Corrupt)}
+    let end=data.len()-32
+    if data[end..data.len()]!=expected || hash(data[0..end])!=expected {return .Err(.Digest)}
+    if data[9..41]!=b.digest || data[41..73]!=b.pin.genesis || data[73..105]!=b.pin.point ||
+        data[105..137]!=b.pin.commitment || get(data,137,8)!=b.started {
+        return .Err(.Binding)
+    }
+    let nr=get(data,145,4)
+    if nr!=b.pin.proof_roots.len() || nr>kaspa.trustedwire.MAX_ITEMS || 32*nr>end-153 {return .Err(.Bounds)}
+    let at:u64=149
+    for r in b.pin.proof_roots {
+        if data[at..at+32]!=r {return .Err(.Binding)}
+        at+=32
+    }
+    let count=get(data,at,4);at+=4
+    if count>MAX_EVENTS {return .Err(.Bounds)}
+    let .Ok(st)=kaspa.trustedwire.start(11,b.pin,b.started) else {return .Err(.Authority)}
+    let stream=st.session.clone()
+    let records:Vec<Record>=[]
+    for i in 0..count {
+        if end-at<13 {return .Err(.Corrupt)}
+        let kind=data[at];let now=get(data,at+1,8);let n=get(data,at+9,4);at+=13
+        if now<b.started || now-b.started>=kaspa.pruningcoordinator.WAIT_MS {return .Err(.Timeout)}
+        if n>end-at || n>kaspa.trustedwire.MAX_WIRE {return .Err(.Bounds)}
+        let wire=cp(data[at..at+n]);at+=n
+        let .Some(m)=kaspa.peerstream.decode_envelope(wire,kaspa.trustedwire.MAX_WIRE) else {return .Err(.Corrupt)}
+        if kind==0 {
+            if !(kaspa.trustedwire.receive(mut stream,m,b.pin.point,now) is .Ok) {return .Err(.Stream)}
+        } else if kind==1 {
+            let .Ok(req)=kaspa.trustedwire.next_batch(mut stream,b.pin.point,now) else {return .Err(.Stream)}
+            if kaspa.peerstream.encode_envelope(req,kaspa.trustedwire.MAX_WIRE)!=.Some(wire.clone()) {return .Err(.Order)}
+        } else {return .Err(.Order)}
+        records.push(Record {kind:kind,now:now,wire:move wire})
+    }
+    if at!=end || !(kaspa.trustedwire.phase(stream) is .Review) {return .Err(.Incomplete)}
+    let .Some(r)=kaspa.trustedwire.review(stream) else {return .Err(.Incomplete)}
+    let .Some(canonical)=artifact(b,records) else {return .Err(.Corrupt)}
+    if canonical!=data {return .Err(.Corrupt)}
+    .Ok(Stage {binding:b.clone(),bytes:move canonical,digest:cp(expected),records:move records,review:move r})
+}

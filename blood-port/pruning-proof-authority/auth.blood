@@ -1,0 +1,353 @@
+// Offline authenticated-context boundary around prior canonical header,
+// local GHOSTDAG, DAA calculation and MLS comparison. Import is impossible
+// here. External seals are expected trusted references, not signatures.
+namespace kaspa.pruningproofstructure
+
+pub const MAX_DAA_RECORDS:u64=8192
+@derive(Copy)
+pub struct Policy {
+    priv max_level:u64,priv m:u64,priv max_parents:u64,priv k:u64,priv lab:bool
+}
+pub fn pinned_tn10()->Policy {
+    Policy {max_level:250,m:1000,max_parents:16,k:124,lab:false}
+}
+// Explicitly non-network proof projection, only for deterministic lab
+// reconstruction. Never mistake this for pinned TN10 MLS configuration.
+pub fn lab_tn10_level_zero(m:u64,k:u64)->Option<Policy> {
+    if m==0||m>64||k>1024{return .None}
+    .Some(Policy {max_level:0,m:m,max_parents:16,k:k,lab:true})
+}
+fn tn10_genesis_hash()->Vec<u8> {
+    [0xf8,0x96,0xa3,0x03,0x48,0x73,0xbe,0x17,0x39,0xfc,0x43,0x59,0x23,0x68,0x99,0xfd,0x3d,0x65,0xd2,0xbc,0x94,0xf9,0x78,0x0d,0xf0,0xd0,0xda,0x3e,0xb1,0xcc,0x43,0x70]
+}
+pub struct DaaContext {
+    header_hash:Vec<u8>,
+    reconstructed_global_blue_score:u64,
+    selected_parent:kaspa.daa_consensus.TrustedRecord,
+    mergeset:Vec<kaspa.daa_consensus.TrustedRecord>,
+    parent_cache:Vec<kaspa.daa_consensus.TrustedRecord>,
+    cache_complete:bool
+}
+pub struct Bundle {
+    headers:Vec<ClaimedHeader>,
+    proof:Vec<ProofRows>,
+    daa_contexts:Vec<DaaContext>,
+    relay_work_be:Vec<u8>
+}
+pub enum TrustedAnchor {
+    Genesis,
+    Sealed(Vec<u8>)
+}
+pub struct DaaAudit {
+    header_hash:Vec<u8>,expected_bits:u32,expected_daa_score:u64,
+    used_fallback:bool,genesis:bool,window_count:u64,window_ids:Vec<Vec<u8>>
+}
+pub struct AuthenticationReceipt {
+    comparison:ComparisonReceipt,
+    defender_pin:Vec<u8>,challenger_pin:Vec<u8>,
+    defender_daa:Vec<DaaAudit>,challenger_daa:Vec<DaaAudit>,
+    lab_projection:bool,
+    import_allowed:bool
+}
+@derive(Copy)
+pub enum AuthError {
+    MissingDefender,
+    MissingDefenderAnchor,
+    MissingChallengerAnchor,
+    Canonical(DeriveError),
+    ProofShape,
+    AnchorMismatch,
+    GenesisShape,
+    ContextBound,
+    ContextMissing,
+    ContextConflict,
+    InvalidDaa,
+    DaaMismatch,
+    Compare(CompareError)
+}
+struct Prepared {input:ProofInput,proof_pin:Vec<u8>,seal:Vec<u8>}
+struct Audited {expected:Vec<DaaWitness>,audits:Vec<DaaAudit>}
+fn clone_proof(rows:[ProofRows])->Vec<ProofRows> {
+    let out:Vec<ProofRows>=[]
+    for l in rows {out.push(ProofRows {headers:l.headers.clone()})}
+    move out
+}
+fn record_ok(r:kaspa.daa_consensus.TrustedRecord)->bool {
+    r.block_id.len()==32&&r.blue_work_be.len()==24&&!all_zero(r.block_id)&&!is_origin(r.block_id)
+}
+fn append_record(mut out:Vec<u8>,r:kaspa.daa_consensus.TrustedRecord) {
+    bytes_append(mut out,r.block_id)
+    bytes_append(mut out,r.blue_work_be)
+    for v in [r.blue_score,r.daa_score,r.timestamp_ms,r.bits.to_u64()]{append64(mut out,v)}
+}
+fn seal_for(bundle:Bundle,policy:Policy,pin:[u8])->Option<Vec<u8>> {
+    if bundle.relay_work_be.len()!=24||bundle.daa_contexts.len()>MAX_CANONICAL_HEADERS||pin.len()!=32{return .None}
+    let out:Vec<u8>=[75,66,65,85,84,48,48,49] // KBAUT001
+    bytes_append(mut out,tn10_genesis_hash())
+    for v in [policy.max_level,policy.m,policy.max_parents,policy.k]{append64(mut out,v)}
+    if policy.lab{out.push(1)}else{out.push(0)}
+    bytes_append(mut out,pin)
+    bytes_append(mut out,bundle.relay_work_be)
+    append64(mut out,bundle.daa_contexts.len())
+    let total:u64=0
+    for d in bundle.daa_contexts {
+        if d.header_hash.len()!=32||d.mergeset.len()>247||d.parent_cache.len()>661||!record_ok(d.selected_parent){return .None}
+        let n=1+d.mergeset.len()+d.parent_cache.len()
+        if n>MAX_DAA_RECORDS-total{return .None}
+        total+=n
+        bytes_append(mut out,d.header_hash)
+        append64(mut out,d.reconstructed_global_blue_score)
+        if d.cache_complete{out.push(1)}else{out.push(0)}
+        append_record(mut out,d.selected_parent)
+        append64(mut out,d.mergeset.len())
+        for r in d.mergeset {
+            if !record_ok(r){return .None}
+            append_record(mut out,r)
+        }
+        append64(mut out,d.parent_cache.len())
+        for r in d.parent_cache {
+            if !record_ok(r){return .None}
+            append_record(mut out,r)
+        }
+    }
+    .Some(copy_bytes(std.crypto.sha256(out)))
+}
+fn prepare(bundle:Bundle,policy:Policy)->Result<Prepared,AuthError> {
+    if bundle.proof.len()!=policy.max_level+1{return .Err(.ProofShape)}
+    let checked=check_canonical_headers(bundle.headers,tn10_genesis_hash(),policy.max_level,policy.max_parents)
+    if checked is .Err(e){return .Err(.Canonical(e))}
+    let .Ok(h)=move checked else {return .Err(.ProofShape)}
+    let input=ProofInput {pool:h.pool.clone(),headers:h.headers.clone(),bits:h.bits.clone(),
+        proof:clone_proof(bundle.proof),genesis_id:h.genesis_id}
+    prepare_verified(bundle,policy,input)
+}
+fn prepare_verified(bundle:Bundle,policy:Policy,input:ProofInput)->Result<Prepared,AuthError> {
+    let .Some(pin)=proof_digest(input,policy.max_level,policy.max_parents) else {return .Err(.ProofShape)}
+    let .Some(seal)=seal_for(bundle,policy,pin) else {return .Err(.ContextBound)}
+    .Ok(Prepared {input:input.clone(),proof_pin:move pin,seal:move seal})
+}
+// Reuse a completed canonical PoW check only for field-for-field equal
+// immutable header data in the same policy, not just equal claimed hashes.
+fn same_header_inputs(a:Bundle,b:Bundle)->bool {
+    if a.headers.len()!=b.headers.len(){return false}
+    for j in 0..a.headers.len() {
+        let ax=a.headers[j]
+        let bx=b.headers[j]
+        let x=ax.header;let y=bx.header
+        if ax.claimed_hash!=bx.claimed_hash||x.version!=y.version||x.level_counts!=y.level_counts
+            ||x.parents!=y.parents||x.hash_merkle_root!=y.hash_merkle_root
+            ||x.accepted_id_merkle_root!=y.accepted_id_merkle_root||x.utxo_commitment!=y.utxo_commitment
+            ||x.timestamp!=y.timestamp||x.bits!=y.bits||x.nonce!=y.nonce||x.daa_score!=y.daa_score
+            ||x.blue_score!=y.blue_score||x.blue_work_be!=y.blue_work_be||x.pruning_point!=y.pruning_point{return false}
+    }
+    true
+}
+fn prepare_same(bundle:Bundle,policy:Policy,a:Prepared)->Result<Prepared,AuthError> {
+    let input=a.input.clone()
+    input.proof=clone_proof(bundle.proof)
+    prepare_verified(bundle,policy,input)
+}
+// Generate a local content reference; does not establish trust. Obtain the
+// expected anchor independently from an authenticated trusted store.
+pub fn bundle_pin(bundle:Bundle,policy:Policy)->Option<Vec<u8>> {
+    let .Ok(p)=prepare(bundle,policy) else {return .None}
+    .Some(p.seal.clone())
+}
+fn genesis_only(bundle:Bundle,prepared:Prepared,policy:Policy)->bool {
+    let s=prepared.input
+    if s.headers.len()!=1||hash_at(s,0)!=tn10_genesis_hash()||bundle.daa_contexts.len()!=0
+        ||bundle.relay_work_be.len()!=24||!all_zero(bundle.relay_work_be)||s.proof.len()!=policy.max_level+1{return false}
+    for l in s.proof {
+        if l.headers.len()!=1||l.headers[0]!=0{return false}
+    }
+    true
+}
+fn check_anchor(bundle:Bundle,prepared:Prepared,policy:Policy,anchor:TrustedAnchor)->Result<(),AuthError> {
+    if anchor is .Genesis {
+        if !genesis_only(bundle,prepared,policy){return .Err(.GenesisShape)}
+        return .Ok(())
+    }
+    if anchor is .Sealed(expected) {
+        if expected.len()!=32||expected!=prepared.seal{return .Err(.AnchorMismatch)}
+        return .Ok(())
+    }
+    .Err(.AnchorMismatch)
+}
+fn record_copy(r:kaspa.daa_consensus.TrustedRecord)->kaspa.daa_consensus.TrustedRecord {
+    kaspa.daa_consensus.TrustedRecord {block_id:r.block_id.clone(),blue_work_be:r.blue_work_be.clone(),
+        blue_score:r.blue_score,daa_score:r.daa_score,timestamp_ms:r.timestamp_ms,bits:r.bits}
+}
+fn same_record(a:kaspa.daa_consensus.TrustedRecord,b:kaspa.daa_consensus.TrustedRecord)->bool {
+    a.block_id==b.block_id&&a.blue_work_be==b.blue_work_be&&a.blue_score==b.blue_score
+        &&a.daa_score==b.daa_score&&a.timestamp_ms==b.timestamp_ms&&a.bits==b.bits
+}
+fn consistent_record(mut seen:Map<Vec<u8>,kaspa.daa_consensus.TrustedRecord>,r:kaspa.daa_consensus.TrustedRecord,
+    bundle:Bundle,s:ProofInput)->bool {
+    if !record_ok(r){return false}
+    // Context rows which also occur as complete canonical headers must
+    // match *all* relevant header data, not caller-substituted values.
+    for j in 0..s.headers.len() {
+        if hash_at(s,j)!=r.block_id{continue}
+        let h=bundle.headers[j].header
+        if h.blue_work_be!=r.blue_work_be||h.blue_score!=r.blue_score||h.daa_score!=r.daa_score
+            ||h.timestamp!=r.timestamp_ms||h.bits!=r.bits{return false}
+    }
+    if seen.get_view(r.block_id) is .Some(old) {
+        return same_record(r,old)
+    }
+    seen.insert(r.block_id.clone(),record_copy(r))
+    true
+}
+fn equal_records(a:[kaspa.daa_consensus.TrustedRecord],b:[kaspa.daa_consensus.TrustedRecord])->bool {
+    if a.len()!=b.len(){return false}
+    for j in 0..a.len(){if !same_record(a[j],b[j]){return false}}
+    true
+}
+fn same_contexts(a:Bundle,b:Bundle)->bool {
+    if a.daa_contexts.len()!=b.daa_contexts.len(){return false}
+    for j in 0..a.daa_contexts.len() {
+        let x=a.daa_contexts[j];let y=b.daa_contexts[j]
+        if x.header_hash!=y.header_hash||x.reconstructed_global_blue_score!=y.reconstructed_global_blue_score
+            ||x.cache_complete!=y.cache_complete||!same_record(x.selected_parent,y.selected_parent)
+            ||!equal_records(x.mergeset,y.mergeset)||!equal_records(x.parent_cache,y.parent_cache){return false}
+    }
+    true
+}
+fn canonical_record(bundle:Bundle,row:u64)->kaspa.daa_consensus.TrustedRecord {
+    let h=bundle.headers[row].header
+    kaspa.daa_consensus.TrustedRecord {block_id:bundle.headers[row].claimed_hash.clone(),blue_work_be:h.blue_work_be.clone(),
+        blue_score:h.blue_score,daa_score:h.daa_score,timestamp_ms:h.timestamp,bits:h.bits}
+}
+fn seed_records(mut seen:Map<Vec<u8>,kaspa.daa_consensus.TrustedRecord>,bundle:Bundle,s:ProofInput)->bool {
+    for j in 0..s.headers.len() {
+        if !consistent_record(mut seen,canonical_record(bundle,j),bundle,s){return false}
+    }
+    true
+}
+fn better_record(a:kaspa.daa_consensus.TrustedRecord,b:kaspa.daa_consensus.TrustedRecord)->bool {
+    let c=cmp(a.blue_work_be,b.blue_work_be)
+    c>0||c==0&&cmp(a.block_id,b.block_id)>0
+}
+fn direct_context(bundle:Bundle,row:u64,d:DaaContext)->bool {
+    let h=bundle.headers[row].header
+    if h.level_counts.len()==0||h.level_counts[0]==0||d.reconstructed_global_blue_score!=h.blue_score{return false}
+    if d.selected_parent.block_id==d.header_hash||d.selected_parent.blue_score>=h.blue_score
+        ||cmp(d.selected_parent.blue_work_be,h.blue_work_be)>=0{return false}
+    let found=false
+    for j in 0..h.level_counts[0] {
+        let raw=h.parents[j*32..j*32+32]
+        // Refuse duplicate declared direct parents in this authenticated
+        // context even if this level-cropped proof would omit them.
+        for prior in 0..j{if raw==h.parents[prior*32..prior*32+32]{return false}}
+        if raw==d.selected_parent.block_id {
+            found=true
+            continue
+        }
+        let present=false
+        for r in d.mergeset {
+            if r.block_id==raw {
+                if better_record(r,d.selected_parent){return false}
+                present=true
+            }
+        }
+        if !present{return false}
+    }
+    if !found{return false}
+    for r in d.mergeset {
+        if r.block_id==d.header_hash||cmp(r.blue_work_be,h.blue_work_be)>=0{return false}
+    }
+    for r in d.parent_cache {
+        if r.block_id==d.header_hash||cmp(r.blue_work_be,d.selected_parent.blue_work_be)>=0{return false}
+    }
+    true
+}
+fn audit(mut seen:Map<Vec<u8>,kaspa.daa_consensus.TrustedRecord>,bundle:Bundle,prepared:Prepared)->Result<Audited,AuthError> {
+    let s=prepared.input
+    let witnesses:Vec<DaaWitness>=[]
+    let audits:Vec<DaaAudit>=[]
+    let used:Vec<u8>=zeros(bundle.daa_contexts.len())
+    for j in 0..s.headers.len() {
+        let raw=hash_at(s,j)
+        let h=bundle.headers[j].header
+        if raw==tn10_genesis_hash() {
+            // Exact pinned TN genesis metadata is independently bound
+            // by the canonical hash, with its known zero scores/bits.
+            if h.level_counts.len()!=0||h.blue_score!=0||h.daa_score!=0||h.bits!=0x1e7fffff||!all_zero(h.blue_work_be) {
+                return .Err(.InvalidDaa)
+            }
+            witnesses.push(DaaWitness {hash:raw.clone(),expected_bits:0x1e7fffff})
+            audits.push(DaaAudit {header_hash:move raw,expected_bits:0x1e7fffff,expected_daa_score:0,
+                used_fallback:false,genesis:true,window_count:0,window_ids:[]})
+            continue
+        }
+        let index=bundle.daa_contexts.len()
+        for k in 0..bundle.daa_contexts.len() {
+            if bundle.daa_contexts[k].header_hash==raw {
+                if index!=bundle.daa_contexts.len(){return .Err(.ContextConflict)}
+                index=k
+            }
+        }
+        if index==bundle.daa_contexts.len(){return .Err(.ContextMissing)}
+        used[index]=1
+        let d=bundle.daa_contexts[index]
+        if !direct_context(bundle,j,d){return .Err(.ContextConflict)}
+        if !consistent_record(mut seen,d.selected_parent,bundle,s){return .Err(.ContextConflict)}
+        for r in d.mergeset {
+            if !consistent_record(mut seen,r,bundle,s){return .Err(.ContextConflict)}
+        }
+        for r in d.parent_cache {
+            if !consistent_record(mut seen,r,bundle,s){return .Err(.ContextConflict)}
+        }
+        // Actual independent expected DAA score and target arithmetic
+        // from the externally sealed selected-parent/window records.
+        let .Some(difficulty)=kaspa.daa_consensus.check_tn10(d.reconstructed_global_blue_score,h.daa_score,h.bits,
+            d.selected_parent,d.mergeset,d.parent_cache,d.cache_complete) else {return .Err(.InvalidDaa)}
+        if !difficulty.passed{return .Err(.DaaMismatch)}
+        witnesses.push(DaaWitness {hash:raw.clone(),expected_bits:difficulty.expected_bits})
+        audits.push(DaaAudit {header_hash:move raw,expected_bits:difficulty.expected_bits,
+            expected_daa_score:difficulty.expected_daa_score,used_fallback:difficulty.used_fallback,
+            genesis:false,window_count:difficulty.window_ids.len(),window_ids:difficulty.window_ids.clone()})
+    }
+    for x in used{if x==0{return .Err(.ContextConflict)}}
+    .Ok(Audited {expected:move witnesses,audits:move audits})
+}
+// Explicit expected anchors required for both sides. Never imports anything,
+// even after positive work comparison or in pinned (non-lab) policy.
+pub fn authenticate_compare(defender:Option<Bundle>,challenger:Bundle,policy:Policy,
+    base_anchor:Option<TrustedAnchor>,challenger_anchor:Option<TrustedAnchor>)->Result<AuthenticationReceipt,AuthError> {
+    let .Some(base)=defender else {return .Err(.MissingDefender)}
+    let .Some(ba)=base_anchor else {return .Err(.MissingDefenderAnchor)}
+    let .Some(ca)=challenger_anchor else {return .Err(.MissingChallengerAnchor)}
+    let base_p=prepare(base,policy)
+    if base_p is .Err(e){return .Err(e)}
+    let .Ok(a)=move base_p else {return .Err(.ProofShape)}
+    let same_inputs=same_header_inputs(base,challenger)
+    let challenger_p=if same_inputs {prepare_same(challenger,policy,a)} else {prepare(challenger,policy)}
+    if challenger_p is .Err(e){return .Err(e)}
+    let .Ok(b)=move challenger_p else {return .Err(.ProofShape)}
+    let first=check_anchor(base,a,policy,ba)
+    if first is .Err(e){return .Err(e)}
+    let second=check_anchor(challenger,b,policy,ca)
+    if second is .Err(e){return .Err(e)}
+    // One record identity map across both canonical header tables and
+    // both sealed DAA bundles: conflicting shared external context cannot
+    // be used to derive different work/bits around the same identity.
+    let seen:Map<Vec<u8>,kaspa.daa_consensus.TrustedRecord>=Map.new<Vec<u8>,kaspa.daa_consensus.TrustedRecord>()
+    if !seed_records(mut seen,base,a.input)||!seed_records(mut seen,challenger,b.input){return .Err(.ContextConflict)}
+    let base_daa=audit(mut seen,base,a)
+    if base_daa is .Err(e){return .Err(e)}
+    let .Ok(da)=move base_daa else {return .Err(.InvalidDaa)}
+    let challenger_daa:Result<Audited,AuthError>=if same_inputs&&same_contexts(base,challenger) {.Ok(da.clone())} else {audit(mut seen,challenger,b)}
+    if challenger_daa is .Err(e){return .Err(e)}
+    let .Ok(db)=move challenger_daa else {return .Err(.InvalidDaa)}
+    let pp=a.input.proof[0].headers[a.input.proof[0].headers.len()-1]
+    let ctx=TrustedContext {genesis_hash:tn10_genesis_hash(),defender_pruning_point:hash_at(a.input,pp),
+        defender_proof_digest:a.proof_pin.clone(),defender_daa:da.expected.clone(),challenger_daa:db.expected.clone(),
+        defender_relay_work_be:base.relay_work_be.clone(),challenger_claimed_relay_work_be:challenger.relay_work_be.clone(),
+        max_level:policy.max_level,m:policy.m,max_parents:policy.max_parents,k:policy.k}
+    let compared=compare_trusted(.Some(a.input.clone()),b.input,.Some(move ctx))
+    if compared is .Err(e){return .Err(.Compare(e))}
+    let .Ok(result)=move compared else {return .Err(.ProofShape)}
+    .Ok(AuthenticationReceipt {comparison:move result,defender_pin:a.seal.clone(),challenger_pin:b.seal.clone(),
+        defender_daa:move da.audits,challenger_daa:move db.audits,lab_projection:policy.lab,import_allowed:false})
+}

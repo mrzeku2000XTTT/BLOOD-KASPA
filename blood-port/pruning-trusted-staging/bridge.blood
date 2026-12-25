@@ -1,0 +1,260 @@
+// Composition owns the prior coordinator and actual trusted-wire session.
+// Only a separately bound, independent authority plus verified durable
+// replay can release a candidate coordinator. No live staging DB.
+namespace kaspa.trustedstaging
+
+@derive(Copy,Eq)
+pub enum Phase {Locator,Proof,Streaming,Review,Prepared,Released,Failed}
+@derive(Copy,Eq)
+pub enum Error {
+    Order,Coordinator,Proof,Binding,Authority,Stream,Digest,Timeout,Bounds,
+    Incomplete,Corrupt,ReadFailed,ExistingDifferent,CommitUnknown,Interrupted,Terminal
+}
+// The attestation must originate in independently authenticated staging/
+// consensus context. This lab does not authenticate caller assertions.
+pub struct Attestation {
+    pub expected_proof_binding:Vec<u8>,pub expected_stage_digest:Vec<u8>,
+    pub expected_point:Vec<u8>,pub expected_root:Vec<u8>,
+    pub wire_authority:kaspa.trustedwire.Authority,
+    pub independently_applied_in_staging:bool
+}
+priv struct Pending {
+    stage:Stage, candidate:kaspa.pruningcoordinator.Coordinator,
+    next:kaspa.ibd.Message
+}
+pub struct Bridge {
+    priv phase:Phase,priv coordinator:kaspa.pruningcoordinator.Coordinator,
+    priv binding:Option<Binding>,priv stream:Option<kaspa.trustedwire.Session>,
+    priv records:Vec<Record>,priv recorded_bytes:u64,
+    priv pending:Option<Pending>,priv next:Option<kaspa.ibd.Message>,
+    priv failure:Option<Error>
+}
+pub struct Started {pub bridge:Bridge,pub request:kaspa.ibd.Message}
+pub fn phase(b:Bridge)->Phase {b.phase}
+pub fn error(b:Bridge)->Option<Error> {b.failure}
+pub fn binding(b:Bridge)->Option<Binding> {b.binding.clone()}
+pub fn coordinator_phase(b:Bridge)->kaspa.pruningcoordinator.Phase {kaspa.pruningcoordinator.phase(b.coordinator)}
+pub fn released_coordinator(b:Bridge)->Option<kaspa.pruningcoordinator.Coordinator> {
+    if b.phase is .Released {.Some(b.coordinator.clone())} else {.None}
+}
+pub fn released_request(b:Bridge)->Option<kaspa.ibd.Message> {
+    if b.phase is .Released {b.next.clone()} else {.None}
+}
+priv fn poison(mut b:Bridge,e:Error) {
+    kaspa.pruningcoordinator.interrupt(mut b.coordinator)
+    b.phase=.Failed;b.failure=.Some(e);b.binding=.None;b.stream=.None;b.records=[];b.pending=.None;b.next=.None
+}
+pub fn start(route:u32,now:u64)->Result<Started,Error> {
+    let .Ok(s)=kaspa.pruningcoordinator.start(11,route,now) else {return .Err(.Coordinator)}
+    let b=Bridge {phase:.Locator,coordinator:s.coordinator.clone(),binding:.None,stream:.None,records:[],
+        recorded_bytes:0,pending:.None,next:.None,failure:.None}
+    .Ok(Started {bridge:move b,request:s.request.clone()})
+}
+pub fn receive_locator(mut b:Bridge,msg:kaspa.ibd.Message,status:[u8],now:u64)->Result<Option<kaspa.ibd.Message>,Error> {
+    if b.phase is .Failed {return .Err(.Terminal)}
+    if !(b.phase is .Locator) {poison(mut b,.Order);return .Err(.Order)}
+    let .Ok(r)=kaspa.pruningcoordinator.receive_locator(mut b.coordinator,msg,status,now) else {
+        poison(mut b,.Coordinator);return .Err(.Coordinator)
+    }
+    if kaspa.pruningcoordinator.phase(b.coordinator) is .Proof {b.phase=.Proof}
+    .Ok(move r)
+}
+pub fn accept_proof(mut b:Bridge,a:kaspa.pruningcoordinator.CanonicalProof,c:kaspa.pruningcoordinator.CanonicalProof,
+    g:kaspa.pruningcoordinator.ProofGate,now:u64)->Result<kaspa.ibd.Message,Error> {
+    if b.phase is .Failed {return .Err(.Terminal)}
+    if !(b.phase is .Proof) {poison(mut b,.Order);return .Err(.Order)}
+    let .Ok(req)=kaspa.pruningcoordinator.accept_proof(mut b.coordinator,a,c,g,now) else {
+        poison(mut b,.Proof);return .Err(.Proof)
+    }
+    let .Some(p)=kaspa.pruningcoordinator.selected_pruning_hash(b.coordinator) else {poison(mut b,.Proof);return .Err(.Proof)}
+    let .Some(locked)=proof_binding(a,c,g,p,now) else {poison(mut b,.Binding);return .Err(.Binding)}
+    let .Ok(s)=kaspa.trustedwire.start(11,locked.pin,now) else {poison(mut b,.Authority);return .Err(.Authority)}
+    if req.field!=s.request.payload_field || req.payload!=s.request.payload ||
+        req.request_id!=s.request.request_id || req.response_id!=s.request.response_id {
+        poison(mut b,.Binding);return .Err(.Binding)
+    }
+    b.binding=.Some(move locked);b.stream=.Some(s.session.clone());b.phase=.Streaming
+    .Ok(move req)
+}
+priv fn room(b:Bridge,n:u64)->bool {
+    b.records.len()<MAX_EVENTS && b.recorded_bytes<=MAX_ARTIFACT-8192 &&
+        n+13<=MAX_ARTIFACT-8192-b.recorded_bytes
+}
+priv fn record(mut b:Bridge,kind:u8,now:u64,wire:[u8]) {
+    b.records.push(Record {kind:kind,now:now,wire:cp(wire)})
+    b.recorded_bytes+=wire.len()+13
+}
+pub fn receive(mut b:Bridge,wire:[u8],point:[u8],now:u64)->Result<kaspa.trustedwire.Event,Error> {
+    if b.phase is .Failed {return .Err(.Terminal)}
+    if !(b.phase is .Streaming) {poison(mut b,.Order);return .Err(.Order)}
+    if wire.len()>kaspa.trustedwire.MAX_WIRE || !room(b,wire.len()) {poison(mut b,.Bounds);return .Err(.Bounds)}
+    if kaspa.pruningcoordinator.poll_timeout(mut b.coordinator,now) {poison(mut b,.Timeout);return .Err(.Timeout)}
+    let .Some(m)=kaspa.peerstream.decode_envelope(wire,kaspa.trustedwire.MAX_WIRE) else {poison(mut b,.Stream);return .Err(.Stream)}
+    let .Some(s)=b.stream.clone() else {poison(mut b,.Incomplete);return .Err(.Incomplete)}
+    let .Ok(event)=kaspa.trustedwire.receive(mut s,m,point,now) else {poison(mut b,.Stream);return .Err(.Stream)}
+    record(mut b,0,now,wire);b.stream=.Some(s.clone())
+    if kaspa.trustedwire.phase(s) is .Review {b.phase=.Review}
+    .Ok(event)
+}
+pub fn next_batch(mut b:Bridge,point:[u8],now:u64)->Result<Vec<u8>,Error> {
+    if b.phase is .Failed {return .Err(.Terminal)}
+    if !(b.phase is .Streaming) {poison(mut b,.Order);return .Err(.Order)}
+    if kaspa.pruningcoordinator.poll_timeout(mut b.coordinator,now) {poison(mut b,.Timeout);return .Err(.Timeout)}
+    let .Some(s)=b.stream.clone() else {poison(mut b,.Incomplete);return .Err(.Incomplete)}
+    let .Ok(req)=kaspa.trustedwire.next_batch(mut s,point,now) else {poison(mut b,.Stream);return .Err(.Stream)}
+    let .Some(raw)=kaspa.peerstream.encode_envelope(req,kaspa.trustedwire.MAX_WIRE) else {poison(mut b,.Stream);return .Err(.Stream)}
+    if !room(b,raw.len()) {poison(mut b,.Bounds);return .Err(.Bounds)}
+    record(mut b,1,now,raw);b.stream=.Some(move s)
+    .Ok(move raw)
+}
+pub fn inspect_review(b:Bridge)->Result<Stage,Error> {
+    if !(b.phase is .Review) {return .Err(.Incomplete)}
+    let .Some(p)=b.binding else {return .Err(.Binding)}
+    let .Some(data)=artifact(p,b.records) else {return .Err(.Bounds)}
+    inspect(data,p,data[data.len()-32..data.len()])
+}
+priv fn claim(h:kaspa.trustedwire.HeaderValue)->kaspa.pruningcoordinator.ClaimedHeader {
+    kaspa.pruningcoordinator.ClaimedHeader {wire:h.wire.clone(),hash:h.witness.hash.clone()}
+}
+priv fn auth_matches(s:Stage,a:Attestation)->bool {
+    a.expected_proof_binding==s.binding.digest && a.expected_stage_digest==s.digest &&
+    a.expected_point==s.binding.pin.point && a.expected_root==s.binding.pin.commitment &&
+    a.wire_authority.point==s.binding.pin.point && a.independently_applied_in_staging
+}
+// Compare independent replay's entire linked witness against opaque
+// stream-authorized evidence, not just its digest or full body hashes.
+priv fn same_header(a:kaspa.trustedwire.HeaderValue,b:kaspa.trustedwire.HeaderValue)->bool {
+    a.wire==b.wire && a.witness.hash==b.witness.hash && a.witness.canonical==b.witness.canonical
+}
+priv fn same_metadata(a:kaspa.trustedwire.Ghostdag,b:kaspa.trustedwire.Ghostdag)->bool {
+    if a.score!=b.score || a.work!=b.work || a.selected!=b.selected || a.blues!=b.blues ||
+        a.reds!=b.reds || a.sizes.len()!=b.sizes.len() {return false}
+    for i in 0..a.sizes.len() {
+        if a.sizes[i].hash!=b.sizes[i].hash || a.sizes[i].size!=b.sizes[i].size {return false}
+    }
+    true
+}
+priv fn same_review(a:kaspa.trustedwire.Review,b:kaspa.trustedwire.Review)->bool {
+    if kaspa.trustedwire.pruned_refs(a)!=kaspa.trustedwire.pruned_refs(b) ||
+       kaspa.trustedwire.parent_fallbacks(a)!=kaspa.trustedwire.parent_fallbacks(b) {return false}
+    let ah=kaspa.trustedwire.review_history(a);let bh=kaspa.trustedwire.review_history(b)
+    let ab=kaspa.trustedwire.review_blocks(a);let bb=kaspa.trustedwire.review_blocks(b)
+    let at=kaspa.trustedwire.review_tail(a);let bt=kaspa.trustedwire.review_tail(b)
+    if ah.len()!=bh.len() || ab.len()!=bb.len() || at.len()!=bt.len() {return false}
+    for i in 0..ah.len() {if !same_header(ah[i],bh[i]) {return false}}
+    for i in 0..ab.len() {
+        if !same_header(ab[i].header,bb[i].header) || !same_metadata(ab[i].ghost,bb[i].ghost) ||
+            ab[i].full!=bb[i].full || ab[i].block_wire!=bb[i].block_wire {return false}
+    }
+    for i in 0..at.len() {
+        if !same_header(at[i].header,bt[i].header) || at[i].full!=bt[i].full ||
+            at[i].block_wire!=bt[i].block_wire || at[i].daa_indices!=bt[i].daa_indices ||
+            at[i].ghost_indices!=bt[i].ghost_indices {return false}
+    }
+    true
+}
+// Map only an actual opaque authorized trusted-wire value, a replay of
+// every accepted wire envelope, and the independently bound attestation.
+// Coordinator's older booleans are derived from the explicit passed gates,
+// not from the fact that the point was decoded or that disk bytes exist.
+priv fn project(s:Stage,e:kaspa.trustedwire.AuthorizedEvidence,a:Attestation)->Option<kaspa.pruningcoordinator.TrustedGate> {
+    if !auth_matches(s,a) || !pin_equal(kaspa.trustedwire.evidence_pin(e),s.binding.pin) {return .None}
+    let r=kaspa.trustedwire.evidence_review(e)
+    if !same_review(r,s.review) {return .None}
+    let history:Vec<kaspa.pruningcoordinator.ClaimedHeader>=[]
+    for h in kaspa.trustedwire.review_history(r) {history.push(claim(h))}
+    let blocks=kaspa.trustedwire.review_blocks(r)
+    let metadata:Vec<kaspa.pruningcoordinator.GhostdagWitness>=[]
+    for t in blocks {
+        let sizes:Vec<kaspa.pruningcoordinator.Anticone>=[]
+        for x in t.ghost.sizes {sizes.push(kaspa.pruningcoordinator.Anticone {hash:x.hash.clone(),size:x.size})}
+        metadata.push(kaspa.pruningcoordinator.GhostdagWitness {header:claim(t.header),selected_parent:t.ghost.selected.clone(),
+            blue_score:t.ghost.score,blue_work_be:t.ghost.work.clone(),blues:t.ghost.blues.clone(),
+            reds:t.ghost.reds.clone(),anticone:move sizes})
+    }
+    // Re-read the exact wire transcript for full body arrival order. Match
+    // each to the authenticated review's canonical header AND exact block
+    // wire (not a caller-supplied metadata/body substitute).
+    let bodies:Vec<kaspa.pruningcoordinator.TrustedBlock>=[]
+    let tail=kaspa.trustedwire.review_tail(r)
+    let tail_count:u64=0
+    for x in s.records {
+        if x.kind!=0 {continue}
+        let .Some(msg)=kaspa.peerstream.decode_envelope(x.wire,kaspa.trustedwire.MAX_WIRE) else {return .None}
+        if msg.payload_field!=51 {continue}
+        let .Some(d)=kaspa.trustedwire.decode_entry(msg.payload) else {return .None}
+        if !d.full {
+            if tail_count>=tail.len() || d.header.witness.hash!=tail[tail_count].header.witness.hash ||
+                d.header.witness.canonical!=tail[tail_count].header.witness.canonical || d.block_wire!=tail[tail_count].block_wire {return .None}
+            tail_count+=1;continue
+        }
+        let seen=for t in blocks {
+            if t.full && t.header.witness.hash==d.header.witness.hash &&
+                t.header.witness.canonical==d.header.witness.canonical && t.block_wire==d.block_wire {break true}
+        } else {false}
+        if !seen {return .None}
+        bodies.push(kaspa.pruningcoordinator.TrustedBlock {wire:d.block_wire.clone(),expected_hash:d.header.witness.hash.clone()})
+    }
+    if tail_count!=tail.len() || bodies.len()==0 || bodies[0].expected_hash!=s.binding.pin.point {return .None}
+    let matched:u64=0
+    for t in blocks {if t.full {matched+=1}}
+    if matched!=bodies.len() {return .None}
+    // Header-only tail remains in the durable witness. Prior typed gate
+    // lacks tail input, so external consensus application explicitly must
+    // have covered the whole stage digest, including that tail.
+    .Some(kaspa.pruningcoordinator.TrustedGate {history:move history,metadata:move metadata,bodies:move bodies,
+        externally_validated:a.wire_authority.independent_metadata_context_checked,
+        finality_checked:a.wire_authority.independent_finality_checked,
+        applied_in_staging:a.independently_applied_in_staging && a.wire_authority.independent_consensus_apply_ready})
+}
+pub fn prepare(mut b:Bridge,a:Attestation,now:u64)->Result<Vec<u8>,Error> {
+    if b.phase is .Failed {return .Err(.Terminal)}
+    if !(b.phase is .Review) {poison(mut b,.Order);return .Err(.Order)}
+    if kaspa.pruningcoordinator.poll_timeout(mut b.coordinator,now) {poison(mut b,.Timeout);return .Err(.Timeout)}
+    let .Ok(s)=inspect_review(b) else {poison(mut b,.Corrupt);return .Err(.Corrupt)}
+    if !auth_matches(s,a) {poison(mut b,.Authority);return .Err(.Authority)}
+    let .Some(w)=b.stream.clone() else {poison(mut b,.Incomplete);return .Err(.Incomplete)}
+    let .Ok(e)=kaspa.trustedwire.authorize(mut w,a.wire_authority,now) else {poison(mut b,.Authority);return .Err(.Authority)}
+    let .Some(g)=project(s,e,a) else {poison(mut b,.Binding);return .Err(.Binding)}
+    // Coordinator candidate lives on an independent clone until durable
+    // bytes have been verified on readback by full exact stream replay.
+    let candidate=b.coordinator.clone()
+    let .Ok(next)=kaspa.pruningcoordinator.accept_trusted(mut candidate,g,now) else {
+        poison(mut b,.Coordinator);return .Err(.Coordinator)
+    }
+    b.pending=.Some(Pending {stage:s.clone(),candidate:move candidate,next:move next})
+    b.stream=.Some(move w);b.phase=.Prepared
+    .Ok(s.digest.clone())
+}
+pub fn reopen(path:str,p:Binding,digest:[u8])->Result<Stage,Error> needs {std.sys.Fs} {
+    let .Ok(raw)=try std.sys.Fs.read_regular_bounded_nofollow(path,MAX_ARTIFACT) else {return .Err(.ReadFailed)}
+    inspect(raw.view_of(),p,digest)
+}
+priv fn stable_stage(path:str,s:Stage)->Result<Stage,Error> needs {std.sys.Fs} {
+    let status=try std.sys.Fs.lstat(path)
+    if status is .Ok {
+        let .Ok(old)=reopen(path,s.binding,s.digest) else {return .Err(.ExistingDifferent)}
+        if old.bytes!=s.bytes {return .Err(.ExistingDifferent)}
+        return .Ok(move old)
+    } else if status is .Err(x) {
+        if !(x.kind is .NotFound) {return .Err(.ReadFailed)}
+    }
+    if (try std.sys.Fs.write_durable(path,s.bytes,std.os.SyncMode.Stable)) is .Err {return .Err(.CommitUnknown)}
+    let .Ok(old)=reopen(path,s.binding,s.digest) else {return .Err(.CommitUnknown)}
+    if old.bytes!=s.bytes {return .Err(.CommitUnknown)}
+    .Ok(move old)
+}
+pub fn durable_stage(path:str,mut b:Bridge,now:u64)->Result<kaspa.ibd.Message,Error> needs {std.sys.Fs} {
+    if b.phase is .Failed {return .Err(.Terminal)}
+    if !(b.phase is .Prepared) {poison(mut b,.Order);return .Err(.Order)}
+    let .Some(p)=b.pending.clone() else {poison(mut b,.Incomplete);return .Err(.Incomplete)}
+    let candidate=p.candidate.clone()
+    if kaspa.pruningcoordinator.poll_timeout(mut candidate,now) {poison(mut b,.Timeout);return .Err(.Timeout)}
+    let r=stable_stage(path,p.stage)
+    if r is .Err(e) {poison(mut b,e);return .Err(e)}
+    let .Ok(v)=r else {poison(mut b,.CommitUnknown);return .Err(.CommitUnknown)}
+    if v.digest!=p.stage.digest || v.bytes!=p.stage.bytes || !same_review(v.review,p.stage.review) {poison(mut b,.CommitUnknown);return .Err(.CommitUnknown)}
+    b.phase=.Released;b.coordinator=move candidate;b.next=.Some(p.next.clone());b.pending=.None
+    .Ok(p.next.clone())
+}
+pub fn interrupt(mut b:Bridge) {poison(mut b,.Interrupted)}

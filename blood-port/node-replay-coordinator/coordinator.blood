@@ -1,0 +1,412 @@
+// Offline coordinator. Strict block-bound and explicitly external-history
+// modes are separate authority paths, never full consensus admission.
+namespace kaspa.node_coordinator
+
+pub const MAX_EVIDENCE:u64=40
+pub const MAX_EVIDENCE_BYTES:u64=16777216
+@derive(Copy,Eq)
+pub enum Mode {BlockBoundSubset,ExternalAcceptedHistoryOnly}
+@derive(Copy,Eq)
+pub enum Scope {OfflineClaimOnly}
+@derive(Copy)
+pub enum Error {
+    NotOffline,MissingPriorAuthority,MissingContextAuthority,MissingAcceptedAuthority,
+    MissingCompleteTransitionAuthority,MissingRemainingRulesAuthority,Bounds,
+    DuplicateEvidence,UnexpectedEvidence,MissingEvidence([u8;32]),InvalidBlock,
+    KnownStatusConflict,HeaderSubmission(kaspa.block_queue.Submission),
+    BodySubmission(kaspa.block_queue.Submission),UnavailableQueue,
+    BlockPhase(u64,kaspa.block_queue.Phase),BodyNotBound,InvalidSlot,
+    SlotMismatch,SourceContextMismatch,CheckpointMismatch,NotInCheckpointPast,
+    InvalidIntent,ReviewMismatch,MissingApproval,
+    Plan(kaspa.node_state_plan.Error),Service(kaspa.node_replay_service.Error)
+}
+@derive(Copy)
+pub struct BoundAuthority {
+    offline_only:bool,
+    prior_state_authenticated:bool,
+    complete_known_context_authenticated:bool,
+    source_acceptance_and_order_authenticated:bool,
+    complete_checkpoint_transition_authenticated:bool,
+    remaining_rules_and_coinbase_accounted:bool
+}
+@derive(Copy)
+pub struct HistoryAuthority {
+    offline_only:bool,
+    prior_state_authenticated:bool,
+    external_accepted_history_authenticated:bool,
+    complete_source_context_authenticated:bool,
+    complete_checkpoint_transition_authenticated:bool,
+    remaining_rules_and_coinbase_accounted:bool
+}
+@derive(Copy)
+pub struct KnownStatus{id:[u8;32],state:kaspa.block_queue.Known}
+pub struct Evidence {
+    id:[u8;32],
+    header:Vec<u8>,
+    body:Vec<Vec<u8>>,
+    now_ms:u64,
+    anchor:kaspa.header_pipeline.Anchor,
+    previous:Vec<kaspa.header.Header>,
+    pruning:[u8;32],
+    known:Vec<KnownStatus>
+}
+pub struct Observation {
+    priv id:[u8;32],
+    priv header:kaspa.header.Header,
+    priv body_root:[u8;32],
+    priv utxo_root:[u8;32],
+    priv count:u64,
+    priv status:kaspa.block_queue.Status
+}
+pub fn observed_phase(o:Observation)->kaspa.block_queue.Phase{o.status.phase}
+pub fn observed_status(o:Observation)->kaspa.block_queue.Status{o.status.clone()}
+pub fn observed_root(o:Observation)->[u8;32]{o.body_root}
+pub fn observed_utxo(o:Observation)->[u8;32]{o.utxo_root}
+pub fn observed_count(o:Observation)->u64{o.count}
+
+pub struct BlockReceipt {
+    id:[u8;32],
+    body_root:[u8;32],
+    utxo_root:[u8;32],
+    selected_parent:[u8;32],
+    daa:u64,
+    median_ms:u64,
+    blue_score:u64,
+    blue_work:[u8;24],
+    proof_level:u8,
+    transaction_count:u64
+}
+pub struct Review {
+    priv mode:Mode,
+    priv plan:kaspa.node_state_plan.Review,
+    priv blocks:Vec<BlockReceipt>,
+    priv digest:[u8;32]
+}
+@derive(Copy)
+pub struct Approval {
+    offline_only:bool,
+    explicitly_approved:bool,
+    mode:Mode,
+    direction:kaspa.node_state_plan.Direction,
+    digest:[u8;32]
+}
+pub struct Outcome {
+    priv mode:Mode,
+    priv direction:kaspa.node_state_plan.Direction,
+    priv review_digest:[u8;32],
+    priv status:kaspa.node_replay_service.Status
+}
+pub fn status(o:Outcome)->kaspa.node_replay_service.Status{o.status.clone()}
+pub fn outcome_mode(o:Outcome)->Mode{o.mode}
+pub fn outcome_scope(_o:Outcome)->Scope{.OfflineClaimOnly}
+pub fn outcome_digest(o:Outcome)->[u8;32]{o.review_digest}
+pub fn outcome_direction(o:Outcome)->kaspa.node_state_plan.Direction{o.direction}
+pub fn review_mode(r:Review)->Mode{r.mode}
+pub fn review_scope(_r:Review)->Scope{.OfflineClaimOnly}
+pub fn review_digest(r:Review)->[u8;32]{r.digest}
+pub fn review_direction(r:Review)->kaspa.node_state_plan.Direction{kaspa.node_state_plan.direction(r.plan)}
+pub fn before_status(r:Review)->kaspa.node_replay_service.Status{kaspa.node_state_plan.before_status(r.plan)}
+pub fn planned_status(r:Review)->kaspa.node_replay_service.Status{kaspa.node_state_plan.planned_status(r.plan)}
+pub fn checked_blocks(r:Review)->Vec<BlockReceipt>{r.blocks.clone()}
+
+fn bytes32(v:[u8])->[u8;32]{let h:[u8;32]=[0u8;32];for i in 0..32{h[i]=v[i]};h}
+fn push(mut out:Vec<u8>,v:[u8]){for b in v{out.push(b)}}
+fn copy_bytes(v:[u8])->Vec<u8>{let out:Vec<u8>=[];push(mut out,v);move out}
+fn number(mut out:Vec<u8>,n:u64){for i in 0..8{out.push(((n>>(8*i))&255).to_u8())}}
+fn hash(v:[u8])->Option<[u8;32]>{
+    let out:[u8;32]=[0u8;32]
+    if (try std.crypto.blake2b_keyed_into(b"BloodNodeCoordinatorV1",v,mut out)) is .Err{return .None}
+    .Some(out)
+}
+fn recognized(s:kaspa.block_queue.Submission)->bool{s is .Inserted || s is .Duplicate || s is .Replaced}
+fn accepted_known(s:kaspa.block_queue.KnownUpdate)->bool{s is .Inserted || s is .AlreadyKnown || s is .Advanced}
+fn valid_id(id:[u8;32])->bool{id!=[0u8;32] && id!=[254u8;32]}
+fn bound_gate(a:BoundAuthority)->Option<Error>{
+    if !a.offline_only{return .Some(.NotOffline)}
+    if !a.prior_state_authenticated{return .Some(.MissingPriorAuthority)}
+    if !a.complete_known_context_authenticated{return .Some(.MissingContextAuthority)}
+    if !a.source_acceptance_and_order_authenticated{return .Some(.MissingAcceptedAuthority)}
+    if !a.complete_checkpoint_transition_authenticated{return .Some(.MissingCompleteTransitionAuthority)}
+    if !a.remaining_rules_and_coinbase_accounted{return .Some(.MissingRemainingRulesAuthority)}
+    .None
+}
+fn history_gate(a:HistoryAuthority)->Option<Error>{
+    if !a.offline_only{return .Some(.NotOffline)}
+    if !a.prior_state_authenticated{return .Some(.MissingPriorAuthority)}
+    if !a.external_accepted_history_authenticated{return .Some(.MissingAcceptedAuthority)}
+    if !a.complete_source_context_authenticated{return .Some(.MissingContextAuthority)}
+    if !a.complete_checkpoint_transition_authenticated{return .Some(.MissingCompleteTransitionAuthority)}
+    if !a.remaining_rules_and_coinbase_accounted{return .Some(.MissingRemainingRulesAuthority)}
+    .None
+}
+// Bound transient copying, in addition to the underlying validators'
+// limits. All headers/canonical bodies counted, including supplied
+// predecessor preimages. Cache/status counts independently limited.
+fn evidence_size(e:Evidence,remaining:u64)->Option<u64>{
+    if !valid_id(e.id) || e.header.len()==0 || e.header.len()>kaspa.block_queue.MAX_HEADER_BYTES ||
+        e.header.len()>remaining || e.body.len()==0 || e.body.len()>128 ||
+        e.previous.len()>126 || e.known.len()>kaspa.block_queue.MAX_KNOWN ||
+        e.anchor.difficulty_cache.len()>661 || e.anchor.median_cache.len()>27 ||
+        e.anchor.record.block_id.len()>32 || e.anchor.record.blue_work_be.len()>24{return .None}
+    let size=e.header.len()
+    let body:u64=0
+    for tx in e.body{
+        if tx.len()==0 || tx.len()>65536 || tx.len()>kaspa.block_queue.MAX_BODY_BYTES-body ||
+            tx.len()>remaining-size{return .None}
+        body+=tx.len();size+=tx.len()
+    }
+    for h in e.previous{
+        if h.parents.len()>65536 || h.level_counts.len()>255 ||
+           h.hash_merkle_root.len()>32 || h.accepted_id_merkle_root.len()>32 ||
+           h.utxo_commitment.len()>32 || h.blue_work_be.len()>24 || h.pruning_point.len()>32{return .None}
+        let .Some(pre)=kaspa.header.preimage(h) else{return .None}
+        if pre.len()>65536 || pre.len()>remaining-size{return .None}
+        size+=pre.len()
+    }
+    for r in e.anchor.difficulty_cache {if r.block_id.len()>32 || r.blue_work_be.len()>24{return .None}}
+    for r in e.anchor.median_cache {if r.block_id.len()>32 || r.blue_work_be.len()>24{return .None}}
+    .Some(size)
+}
+// Actual fresh local queue attempt on exact immutable candidate. Without
+// explicit trusted-context authorization, caller's status/anchor assertions
+// are not inserted; real PoW/body isolation still runs and context fails.
+pub fn observe(e:Evidence,context_authenticated:bool)->Result<Observation,Error>{
+    if evidence_size(e,MAX_EVIDENCE_BYTES).is_none(){return .Err(.Bounds)}
+    let .Some(h)=kaspa.header.parse_preimage(e.header) else{return .Err(.InvalidBlock)}
+    let q=kaspa.block_queue.new_queue()
+    if context_authenticated{
+        // Same supplied ID cannot carry two conflicting status assertions.
+        for i in 0..e.known.len(){
+            for j in 0..i{if e.known[i].id==e.known[j].id{return .Err(.KnownStatusConflict)}}
+            let k=e.known[i]
+            if !accepted_known(kaspa.block_queue.note_trusted(mut q,k.id,k.state)){return .Err(.KnownStatusConflict)}
+        }
+    }
+    let hs=kaspa.block_queue.submit_header(mut q,e.header,e.id)
+    if !recognized(hs){return .Err(.HeaderSubmission(hs))}
+    let bs=kaspa.block_queue.submit_body(mut q,e.id,e.body)
+    if !recognized(bs){return .Err(.BodySubmission(bs))}
+    let a=e.anchor.clone()
+    if !context_authenticated{a.complete=false}
+    let .Some(_phase)=kaspa.block_queue.attempt(mut q,e.id,e.now_ms,a,e.previous,e.pruning) else{return .Err(.UnavailableQueue)}
+    let .Some(s)=kaspa.block_queue.status(q,e.id) else{return .Err(.UnavailableQueue)}
+    if h.hash_merkle_root.len()!=32 || h.utxo_commitment.len()!=32{return .Err(.InvalidBlock)}
+    let br=bytes32(h.hash_merkle_root);let ur=bytes32(h.utxo_commitment)
+    .Ok(Observation{id:e.id,header:move h,body_root:br,utxo_root:ur,count:e.body.len(),status:move s})
+}
+fn receipt(o:Observation)->Option<BlockReceipt>{
+    if !(o.status.phase is .AwaitingFurtherValidation) || !(o.status.body is .Some(.Accepted(_))){return .None}
+    let .Some(.PartialPass(level,c))=o.status.header else{return .None}
+    .Some(BlockReceipt{id:o.id,body_root:o.body_root,utxo_root:o.utxo_root,selected_parent:c.selected_parent,
+        daa:c.daa_score,median_ms:c.median_time,blue_score:c.blue_score,blue_work:c.blue_work_be,
+        proof_level:level,transaction_count:o.count})
+}
+// Verify exact canonical body slot via prior body validator and actual
+// protobuf transaction decoding. Standalone diagnostic proves body binding
+// only -- it does not assert PoW, source acceptance, context or membership
+// in the checkpoint's actual accepted order.
+fn slot_match(e:Evidence,src:kaspa.replay_driver.Source,r:kaspa.replay_driver.AcceptedRef,
+    i:kaspa.replay_driver.Item)->Result<(),Error>{
+    if src.hash!=e.id || r.source!=i.source || r.ordinal!=i.ordinal || r.ordinal==0 || r.ordinal>=e.body.len(){
+        return .Err(.InvalidSlot)
+    }
+    let .Some(w)=kaspa.peerblockbody.decode_transaction(i.wire) else{return .Err(.SlotMismatch)}
+    if w.canonical!=e.body[r.ordinal] || w.id!=r.id || w.full_hash!=r.full_hash{return .Err(.SlotMismatch)}
+    .Ok(())
+}
+pub fn check_body_slot(e:Evidence,src:kaspa.replay_driver.Source,r:kaspa.replay_driver.AcceptedRef,
+    i:kaspa.replay_driver.Item)->Result<(),Error>{
+    if evidence_size(e,MAX_EVIDENCE_BYTES).is_none(){return .Err(.Bounds)}
+    let .Some(h)=kaspa.header.parse_preimage(e.header) else{return .Err(.InvalidBlock)}
+    let .Ok(b)=kaspa.block_admission.check_bound_body(h,e.id,e.body) else{return .Err(.InvalidBlock)}
+    if !(b.body is .Accepted(_)){return .Err(.BodyNotBound)}
+    if src.header_daa!=h.daa_score{return .Err(.SourceContextMismatch)}
+    slot_match(e,src,r,i)
+}
+fn find(e:[Evidence],id:[u8;32])->Option<u64>{
+    for i in 0..e.len(){if e[i].id==id{return .Some(i)}};.None
+}
+fn already_seen(ids:[[u8;32]],id:[u8;32])->bool{
+    for x in ids{if x==id{return true}};false
+}
+// Actual local predecessor traversal. Merely appearing in the supplied
+// topological predecessor list does not mean a source is in candidate past.
+// Do not invent older ancestors beyond independently authenticated anchor.
+fn in_past(e:Evidence,src:[u8;32])->bool{
+    let .Some(h)=kaspa.header.parse_preimage(e.header) else{return false}
+    if src==e.id || h.level_counts.len()==0 || h.level_counts[0]>16{return false}
+    let pending:Vec<[u8;32]>=[]
+    let seen:Vec<[u8;32]>=[]
+    for i in 0..h.level_counts[0]{pending.push(bytes32(h.parents[i*32..(i+1)*32]))}
+    let at:u64=0
+    while at<pending.len(){
+        let id=pending[at];at+=1
+        if id==src{return true}
+        if already_seen(seen,id){continue}
+        seen.push(id)
+        if e.anchor.record.block_id==id{continue}
+        for p in e.previous{
+            let .Some(hash)=kaspa.hash.header_hash(p) else{return false}
+            if hash==id{
+                if p.level_counts.len()==0 || p.level_counts[0]>16{return false}
+                for j in 0..p.level_counts[0]{pending.push(bytes32(p.parents[j*32..(j+1)*32]))}
+                break
+            }
+        }
+        if pending.len()>2048{return false}
+    }
+    false
+}
+fn check_roster(x:kaspa.node_replay_service.Intent,e:[Evidence])->Result<(),Error>{
+    if e.len()==0 || e.len()>MAX_EVIDENCE{return .Err(.Bounds)}
+    let needed:Vec<[u8;32]>=[]
+    for step in x.steps{
+        if !already_seen(needed,step.checkpoint){needed.push(step.checkpoint)}
+        for src in step.sources{if !already_seen(needed,src.hash){needed.push(src.hash)}}
+    }
+    for id in needed{if find(e,id).is_none(){return .Err(.MissingEvidence(id))}}
+    if needed.len()!=e.len(){return .Err(.UnexpectedEvidence)}
+    let size:u64=0
+    for i in 0..e.len(){
+        for j in 0..i{if e[j].id==e[i].id{return .Err(.DuplicateEvidence)}}
+        let .Some(n)=evidence_size(e[i],MAX_EVIDENCE_BYTES-size) else{return .Err(.Bounds)}
+        size+=n
+    }
+    .Ok(())
+}
+// Strict path: actual queue permitted phase for every required source and
+// candidate checkpoint, exact accepted slots and derived source DAA/PMT,
+// actual candidate header AFTER accepted-PAST root (not its own body root),
+// direct selected-parent link, candidate POV DAA and source local ancestor.
+// Complete source order/remaining rules are still external prerequisites.
+fn bind_all(x:kaspa.node_replay_service.Intent,e:[Evidence])->Result<Vec<BlockReceipt>,Error>{
+    let roster=check_roster(x,e)
+    if roster is .Err(err){return .Err(err)}
+    let blocks:Vec<BlockReceipt>=[]
+    for i in 0..e.len(){
+        let report=observe(e[i],true)
+        if report is .Err(err){return .Err(err)}
+        let .Ok(o)=report else{return .Err(.InvalidBlock)}
+        let .Some(r)=receipt(o) else{return .Err(.BlockPhase(i,observed_phase(o)))}
+        blocks.push(move r)
+    }
+    for step in x.steps{
+        let .Some(ci)=find(e,step.checkpoint) else{return .Err(.MissingEvidence(step.checkpoint))}
+        let c=blocks[ci]
+        if c.utxo_root!=step.expected_after || c.selected_parent!=step.predecessor || c.daa!=step.pov{
+            return .Err(.CheckpointMismatch)
+        }
+        for src in step.sources{
+            let .Some(si)=find(e,src.hash) else{return .Err(.MissingEvidence(src.hash))}
+            let b=blocks[si]
+            if b.daa!=src.header_daa || b.median_ms!=src.median_ms{return .Err(.SourceContextMismatch)}
+            if !in_past(e[ci],src.hash){return .Err(.NotInCheckpointPast)}
+        }
+        for j in 0..step.refs.len(){
+            let r=step.refs[j]
+            if r.source>=step.sources.len() || j>=step.items.len(){return .Err(.InvalidSlot)}
+            let s=step.sources[r.source]
+            let .Some(si)=find(e,s.hash) else{return .Err(.MissingEvidence(s.hash))}
+            let matched=slot_match(e[si],s,r,step.items[j])
+            if matched is .Err(err){return .Err(err)}
+        }
+    }
+    .Ok(move blocks)
+}
+pub fn review_bytes(r:Review)->Vec<u8>{
+    let out=copy_bytes(b"BRNODE01")
+    out.push(1) // scope OfflineClaimOnly
+    out.push(if r.mode is .BlockBoundSubset{0}else{1})
+    out.push(if review_direction(r) is .Forward{0}else{1})
+    push(mut out,kaspa.node_state_plan.bound_intent(r.plan));push(mut out,kaspa.node_state_plan.digest(r.plan))
+    number(mut out,r.blocks.len())
+    for b in r.blocks{
+        push(mut out,b.id);push(mut out,b.body_root);push(mut out,b.utxo_root);push(mut out,b.selected_parent)
+        number(mut out,b.daa);number(mut out,b.median_ms);number(mut out,b.blue_score);push(mut out,b.blue_work)
+        out.push(b.proof_level);number(mut out,b.transaction_count)
+    }
+    move out
+}
+fn wrap(p:kaspa.node_state_plan.Review,m:Mode,v:[BlockReceipt])->Result<Review,Error>{
+    if (m is .BlockBoundSubset && v.len()==0) || (m is .ExternalAcceptedHistoryOnly && v.len()!=0){
+        return .Err(.ReviewMismatch)
+    }
+    let blocks:Vec<BlockReceipt>=[]
+    for b in v{blocks.push(b.clone())}
+    let r=Review{mode:m,plan:p.clone(),blocks:move blocks,digest:[0u8;32]}
+    let .Some(h)=hash(review_bytes(r)) else{return .Err(.ReviewMismatch)}
+    r.digest=h;.Ok(move r)
+}
+pub fn review_bound(raw:[u8],e:[Evidence],p:kaspa.node_state_plan.Policy,a:BoundAuthority)->Result<Review,Error>{
+    if bound_gate(a) is .Some(err){return .Err(err)}
+    // Check the exact independently authenticated intent digest before
+    // expensive real proof checks, never bind evidence to another request.
+    if !p.offline_only{return .Err(.NotOffline)}
+    if !p.predecessor_authenticated{return .Err(.MissingPriorAuthority)}
+    if !p.successor_authenticated{return .Err(.MissingCompleteTransitionAuthority)}
+    if kaspa.node_replay_service.intent_digest(raw)!=.Some(p.intent_digest) ||
+       p.intent_digest!=p.authority.expected_intent_digest{return .Err(.InvalidIntent)}
+    let d=kaspa.node_replay_service.decode_intent(raw)
+    if d is .Err(err){return .Err(.Service(err))}
+    let .Ok(x)=d else{return .Err(.InvalidIntent)}
+    let bound=bind_all(x,e)
+    if bound is .Err(err){return .Err(err)}
+    let .Ok(blocks)=bound else{return .Err(.InvalidBlock)}
+    let next=kaspa.node_state_plan.review(raw,p)
+    if next is .Err(err){return .Err(.Plan(err))}
+    let .Ok(r)=next else{return .Err(.InvalidIntent)}
+    wrap(r,.BlockBoundSubset,blocks)
+}
+// Explicit alternative for an already externally authenticated historical
+// accepted-standard subrange. No header/body evidence parameter, and NO
+// block-bound report. Cannot turn incomplete block diagnostics into source
+// authentication. Actual signature/context, root and durable plan still
+// all run via the exact prior general review.
+pub fn review_history(raw:[u8],p:kaspa.node_state_plan.Policy,a:HistoryAuthority)->Result<Review,Error>{
+    if history_gate(a) is .Some(err){return .Err(err)}
+    let r=kaspa.node_state_plan.review(raw,p)
+    if r is .Err(err){return .Err(.Plan(err))}
+    let .Ok(next)=r else{return .Err(.InvalidIntent)}
+    wrap(next,.ExternalAcceptedHistoryOnly,[])
+}
+pub fn review_inverse(r:Review,restore:kaspa.node_state_plan.Target,authenticated:bool)->Result<Review,Error>{
+    let next=kaspa.node_state_plan.review_inverse(r.plan,restore,authenticated)
+    if next is .Err(err){return .Err(.Plan(err))}
+    let .Ok(p)=next else{return .Err(.ReviewMismatch)}
+    wrap(p,r.mode,r.blocks)
+}
+// Separate exact coordinator approval binds mode and direction as well as
+// actual verified plan. A history-only review cannot be approved as a
+// block-bound review; successful durable status remains OfflineClaimOnly.
+pub fn commit(cp:str,wal:str,r:Review,a:Approval)->Result<Outcome,Error> needs {std.sys.Fs}{
+    if !a.offline_only{return .Err(.NotOffline)}
+    if !a.explicitly_approved{return .Err(.MissingApproval)}
+    if a.mode!=r.mode || a.direction!=review_direction(r) || a.digest!=r.digest ||
+        hash(review_bytes(r))!=.Some(r.digest){return .Err(.ReviewMismatch)}
+    let approval=kaspa.node_state_plan.Approval{offline_only:true,explicitly_approved:true,
+        direction:a.direction,review_digest:kaspa.node_state_plan.digest(r.plan)}
+    let saved=kaspa.node_state_plan.commit(cp,wal,r.plan,approval)
+    if saved is .Err(err){return .Err(.Plan(err))}
+    let .Ok(s)=saved else{return .Err(.ReviewMismatch)}
+    .Ok(Outcome{mode:r.mode,direction:a.direction,review_digest:r.digest,status:move s})
+}
+pub fn execute_bound(cp:str,wal:str,raw:[u8],e:[Evidence],p:kaspa.node_state_plan.Policy,
+    au:BoundAuthority,a:Approval)->Result<Outcome,Error> needs {std.sys.Fs}{
+    if !a.offline_only{return .Err(.NotOffline)}
+    if !a.explicitly_approved{return .Err(.MissingApproval)}
+    if !(a.mode is .BlockBoundSubset) || !(a.direction is .Forward){return .Err(.ReviewMismatch)}
+    let r=review_bound(raw,e,p,au)
+    if r is .Err(err){return .Err(err)}
+    let .Ok(next)=r else{return .Err(.InvalidIntent)}
+    commit(cp,wal,next,a)
+}
+pub fn execute_history(cp:str,wal:str,raw:[u8],p:kaspa.node_state_plan.Policy,au:HistoryAuthority,
+    a:Approval)->Result<Outcome,Error> needs {std.sys.Fs}{
+    if !a.offline_only{return .Err(.NotOffline)}
+    if !a.explicitly_approved{return .Err(.MissingApproval)}
+    if !(a.mode is .ExternalAcceptedHistoryOnly) || !(a.direction is .Forward){return .Err(.ReviewMismatch)}
+    let r=review_history(raw,p,au)
+    if r is .Err(err){return .Err(err)}
+    let .Ok(next)=r else{return .Err(.InvalidIntent)}
+    commit(cp,wal,next,a)
+}

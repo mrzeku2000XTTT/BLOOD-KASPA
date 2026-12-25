@@ -1,0 +1,79 @@
+namespace kaspa.trustedstaging
+
+test "host durable staging releases actual coordinator only after exact replay, idempotent and full offline evidence progression" {
+    provide {std.sys.Host} {
+        let dir=std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path=dir.join("stage.bin")?
+        let .Ok(b)=prepared() else {assert false;return}
+        let .Some(p)=binding(b) else {assert false;return}
+        assert coordinator_phase(b)==.Trusted && released_coordinator(b).is_none()
+        let .Ok(r)=durable_stage(path,mut b,10) else {assert false;return}
+        assert r.field==53 && phase(b)==.Released
+        assert coordinator_phase(b)==.StagingLocator && released_request(b).is_some()
+        let .Ok(loaded)=reopen(path,p,f_digest()) else {assert false;return}
+        assert stage_bytes(loaded)==f_artifact()
+        let bytes=std.sys.Fs.read(path)?
+        let .Ok(other)=prepared() else {assert false;return}
+        assert durable_stage(path,mut other,10) is .Ok
+        assert std.sys.Fs.read(path)?==bytes
+        // This is synthetic-only continuation on the actual prior
+        // coordinator after durable evidence release, not any live import.
+        let .Some(c)=released_coordinator(b) else {assert false;return}
+        assert kaspa.pruningcoordinator.receive_locator(mut c,locator(),[0,1],11) is .Ok(.Some)
+        assert kaspa.pruningcoordinator.receive_locator(mut c,locator(),[0,1],12) is .Ok(.None)
+        assert kaspa.pruningcoordinator.begin_headers(mut c,true,13) is .Ok
+        assert kaspa.pruningcoordinator.receive_headers(mut c,kaspa.ibd.Message {field:41,request_id:0,response_id:0,payload:f_headers_chunk()},14) is .Ok
+        assert kaspa.pruningcoordinator.acknowledge_headers(mut c,15) is .Ok
+        assert kaspa.pruningcoordinator.receive_headers(mut c,kaspa.ibd.Message {field:43,request_id:0,response_id:0,payload:[]},16) is .Ok
+        assert kaspa.pruningcoordinator.after_headers(mut c,kaspa.ibd.HeaderGate {validated:true,relay_known:true},17) is .Ok(.None)
+        let gate=kaspa.pruningcoordinator.HeaderStageGate {all_headers_consensus_checked:true,staging_timestamps_checked:true,staged_pruning_point:f_pp_hash()}
+        assert kaspa.pruningcoordinator.confirm_header_stage(mut c,gate,18) is .Ok
+        assert kaspa.pruningcoordinator.phase(c)==.SmtGate
+        assert kaspa.pruningcoordinator.verified_artifact(c).is_none()
+        // All upcoming external prerequisites are synthetic lab attestations;
+        // actual consensus authentication/SMT/validation remain external.
+        let ready=kaspa.pruningstream.Ready {proof_validated:true,trusted_blocks_ready:true,smt_ready:true,local_pruning_point:f_pp_hash()}
+        assert kaspa.pruningcoordinator.begin_utxo(mut c,ready,19) is .Ok
+        assert kaspa.pruningcoordinator.receive_utxo(mut c,kaspa.peerstream.Envelope {payload_field:25,request_id:0,response_id:0,payload:f_chunk_a()},f_pp_hash(),20) is .Ok(.ChunkAccepted)
+        assert kaspa.pruningcoordinator.receive_utxo(mut c,kaspa.peerstream.Envelope {payload_field:25,request_id:0,response_id:0,payload:f_chunk_bc()},f_pp_hash(),21) is .Ok(.ChunkAccepted)
+        assert kaspa.pruningcoordinator.receive_utxo(mut c,kaspa.peerstream.Envelope {payload_field:34,request_id:0,response_id:0,payload:[]},f_pp_hash(),22) is .Ok(.DoneEvidence)
+        assert kaspa.pruningcoordinator.imported_root(c)==.Some(f_root())
+        assert kaspa.pruningcoordinator.begin_bodies(mut c,[f_sink_wire()],true,23) is .Ok
+        let .Ok(h)=kaspa.pruningcoordinator.receive_body(mut c,kaspa.ibd.Message {field:57,request_id:0,response_id:42,payload:f_sink_body()},24) else {assert false;return}
+        assert h==f_sink_hash()
+        assert kaspa.pruningcoordinator.complete_batch(mut c,true,25) is .Ok
+        assert kaspa.pruningcoordinator.finish(mut c,true,f_pp_hash(),26) is .Ok
+        assert kaspa.pruningcoordinator.phase(c)==.CompleteEvidence
+        let .Some(utxo)=kaspa.pruningcoordinator.verified_artifact(c) else {assert false;return}
+        let pin=kaspa.pruningimport.Pin {header_wire:f_pp_wire(),expected_hash:f_pp_hash(),expected_commitment:f_root(),externally_authenticated:true}
+        let .Ok(v)=kaspa.pruningimport.inspect_artifact(utxo,pin) else {assert false;return}
+        assert kaspa.pruningimport.root(v)==f_root() && kaspa.pruningimport.verified_count(v)==3
+        // UTXO evidence only; no UTXO publication/consensus import.
+    }
+}
+test "host unprepared wrong existing bytes corruption and stale candidate refuse without overwrite" {
+    provide {std.sys.Host} {
+        let dir=std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let p=dir.join("stage.bin")?
+        let .Ok(a)=reviewed(false) else {assert false;return}
+        assert durable_stage(p,mut a,9) is .Err(.Order)
+        assert (try std.sys.Fs.lstat(p)) is .Err
+        let .Ok(b)=prepared() else {assert false;return}
+        std.sys.Fs.write(p,b"foreign bytes")?
+        assert durable_stage(p,mut b,10) is .Err(.ExistingDifferent)
+        assert (std.sys.Fs.read(p)?).view_of()==b"foreign bytes"
+        let newer=dir.join("fresh.bin")?
+        let .Ok(c)=prepared() else {assert false;return}
+        assert durable_stage(newer,mut c,120009) is .Err(.Timeout)
+        assert (try std.sys.Fs.lstat(newer)) is .Err
+        let .Ok(d)=prepared() else {assert false;return}
+        let .Some(lock)=binding(d) else {assert false;return}
+        let good=dir.join("good.bin")?
+        assert durable_stage(good,mut d,10) is .Ok
+        let bytes=f_artifact();bytes[170]=bytes[170]^1
+        std.sys.Fs.write(good,bytes)?
+        assert reopen(good,lock,f_digest()) is .Err(.Digest)
+    }
+}

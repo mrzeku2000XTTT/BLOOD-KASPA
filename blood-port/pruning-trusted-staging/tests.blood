@@ -1,0 +1,162 @@
+namespace kaspa.trustedstaging
+
+priv fn work(n:u8)->Vec<u8> {
+    let w:Vec<u8>=[]
+    for i in 0..24 {w.push(0)}
+    w[23]=n;move w
+}
+priv fn gh()->kaspa.pruningcoordinator.ClaimedHeader {
+    kaspa.pruningcoordinator.ClaimedHeader {wire:f_genesis_wire(),hash:f_genesis_hash()}
+}
+priv fn ph()->kaspa.pruningcoordinator.ClaimedHeader {
+    kaspa.pruningcoordinator.ClaimedHeader {wire:f_pp_wire(),hash:f_pp_hash()}
+}
+priv fn sh()->kaspa.pruningcoordinator.ClaimedHeader {
+    kaspa.pruningcoordinator.ClaimedHeader {wire:f_sink_wire(),hash:f_sink_hash()}
+}
+priv fn defender()->kaspa.pruningcoordinator.CanonicalProof {
+    kaspa.pruningcoordinator.CanonicalProof {headers:[gh()],rows:[kaspa.pruningproofstructure.ProofRows {headers:[0]}]}
+}
+priv fn challenger()->kaspa.pruningcoordinator.CanonicalProof {
+    kaspa.pruningcoordinator.CanonicalProof {headers:[gh(),ph()],rows:[kaspa.pruningproofstructure.ProofRows {headers:[0,1]}]}
+}
+priv fn proof_gate(auth:bool)->kaspa.pruningcoordinator.ProofGate {
+    kaspa.pruningcoordinator.ProofGate {independently_authenticated:auth,expected_pruning_hash:f_pp_hash(),relay:sh(),
+        context:kaspa.pruningproofstructure.TrustedContext {
+            genesis_hash:f_genesis_hash(),defender_pruning_point:f_genesis_hash(),
+            defender_proof_digest:f_base_digest(),
+            defender_daa:[kaspa.pruningproofstructure.DaaWitness {hash:f_genesis_hash(),expected_bits:0x1e7fffff}],
+            challenger_daa:[kaspa.pruningproofstructure.DaaWitness {hash:f_genesis_hash(),expected_bits:0x1e7fffff},
+                            kaspa.pruningproofstructure.DaaWitness {hash:f_pp_hash(),expected_bits:0x2100ffff}],
+            defender_relay_work_be:work(0),challenger_claimed_relay_work_be:work(200),
+            max_level:0,m:1,max_parents:16,k:1}}
+}
+priv fn locator()->kaspa.ibd.Message {kaspa.ibd.Message {field:54,request_id:0,response_id:0,payload:f_locator()}}
+priv fn no_shared()->Result<Bridge,Error> {
+    let .Ok(st)=start(42,0) else {return .Err(.Coordinator)}
+    let b=st.bridge.clone()
+    if st.request.field!=53 {return .Err(.Coordinator)}
+    let .Ok(.Some(m))=receive_locator(mut b,locator(),[0,0],1) else {return .Err(.Coordinator)}
+    if m.field!=48 {return .Err(.Coordinator)}
+    .Ok(move b)
+}
+priv fn open()->Result<Bridge,Error> {
+    let .Ok(b)=no_shared() else {return .Err(.Coordinator)}
+    let .Ok(m)=accept_proof(mut b,defender(),challenger(),proof_gate(true),2) else {return .Err(.Proof)}
+    if m.field!=40 {return .Err(.Proof)}
+    .Ok(move b)
+}
+priv fn reviewed(bad:bool)->Result<Bridge,Error> {
+    let .Ok(b)=open() else {return .Err(.Proof)}
+    if !(receive(mut b,f_record_0(),f_pp_hash(),3) is .Ok(.History)) {return .Err(.Stream)}
+    let chunk=if bad {f_bad_metadata()} else {f_record_1()}
+    if !(receive(mut b,chunk,f_pp_hash(),4) is .Ok(.MetadataChunk)) {return .Err(.Stream)}
+    if !(receive(mut b,f_record_2(),f_pp_hash(),5) is .Ok(.MetadataDone)) {return .Err(.Stream)}
+    if !(receive(mut b,f_record_3(),f_pp_hash(),6) is .Ok(.Entry)) {return .Err(.Stream)}
+    if !(receive(mut b,f_record_4(),f_pp_hash(),7) is .Ok(.Entry)) {return .Err(.Stream)}
+    if !(receive(mut b,f_record_5(),f_pp_hash(),8) is .Ok(.Done)) {return .Err(.Stream)}
+    .Ok(move b)
+}
+priv fn attestation()->Attestation {
+    Attestation {expected_proof_binding:f_binding(),expected_stage_digest:f_digest(),expected_point:f_pp_hash(),expected_root:f_root(),
+        wire_authority:kaspa.trustedwire.Authority {point:f_pp_hash(),independent_finality_checked:true,
+            independent_metadata_context_checked:true,independent_consensus_apply_ready:true},
+        independently_applied_in_staging:true}
+}
+priv fn prepared()->Result<Bridge,Error> {
+    let .Ok(b)=reviewed(false) else {return .Err(.Stream)}
+    let r=prepare(mut b,attestation(),9)
+    if r is .Err(e) {return .Err(e)}
+    .Ok(move b)
+}
+
+test "pure actual coordinator proof derives exact independently encoded fingerprint and pin" {
+    let .Ok(b)=open() else {assert false;return}
+    let .Some(p)=binding(b) else {assert false;return}
+    assert phase(b)==.Streaming && coordinator_phase(b)==.Trusted
+    assert binding_digest(p)==f_binding() && binding_point(p)==f_pp_hash() && binding_root(p)==f_root()
+    assert released_coordinator(b).is_none()
+}
+test "pure proof false authority and wrong advertised pruning hash refuse" {
+    let .Ok(b)=no_shared() else {assert false;return}
+    assert accept_proof(mut b,defender(),challenger(),proof_gate(false),2) is .Err(.Proof)
+    assert phase(b)==.Failed && binding(b).is_none()
+    let .Ok(c)=no_shared() else {assert false;return}
+    let g=proof_gate(true);g.expected_pruning_hash=f_sink_hash()
+    assert accept_proof(mut c,defender(),challenger(),g,2) is .Err(.Proof)
+}
+test "pure exact independently encoded complete protobuf replay artifact" {
+    let .Ok(b)=reviewed(false) else {assert false;return}
+    let .Ok(s)=inspect_review(b) else {assert false;return}
+    assert phase(b)==.Review && coordinator_phase(b)==.Trusted && released_coordinator(b).is_none()
+    assert stage_bytes(s)==f_artifact() && stage_digest(s)==f_digest()
+    let r=stage_review(s)
+    assert kaspa.trustedwire.review_blocks(r).len()==3 && kaspa.trustedwire.review_tail(r).len()==1
+}
+test "pure checksum-correct wrong root order and canonical body all refused" {
+    let .Ok(b)=open() else {assert false;return}
+    let .Some(p)=binding(b) else {assert false;return}
+    assert inspect(f_wrong_root(),p,f_wrong_root_digest()) is .Err(.Binding)
+    assert inspect(f_wrong_order(),p,f_wrong_order_digest()) is .Err(.Stream)
+    assert inspect(f_wrong_body(),p,f_wrong_body_digest()) is .Err(.Stream)
+    assert inspect(f_artifact(),p,f_wrong_order_digest()) is .Err(.Digest)
+    let x=f_artifact();x[160]=x[160]^1
+    assert inspect(x,p,f_digest()) is .Err(.Digest)
+}
+test "pure actual stream wrong event order and mismatched point poison coordinator" {
+    let .Ok(b)=open() else {assert false;return}
+    assert receive(mut b,f_record_1(),f_pp_hash(),3) is .Err(.Stream)
+    assert phase(b)==.Failed && coordinator_phase(b)==.Failed && released_coordinator(b).is_none()
+    let .Ok(c)=open() else {assert false;return}
+    assert receive(mut c,f_record_0(),f_sink_hash(),3) is .Err(.Stream)
+}
+test "pure actual wire cannot substitute another block body" {
+    let .Ok(b)=open() else {assert false;return}
+    assert receive(mut b,f_record_0(),f_pp_hash(),3) is .Ok(.History)
+    assert receive(mut b,f_record_1(),f_pp_hash(),4) is .Ok(.MetadataChunk)
+    assert receive(mut b,f_record_2(),f_pp_hash(),5) is .Ok(.MetadataDone)
+    assert receive(mut b,f_bad_body(),f_pp_hash(),6) is .Err(.Stream)
+    assert phase(b)==.Failed
+}
+test "pure digest-bound external receipt cannot authorize another stage root" {
+    let .Ok(b)=reviewed(false) else {assert false;return}
+    let a=attestation();a.expected_root=f_sink_hash()
+    assert prepare(mut b,a,9) is .Err(.Authority)
+    assert phase(b)==.Failed && coordinator_phase(b)==.Failed
+}
+test "pure independent actual staging and finality authority necessary" {
+    let .Ok(b)=reviewed(false) else {assert false;return}
+    let a=attestation();a.independently_applied_in_staging=false
+    assert prepare(mut b,a,9) is .Err(.Authority)
+    let .Ok(c)=reviewed(false) else {assert false;return}
+    let x=attestation();x.wire_authority.independent_finality_checked=false
+    assert prepare(mut c,x,9) is .Err(.Authority)
+}
+test "pure matching stage proof and transcript digests both independently required" {
+    let .Ok(b)=reviewed(false) else {assert false;return}
+    let a=attestation();a.expected_proof_binding[0]=a.expected_proof_binding[0]^1
+    assert prepare(mut b,a,9) is .Err(.Authority)
+    let .Ok(c)=reviewed(false) else {assert false;return}
+    let x=attestation();x.expected_stage_digest=f_wrong_body_digest()
+    assert prepare(mut c,x,9) is .Err(.Authority)
+}
+test "pure actual linked evidence candidate advances only on isolated clone" {
+    let .Ok(b)=prepared() else {assert false;return}
+    assert phase(b)==.Prepared && coordinator_phase(b)==.Trusted
+    assert released_coordinator(b).is_none() && released_request(b).is_none()
+}
+test "pure actual typed coordinator refuses streamed but context incompatible metadata" {
+    let .Ok(b)=reviewed(true) else {assert false;return}
+    let .Ok(s)=inspect_review(b) else {assert false;return}
+    assert stage_digest(s)==f_bad_metadata_digest()
+    let a=attestation();a.expected_stage_digest=f_bad_metadata_digest()
+    assert prepare(mut b,a,9) is .Err(.Coordinator)
+    assert phase(b)==.Failed && released_coordinator(b).is_none()
+}
+test "pure timeout and interrupt prevent release" {
+    let .Ok(b)=open() else {assert false;return}
+    assert receive(mut b,f_record_0(),f_pp_hash(),120002) is .Err(.Timeout)
+    let .Ok(c)=reviewed(false) else {assert false;return}
+    interrupt(mut c)
+    assert phase(c)==.Failed && binding(c).is_none() && released_coordinator(c).is_none()
+}

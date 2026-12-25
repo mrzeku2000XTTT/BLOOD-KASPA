@@ -1,0 +1,78 @@
+namespace kaspa.node_checkpoint_catalog
+test "vm malformed marker bounds and empty candidate scope reject without source authority"{
+    assert parse([]).is_none()&&parse(Vec.filled(MARKER_LEN,0u8)).is_none()
+    assert roster([]) is .Err(.Bounds)
+    let .Some(p)=paths("test") else{assert false;return}
+    assert valid(p)
+    let .Some(a)=page_path(p,15) else{assert false;return}
+    assert a=="test-page-0f"&&page_path(p,16).is_none()
+    let d=Paths{root:"a",archive:"a",sync:"b",sync_catalog:"c",pages:"d"}
+    assert !valid(d)
+}
+test "native 251 current headers 29 original txs and 7 durable archived/sync coherent generations"{
+    provide {std.sys.Host}{
+        let dir=std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let .Some(p)=paths(dir.join("node")?) else{assert false;return}
+        let .Some(rs)=rosters() else{assert false;return}
+        let .Some(ss)=sources() else{assert false;return}
+        let .Some(ws)=witnesses() else{assert false;return}
+        assert roster_count(rs[0])==251&&roster_count(rs[1])==261
+        assert distribution(rs[1])==[20,15,14,16,11,15,20,12,20,20,14,19,23,14,9,19]
+        let .Ok(ap)=kaspa.archive_indexed_disk.initial(ws[0]) else{assert false;return}
+        let .Ok(a)=kaspa.archive_indexed_disk.initialize(p.archive,ap,ws[0]) else{assert false;return}
+        let .Some(progress)=initial_sync_stream(ss[0]) else{assert false;return}
+        let .Ok(s)=kaspa.tn10_sync_progress.initialize(p.sync,p.sync_catalog,progress) else{assert false;return}
+        let .Ok(q)=prepare(p,.None,kaspa.archive_indexed_disk.active_digest(a),kaspa.tn10_sync_progress.generation_digest(s),ws[0],ss,rs[0]) else{assert false;return}
+        assert plan_digest(q)==expected_digest()[0]&&reopen(p,ws[0],ss,rs[0]) is .Err(.Missing)
+        let .Ok(v)=commit(p,q) else{assert false;return}
+        assert check(v,0)
+        let old=q.clone();let wi:u64=0
+        for j in 1..7{
+            let previous=wi
+            if j==1||j==3||j==5{
+                wi=1-wi
+                let .Ok(x)=kaspa.archive_indexed_disk.prepare(a,ws[previous],ws[wi]) else{assert false;return}
+                let .Ok(next)=kaspa.archive_indexed_disk.commit(p.archive,x,ws[previous],ws[wi]) else{assert false;return}
+                a=move next
+            }
+            assert transition(mut progress,ss,j)
+            let .Ok(x)=kaspa.tn10_sync_progress.prepare(s,progress) else{assert false;return}
+            let .Ok(next)=kaspa.tn10_sync_progress.commit(p.sync,p.sync_catalog,x) else{assert false;return}
+            s=move next
+            let .Ok(q)=prepare(p,.Some(v.clone()),kaspa.archive_indexed_disk.active_digest(a),kaspa.tn10_sync_progress.generation_digest(s),ws[wi],ss,rs[1]) else{assert false;return}
+            assert plan_digest(q)==expected_digest()[j]
+            // No inner pointer is the global activation boundary.
+            let ri=if j==1{0}else{1}
+            let .Ok(still)=reopen(p,ws[previous],ss,rs[ri]) else{assert false;return}
+            assert check(still,j-1)
+            let .Ok(done)=commit(p,q) else{assert false;return}
+            assert check(done,j)
+            v=move done
+        }
+        assert commit(p,old) is .Err(.Stale)
+        assert reopen(p,ws[0],ss,rs[1]) is .Err(.Binding)
+        assert reopen(p,ws[1],[ss[0].clone(),ss[1].clone()],rs[1]) is .Err(.Binding)
+        assert reopen(p,ws[1],ss,rs[0]) is .Err(.Binding)
+        let .Ok(cold)=reopen(p,ws[1],ss,rs[1]) else{assert false;return}
+        assert check(cold,6)
+        let rows=full_inputs()
+        for i in 0..251{
+            let c=candidates(cold,rows[i].id)
+            assert c.len()>0
+            for x in c{assert x.id==rows[i].id&&!x.current_admission_allowed}
+        }
+        assert candidates(cold,rows[8].id).len()==6
+        assert candidates(cold,zero()).len()==0
+        let .Ok(idx)=kaspa.archive_indexed_disk.restore_index(archive(cold)) else{assert false;return}
+        assert kaspa.historical_indexed.index_count(idx)==6820
+        // Corruption of exact referenced immutable page must fail closed.
+        let m=status(cold).marker;let .Some(f)=page_path(p,0) else{assert false;return}
+        let .Some(fn0)=name(f,"manifest-",m.pages[0].digest) else{assert false;return}
+        let data=cp((std.sys.Fs.read(fn0)?).view_of());let bad=data.clone();bad[10]^=1
+        std.sys.Fs.write(fn0,bad)?
+        assert reopen(p,ws[1],ss,rs[1]) is .Err(.Binding)
+        std.sys.Fs.write(fn0,data)?
+        assert reopen(p,ws[1],ss,rs[1]) is .Ok
+    }
+}

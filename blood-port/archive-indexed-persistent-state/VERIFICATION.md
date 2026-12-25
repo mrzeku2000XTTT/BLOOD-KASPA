@@ -48,3 +48,6 @@ Post-fix production source SHA-256:
 03bd886fa98b73596cbf5b398593c277228a54179edbec5829adca436298ca38  index.blood
 07435717afd074dc1a0d80b0551142bf82b9952c4863899782fa16eb8a70f6e8  disk.blood
 ```
+
+## Immutable generation read accessor regression
+Appended reopen_generation: full original Witness and exact immutable digest required; does not change write behavior or active pointer. Actual original VM2/2, native release3/3, check/lint0, and real SIGKILL/restart all passed again on the updated source. Interrupted after 2/5 changed shards; fresh process completed exact row5000 and second fresh process reconstructed all 6,820 rows/verified original root. The node-checkpoint-catalog combined native and independent crash tests also exercised the new accessor across immutable old and exact new selections. Updated disk.blood SHA256: 3a9974b639977a30863d433c01934f600f0084881aed866242aeda3d4704ff60. Existing index.blood and independent byte fixtures unchanged.

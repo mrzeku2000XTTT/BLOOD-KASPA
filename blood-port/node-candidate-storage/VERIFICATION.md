@@ -49,3 +49,6 @@ bd2bccf81a7c36ee5426241e0fab8b9f3d809973c8cc21480a46e8ba1fb41a46  evidence.blood
 b5a9167854becba8bf7eae6777d670a15d51d6576dd27b35dbf1e7b5154a8cea  catalog.blood
 d715a20593bece39365516fa36dee9fc98807732c600858408e49b42114bb974  disk.blood
 ```
+
+## Immutable generation read accessor regression
+Appended reopen_generation requiring exact sealed original candidate roster and archive reference, plus generation_previous getter. Neither changes write methods, object formats, or gates. Actual original VM3/3, native release5/5, check/lint0 and real SIGKILL/restart all passed again. Interrupted after one of two candidate writes; fresh process reconstructed actual pipeline/route evidence, and another fresh process confirmed exact three evidence records with zero admissions/state writes. The node-checkpoint-catalog combined native and crash tests also exercised immutable old/new page catalog references. Updated disk.blood SHA256: 2f8aa3ae6189c1b7617bc76c7d4dc16452b4a23d9d6f1a9e14855d6ce9af289f. Existing corpus and other production files unchanged.

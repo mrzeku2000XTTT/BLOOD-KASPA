@@ -1,0 +1,199 @@
+namespace kaspa.node_checkpoint_catalog
+priv fn name(prefix:str,tag:str,digest:[u8])->Option<str>{
+    let s=std.bytes.Bytes.new()
+    for i in 0..prefix.len(){s.push_byte(prefix.byte(i))};s.push_byte(45)
+    for i in 0..tag.len(){s.push_byte(tag.byte(i))}
+    let digits="0123456789abcdef";for b in digest{s.push_byte(digits.byte((b>>4).to_u64()));s.push_byte(digits.byte((b&15).to_u64()))}
+    try {.Some(s.to_str()?)} catch {std.Malformed{..}=>.None}
+}
+pub fn paths(prefix:str)->Option<Paths>{
+    .Some(Paths{root:name(prefix,"published",[])?,archive:name(prefix,"archive",[])?,sync:name(prefix,"sync",[])?,sync_catalog:name(prefix,"intake",[])?,pages:name(prefix,"page",[])?})
+}
+priv fn valid(p:Paths)->bool{
+    let a=[p.root.clone(),p.archive.clone(),p.sync.clone(),p.sync_catalog.clone(),p.pages.clone()]
+    for i in 0..a.len(){if a[i].len()==0{return false};for j in 0..i{if a[i]==a[j]{return false}}}
+    true
+}
+priv fn page_path(p:Paths,j:u64)->Option<str>{if j>=PAGES{return .None};name(p.pages,"",[j.to_u8()])}
+priv fn read(f:str,n:u64)->Result<Vec<u8>,Error> needs {std.sys.Fs}{
+    let .Ok(v)=try std.sys.Fs.read_regular_bounded_nofollow(f,n) else{return .Err(.Missing)}
+    .Ok(cp(v.view_of()))
+}
+priv fn stable(f:str,b:[u8])->Result<(),Error> needs {std.sys.Fs}{
+    if (try std.sys.Fs.write_durable(f,cp(b),std.os.SyncMode.Stable)) is .Err{return .Err(.CommitUnknown)}
+    let .Ok(v)=read(f,b.len()) else{return .Err(.CommitUnknown)}
+    if v!=b{return .Err(.CommitUnknown)};.Ok(())
+}
+priv fn immutable(f:str,b:[u8])->Result<(),Error> needs {std.sys.Fs}{
+    let st=try std.sys.Fs.lstat(f)
+    if st is .Ok{let .Ok(v)=read(f,b.len()) else{return .Err(.Existing)};if v!=b{return .Err(.Existing)}}
+    if st is .Err(e){if !(e.kind is .NotFound){return .Err(.Missing)}}
+    stable(f,b)
+}
+priv fn active(p:Paths)->Result<Option<Vec<u8>>,Error> needs {std.sys.Fs}{
+    let .Some(f)=name(p.root,"active",[]) else{return .Err(.Path)}
+    let st=try std.sys.Fs.lstat(f)
+    if st is .Err(e){if e.kind is .NotFound{return .Ok(.None)}else{return .Err(.Missing)}}
+    let b=read(f,MARKER_LEN)?
+    if parse(b).is_none(){return .Err(.Corrupt)};.Ok(.Some(move b))
+}
+priv fn marker_file(p:Paths,d:[u8])->Result<Vec<u8>,Error> needs {std.sys.Fs}{
+    let .Some(f)=name(p.root,"generation-",d) else{return .Err(.Path)}
+    let b=read(f,MARKER_LEN)?
+    if sha(b)!=d||parse(b).is_none(){return .Err(.Corrupt)};.Ok(move b)
+}
+// Public selection hint is not an authenticated View or admission permit.
+pub fn peek(p:Paths)->Result<Marker,Error> needs {std.sys.Fs}{
+    if !valid(p){return .Err(.Path)}
+    let .Some(b)=active(p)? else{return .Err(.Missing)}
+    let .Some(m)=parse(b) else{return .Err(.Corrupt)};.Ok(move m)
+}
+priv fn descriptor(v:Option<kaspa.node_candidates.View>)->Page{
+    if v is .Some(x){let s=kaspa.node_candidates.status(x);Page{revision:s.revision,count:s.staged_evidence,digest:s.digest}}else{empty_page()}
+}
+priv fn page_views(p:Paths,old:Option<View>,r:Roster)->Result<Vec<Option<kaspa.node_candidates.View>>,Error> needs {std.sys.Fs}{
+    let plans:Vec<Option<kaspa.node_candidates.Plan>>=[]
+    let pages:Vec<Option<kaspa.node_candidates.View>>=[]
+    // Preflight every partition before writing any page.
+    for j in 0..PAGES{
+        let prev:Option<kaspa.node_candidates.View>=if old is .Some(v){v.pages[j].clone()}else{.None}
+        if prev is .Some(v){
+            let s=kaspa.node_candidates.status(v)
+            if r.pages[j].len()<s.staged_evidence{return .Err(.Binding)}
+            let expected:std.BTreeMap<Vec<u8>,bool>=std.BTreeMap.new()
+            for c in r.pages[j]{let .Some(i)=kaspa.node_candidates.item(c) else{return .Err(.Binding)};expected.insert(i.digest,true)}
+            for i in kaspa.node_candidates.items(v){if !expected.contains(i.digest){return .Err(.Binding)}}
+            if s.staged_evidence==r.pages[j].len(){
+                let .Some(f)=page_path(p,j) else{return .Err(.Path)}
+                let .Ok(exact)=kaspa.node_candidates.reopen_generation(f,s.digest,r.pages[j],.None) else{return .Err(.Binding)}
+                plans.push(.None);pages.push(.Some(move exact));continue
+            }
+            let .Ok(q)=kaspa.node_candidates.prepare(v,r.pages[j],.None) else{return .Err(.Binding)}
+            plans.push(.Some(move q));pages.push(.None)
+        }else if r.pages[j].len()>0{
+            let .Ok(q)=kaspa.node_candidates.initial(r.pages[j],.None) else{return .Err(.Binding)}
+            plans.push(.Some(move q));pages.push(.None)
+        }else{plans.push(.None);pages.push(.None)}
+    }
+    for j in 0..PAGES{
+        if plans[j] is .Some(q){
+            let .Some(f)=page_path(p,j) else{return .Err(.Path)}
+            let prev=if old is .Some(v){v.pages[j].is_some()}else{false}
+            let result=if prev{kaspa.node_candidates.commit(f,q)}else{kaspa.node_candidates.initialize(f,q)}
+            let .Ok(v)=result else{return .Err(.Storage)}
+            let s=kaspa.node_candidates.status(v)
+            if s.staged_evidence!=r.pages[j].len(){return .Err(.Binding)}
+            // Rebind to the exact complete new roster, not union-by-assumption.
+            let .Ok(exact)=kaspa.node_candidates.reopen_generation(f,s.digest,r.pages[j],.None) else{return .Err(.Binding)}
+            pages[j]=.Some(move exact)
+        }
+    }
+    .Ok(move pages)
+}
+priv fn bind_pages(p:Paths,m:Marker,r:Roster)->Result<Vec<Option<kaspa.node_candidates.View>>,Error> needs {std.sys.Fs}{
+    let pages:Vec<Option<kaspa.node_candidates.View>>=[]
+    for j in 0..PAGES{
+        let d=m.pages[j]
+        if d.count!=r.pages[j].len(){return .Err(.Binding)}
+        if d.count==0{pages.push(.None);continue}
+        let .Some(f)=page_path(p,j) else{return .Err(.Path)}
+        let .Ok(v)=kaspa.node_candidates.reopen_generation(f,d.digest,r.pages[j],.None) else{return .Err(.Binding)}
+        if !same(descriptor(.Some(v.clone())),d){return .Err(.Binding)}
+        pages.push(.Some(move v))
+    }
+    .Ok(move pages)
+}
+priv fn build(mrev:u64,prev:[u8],a:kaspa.archive_indexed_disk.Active,s:kaspa.tn10_sync_progress.Recovered,pages:Vec<Option<kaspa.node_candidates.View>>)->Result<View,Error>{
+    let am=kaspa.archive_indexed_disk.marker(a)
+    let .Ok(st)=kaspa.tn10_sync_progress.inspect(kaspa.tn10_sync_progress.progress(s)) else{return .Err(.Binding)}
+    if st.current_admission_allowed||!st.historical_routes_replay_only||st.coordinator.active_current_utxo{return .Err(.Authority)}
+    let (index,n,h)=collect(pages,s)?
+    let desc:Vec<Page>=[];for x in pages{desc.push(descriptor(x))}
+    let m=Marker{revision:mrev,previous:cp(prev),archive_revision:am.revision,archive_row:am.row,archive_count:am.count,
+        archive_digest:kaspa.archive_indexed_disk.active_digest(a),archive_root:am.root.clone(),
+        sync_revision:kaspa.tn10_sync_progress.generation_revision(s),sync_count:st.evidence_count,sync_digest:kaspa.tn10_sync_progress.generation_digest(s),
+        sync_catalog:kaspa.tn10_sync_progress.catalog_digest(s),checkpoint_pin:st.checkpoint_pin.clone(),pages:move desc,index_count:n,index_digest:move h}
+    let b=bytes(m)
+    if parse(b).is_none(){return .Err(.Bounds)}
+    .Ok(View{marker:move m,bytes:move b,archive:a.clone(),sync:s.clone(),pages:pages.clone(),index:move index})
+}
+priv fn successor(old:Marker,v:View)->bool{
+    let m=v.marker
+    if old.revision==std.u64.MAX||m.revision!=old.revision+1||m.previous!=sha(bytes(old)){return false}
+    let changed=false
+    if old.archive_digest!=m.archive_digest{
+        let a=kaspa.archive_indexed_disk.marker(v.archive)
+        if old.archive_revision==std.u64.MAX||m.archive_revision!=old.archive_revision+1||a.previous!=old.archive_digest{return false}
+        changed=true
+    }else if m.archive_revision!=old.archive_revision||m.archive_row!=old.archive_row||m.archive_root!=old.archive_root||m.archive_count!=old.archive_count{return false}
+    if m.sync_digest!=old.sync_digest{
+        if old.sync_revision==std.u64.MAX||m.sync_revision!=old.sync_revision+1||kaspa.tn10_sync_progress.generation_previous(v.sync)!=old.sync_digest||m.sync_count<old.sync_count{return false}
+        changed=true
+    }else if m.sync_revision!=old.sync_revision||m.sync_count!=old.sync_count||m.sync_catalog!=old.sync_catalog||m.checkpoint_pin!=old.checkpoint_pin{return false}
+    for j in 0..PAGES{
+        let a=old.pages[j];let b=m.pages[j]
+        if same(a,b){continue}
+        if b.count<=a.count{return false}
+        let .Some(x)=v.pages[j] else{return false}
+        if a.count==0{if b.revision!=0||kaspa.node_candidates.generation_previous(x)!=zero(){return false}}
+        else if a.revision==std.u64.MAX||b.revision!=a.revision+1||kaspa.node_candidates.generation_previous(x)!=a.digest{return false}
+        changed=true
+    }
+    changed&&m.index_count>=old.index_count
+}
+priv fn load(p:Paths,b:[u8],w:kaspa.archive_indexed_disk.Witness,sources:[kaspa.tn10_sync_progress.Source],r:Roster)->Result<View,Error> needs {std.sys.Fs}{
+    let .Some(m)=parse(b) else{return .Err(.Corrupt)}
+    let .Ok(a)=kaspa.archive_indexed_disk.reopen_generation(p.archive,m.archive_digest,w) else{return .Err(.Binding)}
+    let .Ok(s)=kaspa.tn10_sync_progress.reopen_generation(p.sync,p.sync_catalog,m.sync_digest,sources) else{return .Err(.Binding)}
+    let pages=bind_pages(p,m,r)?
+    let v=build(m.revision,m.previous,a,s,pages)?
+    if v.bytes!=b{return .Err(.Binding)}
+    if m.revision>0{
+        let prev=marker_file(p,m.previous)?
+        let .Some(old)=parse(prev) else{return .Err(.Corrupt)}
+        if !successor(old,v){return .Err(.Binding)}
+    }
+    .Ok(move v)
+}
+pub fn reopen(p:Paths,w:kaspa.archive_indexed_disk.Witness,sources:[kaspa.tn10_sync_progress.Source],r:Roster)->Result<View,Error> needs {std.sys.Fs}{
+    if !valid(p){return .Err(.Path)}
+    let .Some(raw)=active(p)? else{return .Err(.Missing)}
+    if marker_file(p,sha(raw))?!=raw{return .Err(.Corrupt)}
+    load(p,raw,w,sources,r)
+}
+// Prepare validates independent existing immutable archive + sync source
+// generations and stages the real candidate pages. Never changes global
+// selection. A crashed/interrupted caller can recompute the same Plan.
+pub fn prepare(p:Paths,old:Option<View>,ad:[u8],sd:[u8],w:kaspa.archive_indexed_disk.Witness,sources:[kaspa.tn10_sync_progress.Source],r:Roster)->Result<Plan,Error> needs {std.sys.Fs}{
+    if !valid(p){return .Err(.Path)}
+    let expected:Option<Vec<u8>>=if old is .Some(v){.Some(v.bytes.clone())}else{.None}
+    if active(p)?!=expected{return .Err(.Stale)}
+    let .Ok(a)=kaspa.archive_indexed_disk.reopen_generation(p.archive,ad,w) else{return .Err(.Binding)}
+    let .Ok(s)=kaspa.tn10_sync_progress.reopen_generation(p.sync,p.sync_catalog,sd,sources) else{return .Err(.Binding)}
+    let rev:u64=0;let prev=zero()
+    if old is .Some(v){
+        let m=v.marker;let am=kaspa.archive_indexed_disk.marker(a);let sr=kaspa.tn10_sync_progress.generation_revision(s)
+        if m.revision==std.u64.MAX{return .Err(.Bounds)}
+        if m.archive_digest!=ad&&(m.archive_revision==std.u64.MAX||am.revision!=m.archive_revision+1||am.previous!=m.archive_digest){return .Err(.Stale)}
+        if m.sync_digest!=sd&&(m.sync_revision==std.u64.MAX||sr!=m.sync_revision+1||kaspa.tn10_sync_progress.generation_previous(s)!=m.sync_digest){return .Err(.Stale)}
+        rev=m.revision+1;prev=sha(v.bytes)
+    }
+    let pages=page_views(p,old,r)?
+    let v=build(rev,prev,a,s,pages)?
+    if old is .Some(o){if !successor(o.marker,v){return .Err(.Stale)}}
+    .Ok(Plan{prior:move expected,view:move v,w:w.clone(),sources:cp_sources(sources),roster:r.clone()})
+}
+priv fn cp_sources(s:[kaspa.tn10_sync_progress.Source])->Vec<kaspa.tn10_sync_progress.Source>{let v:Vec<kaspa.tn10_sync_progress.Source>=[];for x in s{v.push(x.clone())};move v}
+pub fn commit(p:Paths,q:Plan)->Result<View,Error> needs {std.sys.Fs}{
+    if !valid(p){return .Err(.Path)}
+    let raw=q.view.bytes;let actual=active(p)?
+    if actual==.Some(raw.clone()){return reopen(p,q.w,q.sources,q.roster)}
+    if actual!=q.prior{return .Err(.Stale)}
+    let v=load(p,raw,q.w,q.sources,q.roster)?
+    let .Some(f)=name(p.root,"generation-",sha(raw)) else{return .Err(.Path)}
+    immutable(f,raw)?
+    let .Some(active_path)=name(p.root,"active",[]) else{return .Err(.Path)}
+    stable(active_path,raw)?
+    let v2=reopen(p,q.w,q.sources,q.roster)?
+    if v2.bytes!=v.bytes{return .Err(.CommitUnknown)};.Ok(move v2)
+}

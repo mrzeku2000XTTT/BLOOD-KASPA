@@ -1,0 +1,247 @@
+// Offline read-only SDK-style watch-address balance on authentic archived
+// state, and pure display/maturity helpers. No wallet keys or transactions.
+namespace kaspa.wallet_readonly
+
+@derive(Copy,Eq)
+pub enum Network{Mainnet,Testnet10,Testnet12,Simnet,Devnet}
+@derive(Copy,Eq)
+pub struct Params{coinbase_maturity:u64,coinbase_stasis:u64,user_maturity:u64,additional_compound_mass:u64}
+@derive(Copy,Eq)
+pub enum Maturity{Stasis,Pending,Confirmed}
+@derive(Copy,Eq)
+pub enum Error{Bounds,MalformedAmount,ExcessPrecision,Overflow,InvalidThresholds,InvalidAddress,WrongNetwork,
+ UnsupportedScript,DuplicateAddress,DuplicateOutpoint,MalformedRecord,WrongAnchor,FutureDaa}
+pub fn parameters(network:Network)->Params{
+    if network==Network.Devnet{return Params{coinbase_maturity:100,coinbase_stasis:50,user_maturity:10,additional_compound_mass:0}}
+    Params{coinbase_maturity:1000,coinbase_stasis:500,user_maturity:100,additional_compound_mass:if network==Network.Simnet{0}else{100}}
+}
+pub fn prefix(n:Network)->str{
+    match n{.Mainnet=>"kaspa",.Testnet10=>"kaspatest",.Testnet12=>"kaspatest",.Simnet=>"kaspasim",.Devnet=>"kaspadev"}
+}
+pub fn suffix(n:Network)->str{
+    match n{.Mainnet=>"KAS",.Testnet10=>"TKAS",.Testnet12=>"TKAS",.Simnet=>"SKAS",.Devnet=>"DKAS"}
+}
+pub fn checked_params(network:Network,coinbase:u64,user:u64)->Result<Params,Error>{
+    let p=parameters(network)
+    if coinbase<=p.coinbase_stasis||user==0{return .Err(.InvalidThresholds)}
+    p.coinbase_maturity=coinbase;p.user_maturity=user;.Ok(p)
+}
+// Compare age rather than adding potentially overflowing scores. The
+// SDK maturity thresholds (not consensus maturity) are inclusive.
+pub fn maturity(params:Params,current:u64,accepted:u64,coinbase:bool)->Result<Maturity,Error>{
+    if params.coinbase_maturity<=params.coinbase_stasis||params.user_maturity==0{return .Err(.InvalidThresholds)}
+    if accepted>current{
+        return .Ok(if coinbase{Maturity.Stasis}else{Maturity.Pending})
+    }
+    let age=current-accepted
+    if coinbase{
+        if age<params.coinbase_stasis{return .Ok(.Stasis)}
+        if age<params.coinbase_maturity{return .Ok(.Pending)}
+    }else if age<params.user_maturity{return .Ok(.Pending)}
+    .Ok(.Confirmed)
+}
+pub struct WatchScript{version:u16,script:Vec<u8>}
+pub fn script_for_address(n:Network,address:str)->Result<WatchScript,Error>{
+    let .Some(a)=kaspa.address.decode(address) else{return .Err(.InvalidAddress)}
+    if a.prefix!=prefix(n){return .Err(.WrongNetwork)}
+    let out:Vec<u8>=[]
+    match a.version{
+      0=>{out.push(32);out.push_bytes(a.payload);out.push(0xac)},
+      1=>{out.push(33);out.push_bytes(a.payload);out.push(0xab)},
+      8=>{out.push(0xaa);out.push(32);out.push_bytes(a.payload);out.push(0x87)},
+      _=>return .Err(.UnsupportedScript)
+    }
+    .Ok(WatchScript{version:0,script:move out})
+}
+pub fn address_for_script(n:Network,version:u16,script:[u8])->Result<str,Error>{
+    if version!=0{return .Err(.UnsupportedScript)}
+    let code:u8=0;let start:u64=1;let end:u64=33
+    if script.len()==34&&script[0]==32&&script[33]==0xac{}
+    else if script.len()==35&&script[0]==33&&script[34]==0xab{code=1;end=34}
+    else if script.len()==35&&script[0]==0xaa&&script[1]==32&&script[34]==0x87{code=8;start=2;end=34}
+    else{return .Err(.UnsupportedScript)}
+    let .Some(address)=kaspa.address.encode(prefix(n),code,script[start..end]) else{return .Err(.InvalidAddress)}
+    .Ok(move address)
+}
+
+@derive(Copy,Eq)
+pub enum Precision{Strict,SdkTruncate}
+@derive(Copy,Eq)
+pub struct ParsedAmount{sompi:u64,truncated:bool}
+// Decimal SDK-like parse, checked integer without f64; compatibility mode
+// truncates excess fractional decimal digits explicitly. Never signs/pays.
+pub fn parse_sompi(amount:str,precision:Precision)->Result<ParsedAmount,Error>{
+    if amount.len()==0||amount.len()>128{return .Err(.MalformedAmount)}
+    let first:u64=0;let end=amount.len()
+    while first<end&&(amount.byte(first)==32||amount.byte(first)==9||amount.byte(first)==10||amount.byte(first)==13){first+=1}
+    while end>first&&(amount.byte(end-1)==32||amount.byte(end-1)==9||amount.byte(end-1)==10||amount.byte(end-1)==13){end-=1}
+    if first==end{return .Err(.MalformedAmount)}
+    if amount.byte(first)==43{first+=1}
+    if first==end{return .Err(.MalformedAmount)}
+    let whole:u64=0;let frac:u64=0;let digits:u64=0;let fraction_digits:u64=0;let point=false
+    for i in first..end{
+        let c=amount.byte(i)
+        if c==46{
+            if point||digits==0{return .Err(.MalformedAmount)}
+            point=true
+        }else{
+            if c<48||c>57{return .Err(.MalformedAmount)}
+            let d=(c-48).to_u64()
+            if !point{
+                if whole>(std.u64.MAX-d)/10{return .Err(.Overflow)}
+                whole=whole*10+d;digits+=1
+            }else{
+                fraction_digits+=1
+                if fraction_digits<=8{frac=frac*10+d}
+            }
+        }
+    }
+    if fraction_digits>8&&precision==Precision.Strict{return .Err(.ExcessPrecision)}
+    if fraction_digits<8{for _ in fraction_digits..8{frac*=10}}
+    if whole>(std.u64.MAX-frac)/100000000{return .Err(.Overflow)}
+    .Ok(ParsedAmount{sompi:whole*100000000+frac,truncated:fraction_digits>8})
+}
+// Exact integer rendering, not float rounding. Uses conventional CLI suffixes
+// and optional grouping; no locale, ANSI-color or terminal-width side effects.
+@derive(Copy,Eq)
+pub struct FormatOptions{group:bool,trailing_zeroes:bool}
+pub fn format_sompi(value:u64,options:FormatOptions)->Option<str>{
+    let group=options.group;let trailing_zeroes=options.trailing_zeroes
+    let whole=value/100000000;let part=value%100000000
+    let decimal=b"0123456789";let reversed:Vec<u8>=[]
+    if whole==0{reversed.push(48)}
+    let digit_count:u64=0
+    while whole>0{
+        if group&&digit_count>0&&digit_count%3==0{reversed.push(44)}
+        reversed.push(decimal[whole%10]);whole/=10;digit_count+=1
+    }
+    let out=std.bytes.Bytes.new()
+    for j in 0..reversed.len(){out.push_byte(reversed[reversed.len()-1-j])}
+    if part!=0||trailing_zeroes{
+        let frac:[u8;8]=[0u8;8];let n=part
+        for j in 0..8{frac[7-j]=decimal[n%10];n/=10}
+        let end:u64=8
+        if !trailing_zeroes{while end>0&&frac[end-1]==48{end-=1}}
+        if end>0{out.push_byte(46);for j in 0..end{out.push_byte(frac[j])}}
+    }
+    let rendered=try{out.to_str()?}catch{std.Malformed{..}=>return .None}
+    .Some(move rendered)
+}
+pub fn format_currency(n:Network,value:u64,options:FormatOptions)->Option<str>{
+    let text=format_sompi(value,options)?
+    let out=std.bytes.Bytes.new();out.push_str(text);out.push_byte(32);out.push_str(suffix(n))
+    let r=try{out.to_str()?}catch{std.Malformed{..}=>return .None};.Some(move r)
+}
+
+@derive(Copy,Eq)
+pub struct Balance{
+ mature:u64,pending:u64,outgoing:u64,mature_utxo_count:u64,pending_utxo_count:u64,stasis_utxo_count:u64,
+ stasis_amount_diagnostic:u64
+}
+pub struct WatchBalance{address:str,balance:Balance}
+pub struct Snapshot{
+    priv row:u64,priv root:Vec<u8>,priv daa:u64,priv network:Network,
+    priv wallet_params:Params,priv watches:Vec<WatchBalance>,priv total:Balance
+}
+pub fn zero()->Balance{Balance{mature:0,pending:0,outgoing:0,mature_utxo_count:0,pending_utxo_count:0,stasis_utxo_count:0,stasis_amount_diagnostic:0}}
+priv fn add(a:u64,b:u64)->Result<u64,Error>{if b>std.u64.MAX-a{return .Err(.Overflow)};.Ok(a+b)}
+priv fn plus(a:Balance,b:Balance)->Result<Balance,Error>{
+    .Ok(Balance{mature:add(a.mature,b.mature)?,pending:add(a.pending,b.pending)?,outgoing:add(a.outgoing,b.outgoing)?,
+       mature_utxo_count:add(a.mature_utxo_count,b.mature_utxo_count)?,pending_utxo_count:add(a.pending_utxo_count,b.pending_utxo_count)?,
+       stasis_utxo_count:add(a.stasis_utxo_count,b.stasis_utxo_count)?,stasis_amount_diagnostic:add(a.stasis_amount_diagnostic,b.stasis_amount_diagnostic)?})
+}
+priv fn increment(mut b:Balance,params:Params,current:u64,r:kaspa.utxostate.Record)->Result<(),Error>{
+    match maturity(params,current,r.daa_score,r.coinbase)?{
+        .Stasis=>{b.stasis_utxo_count=add(b.stasis_utxo_count,1)?;b.stasis_amount_diagnostic=add(b.stasis_amount_diagnostic,r.amount)?},
+        .Pending=>{b.pending_utxo_count=add(b.pending_utxo_count,1)?;b.pending=add(b.pending,r.amount)?},
+        .Confirmed=>{b.mature_utxo_count=add(b.mature_utxo_count,1)?;b.mature=add(b.mature,r.amount)?}
+    };.Ok(())
+}
+pub fn is_empty(b:Balance)->bool{b.mature==0&&b.pending==0}
+@derive(Copy,Eq)
+pub enum Delta{NoChange,Increase,Decrease}
+pub fn delta(old:u64,new:u64)->Delta{
+    if new>old{.Increase}else if new<old{.Decrease}else{.NoChange}
+}
+pub fn balance_total(s:Snapshot)->Balance{s.total}
+pub fn per_address(s:Snapshot)->Vec<WatchBalance>{s.watches.clone()}
+pub fn snapshot_row(s:Snapshot)->u64{s.row}
+pub fn snapshot_root(s:Snapshot)->Vec<u8>{s.root.clone()}
+pub fn snapshot_daa(s:Snapshot)->u64{s.daa}
+pub fn snapshot_params(s:Snapshot)->Params{s.wallet_params}
+pub fn snapshot_network(s:Snapshot)->Network{s.network}
+pub fn live_balance_allowed(s:Snapshot)->bool{false}
+// Exact matching against a complete authenticated historical fixture root.
+// No address ownership or live network identity is implied by a public
+// script; callers cannot construct Snapshot from arbitrary rows.
+pub fn archive_snapshot(b:kaspa.historical_indexed.Bound,s:kaspa.utxo_availability.FullState,
+    addresses:[str],network:Network,params:Params)->Result<Snapshot,Error>{
+    let a=kaspa.utxo_availability.state_anchor(s)
+    if kaspa.utxo_availability.anchor_scope(a)!=kaspa.utxo_availability.Scope.ArchiveFixtureRoot||
+      kaspa.utxo_availability.row(a)!=kaspa.historical_indexed.at(b)||
+      kaspa.utxo_availability.expected_root(a)!=kaspa.historical_indexed.root(b){return .Err(.WrongAnchor)}
+    // Corpus is normalized historical Devnet reference, not current chains.
+    if network!=Network.Devnet{return .Err(.WrongNetwork)}
+    let defaults=parameters(network)
+    if params.coinbase_stasis!=defaults.coinbase_stasis||
+       params.additional_compound_mass!=defaults.additional_compound_mass||
+       params.coinbase_maturity<=params.coinbase_stasis||params.user_maturity==0{return .Err(.InvalidThresholds)}
+    if addresses.len()==0||addresses.len()>128{return .Err(.Bounds)}
+    let index:std.BTreeMap<Vec<u8>,u64>=std.BTreeMap.new()
+    let watches:Vec<WatchBalance>=[]
+    for j in 0..addresses.len(){
+        let w=script_for_address(network,addresses[j])?
+        let k=w.script
+        if index.contains(k){return .Err(.DuplicateAddress)}
+        index.insert(k.clone(),j);watches.push(WatchBalance{address:addresses[j].clone(),balance:zero()})
+    }
+    let daa=kaspa.historical_indexed.daa(b)
+    for r in kaspa.utxo_availability.full_rows(s){
+        if r.script_version!=0{continue}
+        if index.get_cloned(r.script) is .Some(j){
+            if r.daa_score>daa{return .Err(.FutureDaa)}
+            increment(mut watches[j].balance,params,daa,r)?
+        }
+    }
+    let total=zero()
+    for w in watches{total=plus(total,w.balance)?}
+    .Ok(Snapshot{row:kaspa.historical_indexed.at(b),root:kaspa.historical_indexed.root(b),daa:daa,network:network,
+       wallet_params:params,watches:move watches,total:total})
+}
+
+// Exact SDK UtxoContext::calculate_balance outgoing arithmetic for a
+// caller-supplied display-only projection. It does not create an outgoing
+// transaction, mark a UTXO consumed or confer any authority. Accepted
+// transactions are excluded; outgoing shows only the final payment.
+@derive(Copy)
+pub struct OutgoingProjection{
+    accepted:bool,batch:bool,payment:Option<u64>,input_total:u64,output_total:u64,fees:u64
+}
+pub struct ProjectedBalance{balance:Balance,consumed:u64,outgoing_all:u64,deficit:bool,live_balance_allowed:bool}
+pub fn project_outgoing(base:Balance,transactions:[OutgoingProjection])->Result<ProjectedBalance,Error>{
+    if transactions.len()>1024{return .Err(.Bounds)}
+    let consumed:u64=0;let sent:u64=0;let final_payments:u64=0
+    for t in transactions{
+        if t.accepted{continue}
+        consumed=add(consumed,t.input_total)?
+        let actual=t.output_total
+        if t.payment is .Some(p){if !t.batch{actual=p;final_payments=add(final_payments,p)?}}
+        sent=add(sent,add(t.fees,actual)?)?
+    }
+    let sum=add(base.mature,consumed)?
+    let b=base;b.mature=if sent>sum{0}else{sum-sent};b.outgoing=final_payments
+    .Ok(ProjectedBalance{balance:b,consumed:consumed,outgoing_all:sent,deficit:consumed<sent,live_balance_allowed:false})
+}
+// Plain text equivalent of SDK BalanceStrings (without ANSI/padding,
+// exact integer decimal formatting instead of f64).
+pub fn format_balance(n:Network,b:Option<Balance>)->Option<str>{
+    let o=FormatOptions{group:true,trailing_zeroes:false}
+    let out=std.bytes.Bytes.new()
+    if b is .Some(v){
+        out.push_str(format_currency(n,v.mature,o)?)
+        if v.pending>0{
+            out.push_str(" (");out.push_str(format_currency(n,v.pending,o)?);out.push_str(" pending)")
+        }
+    }else{out.push_str("N/A ");out.push_str(suffix(n))}
+    let r=try{out.to_str()?}catch{std.Malformed{..}=>return .None};.Some(move r)
+}

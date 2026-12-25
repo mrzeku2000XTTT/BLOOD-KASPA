@@ -1,0 +1,118 @@
+// Coherent archival state + unadmitted current evidence selection.
+// Existing stores remain the only holders of block bytes and UTXO WAL.
+namespace kaspa.node_checkpoint_catalog
+pub const PAGES:u64=16
+pub const MAX_EVIDENCE:u64=1024
+pub const MARKER_LEN:u64=992
+@derive(Copy,Eq)
+pub enum Error{Bounds,Authority,Binding,Corrupt,Missing,Path,Stale,Existing,Storage,CommitUnknown}
+pub struct Paths{pub root:str,pub archive:str,pub sync:str,pub sync_catalog:str,pub pages:str}
+pub struct Roster{priv pages:Vec<Vec<kaspa.node_candidates.Candidate>>,priv count:u64}
+pub struct Page{pub revision:u64,pub count:u64,pub digest:Vec<u8>}
+pub struct CandidateRef{
+    pub id:Vec<u8>,pub digest:Vec<u8>,pub kind:kaspa.node_candidates.Kind,pub pin:Vec<u8>,pub row:u64,pub route:u32,pub page:u8,
+    pub current_admission_allowed:bool
+}
+pub struct Marker{
+    pub revision:u64,pub previous:Vec<u8>,pub archive_revision:u64,pub archive_row:u64,pub archive_count:u64,
+    pub archive_digest:Vec<u8>,pub archive_root:Vec<u8>,pub sync_revision:u64,pub sync_count:u64,pub sync_digest:Vec<u8>,
+    pub sync_catalog:Vec<u8>,pub checkpoint_pin:Vec<u8>,pub pages:Vec<Page>,pub index_count:u64,pub index_digest:Vec<u8>
+}
+pub struct View{
+    priv marker:Marker,priv bytes:Vec<u8>,priv archive:kaspa.archive_indexed_disk.Active,priv sync:kaspa.tn10_sync_progress.Recovered,
+    priv pages:Vec<Option<kaspa.node_candidates.View>>,priv index:std.BTreeMap<Vec<u8>,Vec<CandidateRef>>
+}
+pub struct Plan{priv prior:Option<Vec<u8>>,priv view:View,priv w:kaspa.archive_indexed_disk.Witness,priv sources:Vec<kaspa.tn10_sync_progress.Source>,priv roster:Roster}
+pub struct Status{
+    pub marker:Marker,pub digest:Vec<u8>,pub archival_only:bool,pub archive_eligible_current_tn10:bool,
+    pub current_admitted:u64,pub active_current_utxo:bool,pub replay_only_routes:bool
+}
+priv fn cp(a:[u8])->Vec<u8>{let v:Vec<u8>=[];v.push_bytes(a);move v}
+priv fn put(mut a:Vec<u8>,x:[u8]){a.push_bytes(x)}
+priv fn le(mut a:Vec<u8>,n:u64,w:u64){for i in 0..w{a.push(((n>>(8*i))&255).to_u8())}}
+priv fn get(a:[u8],p:u64,w:u64)->u64{let n:u64=0;for i in 0..w{n=n|(a[p+i].to_u64()<<(8*i))};n}
+priv fn sha(a:[u8])->Vec<u8>{cp(std.crypto.sha256(a))}
+priv fn zero()->Vec<u8>{Vec.filled(32,0u8)}
+priv fn kind(k:kaspa.node_candidates.Kind)->u8{match k{.HeaderProof=>1,.BodyIsolated=>2,.RoutedRootMatched=>3}}
+priv fn empty_page()->Page{Page{revision:0,count:0,digest:zero()}}
+priv fn same(a:Page,b:Page)->bool{a.count==b.count&&a.revision==b.revision&&a.digest==b.digest}
+pub fn roster(c:[kaspa.node_candidates.Candidate])->Result<Roster,Error>{
+    if c.len()==0||c.len()>MAX_EVIDENCE{return .Err(.Bounds)}
+    let p:Vec<Vec<kaspa.node_candidates.Candidate>>=[];for _ in 0..PAGES{p.push([])}
+    let seen:std.BTreeMap<Vec<u8>,bool>=std.BTreeMap.new()
+    for x in c{
+        let .Some(i)=kaspa.node_candidates.item(x) else{return .Err(.Authority)}
+        if i.current_admission_allowed||i.id.len()!=32||i.digest.len()!=32||seen.contains(i.digest){return .Err(.Binding)}
+        seen.insert(i.digest,true)
+        let j=(i.id[0]>>4).to_u64()
+        if p[j].len()>=kaspa.node_candidates.MAX_ITEMS{return .Err(.Bounds)}
+        p[j].push(x.clone())
+    }
+    .Ok(Roster{pages:move p,count:c.len()})
+}
+pub fn roster_count(r:Roster)->u64{r.count}
+pub fn distribution(r:Roster)->Vec<u64>{let v:Vec<u64>=[];for p in r.pages{v.push(p.len())};move v}
+priv fn collect(pages:[Option<kaspa.node_candidates.View>],sync:kaspa.tn10_sync_progress.Recovered)->Result<(std.BTreeMap<Vec<u8>,Vec<CandidateRef>>,u64,Vec<u8>),Error>{
+    let all:std.BTreeMap<Vec<u8>,CandidateRef>=std.BTreeMap.new()
+    for j in 0..PAGES{
+        if pages[j] is .Some(v){
+            let s=kaspa.node_candidates.status(v)
+            if !s.source_rebound||s.admitted_current_blocks!=0||s.active_current_utxo{return .Err(.Authority)}
+            for i in kaspa.node_candidates.items(v){
+                if i.current_admission_allowed||i.id.len()!=32||(i.id[0]>>4).to_u64()!=j||all.contains(i.digest){return .Err(.Binding)}
+                all.insert(i.digest.clone(),CandidateRef{id:i.id.clone(),digest:i.digest.clone(),kind:i.kind,pin:i.source_pin.clone(),row:i.row,route:i.route,page:j.to_u8(),current_admission_allowed:false})
+            }
+        }
+    }
+    let c=kaspa.tn10_sync_progress.catalog_view(sync)
+    let s=kaspa.node_candidates.status(c)
+    if !s.source_rebound||s.admitted_current_blocks!=0||s.active_current_utxo{return .Err(.Authority)}
+    for i in kaspa.node_candidates.items(c){
+        if i.current_admission_allowed||i.id.len()!=32{return .Err(.Authority)}
+        if all.contains(i.digest){continue}
+        all.insert(i.digest.clone(),CandidateRef{id:i.id.clone(),digest:i.digest.clone(),kind:i.kind,pin:i.source_pin.clone(),row:i.row,route:i.route,page:255,current_admission_allowed:false})
+    }
+    if all.len()>MAX_EVIDENCE+kaspa.node_candidates.MAX_ITEMS{return .Err(.Bounds)}
+    let idx:std.BTreeMap<Vec<u8>,Vec<CandidateRef>>=std.BTreeMap.new()
+    let b=cp(b"KBGIDX01");le(mut b,all.len(),8)
+    for pair in all.entries_cloned(){
+        let r=pair.1;put(mut b,r.digest);put(mut b,r.id);b.push(kind(r.kind));put(mut b,r.pin);le(mut b,r.row,8);le(mut b,r.route.to_u64(),4);b.push(r.page)
+        let found=idx.get_cloned(r.id);let entries=if found is .Some(v){v}else{[]}
+        entries.push(r.clone());idx.insert(r.id.clone(),move entries)
+    }
+    .Ok((move idx,all.len(),sha(b)))
+}
+priv fn bytes(m:Marker)->Vec<u8>{
+    let b=cp(b"KBGLCAT1");le(mut b,m.revision,8);put(mut b,m.previous)
+    le(mut b,m.archive_revision,8);le(mut b,m.archive_row,8);le(mut b,m.archive_count,8);put(mut b,m.archive_digest);put(mut b,m.archive_root)
+    le(mut b,m.sync_revision,8);le(mut b,m.sync_count,8);put(mut b,m.sync_digest);put(mut b,m.sync_catalog);put(mut b,m.checkpoint_pin)
+    for p in m.pages{le(mut b,p.revision,8);le(mut b,p.count,2);put(mut b,p.digest)}
+    le(mut b,m.index_count,8);put(mut b,m.index_digest);let h=sha(b);put(mut b,h);move b
+}
+priv fn parse(b:[u8])->Option<Marker>{
+    if b.len()!=MARKER_LEN||b[0..8]!=b"KBGLCAT1"||sha(b[0..960])!=b[960..992]{return .None}
+    let rev=get(b,8,8);let prev=cp(b[16..48]);if (rev==0)!=(prev==zero()){return .None}
+    let ar=get(b,48,8);let row=get(b,56,8);let count=get(b,64,8)
+    let sc=get(b,144,8)
+    let pages:Vec<Page>=[];let n:u64=0
+    for i in 0..PAGES{
+        let j=248+i*42;let r=get(b,j,8);let k=get(b,j+8,2);let d=cp(b[j+10..j+42])
+        if k>kaspa.node_candidates.MAX_ITEMS||(k==0)!=(d==zero())||(k==0&&r!=0){return .None}
+        pages.push(Page{revision:r,count:k,digest:move d});n+=k
+    }
+    let k=get(b,920,8)
+    if n==0||n>MAX_EVIDENCE||sc==0||sc>kaspa.node_candidates.MAX_ITEMS||k<n||k>n+sc||count>8192||(row!=4994&&row!=4996&&row!=5000)||b[72..104]==zero()||b[104..136]==zero()||
+        b[152..184]==zero()||b[184..216]==zero()||b[216..248]==zero()||b[928..960]==zero(){return .None}
+    .Some(Marker{revision:rev,previous:move prev,archive_revision:ar,archive_row:row,archive_count:count,archive_digest:cp(b[72..104]),archive_root:cp(b[104..136]),
+        sync_revision:get(b,136,8),sync_count:sc,sync_digest:cp(b[152..184]),sync_catalog:cp(b[184..216]),checkpoint_pin:cp(b[216..248]),pages:move pages,index_count:k,index_digest:cp(b[928..960])})
+}
+pub fn status(v:View)->Status{
+    Status{marker:v.marker.clone(),digest:sha(v.bytes),archival_only:true,archive_eligible_current_tn10:false,current_admitted:0,active_current_utxo:false,replay_only_routes:true}
+}
+pub fn candidates(v:View,id:[u8])->Vec<CandidateRef>{
+    if id.len()!=32{return []}
+    let found=v.index.get_cloned(cp(id));if found is .Some(r){r}else{[]}
+}
+pub fn archive(v:View)->kaspa.archive_indexed_disk.Active{v.archive.clone()}
+pub fn sync(v:View)->kaspa.tn10_sync_progress.Recovered{v.sync.clone()}
+pub fn plan_digest(p:Plan)->Vec<u8>{sha(p.view.bytes)}

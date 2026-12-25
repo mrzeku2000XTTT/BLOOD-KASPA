@@ -64,3 +64,6 @@ Post-fix production source SHA-256:
 f5f7faf07d45d8046cf8e3ef04365903f79556c5ccccc2ce5db3e06eff23d337  progress.blood
 235d140da7d4a39a69c5c088044c9e59aa83d483fe840085cea541deecc56cf7  disk.blood
 ```
+
+## Immutable generation read accessor regression
+Appended reopen_generation requiring independent sealed Source pool replay and exact candidate catalog rebind by that immutable pinned digest; generation_previous getter. Does not change active pointers, reconcile intent, write API, or original formats. Actual original VM2/2, native release3/3, check/lint0 and real SIGKILL/restart all passed again. Interrupted after candidate pointer advanced, exact old sync pointer and intent preserved; fresh process reconciled actual evidence, retired old route401 and acquired row6 via route402; second fresh process verified exact two-link partial checkpoint, routes403/404, nine evidence records, no admission. The node-checkpoint-catalog combined native/crash tests also exercised immutable old/new sync refs. Updated disk.blood SHA256: c712c5444a2d9e2c63ea4e1389739d50802a704c4dd08868089b60ef260b09da. Existing corpus and progress.blood unchanged.

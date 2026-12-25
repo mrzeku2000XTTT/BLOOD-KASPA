@@ -1,0 +1,125 @@
+// Exact independent local genesis/window proof plus actual persisted
+// current candidate review. No current state authority or writer.
+namespace kaspa.tn10_native_acquisition
+@derive(Copy,Eq)
+pub enum StateError{Binding,Batch(BatchError),Import(kaspa.tn10_current_import.Error),Pruning(kaspa.pruning_history.Error)}
+pub struct StateReadiness{
+ pub native:BatchReceipt,pub local:kaspa.tn10_current_import.LocalReport,pub genesis_history:kaspa.pruning_history.GenesisReport,
+ pub current:Option<kaspa.tn10_current_import.CurrentReport>,
+ pub pruning_refusal:Option<kaspa.pruning_history.Error>,pub pruning_diagnostic:Option<kaspa.pruning_history.CurrentReport>,
+ pub persistence_refusal:Option<kaspa.tn10_current_import.Blocker>,pub empty_accepted_past_refused:bool
+}
+priv fn genesis_history_pin()->Vec<u8>{[150,62,238,230,44,152,99,0,77,61,238,70,157,124,77,0,253,105,192,166,237,33,106,131,95,157,86,51,177,134,212,77]}
+priv fn state_view(x:RuntimeSource,pin:[u8],v:kaspa.tn10_node_startup.View)->Result<StateReadiness,StateError>{
+ let q=reference(x,pin)
+ if q is .Err(e){return .Err(.Batch(e))};let .Ok(ref)=q else{return .Err(.Binding)}
+ let a=checked_view(x,ref,v)
+ if a is .Err(e){return .Err(.Batch(e))};let .Ok(n)=a else{return .Err(.Binding)}
+ let local=kaspa.tn10_current_import.prepare_local_genesis(v,full_window_pin())
+ if local is .Err(e){return .Err(.Import(e))};let .Ok(g)=local else{return .Err(.Binding)}
+ let l=kaspa.tn10_current_import.local_report(g)
+ let .Some(seed)=kaspa.genesis_bootstrap.bootstrap(.Testnet10) else{return .Err(.Binding)}
+ let root=kaspa.pruning_history.open_genesis(seed,genesis_history_pin())
+ if root is .Err(e){return .Err(.Pruning(e))};let .Ok(h)=root else{return .Err(.Binding)}
+ let gr=kaspa.pruning_history.genesis_report(h)
+ if gr is .Err(e){return .Err(.Pruning(e))};let .Ok(gen)=gr else{return .Err(.Binding)}
+ if gen.point!=l.genesis_id||gen.root!=l.root||!gen.configured_genesis_verified||!gen.local_empty_state_verified||gen.ordinary_import_allowed||
+   !l.configured_local_genesis_verified||!l.existing_state_already_known||!l.review_only||l.current_import_allowed||l.write_allowed||l.row_count!=0{return .Err(.Binding)}
+ let current:Option<kaspa.tn10_current_import.CurrentReport>=.None
+ let pe:Option<kaspa.pruning_history.Error>=.None
+ let pr:Option<kaspa.pruning_history.CurrentReport>=.None
+ let blocked:Option<kaspa.tn10_current_import.Blocker>=.None
+ let empty_rejected=false
+ if kaspa.tn10_node_startup.query(v) is .Some(recovered){
+  let .Some(m)=n.multi else{return .Err(.Binding)}
+  let p=kaspa.tn10_sync_progress.progress(recovered)
+  let .Ok(s)=kaspa.tn10_sync_progress.inspect(p) else{return .Err(.Binding)}
+  let z=kaspa.tn10_current_import.review_current(v,g,s.target)
+  if z is .Err(e){return .Err(.Import(e))};let .Ok(cr)=z else{return .Err(.Binding)}
+  let r=kaspa.tn10_current_import.current_report(cr)
+  if r.source_pin!=m.source_pin||r.checkpoint_pin!=m.checkpoint_pin||r.target!=m.target||r.generation!=kaspa.tn10_sync_progress.generation_digest(recovered)||
+     r.catalogue!=kaspa.tn10_sync_progress.catalog_digest(recovered)||!r.actual_fixed_proof||!r.persisted_candidate_only||
+     r.processing_pruning_authenticated||r.predecessor_authenticated||r.activation_authenticated||r.daa_authenticated||r.median_authenticated||
+     r.accepted_past_authenticated||r.pruning_state_authenticated||r.current_import_allowed||r.active_state_write_allowed{return .Err(.Binding)}
+  // No caller completeness claims; no import issuer. Use actual gate
+  // and prove that even supplying local empty state cannot stand in for
+  // this current header's declared accepted-past commitment.
+  let .Err(b)=kaspa.tn10_current_import.prepare_current_persistence(cr,.None,.None) else{return .Err(.Binding)}
+  if b!=.UnadoptedPruning{return .Err(.Binding)}
+  empty_rejected=kaspa.tn10_current_import.verify_declared_accepted_past(cr,[]) is .Err(.RootMismatch)
+  let src:Vec<kaspa.pruning_history.Raw>=[]
+  for q in kaspa.tn10_sync_progress.current_inputs(p){src.push(kaspa.pruning_history.Raw{id:q.id.clone(),preimage:q.preimage.clone()})}
+  // Actual current declared pruning identity, exact captured source, no
+  // supplied proof-level/trusted/tail authority. Never substitute target
+  // or local configured genesis for an absent declared pruning point.
+  let request=kaspa.pruning_history.Request{point:r.declared_pruning.clone(),source:move src,proof_ids:[],trusted:[],tail:[]}
+  let ph=kaspa.pruning_history.inspect_current(h,kaspa.tn10_sync_progress.current_bundle(p),request,[],s.source_pin)
+  if ph is .Ok(t){
+    if t.point!=r.declared_pruning||t.source_pin!=r.source_pin||t.current_historical_import_allowed||
+      t.current_predecessor_status_authenticated||t.current_processing_pruning_authenticated||t.complete_daa_pmt_authenticated||
+      t.pruning_snapshot_utxo_authenticated||t.pruning_snapshot_sequence_authenticated{return .Err(.Binding)}
+    pr=.Some(t.clone())
+  }else if ph is .Err(e){pe=.Some(e)}
+  if !r.pruning_header_in_source&&pe!=.Some(.MissingPoint){return .Err(.Binding)}
+  current=.Some(r.clone());blocked=.Some(b)
+ }else if n.multi.is_some(){return .Err(.Binding)}
+ .Ok(StateReadiness{native:move n,local:move l,genesis_history:move gen,current:move current,pruning_refusal:pe,pruning_diagnostic:move pr,persistence_refusal:blocked,empty_accepted_past_refused:empty_rejected})
+}
+pub fn read_state_readiness(x:RuntimeSource,pin:[u8])->Result<StateReadiness,StateError> needs {std.sys.Fs}{
+ let v=kaspa.tn10_node_startup.read_only(x.p,x.config,x.roster.sources)
+ if v is .Err(e){return .Err(.Batch(.Native(.Startup(e))))};let .Ok(q)=v else{return .Err(.Binding)}
+ state_view(x,pin,q)
+}
+pub fn running_state_readiness(a:ActiveWitness)->Result<StateReadiness,StateError> needs {std.sys.Fs}{
+ let v=running_inspect(a)
+ if v is .Err(e){return .Err(.Batch(e))};let .Ok(before)=v else{return .Err(.Binding)}
+ let x=state_view(a.x,a.pin,kaspa.tn10_node_startup.running_view(a.running))?
+ if !same_running(before,x.native){return .Err(.Binding)}
+ .Ok(move x)
+}
+priv fn window_error(e:kaspa.full_window_authority.Error)->str{
+ match e{.WrongProfile=>"WrongProfile",.SourceMismatch=>"SourceMismatch",.IncompleteRows=>"IncompleteRows",.MalformedProof=>"MalformedProof",.WindowMembershipMismatch=>"WindowMembershipMismatch",.NumericMismatch=>"NumericMismatch",.WrongNetworkHistory=>"WrongNetworkHistory",.MissingCurrentPredecessorAuthority=>"MissingCurrentPredecessorAuthority",.HistoricalActivationUnavailable=>"HistoricalActivationUnavailable",.UnauthenticatedCurrentHistory=>"UnauthenticatedCurrentHistory",.InvalidFixedProof=>"InvalidFixedProof"}
+}
+priv fn pr_error(e:kaspa.pruning_history.Error)->str{
+ match e{.Bounds=>"Bounds",.WrongProfile=>"WrongProfile",.Malformed=>"Malformed",.Identity=>"Identity",.Duplicate=>"Duplicate",.Score=>"Score",.Work=>"Work",.Origin=>"Origin",.Parents=>"Parents",.WrongLink=>"WrongLink",.AlreadyComplete=>"AlreadyComplete",.MissingPoint=>"MissingPoint",.MissingMember=>"MissingMember",.UnexpectedTail=>"UnexpectedTail",.SelectedOverride=>"SelectedOverride",.RelatedParents=>"RelatedParents",.TrustedFuture=>"TrustedFuture",.MissingAnticoneBody=>"MissingAnticoneBody",.BodyRoot=>"BodyRoot",.WrongProofPin=>"WrongProofPin",.WrongSource=>"WrongSource",.MissingProofHistory=>"MissingProofHistory"}
+}
+priv fn imp_block(e:kaspa.tn10_current_import.Blocker)->str{
+ match e{.ContentBinding=>"ContentBinding",.UnadoptedPruning=>"UnadoptedPruning",.MissingCurrentPredecessorAuthority=>"MissingCurrentPredecessorAuthority",.MissingHistoricalActivation=>"MissingHistoricalActivation",.MissingDaaWindow=>"MissingDaaWindow",.MissingMedianWindow=>"MissingMedianWindow",.MissingTrustedPruningState=>"MissingTrustedPruningState",.MissingAcceptedPastState=>"MissingAcceptedPastState",.MissingDurableConsensusAuthority=>"MissingDurableConsensusAuthority"}
+}
+priv fn barrier_label(b:kaspa.tn10_node_pipeline.Barrier)->str{
+ match b{
+ .MissingDirect=>"MissingDirect",.UnknownAncestorFrontier=>"UnknownAncestorFrontier",.MissingHigherReference=>"MissingHigherReference",
+ .MissingDeclaredPruningReference=>"MissingDeclaredPruningReference",.AuthenticatedPredecessorStatus=>"AuthenticatedPredecessorStatus",
+ .AdoptedProcessingPruning=>"AdoptedProcessingPruning",.AuthenticatedDaaWindow=>"AuthenticatedDaaWindow",.AuthenticatedMedianWindow=>"AuthenticatedMedianWindow",
+ .FullContextualHeaderValidation=>"FullContextualHeaderValidation",.HistoricalValidationClock=>"HistoricalValidationClock",.BoundBody=>"BoundBody",
+ .RootAuthenticatedAcceptedPastUtxos=>"RootAuthenticatedAcceptedPastUtxos",.CompleteAcceptedMergeSources=>"CompleteAcceptedMergeSources",
+ .ContextualTransactionRules=>"ContextualTransactionRules",.ExactCoinbaseRewards=>"ExactCoinbaseRewards",.AuthenticatedParentSequenceLanes=>"AuthenticatedParentSequenceLanes",
+ .RecomputedBodyStateCommitments=>"RecomputedBodyStateCommitments",.DurableCurrentTn10Authority=>"DurableCurrentTn10Authority"}
+}
+priv fn barrier_json(a:[kaspa.tn10_node_pipeline.Barrier])->str{
+ let s="[";for i in 0..a.len(){if i!=0{s="${s},"};s="${s}\"${barrier_label(a[i])}\""};"${s}]"
+}
+priv fn state_json(x:StateReadiness)->str{
+ let l=x.local;let h=x.genesis_history
+ let genesis="{\"genesisId\":${quote(l.genesis_id)},\"root\":${quote(l.root)},\"localGenesisReviewPin\":${quote(l.review_pin)},\"fullWindowPin\":${quote(l.full_window_pin)},\"genesisWindowPin\":${quote(l.genesis_window_pin)},\"artifactPin\":${quote(l.artifact_pin)},\"configuredLocalGenesisVerified\":true,\"existingStateAlreadyKnown\":true,\"rowCount\":${l.row_count},\"separatePruningGenesisPin\":${quote(h.pin)},\"historicalPruningThreshold\":${h.segment.threshold},\"reviewOnly\":true,\"currentImportAllowed\":false,\"writeAllowed\":false}"
+ let current="null"
+ if x.current is .Some(r){
+   let blocker=if x.persistence_refusal is .Some(b){"\"${imp_block(b)}\""}else{"null"}
+   let refused=if x.pruning_refusal is .Some(e){"\"${pr_error(e)}\""}else{"null"}
+   let diag=if x.pruning_diagnostic is .Some(t){"{\"requiredLevels\":${t.proof.required_levels},\"suppliedLevels\":${t.proof.supplied_levels},\"historicalImportAllowed\":false}"}else{"null"}
+   current="{\"reviewPin\":${quote(r.review_pin)},\"sourcePin\":${quote(r.source_pin)},\"generation\":${quote(r.generation)},\"catalogue\":${quote(r.catalogue)},\"checkpointPin\":${quote(r.checkpoint_pin)},\"target\":${quote(r.target)},\"declaredPruningPoint\":${quote(r.declared_pruning)},\"declaredAcceptedPastRoot\":${quote(r.declared_accepted_past_root)},\"declaredSequence\":${quote(r.declared_sequence)},\"visibleCount\":${r.visible_count},\"evidenceCount\":${r.evidence_count},\"inputReferences\":${r.input_refs},\"bodyIsolated\":${jb(r.body_isolated)},\"pruningHeaderInSource\":${jb(r.pruning_header_in_source)},\"actualFixedProof\":true,\"persistedCandidateOnly\":true,\"missingAuthenticatedDirect\":${hashes(r.missing_authenticated_direct)},\"writeBarriers\":${barrier_json(r.write_barriers)},\"fullWindowRefusal\":\"${window_error(r.full_window_refusal)}\",\"pruningHistoryRefusal\":${refused},\"pruningDiagnostic\":${diag},\"persistenceRefusal\":${blocker},\"emptyAcceptedPastRejected\":${jb(x.empty_accepted_past_refused)},\"processingPruningAuthenticated\":false,\"predecessorAuthenticated\":false,\"activationAuthenticated\":false,\"daaAuthenticated\":false,\"medianAuthenticated\":false,\"acceptedPastAuthenticated\":false,\"pruningStateAuthenticated\":false,\"currentImportAllowed\":false,\"activeStateWriteAllowed\":false}"
+ }
+ "{\"event\":\"state-readiness\",\"native\":${readiness(x.native.native)},\"localGenesis\":${genesis},\"current\":${current},\"currentImportAllowed\":false,\"activeStateWriteAllowed\":false}"
+}
+pub fn emit_state_readiness(x:StateReadiness)->u8 needs {std.sys.Stdio}{emit(state_json(x))}
+pub fn state_readiness_command()->u8 needs {std.sys.Fs,std.sys.Env,std.sys.Stdio}{
+ let .Some(prefix)=std.sys.Env.arg(1) else{return err("Private prefix required")}
+ let .Some(roster)=std.sys.Env.arg(2) else{return err("Roster file required")}
+ let .Some(p)=std.sys.Env.arg(3) else{return err("Independent roster SHA required")}
+ let .Some(pin)=std.sys.Env.arg(5) else{return err("Explicit lookahead source pin required")}
+ if std.sys.Env.arg(6).is_some(){return err("Unexpected state-readiness arguments")}
+ let .Some(ref)=parse_hex(pin) else{return err("Invalid lookahead pin")}
+ let .Ok(x)=runtime_source(prefix,roster,p) else{return err("Runtime source refused")}
+ let .Ok(v)=read_state_readiness(x,ref) else{return err("Actual local state/readiness proof refused")}
+ emit_state_readiness(v)
+}

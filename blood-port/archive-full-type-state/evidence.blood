@@ -1,0 +1,159 @@
+// Full exact known original historical replay -> immutable diagnostic
+// type-state. No physical/current pruning authority.
+namespace kaspa.full_archive_evidence
+@derive(Copy,Eq)
+pub enum Error{Scope,Missing,Binding,Corrupt,Existing,CommitUnknown}
+pub struct PointerRef{
+    pub row:u64,pub selected:u64,pub old:u64,pub point:u64,
+    pub source_state:kaspa.archive_full.StateReceipt,pub point_id:Vec<u8>,pub point_root:Vec<u8>,pub point_sequence:Vec<u8>,
+    pub point_state_available:bool,pub point_count:u64,pub point_digest:Vec<u8>
+}
+pub struct Report{
+    pub source:Vec<u8>,pub frame_digest:Vec<u8>,pub context_digest:Vec<u8>,pub rows:u64,
+    pub retained:Vec<u64>,pub pointers:Vec<PointerRef>,pub final_state:kaspa.archive_full.StateReceipt,
+    pub pin:Vec<u8>,pub skip_pow:bool,pub live_adoption_allowed:bool
+}
+pub struct Evidence{priv report:Report,priv wire:Vec<u8>}
+pub struct TransitionReport{
+    pub source:Vec<u8>,pub from:u64,pub to:u64,pub common:u64,pub removed:Vec<u64>,pub added:Vec<u64>,
+    pub before:kaspa.archive_full.StateReceipt,pub after:kaspa.archive_full.StateReceipt,pub pin:Vec<u8>,
+    pub skip_pow:bool,pub live_adoption_allowed:bool
+}
+pub struct Transition{priv report:TransitionReport}
+pub struct LiveAuthority{priv pin:Vec<u8>}
+priv fn le(mut a:Vec<u8>,n:u64){for i in 0..8{a.push(((n>>(8*i))&255).to_u8())}}
+priv fn cp(x:[u8])->Vec<u8>{let a:Vec<u8>=[];a.push_bytes(x);a}
+priv fn sha(x:[u8])->Vec<u8>{cp(std.crypto.sha256(x))}
+priv fn rv(mut a:Vec<u8>,v:[u64]){le(mut a,v.len());for n in v{le(mut a,n)}}
+priv fn put_state(mut a:Vec<u8>,s:kaspa.archive_full.StateReceipt){
+    le(mut a,s.row);a.push_bytes(s.id);a.push_bytes(s.root);a.push_bytes(s.sequence);le(mut a,s.count);a.push_bytes(s.digest)
+}
+priv fn state_valid(s:kaspa.archive_full.StateReceipt)->bool{
+    s.id.len()==32&&s.root.len()==32&&s.sequence.len()==32&&s.digest.len()==32&&s.count>0&&s.skip_pow&&!s.live_adoption_allowed
+}
+// Exact frame/context digest encoding previously independently verified
+// for the entire original archival replay, not caller-provided flags.
+priv fn frame_digest(p:kaspa.archive_full.Proof)->Option<Vec<u8>>{
+    let out:Vec<u8>=[]
+    let f=kaspa.archive_full.frames(p)
+    if f.len()!=4680{return .None}
+    for i in 0..f.len(){
+        let x=f[i];if x.row!=321+i||!x.body_context_checked||x.id.len()!=32||x.root.len()!=32||x.sequence.len()!=32{return .None}
+        let b:Vec<u8>=[];b.push_bytes(x.id);le(mut b,x.row);le(mut b,x.selected);rv(mut b,x.ordered);b.push_bytes(x.root);b.push_bytes(x.sequence)
+        for n in [x.count,x.accepted,x.declined,x.own,x.fees,x.masses[0],x.masses[1],x.masses[2]]{le(mut b,n)}
+        out.push_bytes(sha(b))
+    }
+    .Some(sha(out))
+}
+priv fn context_digest(p:kaspa.archive_full.Proof)->Option<Vec<u8>>{
+    let out:Vec<u8>=[]
+    for row in 321..5001{
+        let c=kaspa.archive_full.context_at(p,row)?
+        if c.id.len()!=32||c.evaluated_pow_le.len()!=32||c.pow_meets_target{return .None}
+        let b:Vec<u8>=[];b.push_bytes(c.id);le(mut b,row);le(mut b,c.bits.to_u64());le(mut b,c.window.daa_score);le(mut b,c.window.pmt)
+        rv(mut b,c.window.difficulty_samples);rv(mut b,c.window.pmt_samples);le(mut b,c.block_level);b.push_bytes(c.evaluated_pow_le);out.push_bytes(sha(b))
+    }
+    .Some(sha(out))
+}
+priv fn wire(r:Report)->Vec<u8>{
+    let a=cp(b"KBFAUD01")
+    a.push_bytes(r.source);a.push_bytes(r.frame_digest);a.push_bytes(r.context_digest);le(mut a,r.rows);rv(mut a,r.retained)
+    le(mut a,r.pointers.len())
+    for x in r.pointers{
+        for n in [x.row,x.selected,x.old,x.point]{le(mut a,n)}
+        put_state(mut a,x.source_state)
+        a.push_bytes(x.point_id);a.push_bytes(x.point_root);a.push_bytes(x.point_sequence)
+        a.push(if x.point_state_available{1u8}else{0u8});le(mut a,x.point_count);a.push_bytes(x.point_digest)
+    }
+    put_state(mut a,r.final_state);a.push(1u8);a.push(0u8);a
+}
+pub fn open(p:kaspa.archive_full.Proof)->Result<Evidence,Error>{
+    let source=kaspa.archive_full.source(p)
+    if source!=expected_source(){return .Err(.Scope)}
+    let .Some(fd)=frame_digest(p) else{return .Err(.Binding)}
+    let .Some(cd)=context_digest(p) else{return .Err(.Binding)}
+    if fd!=expected_frame_digest()||cd!=expected_context_digest(){return .Err(.Binding)}
+    let retained=kaspa.archive_full.retained(p)
+    if retained!=expected_retained(){return .Err(.Binding)}
+    let .Some(tip)=kaspa.archive_full.state_receipt(p,5000) else{return .Err(.Missing)}
+    if !state_valid(tip){return .Err(.Binding)}
+    let points:Vec<PointerRef>=[];let prev:u64=0
+    for row in 1..5001{
+        let .Some(x)=kaspa.archive_full.prune_at(p,row) else{return .Err(.Missing)}
+        if x.point==prev{continue}
+        let .Some(prior)=kaspa.archive_full.prune_at(p,x.selected) else{return .Err(.Missing)}
+        let .Some(refhdr)=kaspa.archive_full.context_at(p,x.point) else{return .Err(.Missing)}
+        let .Some(cur)=kaspa.archive_full.context_at(p,row) else{return .Err(.Missing)}
+        let .Some(s)=kaspa.archive_full.state_receipt(p,row) else{return .Err(.Missing)}
+        if prior.point!=prev||x.point<=prev||cur.pruning_point!=refhdr.id||s.id!=x.id||!state_valid(s){return .Err(.Binding)}
+        let present=false;let count:u64=0;let pd=Vec.filled(32,0u8)
+        if x.point>320{
+            let .Some(a)=kaspa.archive_full.advance_at(p,row) else{return .Err(.Binding)}
+            if a.old!=prev||a.point!=x.point||a.selected!=x.selected||!state_valid(a.point_state)||a.point_state.id!=refhdr.id||
+                a.state.id!=s.id||a.state.root!=s.root||a.state.digest!=s.digest{return .Err(.Binding)}
+            present=true;count=a.point_state.count;pd=a.point_state.digest.clone()
+        }else if row!=657||x.point!=206{return .Err(.Binding)}
+        // First source206 actual full state is verified by the separate
+        // point206 proof, not available as typed rows in this suffix Proof.
+        points.push(PointerRef{row:row,selected:x.selected,old:prev,point:x.point,source_state:move s,
+            point_id:refhdr.id.clone(),point_root:refhdr.declared_utxo_root.clone(),point_sequence:refhdr.declared_sequence_root.clone(),
+            point_state_available:present,point_count:count,point_digest:move pd})
+        prev=x.point
+    }
+    if points.len()!=22||prev!=4403{return .Err(.Binding)}
+    let r=Report{source:move source,frame_digest:move fd,context_digest:move cd,rows:5001,retained:move retained,pointers:move points,final_state:move tip,pin:[],skip_pow:true,live_adoption_allowed:false}
+    let bytes=wire(r);let pin=sha(bytes)
+    if pin!=expected_wire_pin()||!inspect_wire(bytes,pin){return .Err(.Binding)}
+    r.pin=move pin;.Ok(Evidence{report:move r,wire:move bytes})
+}
+pub fn report(e:Evidence)->Report{e.report.clone()}
+pub fn serialize(e:Evidence)->Vec<u8>{e.wire.clone()}
+pub fn restore(p:kaspa.archive_full.Proof,data:[u8],expected:[u8])->Result<Evidence,Error>{
+    if expected!=expected_wire_pin()||!inspect_wire(data,expected){return .Err(.Corrupt)}
+    let e=open(p)?;if e.wire!=data{return .Err(.Binding)};.Ok(move e)
+}
+priv fn get(a:[u8],off:u64)->u64{let out:u64=0;for i in 0..8{out=out|(a[off+i].to_u64()<<(8*i))};out}
+priv fn state_shape(a:[u8],p:u64,row:u64)->bool{get(a,p)==row&&get(a,p+104)>0&&get(a,p+104)<=8192}
+/// Diagnostic byte shape/pin check only, never returns Evidence.
+pub fn inspect_wire(a:[u8],expected:[u8])->bool{
+    // 8 magic +3x32 + row count8 + retained count8+46x8 + pointer count8
+    // +22x313 bytes + final state144 + flags2.
+    if a.len()!=7528||a[0..8]!=b"KBFAUD01"||sha(a)!=expected||expected!=expected_wire_pin(){return false}
+    if a[8..40]!=expected_source()||a[40..72]!=expected_frame_digest()||a[72..104]!=expected_context_digest()||
+       get(a,104)!=5001||get(a,112)!=46{return false}
+    let kept=expected_retained();for i in 0..46{if get(a,120+i*8)!=kept[i]{return false}}
+    let pos:u64=488;if get(a,pos)!=22{return false};pos+=8
+    let last_row:u64=0;let prev:u64=0
+    for i in 0..22{
+        let row=get(a,pos);let selected=get(a,pos+8);let old=get(a,pos+16);let point=get(a,pos+24)
+        if row<=last_row||row>5000||selected>=row||old!=prev||point<=old||point>=row||!state_shape(a,pos+32,row){return false}
+        let flag=a[pos+272];let count=get(a,pos+273)
+        if i==0{if row!=657||point!=206||flag!=0||count!=0||a[pos+281..pos+313]!=Vec.filled(32,0u8){return false}}
+        else{if flag!=1||count==0||count>8192{return false}}
+        last_row=row;prev=point;pos+=313
+    }
+    prev==4403&&last_row==4853&&state_shape(a,pos,5000)&&a[pos+144]==1&&a[pos+145]==0
+}
+priv fn checked_selected(p:kaspa.archive_full.Proof,row:u64)->Option<u64>{
+    if row<321||row>5000{return .None}
+    let h=kaspa.archive_full.prune_at(p,row)?;let f=kaspa.archive_full.at(p,row)?;let c=kaspa.archive_full.context_at(p,row)?
+    if f.id!=h.id||f.id!=c.id||f.selected!=h.selected||f.selected!=c.window.selected||h.selected>=row||!f.body_context_checked{return .None}
+    .Some(h.selected)
+}
+pub fn prove_transition(p:kaspa.archive_full.Proof,from:u64,to:u64)->Option<Transition>{
+    let source=kaspa.archive_full.source(p);if source!=expected_source()||from==to{return .None}
+    let a=kaspa.archive_full.state_receipt(p,from)?;let b=kaspa.archive_full.state_receipt(p,to)?
+    if !state_valid(a)||!state_valid(b){return .None}
+    let left=from;let right=to;let removed:Vec<u64>=[];let reverse:Vec<u64>=[]
+    while left!=right{
+        if removed.len()+reverse.len()>5000{return .None}
+        if left>right{removed.push(left);left=checked_selected(p,left)?}
+        else{reverse.push(right);right=checked_selected(p,right)?}
+    }
+    let _=checked_selected(p,left)?
+    let added:Vec<u64>=[];for i in 0..reverse.len(){added.push(reverse[reverse.len()-i-1])}
+    let w=cp(b"KBFTRN01");w.push_bytes(source);le(mut w,from);le(mut w,to);le(mut w,left);rv(mut w,removed);rv(mut w,added);put_state(mut w,a);put_state(mut w,b)
+    .Some(Transition{report:TransitionReport{source:move source,from:from,to:to,common:left,removed:move removed,added:move added,before:move a,after:move b,pin:sha(w),skip_pow:true,live_adoption_allowed:false}})
+}
+pub fn transition_report(t:Transition)->TransitionReport{t.report.clone()}
+pub fn request_live(_e:Evidence)->Result<LiveAuthority,Error>{.Err(.Scope)}

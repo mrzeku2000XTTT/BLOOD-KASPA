@@ -1,0 +1,83 @@
+namespace kaspa.scalable_proof
+priv fn wnum(n:u64)->Vec<u8>{let x=Vec.filled(24,0u8);for j in 0..8{x[23-j]=((n>>(8*j))&255).to_u8()};x}
+test "actual official wire-proof opaque configured genesis base, exact MLS fallback and real empty root review"{
+    let c=real_genesis_capture()
+    let .Some(seed)=kaspa.genesis_bootstrap.bootstrap(.Testnet10) else{assert false;return}
+    let .Ok(root)=kaspa.genesis_wire_pruning.verify_capture(seed,c,capture_pin_expected(),genesis_pin_expected(),proof_seal_expected()) else{assert false;return}
+    let .Some(r)=read_proof(c.proof_frames,genesis_id_expected()) else{assert false;return}
+    let .Ok(p)=from_wire(r,genesis_source_expected()) else{assert false;return}
+    let .Ok(base)=bind_genesis_base(p,root) else{assert false;return}
+    let relay=Raw{id:genesis_id_expected(),preimage:genesis_raw_expected()}
+    let .Ok(mx)=compare_current_conditional(base,p,relay,relay) else{assert false;return}
+    assert mx.reason is .DefenderGenesis;assert mx.superior_conditional&&mx.defender_authenticated&&!mx.relay_history_authenticated&&!mx.current_adoption_allowed
+    let z=kaspa.genesis_wire_pruning.report(root)
+    let .Ok(st)=kaspa.pruningwire.start_utxo(z.genesis,z.empty_utxo_root,1) else{assert false;return}
+    let u=st.state
+    for i in 0..2{
+        let .Some(m)=kaspa.peerstream.decode_envelope(c.utxo_frames[i],1024) else{assert false;return}
+        let e=kaspa.pruningwire.receive_utxo(mut u,m,i+2)
+        assert e==(if i==0{.Ok(.Data)}else{.Ok(.Done)})
+    }
+    let .Some(snap)=kaspa.pruningwire.utxo_review(u) else{assert false;return}
+    let .Ok(check)=check_current_snapshot(p,.Some(snap),.None) else{assert false;return}
+    assert check.utxo_root_matches&&check.utxo_rows==0&&!check.sequence_matches&&!check.selected_history_bound&&!check.current_import_allowed
+    assert ordinary_base_available(p) is .Err(.MissingHistory)
+}
+test "actual archival scalable non-genesis math and real original pruning206 UTXO+SMT state wire linkage"{
+    provide {std.sys.Host}{
+        let data=std.sys.Fs.read("archive-source.bin")?
+        let .Ok(s)=open_archive(data,unhex(b"27a1673fe21f4bb2a01d1c04745a28d48737b0291a0ce3f47992eadd532c70a2")) else{assert false;return}
+        let .Ok(d)=archive_geometry(s,2200) else{assert false;return}
+        let .Ok(c)=archive_geometry(s,2604) else{assert false;return}
+        let .Ok(m)=compare_archive_full_rules(s,d,c,2653,3055) else{assert false;return}
+        assert m.reason is .SuperiorCommon;assert m.level==.Some(0u64)&&m.common==s.rows[2200].id&&m.defender_total==wnum(630074071)&&m.challenger_total==wnum(872935932)&&m.superior_conditional&&!m.current_adoption_allowed
+        let .Ok(b)=compare_archive_full_rules(s,c,d,3055,2653) else{assert false;return};assert b.reason is .InsufficientCommon;assert !b.superior_conditional
+        let .Ok(eq)=compare_archive_full_rules(s,c,c,3055,3055) else{assert false;return};assert eq.reason is .InsufficientCommon;assert !eq.superior_conditional
+        let .Ok(shallow1)=archive_geometry(s,1) else{assert false;return}
+        let .Ok(shallow2)=archive_geometry(s,2) else{assert false;return}
+        // Actual original shallow full-rooted geometry, isolated numeric
+        // zero-period exercise (not a relay claim, no new pruning point).
+        let .Ok(sh)=math_compare(s,shallow1,s,shallow2,wnum(0),wnum(0)) else{assert false;return}
+        assert sh.reason is .NotEnoughHeaders;assert !sh.superior_conditional&&!sh.current_adoption_allowed
+        let .Ok(p)=archive_geometry(s,206) else{assert false;return}
+        // Actual source canonical header pool deliberately reversed to exercise
+        // index remapping independently from proof's source-table positions.
+        let actual:Vec<kaspa.peerheader.HeaderWitness>=[];let seen=Vec.filled(s.rows.len(),false)
+        for z in p.levels[0]{seen[z.row]=true}
+        let offset:u64=16
+        for j in 0..207{
+            let n=uint(data,offset+33,4) ?? 0
+            if seen[j]{
+                let id=bytes(data[offset..offset+32]);let raw=bytes(data[offset+37..offset+37+n])
+                let .Some(h)=kaspa.header.parse_preimage(raw) else{assert false;return}
+                actual.push(kaspa.peerheader.HeaderWitness{header:h,canonical:raw,hash:id})
+            }
+            offset+=37+n
+        }
+        let reversed:Vec<kaspa.peerheader.HeaderWitness>=[];let pos=Vec.filled(s.rows.len(),s.rows.len())
+        for i in 0..actual.len(){
+            let w=actual[actual.len()-1-i];reversed.push(w.clone())
+            for j in 0..207{if s.rows[j].id==w.hash{pos[j]=i}}
+        }
+        let levels:Vec<Vec<u64>>=[]
+        for l in p.levels{
+            let q:Vec<u64>=[];for v in l{q.push(pos[v.row])};levels.push(q)
+        }
+        let .Ok(wire_p)=from_archived_projection(s,reversed,levels,s.rows[206].id) else{assert false;return}
+        assert summary(wire_p).digest==summary(p).digest
+        levels[0][0]=levels[0][1]
+        assert from_archived_projection(s,reversed,levels,s.rows[206].id) is .Err(_)
+        let .Ok(a)=archive_apply_geometry(s,p) else{assert false;return}
+        let x=archive_snapshot()
+        let .Ok(v)=verify_archive_snapshot(s,p,a,x,archive_snapshot_pin_expected()) else{assert false;return}
+        let report=archive_snapshot_report(v)
+        assert report.scope is .OriginalCustom450SkipPow
+        assert report.point==archive_point_expected()&&report.expected_utxo_root==archive_root_expected()&&report.expected_sequence==archive_seq_expected()
+        assert report.utxo_rows==198&&report.smt_lanes==1&&report.smt_root==archive_smt_root_expected()&&report.archive_shortcut==archive_shortcut_expected()
+        assert report.utxo_root_matches&&report.sequence_matches&&report.selected_history_bound&&!report.current_historical_context_authenticated&&!report.current_import_allowed
+        assert archive_snapshot_source_pin(v)==archive_snapshot_pin_expected()
+        x.shortcut_wire=x.parent_wire.clone();let .Some(pin)=archive_snapshot_pin(x) else{assert false;return}
+        assert verify_archive_snapshot(s,p,a,x,pin) is .Err(.Snapshot)
+        assert current_adoption(p) is .Err(.WrongScope)
+    }
+}

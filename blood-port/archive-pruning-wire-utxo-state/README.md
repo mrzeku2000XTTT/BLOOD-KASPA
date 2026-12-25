@@ -1,0 +1,21 @@
+# Original historical point602 canonical candidate + actual reconstructed accepted-state UTXO wire
+
+Pinned Rusty Kaspa v2.3.0 commit `2607c4629fe3eddad4e957247c6955358fc96e04`, Blood0.0.22, exact original Custom450 Devnet skip-PoW public archived source. No captured historical peer snapshot, no MLS authentication, no new networking, current proof/status, mining, funds or actual snapshot import. Read-only native diagnostic evidence.
+
+Prior actual historical canonical header reference and reconstructed original proof candidate `archive-pruning-wire-history` opaque HistoricalReview:
+- Actual known original source1200 pin `6433399f4bb735394818ce02a6cd92453231846e7685a72791a26cb9398abf25` and original point602 first pointer1052, history [0,206,402,602].
+- Exact historical proof wire candidate pin `a8a2bb2f5df28abeba27792a2577661f83dbadd851ee2f0b3ee712bdc9f1b8fd`, 255 original profile levels, all canonical headers and actual failed non-genesis fixed proofs under skip-PoW, no current profile or MLS authority.
+- Point602 canonical original identity `7ddaaf364afb5815425ecf163fd60d25bc6f78570e386b66110c725607d5808c`, original header UTXO root `f975b3bf10b3768557b7e66fc5a8e3ec04d275346672cdd3e45d5247806d3085`, sequence `14d6383abd710fc21e602754e9255244031803bafef8ed30822553994bf55331`.
+
+Independent original public source arithmetic/crypto oracle replays actual accepted-past state through602: 603 actual header/body root matches, 391 unique original actual signature verifications and1124 accepted source evaluations, zero declines. All987 original typed UTXO rows independently reconstructed, original MuHash and typed-state digest `ffe22de1d3095d116e1a474a40820446248517f678798ecfe59df3d932e5f081` exactly equal earlier verified **native** point602 archival full state receipt SHA `67f47b89c36dc2dc701acb3eb89edb80a97e199adb90f4701b9c43523503dd13`. This actual original accepted state includes ordinary era, not fabricated sample rows.
+
+Independent original-schema protoc sorts those 987 original rows by actual variable-width canonical database key, builds one genuine original-row short data chunk (field25) and terminal field34, 90,332 bytes, wire digest `146bb01f670143fda69ad7a1b9f14148d6c75d535a3776d91e7fb327c145e47e`. Reconstructed from actual source; NOT captured network bytes. No ACK required for one short chunk.
+
+Native composition `kaspa.archive_pruning_wire_utxo.review(historical:HistoricalReview,frames)->Result<SnapshotReview,Error>`:
+1. Require exact sealed original historical wire candidate, source point/root/sequence and historical pointer metadata. Current/MLS/live flags must remain false.
+2. Pin exact two original-row reconstructed stream frames. Native decode all actual 987 rows using byte-identical prior `pruning-utxo-import/chunk.blood`; re-encode exact original protoc payload byte-for-byte.
+3. Independently compute aggregate sorted fixed-width canonical UTXO typed-state preimage digest and require original/native previous value. This digest ordering is explicitly distinct from database variable-width key ordering.
+4. Stage original `peer-pruning-wire-sync` read-only UTXO observer suffix without mutation, bound to exact archival root above. Check actual row order, one-short-chunk/Done cadence, incremental MuHash, exact root and row/chunk/ack results.
+5. Opaque diagnostic SnapshotReview, no actual importer or persistence module staged; `request_network_adoption` always refuses. Neither wire receipt nor self-declared root can issue live/MLS authorization.
+
+Source-only exact prior historical header observer stage, exact original UTXO parser/encoder and observer suffix; no modifications to earlier source/current wire profile. Raw fixture 177KiB directly checked in. `python generate.py --check` uses same independent actual original source oracle and original protoc schema. `ENGINE=vm bash run_tests.sh`, `ENGINE=native bash run_tests.sh`, `ENGINE=privacy bash run_tests.sh` with Blood0.0.22 and Clang/LLD19.1.7 offline. Native2/2, VM1/1, privacy2, check/lint0. VM uses one exact original row submessage extracted from original genuine-state reconstructed payload, then Done against original full root must fail (never claims full VM proof). See verification.log for reproduction receipts.

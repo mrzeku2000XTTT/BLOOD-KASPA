@@ -1,0 +1,33 @@
+"""Stage unchanged sibling package sources in an offline declared workspace."""
+from pathlib import Path
+import hashlib,os,shutil,subprocess,sys,tempfile
+HERE=Path(__file__).resolve().parent
+NAMES=[
+ "utxo-state","storage-mass","transaction-validation",
+ "peer-block-body-transport/body","peer-block-body-transport/deps/transaction-codec",
+ "peer-block-body-transport/deps/merkle","peer-block-body-transport/deps/peer-header/transport",
+ "peer-block-body-transport/deps/peer-header/deps/header-parser",
+ "accepted-tx-state","coinbase-context-validation",
+]
+exe=str(Path(sys.argv[1]).resolve())
+engine=sys.argv[2] if len(sys.argv)>2 else "vm"
+assert engine in ("vm","native","check")
+with tempfile.TemporaryDirectory(prefix="blood-reward-state-",dir=os.environ.get("TMPDIR") or HERE.parent.parent.parent) as name:
+    dest=Path(name)
+    tmp=dest/"tmp";tmp.mkdir()
+    env=dict(os.environ,TMPDIR=str(tmp),BLOOD_PKG_CACHE=str(dest/"pkg-cache"),BLOOD_OFFLINE="1",BLOOD_TOOLCHAIN_AUTO="0",BLOOD_NO_VERDICT_CACHE="1")
+    members=[]
+    for dirname in NAMES:
+        target=dest/dirname;target.mkdir(parents=True);members.append(dirname)
+        for file in sorted((HERE.parent/dirname).glob("*.blood")):
+            if file.name.endswith("_tests.blood") or file.name in ("tests.blood","fixtures.blood","protoc_vectors.blood"):continue
+            shutil.copyfile(file,target/file.name)
+            assert (target/file.name).read_bytes()==file.read_bytes()
+            print(dirname+"/"+file.name+" sha256="+hashlib.sha256(file.read_bytes()).hexdigest(),flush=True)
+    adapter=dest/"adapter";adapter.mkdir();members.append("adapter")
+    for file in HERE.glob("*.blood"):shutil.copyfile(file,adapter/file.name)
+    (dest/"workspace.blood").write_text("Workspace { members: ["+",".join('"'+p+'"' for p in members)+"] }\n")
+    subprocess.run([exe,"check"],cwd=dest,env=env,check=True)
+    subprocess.run([exe,"lint","adapter"],cwd=dest,env=env,check=True)
+    if engine!="check":
+        subprocess.run([exe,"test","adapter","--engine",engine,"--timeout","180"],cwd=dest,env=env,check=True)

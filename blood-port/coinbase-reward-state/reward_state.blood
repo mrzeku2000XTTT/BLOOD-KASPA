@@ -1,0 +1,283 @@
+// Offline reward state linkage for an explicitly trusted complete mergeset.
+// No transaction creation/admission, network, keys, funds or mining.
+namespace kaspa.coinbase_reward_state
+
+pub struct BlockSource {
+    pub block_id:Vec<u8>,
+    pub header_preimage:Vec<u8>,
+    pub body_wire:Vec<u8>
+}
+pub struct AcceptedSlot {
+    pub index:u64,
+    pub tx:kaspa.acceptedstate.Accepted
+}
+pub struct MemberContext {
+    pub source:BlockSource,
+    pub complete_acceptance:bool,
+    pub accepted_slots:Vec<AcceptedSlot>
+}
+pub struct MergesetContext {
+    pub complete_membership:bool,
+    pub selected_parent:Vec<u8>,
+    pub ghostdag_blue_score:u64,
+    pub consensus_order:Vec<Vec<u8>>,
+    pub blue_order:Vec<Vec<u8>>,
+    pub red_order:Vec<Vec<u8>>,
+    pub non_daa:Vec<Vec<u8>>,
+    pub members:Vec<MemberContext>
+}
+pub struct DerivedReward {
+    pub block_id:Vec<u8>,
+    pub subsidy:u64,
+    pub total_fees:u64,
+    pub script_version:u16,
+    pub script:Vec<u8>,
+    pub non_daa:bool,
+    pub accepted_count:u64
+}
+pub struct Receipt {
+    pub state:kaspa.acceptedstate.ResultState,
+    pub ordered_rewards:Vec<DerivedReward>,
+    pub coinbase:kaspa.coinbase_context.Receipt
+}
+@derive(Copy)
+pub enum Error {
+    IncompleteContext, Bound, Membership, Order, BlockHash, BodyHash,
+    BodyShape, SourceCoinbase, SourceSubsidy, CurrentParent, DaaMembership, DaaScore, AcceptedSlot,
+    AcceptedMissing, AcceptedChained, FeeOverflow,
+    Replay(kaspa.acceptedstate.Error),
+    CurrentCoinbase(kaspa.coinbase_context.Reject)
+}
+
+struct Linked {
+    header:kaspa.header.Header,
+    body:kaspa.peerblockbody.BodyWitness
+}
+struct Prepared {
+    id:Vec<u8>,
+    work:Vec<u8>,
+    subsidy:u64,
+    script_version:u16,
+    script:Vec<u8>,
+    non_daa:bool,
+    start:u64,
+    end:u64
+}
+
+fn copied(v:Vec<u8>)->Vec<u8> {v.clone()}
+fn find(list:Vec<Vec<u8>>,id:Vec<u8>)->Option<u64> {
+    for i in 0..list.len() {if list[i]==id {return .Some(i)}}
+    .None
+}
+fn member_index(list:Vec<MemberContext>,id:Vec<u8>)->Option<u64> {
+    for i in 0..list.len() {if list[i].source.block_id==id {return .Some(i)}}
+    .None
+}
+fn id_valid(id:Vec<u8>)->bool {id.len()==32 && id!=Vec.filled(32,0u8) && id!=Vec.filled(32,254u8)}
+fn is_coinbase(t:kaspa.txlab.Tx)->bool {
+    if t.subnet.len()!=20 || t.subnet[0]!=1 {return false}
+    for i in 1..20 {if t.subnet[i]!=0 {return false}}
+    true
+}
+fn unique_ids(ids:Vec<Vec<u8>>)->bool {
+    let found:Set<Vec<u8>>=Set.new<Vec<u8>>()
+    for id in ids {
+        if !id_valid(id) || !found.insert(copied(id)) {return false}
+    }
+    true
+}
+fn validate_membership(m:MergesetContext,cap:u64,k:u64)->Result<(),Error> {
+    if !m.complete_membership {return .Err(.IncompleteContext)}
+    let n=m.consensus_order.len()
+    if n==0 || n>cap || m.members.len()>cap || m.blue_order.len()>k+1 ||
+       m.red_order.len()>cap || m.non_daa.len()>cap {return .Err(.Bound)}
+    if m.members.len()!=n || m.blue_order.len()+m.red_order.len()!=n ||
+       m.blue_order.len()==0 {return .Err(.Membership)}
+    if m.consensus_order[0]!=m.selected_parent || m.blue_order[0]!=m.selected_parent {return .Err(.Order)}
+    if !unique_ids(m.consensus_order) || !unique_ids(m.blue_order) ||
+       !unique_ids(m.red_order) || !unique_ids(m.non_daa) {return .Err(.Membership)}
+    let seen:Set<Vec<u8>>=Set.new<Vec<u8>>()
+    for row in m.members {
+        if !id_valid(row.source.block_id) || find(m.consensus_order,row.source.block_id).is_none() ||
+            !seen.insert(copied(row.source.block_id)) {return .Err(.Membership)}
+        if !row.complete_acceptance {return .Err(.IncompleteContext)}
+    }
+    let b:u64=0
+    let r:u64=0
+    for id in m.consensus_order {
+        let blue=find(m.blue_order,id).is_some()
+        let red=find(m.red_order,id).is_some()
+        if blue==red {return .Err(.Membership)}
+        if blue {
+            if b>=m.blue_order.len() || m.blue_order[b]!=id {return .Err(.Order)}
+            b+=1
+        } else {
+            if r>=m.red_order.len() || m.red_order[r]!=id {return .Err(.Order)}
+            r+=1
+        }
+    }
+    for id in m.non_daa {if find(m.consensus_order,id).is_none() {return .Err(.Membership)}}
+    .Ok(())
+}
+fn compare(a:Vec<u8>,b:Vec<u8>)->std.Ordering {
+    for i in 0..a.len() {
+        if a[i]<b[i] {return .Less}
+        if a[i]>b[i] {return .Greater}
+    }
+    .Equal
+}
+fn sorted_pair(a:Prepared,b:Prepared)->bool {
+    let w=compare(a.work,b.work)
+    w is .Less || (w is .Equal && compare(a.id,b.id) is .Less)
+}
+fn linked(source:BlockSource,network:kaspa.consensus_params.Network)->Result<Linked,Error> {
+    if !id_valid(source.block_id) || source.header_preimage.len()>65536 ||
+        source.body_wire.len()>kaspa.acceptedstate.MAX_WIRE_TOTAL {return .Err(.Bound)}
+    let .Some(h)=kaspa.header.parse_preimage(source.header_preimage) else {return .Err(.BlockHash)}
+    if !kaspa.header.matches_preimage_hash(source.header_preimage,source.block_id) {return .Err(.BlockHash)}
+    // Current ordinary blocks only. Genesis/exceptions and historical
+    // eligibility remain outside this gate.
+    let core=kaspa.consensus_params.core_constants()
+    if h.version!=core.block_version || h.level_counts.len()==0 || h.level_counts[0]==0 ||
+       h.daa_score>kaspa.acceptedstate.MAX_SIGNED_DAA {return .Err(.BodyShape)}
+    let .Some(body)=kaspa.peerblockbody.decode_body(source.body_wire) else {return .Err(.BodyHash)}
+    if body.hash_merkle_root!=h.hash_merkle_root {return .Err(.BodyHash)}
+    if body.transactions.len()==0 || !is_coinbase(body.transactions[0].tx) {return .Err(.BodyShape)}
+    let p=kaspa.consensus_params.parameters(network)
+    let cb=body.transactions[0].tx
+    if cb.version!=core.tx_version_toccata || cb.inputs.len()!=0 || cb.lock_time!=0 ||
+       cb.gas!=0 || cb.storage_mass!=0 || cb.outputs.len()>p.blockrate.ghostdag_k+2 {return .Err(.SourceCoinbase)}
+    let ids:Set<Vec<u8>>=Set.new<Vec<u8>>()
+    for i in 0..body.transactions.len() {
+        let w=body.transactions[i]
+        if i!=0 && is_coinbase(w.tx) {return .Err(.BodyShape)}
+        if !ids.insert(copied(w.id)) {return .Err(.BodyShape)}
+    }
+    // All supplied bodies have been independently accepted; prohibit same-
+    // block chaining here too so sequential replay cannot accept a dependency
+    // Rust's parallel per-block validation would not see.
+    for w in body.transactions {
+        for input in w.tx.inputs {
+            for other in body.transactions {
+                if input.transaction_id==other.id && input.index.to_u64()<other.tx.outputs.len() {
+                    return .Err(.AcceptedChained)
+                }
+            }
+        }
+    }
+    .Ok(Linked{header:move h,body:move body})
+}
+fn check_coinbase_payload(network:kaspa.consensus_params.Network,l:Linked)->Result<kaspa.coinbase_reward.Payload,Error> {
+    let cb=l.body.transactions[0].tx
+    let .Valid(p)=kaspa.coinbase_reward.deserialize_payload(network,cb.payload) else {return .Err(.SourceCoinbase)}
+    if p.blue_score!=l.header.blue_score || p.subsidy!=kaspa.coinbase_reward.block_subsidy(network,l.header.daa_score) {
+        return .Err(.SourceSubsidy)
+    }
+    .Ok(move p)
+}
+
+pub fn replay_and_validate(network:kaspa.consensus_params.Network,base:kaspa.utxostate.State,
+    current:BlockSource,m:MergesetContext)->Result<Receipt,Error> {
+    let params=kaspa.consensus_params.parameters(network)
+    let check=validate_membership(m,params.blockrate.mergeset_size_limit,params.blockrate.ghostdag_k)
+    if check is .Err(e) {return .Err(e)}
+    let linked_current=linked(current,network)
+    if linked_current is .Err(e) {return .Err(e)}
+    let .Ok(now)=linked_current else {return .Err(.BodyHash)}
+    if find(m.consensus_order,current.block_id).is_some() {return .Err(.Membership)}
+    if !id_valid(m.selected_parent) || now.header.parents.len()<32 ||
+        now.header.parents[0..32]!=m.selected_parent {return .Err(.CurrentParent)}
+    if now.header.blue_score!=m.ghostdag_blue_score {return .Err(.Order)}
+    let total_bytes=current.header_preimage.len()+current.body_wire.len()
+    if total_bytes>kaspa.acceptedstate.MAX_WIRE_TOTAL {return .Err(.Bound)}
+    let claims:Vec<kaspa.acceptedstate.Accepted>=[]
+    let prepared:Vec<Prepared>=[]
+    let window=kaspa.consensus_params.difficulty_window_block_units(params)
+    let threshold=if m.ghostdag_blue_score>window {m.ghostdag_blue_score-window} else {0}
+    for i in 0..m.consensus_order.len() {
+        let .Some(mi)=member_index(m.members,m.consensus_order[i]) else {return .Err(.Membership)}
+        let member=m.members[mi]
+        if member.source.header_preimage.len()>kaspa.acceptedstate.MAX_WIRE_TOTAL-total_bytes {return .Err(.Bound)}
+        total_bytes+=member.source.header_preimage.len()
+        if member.source.body_wire.len()>kaspa.acceptedstate.MAX_WIRE_TOTAL-total_bytes {return .Err(.Bound)}
+        total_bytes+=member.source.body_wire.len()
+        let result=linked(member.source,network)
+        if result is .Err(e) {return .Err(e)}
+        let .Ok(l)=result else {return .Err(.BodyHash)}
+        if i==0 {
+            // Pinned GHOSTDAG blue score and ordinary DAA score accounting.
+            let eligible=m.consensus_order.len()-m.non_daa.len()
+            if m.blue_order.len()>std.u64.MAX-l.header.blue_score ||
+                l.header.blue_score+m.blue_order.len()!=now.header.blue_score {return .Err(.Order)}
+            if eligible>std.u64.MAX-l.header.daa_score ||
+                l.header.daa_score+eligible!=now.header.daa_score {return .Err(.DaaScore)}
+        }
+        let excluded=find(m.non_daa,member.source.block_id).is_some()
+        if excluded!=(l.header.blue_score<threshold) {return .Err(.DaaMembership)}
+        let p_result=check_coinbase_payload(network,l)
+        if p_result is .Err(e) {return .Err(e)}
+        let .Ok(p)=p_result else {return .Err(.SourceCoinbase)}
+        if member.accepted_slots.len()>kaspa.acceptedstate.MAX_ACCEPTED-claims.len() {return .Err(.Bound)}
+        if i==0 && member.accepted_slots.len()!=l.body.transactions.len() {return .Err(.AcceptedMissing)}
+        let start=claims.len()
+        let prev:u64=0
+        for j in 0..member.accepted_slots.len() {
+            let slot=member.accepted_slots[j]
+            if slot.index>=l.body.transactions.len() || (j!=0 && slot.index<=prev) ||
+                (i==0 && slot.index!=j) || (i!=0 && slot.index==0) {return .Err(.AcceptedSlot)}
+            prev=slot.index
+            let w=l.body.transactions[slot.index]
+            if w.id!=slot.tx.id || w.full_hash!=slot.tx.full_hash {return .Err(.AcceptedSlot)}
+            claims.push(slot.tx.clone())
+        }
+        prepared.push(Prepared{id:copied(member.source.block_id),work:copied(l.header.blue_work_be),
+            subsidy:p.subsidy,script_version:p.script_version,script:copied(p.script_public_key),
+            non_daa:excluded,start:start,end:claims.len()})
+        // Selected parent first, then increasing blue work/raw hash.
+        if i>1 && !sorted_pair(prepared[i-1],prepared[i]) {return .Err(.Order)}
+    }
+    if claims.len()==0 {return .Err(.AcceptedMissing)}
+    // The caller supplies a trusted full acceptance sequence, not fee
+    // totals. Reuse actual UTXO-populated validation/replay of every slot;
+    // that component recomputes fees from consumed vs. produced amounts.
+    let ctx=kaspa.acceptedstate.Context{pov_daa_score:now.header.daa_score,
+        coinbase_maturity:params.blockrate.coinbase_maturity,byte_mass:params.mass_per_tx_byte,
+        script_mass:params.mass_per_script_pub_key_byte,storage_parameter:params.storage_mass_parameter}
+    let replayed=kaspa.acceptedstate.replay(base,claims,ctx)
+    if replayed is .Err(e) {return .Err(.Replay(e))}
+    let .Ok(state)=replayed else {return .Err(.Replay(.StateRejected))}
+    if state.receipts.len()!=claims.len() {return .Err(.AcceptedMissing)}
+    let rows:Vec<DerivedReward>=[]
+    let blue:Vec<kaspa.coinbase_context.BlueWitness>=[]
+    let red:Vec<kaspa.coinbase_reward.RewardRecord>=[]
+    let total_fees:u64=0
+    for p in prepared {
+        let block_fee:u64=0
+        for j in p.start..p.end {
+            let receipt=state.receipts[j]
+            if receipt.id!=claims[j].id || receipt.full_hash!=claims[j].full_hash {return .Err(.AcceptedSlot)}
+            if j==0 && receipt.fee!=0 {return .Err(.AcceptedSlot)}
+            if receipt.fee>std.u64.MAX-block_fee {return .Err(.FeeOverflow)}
+            block_fee+=receipt.fee
+        }
+        if block_fee>std.u64.MAX-total_fees {return .Err(.FeeOverflow)}
+        total_fees+=block_fee
+        let reward=kaspa.coinbase_reward.RewardRecord{block_id:copied(p.id),subsidy:p.subsidy,total_fees:block_fee,non_daa:p.non_daa}
+        if find(m.blue_order,p.id).is_some() {
+            blue.push(kaspa.coinbase_context.BlueWitness{reward:move reward,script_version:p.script_version,script_public_key:copied(p.script)})
+        } else {
+            red.push(move reward)
+        }
+        rows.push(DerivedReward{block_id:copied(p.id),subsidy:p.subsidy,total_fees:block_fee,script_version:p.script_version,
+            script:copied(p.script),non_daa:p.non_daa,accepted_count:p.end-p.start})
+    }
+    if total_fees!=state.total_fees {return .Err(.FeeOverflow)}
+    let cb=now.body.transactions[0]
+    let coinbase_ctx=kaspa.coinbase_context.TrustedContext{complete_reward_context:true,
+        header_blue_score:now.header.blue_score,ghostdag_blue_score:m.ghostdag_blue_score,
+        daa_score:now.header.daa_score,expected_full_hash:copied(cb.full_hash)}
+    let outcome=kaspa.coinbase_context.validate(network,cb.canonical,coinbase_ctx,blue,red)
+    if outcome is .Rejected(e) {return .Err(.CurrentCoinbase(e))}
+    let .Accepted(cb_receipt)=outcome else {return .Err(.CurrentCoinbase(.Malformed))}
+    .Ok(Receipt{state:move state,ordered_rewards:move rows,coinbase:move cb_receipt})
+}

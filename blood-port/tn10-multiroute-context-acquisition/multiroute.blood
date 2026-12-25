@@ -1,0 +1,236 @@
+// Multi-route actual retained-source acquisition. Existing strict
+// Progress/Coordinator, nonlinear dependency driver and disk plan remain
+// the only state/proof engines; this layer batches their real actions
+// and audits every visible target against the independently pinned pool.
+namespace kaspa.tn10_multiroute
+@derive(Copy,Eq)
+pub enum Error{Bounds,Binding,Reference,Context,Route,Phase,WrongBody,Progress(kaspa.tn10_sync_progress.Error),Driver(kaspa.dependency_context.Error)}
+pub struct Reference{
+    priv bundle:kaspa.tn10_bundle.VerifiedBundle,priv rows:Vec<kaspa.tn10_bundle.Input>,priv pin:Vec<u8>,priv clock:u64
+}
+pub struct Slot{
+    pub route:u32,pub id:Vec<u8>,pub state:kaspa.tn10_relay_intake.State,
+    pub captured_header_available:bool,pub primary_dependency:bool,pub affected_targets:Vec<Vec<u8>>,
+    pub first_awaiting_on_route:bool,pub blocked_by_prior_reply:bool
+}
+pub struct Action{
+    pub route:Option<u32>,pub id:Vec<u8>,pub can_commit_staged:bool,pub awaiting_uncaptured:u64,
+    pub awaiting_captured_blocked:u64,pub can_retire:bool,pub transmission_allowed:bool
+}
+pub struct View{
+    pub reference_pin:Vec<u8>,pub source_pin:Vec<u8>,pub checkpoint_pin:Vec<u8>,pub target:Vec<u8>,
+    pub closure_pin:Vec<u8>,pub phase_pin:Vec<u8>,pub visible_count:u64,pub reference_count:u64,
+    pub targets:Vec<kaspa.dependency_context.Report>,pub external_direct:Vec<Vec<u8>>,pub external_higher:Vec<Vec<u8>>,
+    pub declared_pruning:Vec<Vec<u8>>,pub captured_missing_direct:Vec<Vec<u8>>,pub uncaptured_missing_direct:Vec<Vec<u8>>,
+    pub route_slots:Vec<Slot>,pub action:Action,pub staged_count:u64,pub high_water:u32,pub events:u64,
+    pub nonlinear_context_count:u64,pub actual_history_authorized:bool,pub current_admission:bool,pub active_utxo:bool
+}
+pub struct Session{
+    priv root:kaspa.dependency_context.Root,priv reference:Reference,
+    priv driver:kaspa.dependency_context.Session,priv progress:kaspa.tn10_sync_progress.Progress,priv view:View
+}
+priv fn bytes(a:[u8])->Vec<u8>{let b:Vec<u8>=[];b.push_bytes(a);move b}
+priv fn le(mut b:Vec<u8>,v:u64){for i in 0..8{b.push(((v>>(8*i))&255).to_u8())}}
+priv fn append(mut b:Vec<u8>,a:[u8]){b.push_bytes(a)}
+priv fn cmp(a:[u8],b:[u8])->std.Ordering{for j in 0..32{if a[j]<b[j]{return .Less};if a[j]>b[j]{return .Greater}};.Equal}
+priv fn sort(mut out:Vec<Vec<u8>>){out.sort_by{a,b=>cmp(a,b)}}
+priv fn unique(mut dst:Vec<Vec<u8>>,src:[Vec<u8>]){
+    for id in src{if !dst.contains(id){dst.push(id.clone())}}
+}
+priv fn locate(rows:[kaspa.tn10_bundle.Input],id:[u8])->Option<u64>{
+    for j in 0..rows.len(){if rows[j].id==id{return .Some(j)}};.None
+}
+priv fn contains_set(ids:[Vec<u8>],id:[u8])->bool{
+    for x in ids{if x==id{return true}};false
+}
+priv fn same_set(a:[Vec<u8>],b:[Vec<u8>])->bool{
+    if a.len()!=b.len(){return false};for x in a{if !contains_set(b,x){return false}};true
+}
+priv fn roster(mut b:Vec<u8>,a:[Vec<u8>]){le(mut b,a.len());for x in a{append(mut b,x)}}
+pub fn open_reference(bundle:kaspa.tn10_bundle.VerifiedBundle,rows:[kaspa.tn10_bundle.Input],
+    independent_pin:[u8])->Result<Reference,Error>{
+    if independent_pin.len()!=32||rows.len()==0||rows.len()>512||rows.len()!=kaspa.tn10_bundle.count(bundle){return .Err(.Bounds)}
+    let .Some(pin)=kaspa.tn10_bundle.bundle_pin(rows) else{return .Err(.Reference)}
+    if pin!=independent_pin||pin!=kaspa.tn10_bundle.committed_pin(bundle){return .Err(.Reference)}
+    let .Ok(w)=kaspa.tn10_bundle.context_for(bundle,rows[0]) else{return .Err(.Reference)}
+    if !w.proof.passed_declared_target||w.live_admission_allowed||w.predecessor_status_authenticated{return .Err(.Reference)}
+    let input:Vec<kaspa.tn10_bundle.Input>=[];for v in rows{input.push(v.clone())}
+    .Ok(Reference{bundle:bundle.clone(),rows:input,pin:pin,clock:w.replay_clock_ms})
+}
+priv fn covers(r:Reference,src:[kaspa.tn10_bundle.Input])->bool{
+    for x in src{
+        let .Some(i)=locate(r.rows,x.id) else{return false}
+        if r.rows[i].preimage!=x.preimage{return false}
+    };true
+}
+// The lookahead pool is only a verified public fixture inventory. Real
+// source rows are made visible exclusively by the immutable underlying
+// expansion after strict ordered wire response(s); no reveal shortcut.
+priv fn action(slots:[Slot],staged:u64)->Action{
+    let selected:Option<u32>=.None;let id:Vec<u8>=[];let outside:u64=0;let blocked:u64=0
+    // Prefer primary missing dependencies; otherwise any needed
+    // visible-row dependency which is the first awaiting item on its
+    // actual route. Never skip an earlier reply, even if uncaptured.
+    for r in slots{
+        if !(r.state is .Awaiting)||r.affected_targets.len()==0{continue}
+        if !r.captured_header_available{outside+=1;continue}
+        if !r.first_awaiting_on_route{blocked+=1;continue}
+        if r.affected_targets.len()>0&&r.primary_dependency&&selected.is_none(){selected=.Some(r.route);id=r.id.clone()}
+    }
+    if selected.is_none(){
+        for r in slots{
+            if r.state==.Awaiting&&r.captured_header_available&&r.first_awaiting_on_route&&r.affected_targets.len()>0{
+                selected=.Some(r.route);id=r.id.clone();break
+            }
+        }
+    }
+    Action{route:selected,id:id,can_commit_staged:staged>0,awaiting_uncaptured:outside,
+        awaiting_captured_blocked:blocked,can_retire:staged==0,transmission_allowed:false}
+}
+priv fn build(root:kaspa.dependency_context.Root,reference:Reference,p:kaspa.tn10_sync_progress.Progress,
+    expected_source:[u8],expected_checkpoint:[u8])->Result<Session,Error>{
+    let .Ok(s)=kaspa.tn10_sync_progress.inspect(p) else{return .Err(.Binding)}
+    if s.source_pin!=expected_source||s.checkpoint_pin!=expected_checkpoint||s.current_admission_allowed||
+        s.partial.actual_history_authenticated||s.partial.live_admission||s.partial.can_import_current_cache||
+        s.coordinator.active_current_utxo||!s.historical_routes_replay_only{return .Err(.Binding)}
+    let input=kaspa.tn10_sync_progress.current_inputs(p);let bundle=kaspa.tn10_sync_progress.current_bundle(p)
+    if input.len()==0||input.len()>32||!covers(reference,input){return .Err(.Reference)}
+    let .Ok(w)=kaspa.tn10_bundle.context_for(bundle,input[0]) else{return .Err(.Reference)}
+    if w.replay_clock_ms!=reference.clock{return .Err(.Reference)}
+    let .Ok(d)=kaspa.dependency_context.bind_progress(root,p,expected_source,expected_checkpoint) else{return .Err(.Context)}
+    let v=kaspa.dependency_context.view(d)
+    let targets:Vec<kaspa.dependency_context.Report>=[];let direct:Vec<Vec<u8>>=[];let higher:Vec<Vec<u8>>=[];let pruning:Vec<Vec<u8>>=[]
+    let total_ctx:u64=0
+    for x in input{
+        // The existing verifier recomputes actual target-local closure,
+        // matches both frontier and bundle, and invokes nonlinear
+        // context only for a genuinely rooted subset. No parallel solver.
+        let .Ok(q)=kaspa.dependency_context.evaluate_pool(root,bundle,input,expected_source,x.id) else{return .Err(.Context)}
+        let r=kaspa.dependency_context.report(q)
+        if r.target!=x.id||r.source_pin!=expected_source||r.root_context_pin!=v.report.root_context_pin||
+            r.live_admission||r.predecessor_body_status_authenticated||r.accepted_past_utxo_authenticated{return .Err(.Context)}
+        if x.id==s.target&&r.closure_pin!=v.report.closure_pin{return .Err(.Context)}
+        if r.target_context_token_available{total_ctx+=1}
+        unique(mut direct,r.missing_direct);unique(mut higher,r.missing_higher);unique(mut pruning,r.declared_non_genesis_pruning)
+        targets.push(r.clone())
+    }
+    sort(mut direct);sort(mut higher);sort(mut pruning)
+    let captured:Vec<Vec<u8>>=[];let external:Vec<Vec<u8>>=[]
+    for id in direct{if locate(reference.rows,id).is_some(){captured.push(id.clone())}else{external.push(id.clone())}}
+    let slots:Vec<Slot>=[];let routed_ids:Vec<Vec<u8>>=[];let prior:Vec<u32>=[];let staged:u64=0
+    let .Some(gen)=kaspa.genesis_bootstrap.bootstrap(.Testnet10) else{return .Err(.Binding)}
+    let genesis_id=kaspa.genesis_bootstrap.metadata(gen).genesis_hash
+    for r in s.routes{
+        if r.id.len()!=32||r.request_id==0||routed_ids.contains(r.id)||r.request_id>s.high_water{return .Err(.Binding)}
+        routed_ids.push(r.id.clone())
+        let affected:Vec<Vec<u8>>=[]
+        for t in targets{if t.missing_direct.contains(r.id){affected.push(t.target.clone())}}
+        // The prior scheduler treats genuine configured genesis as an
+        // external ID; this driver will not request it as a candidate.
+        if affected.len()==0&&r.id!=genesis_id{return .Err(.Binding)}
+        if r.state is .Staged{staged+=1}
+        let first=r.state==.Awaiting&&!prior.contains(r.request_id)
+        if r.state==.Awaiting{prior.push(r.request_id)}
+        slots.push(Slot{route:r.request_id,id:r.id.clone(),state:r.state,captured_header_available:locate(reference.rows,r.id).is_some(),
+            primary_dependency:v.report.missing_direct.contains(r.id),affected_targets:affected,
+            first_awaiting_on_route:first,blocked_by_prior_reply:r.state==.Awaiting&&!first})
+    }
+    if staged!=s.partial.staged_count{return .Err(.Binding)}
+    for id in direct{if !routed_ids.contains(id){return .Err(.Binding)}}
+    let a=action(slots,staged)
+    let cb=bytes(b"KBMUXC01");append(mut cb,reference.pin);append(mut cb,expected_source);append(mut cb,s.target)
+    le(mut cb,targets.len());for t in targets{append(mut cb,t.target);append(mut cb,t.closure_pin)}
+    for ids in [direct.clone(),higher.clone(),pruning.clone(),captured.clone(),external.clone()]{roster(mut cb,ids)}
+    let cp=bytes(std.crypto.sha256(cb))
+    let pb=bytes(b"KBMUXP01");append(mut pb,cp);append(mut pb,expected_checkpoint)
+    le(mut pb,s.events);le(mut pb,s.high_water.to_u64());le(mut pb,staged);le(mut pb,slots.len())
+    for z in slots{
+        le(mut pb,z.route.to_u64());append(mut pb,z.id)
+        pb.push(if z.state==.Staged{1u8}else{0u8});pb.push(if z.captured_header_available{1u8}else{0u8})
+        pb.push(if z.primary_dependency{1u8}else{0u8});pb.push(if z.first_awaiting_on_route{1u8}else{0u8});roster(mut pb,z.affected_targets)
+    }
+    let view=View{reference_pin:reference.pin.clone(),source_pin:bytes(expected_source),checkpoint_pin:bytes(expected_checkpoint),
+        target:s.target.clone(),closure_pin:cp,phase_pin:bytes(std.crypto.sha256(pb)),visible_count:input.len(),reference_count:reference.rows.len(),
+        targets:targets,external_direct:direct,external_higher:higher,declared_pruning:pruning,captured_missing_direct:captured,uncaptured_missing_direct:external,
+        route_slots:slots,action:a,staged_count:staged,high_water:s.high_water,events:s.events,nonlinear_context_count:total_ctx,
+        actual_history_authorized:false,current_admission:false,active_utxo:false}
+    .Ok(Session{root:root.clone(),reference:reference.clone(),driver:d,progress:p.clone(),view:view})
+}
+pub fn bind_progress(root:kaspa.dependency_context.Root,reference:Reference,p:kaspa.tn10_sync_progress.Progress,
+    expected_source:[u8],expected_checkpoint:[u8])->Result<Session,Error>{
+    build(root,reference,p,expected_source,expected_checkpoint)
+}
+pub fn bind_recovered(root:kaspa.dependency_context.Root,reference:Reference,r:kaspa.tn10_sync_progress.Recovered,
+    independent_generation:[u8],independent_catalog:[u8],expected_source:[u8],expected_checkpoint:[u8])->Result<Session,Error>{
+    if kaspa.tn10_sync_progress.generation_digest(r)!=independent_generation||kaspa.tn10_sync_progress.catalog_digest(r)!=independent_catalog{return .Err(.Binding)}
+    build(root,reference,kaspa.tn10_sync_progress.progress(r),expected_source,expected_checkpoint)
+}
+pub fn inspect(s:Session)->View{s.view.clone()}
+pub fn progress(s:Session)->kaspa.tn10_sync_progress.Progress{s.progress.clone()}
+pub fn driver(s:Session)->kaspa.dependency_context.Session{s.driver.clone()}
+priv fn rebind(s:Session,p:kaspa.tn10_sync_progress.Progress)->Result<Session,Error>{
+    let .Ok(v)=kaspa.tn10_sync_progress.inspect(p) else{return .Err(.Binding)}
+    if s.view.target!=v.target{return .Err(.Binding)}
+    build(s.root,s.reference,p,v.source_pin,v.checkpoint_pin)
+}
+// Continue any independently available existing route, even if another
+// route has already staged a reply. Each route must preserve exact
+// in-route response order. Both existing real sessions validate wire.
+pub fn stage(mut s:Session,wire:[u8])->Result<(),Error>{
+    let .Some(route)=s.view.action.route else{return .Err(.Phase)}
+    let id=s.view.action.id
+    let .Some(i)=locate(s.reference.rows,id) else{return .Err(.Reference)}
+    let .Some(env)=kaspa.peerstream.decode_envelope(wire,kaspa.tn10_relay_intake.MAX_RELAY_BYTES) else{return .Err(.Route)}
+    if env.payload_field!=2||env.response_id!=route||env.request_id!=0{return .Err(.Route)}
+    let .Some(b)=kaspa.peerblockbody.decode_block(env.payload) else{return .Err(.WrongBody)}
+    if b.header.hash!=id||b.header.canonical!=s.reference.rows[i].preimage{return .Err(.WrongBody)}
+    let .Ok(q)=kaspa.tn10_bundle.context_for(s.reference.bundle,s.reference.rows[i]) else{return .Err(.Reference)}
+    if q.proof.hash!=id||!q.proof.passed_declared_target||q.live_admission_allowed{return .Err(.Reference)}
+    let p=s.progress.clone();let r=kaspa.tn10_sync_progress.receive(mut p,wire)
+    if r is .Err(e){return .Err(.Progress(e))}
+    let .Ok(n)=rebind(s,p) else{return .Err(.Binding)}
+    if n.view.closure_pin!=s.view.closure_pin||n.view.checkpoint_pin!=s.view.checkpoint_pin||
+        n.view.phase_pin==s.view.phase_pin||n.view.staged_count!=s.view.staged_count+1||n.view.events!=s.view.events+1||
+        n.view.route_slots.len()!=s.view.route_slots.len()||n.view.high_water!=s.view.high_water{return .Err(.Binding)}
+    for j in 0..s.view.route_slots.len(){
+        let old=s.view.route_slots[j];let now=n.view.route_slots[j]
+        if old.id!=now.id||old.route!=now.route{return .Err(.Binding)}
+        if old.id==id{
+            if old.state!=.Awaiting||now.state!=.Staged{return .Err(.Binding)}
+        }else if old.state!=now.state{return .Err(.Binding)}
+    }
+    s=move n;.Ok(())
+}
+pub fn expand(mut s:Session,next:kaspa.tn10_sync_progress.Source,independent_expected_source:[u8],next_route:u32)->Result<(),Error>{
+    if s.view.staged_count==0||!s.view.action.can_commit_staged{return .Err(.Phase)}
+    if next_route<=s.view.high_water{return .Err(.Route)}
+    let staged:Vec<Vec<u8>>=[];for r in s.view.route_slots{if r.state is .Staged{staged.push(r.id.clone())}}
+    let p=s.progress.clone();let r=kaspa.tn10_sync_progress.expand(mut p,next,next_route)
+    if r is .Err(e){return .Err(.Progress(e))}
+    let .Ok(n)=rebind(s,p) else{return .Err(.Binding)}
+    if n.view.source_pin!=independent_expected_source||n.view.source_pin==s.view.source_pin||
+        n.view.closure_pin==s.view.closure_pin||n.view.visible_count!=s.view.visible_count+staged.len()||
+        n.view.staged_count!=0||n.view.high_water<next_route-1||n.view.events!=s.view.events+1{return .Err(.Binding)}
+    let old=kaspa.tn10_sync_progress.current_inputs(s.progress);let now=kaspa.tn10_sync_progress.current_inputs(p);let added:Vec<Vec<u8>>=[]
+    for x in now{
+        if locate(old,x.id) is .Some(j){if old[j].preimage!=x.preimage{return .Err(.Binding)}}
+        else{added.push(x.id.clone())}
+    }
+    if !same_set(added,staged){return .Err(.Binding)}
+    s=move n;.Ok(())
+}
+pub fn retire(mut s:Session,next_route:u32)->Result<(),Error>{
+    if s.view.staged_count!=0||!s.view.action.can_retire||next_route<=s.view.high_water{return .Err(.Route)}
+    let p=s.progress.clone();let r=kaspa.tn10_sync_progress.retire(mut p,next_route)
+    if r is .Err(e){return .Err(.Progress(e))}
+    let .Ok(n)=rebind(s,p) else{return .Err(.Binding)}
+    if n.view.closure_pin!=s.view.closure_pin||n.view.checkpoint_pin!=s.view.checkpoint_pin||
+        n.view.phase_pin==s.view.phase_pin||n.view.events!=s.view.events+1{return .Err(.Binding)}
+    s=move n;.Ok(())
+}
+pub fn prepare_persistence(s:Session,old:kaspa.tn10_sync_progress.Recovered,expected_generation:[u8],expected_catalog:[u8])
+    ->Result<kaspa.tn10_sync_progress.Plan,Error>{
+    let r=kaspa.dependency_context.prepare_persistence(s.driver,old,expected_generation,expected_catalog)
+    if r is .Err(e){return .Err(.Driver(e))}
+    let .Ok(p)=r else{return .Err(.Binding)};.Ok(p)
+}

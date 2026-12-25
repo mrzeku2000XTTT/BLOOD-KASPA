@@ -1,0 +1,113 @@
+// Keep exact predecessor state/branch only until final selected-parent use,
+// and exact requested checkpoints. All per-row frame and marker receipts remain.
+namespace kaspa.archive_scalable
+pub const END:u64=2054
+priv fn keep(row:u64)->bool{
+    for x in [316u64,402,602,641,645,657,802,855,1003,1052,1202,1252,1403,1452,1601,1652,1855,2054]{if x==row{return true}};false
+}
+pub fn replay(seed:kaspa.genesis_bootstrap.Bootstrap,source:Vec<kaspa.archive_context.SourceBlock>)->Result<Proof,Error>{
+    if !(kaspa.genesis_bootstrap.metadata(seed).network is .Devnet){return .Err(.Scope)}
+    if source.len()!=END{return .Err(.Bounds)}
+    let inputs:Vec<kaspa.scalable_context.SourceBlock>=[];let first:Vec<kaspa.archive_context.SourceBlock>=[]
+    for j in 0..source.len(){let s=source[j];inputs.push(kaspa.scalable_context.SourceBlock{id:s.id.clone(),header_preimage:s.header_preimage.clone(),body_wire:s.body_wire.clone()});if j<320{first.push(s.clone())}}
+    let z=kaspa.scalable_context.reconstruct(seed,inputs)
+    if z is .Err(e){return .Err(.Context(e))};let .Ok(context)=move z else{return .Err(.Bounds)}
+    let all=kaspa.scalable_context.rows(context);if all.len()!=END{return .Err(.Bounds)}
+    let last=Vec.filled(END+1,0u64)
+    for c in all{if c.window.selected>=c.row||c.pow_meets_target{return .Err(.Binding(c.row))};last[c.window.selected]=c.row}
+    let p=kaspa.archive_ordinary_later.replay(seed,first)
+    if p is .Err(e){return .Err(.Earlier(e))};let .Ok(prior)=move p else{return .Err(.Bounds)}
+    let .Some(base)=kaspa.archive_ordinary_later.state_rows(prior,316) else{return .Err(.State(316))}
+    let .Some(s)=canonical(source[315],316) else{return .Err(.Source(316))}
+    let bind=kaspa.scalable_transactions.bind_source(.Custom450,s,base)
+    if bind is .Err(e){return .Err(.Transactions(e))};let .Ok(b)=move bind else{return .Err(.State(316))}
+    if kaspa.scalable_transactions.root(b)!=all[315].declared_utxo_root||kaspa.scalable_transactions.block_id(b)!=all[315].id{return .Err(.State(316))}
+    let bounds:Vec<Option<kaspa.scalable_transactions.Bound>>=[.Some(move b),.None,.None,.None,.None]
+    let branches:Vec<Option<kaspa.active_sequence.Branch>>=[];let markers:Vec<kaspa.active_sequence.Marker>=[]
+    let states_live:u64=1;let branches_live:u64=0;let peak_states:u64=1;let peak_branches:u64=0
+    for row in 0..321{
+        let .Some(br)=kaspa.archive_ordinary_later.sequence_branch(prior,row) else{return .Err(.Sequence(row))}
+        let m=kaspa.active_sequence.tip(br)
+        if row>0{let a=all[row-1];if m.id!=a.id||m.sequence!=a.declared_sequence_root||m.blue!=a.blue_score{return .Err(.Sequence(row))}}
+        markers.push(m)
+        if last[row]>320{branches.push(.Some(br));branches_live+=1}else{branches.push(.None)}
+    }
+    peak_branches=branches_live
+    let .Some(engine)=kaspa.active_sequence.engine(200) else{return .Err(.Bounds)}
+    let frames:Vec<Frame>=[];let retained:Vec<u64>=[]
+    for row in 321..END+1{
+        let c=all[row-1];let sp=c.window.selected;let m=c.window.ordered_mergeset
+        if sp<316||sp>=row||sp-316>=bounds.len()||m.len()==0||m[0]!=sp||last[sp]<row{return .Err(.Binding(row))}
+        let .Some(parent)=bounds[sp-316] else{return .Err(.State(sp))}
+        if kaspa.scalable_transactions.at(parent)!=sp||kaspa.scalable_transactions.block_id(parent)!=all[sp-1].id||
+            kaspa.scalable_transactions.root(parent)!=all[sp-1].declared_utxo_root{return .Err(.State(row))}
+        let merge:Vec<kaspa.scalable_transactions.ArchiveBlock>=[]
+        for j in 1..m.len(){let k=m[j];if k==0||k>=row{return .Err(.Binding(row))};let .Some(s)=canonical(source[k-1],k) else{return .Err(.Source(k))};merge.push(s)}
+        let .Some(child)=canonical(source[row-1],row) else{return .Err(.Source(row))}
+        let z=kaspa.scalable_transactions.accept_child(parent,merge,child)
+        if z is .Err(e){return .Err(.Transactions(e))};let .Ok(p)=move z else{return .Err(.State(row))}
+        let next=kaspa.scalable_transactions.child_bound(p)
+        if kaspa.scalable_transactions.block_id(next)!=c.id||kaspa.scalable_transactions.at(next)!=row||kaspa.scalable_transactions.daa(next)!=c.window.daa_score||
+            kaspa.scalable_transactions.root(next)!=c.declared_utxo_root{return .Err(.State(row))}
+        let own=kaspa.scalable_transactions.own_spends(p)
+        if own.len()!=c.ordinary_unvalidated.len()||kaspa.scalable_transactions.declined_count(p)!=0{return .Err(.Source(row))}
+        for j in 0..own.len(){if !match_spend(own[j],c.ordinary_unvalidated[j],row,j+1){return .Err(.Source(row))}}
+        let .Some(src)=checked_sources(c,all,p) else{return .Err(.Source(row))}
+        let .Some(t)=checked_branch(engine,branches,markers,c,src) else{return .Err(.Sequence(row))}
+        let .Some((fees,_values))=reward(c,p) else{return .Err(.Reward(row))}
+        if fees.len()!=m.len(){return .Err(.Reward(row))}
+        let .Ok(branch)=kaspa.active_sequence.require_commit(t,c.declared_sequence_root) else{return .Err(.Sequence(row))}
+        if keep(row){
+            let .Some(raw)=canonical(source[row-1],row) else{return .Err(.Source(row))}
+            let state=kaspa.scalable_transactions.rows(next)
+            let .Ok(full)=kaspa.scalable_transactions.bind_source(.Custom450,raw,state) else{return .Err(.State(row))}
+            if kaspa.scalable_transactions.root(full)!=c.declared_utxo_root||kaspa.scalable_transactions.count(full)!=kaspa.scalable_transactions.count(next)||!equal_rows(kaspa.scalable_transactions.rows(full),kaspa.scalable_transactions.rows(next)){return .Err(.State(row))}
+            retained.push(row)
+        }
+        frames.push(Frame{row:row,id:c.id.clone(),selected:sp,ordered:m.clone(),root:c.declared_utxo_root.clone(),sequence:c.declared_sequence_root.clone(),
+            count:kaspa.scalable_transactions.count(next),accepted:kaspa.scalable_transactions.accepted_count(p),declined:kaspa.scalable_transactions.declined_count(p),own:own.len(),
+            fees:kaspa.scalable_transactions.fees(p),masses:kaspa.scalable_transactions.masses(p),body_context_checked:true})
+        markers.push(kaspa.active_sequence.tip(branch))
+        if last[row]>row||keep(row){bounds.push(.Some(move next));states_live+=1}else{bounds.push(.None)}
+        if last[row]>row{branches.push(.Some(move branch));branches_live+=1}else{branches.push(.None)}
+        if last[sp]==row{
+            if !keep(sp){bounds[sp-316]=.None;states_live-=1}
+            branches[sp]=.None;branches_live-=1
+        }
+        if states_live>peak_states{peak_states=states_live};if branches_live>peak_branches{peak_branches=branches_live}
+    }
+    if branches_live!=0||states_live!=retained.len()+1||peak_states>64||peak_branches>16{return .Err(.Bounds)}
+    .Ok(Proof{source:kaspa.scalable_context.source(context),prior:move prior,context:move context,frames:move frames,bounds:move bounds,retained:move retained,peak_states:peak_states,peak_branches:peak_branches})
+}
+pub fn frames(p:Proof)->Vec<Frame>{p.frames.clone()}
+pub fn at(p:Proof,row:u64)->Option<Frame>{if row<321||row>END{return .None};.Some(p.frames[row-321].clone())}
+pub fn context_at(p:Proof,row:u64)->Option<kaspa.scalable_context.ContextRow>{kaspa.scalable_context.at(p.context,row)}
+pub fn prune_at(p:Proof,row:u64)->Option<kaspa.scalable_context.PruneRow>{kaspa.scalable_context.pruning_at(p.context,row)}
+pub fn source(p:Proof)->Vec<u8>{p.source.clone()}
+pub fn retained(p:Proof)->Vec<u64>{p.retained.clone()}
+pub fn peak(p:Proof)->[u64;2]{[p.peak_states,p.peak_branches]}
+pub fn state_rows(p:Proof,row:u64)->Option<Vec<kaspa.utxostate.Record>>{
+    if row<321{return kaspa.archive_ordinary_later.state_rows(p.prior,row)}
+    if row>END{return .None};let .Some(b)=p.bounds[row-316] else{return .None};.Some(kaspa.scalable_transactions.rows(b))
+}
+pub struct StateReceipt{pub row:u64,pub id:Vec<u8>,pub root:Vec<u8>,pub sequence:Vec<u8>,pub count:u64,pub digest:Vec<u8>,pub skip_pow:bool,pub live_adoption_allowed:bool}
+pub fn state_receipt(p:Proof,row:u64)->Option<StateReceipt>{
+    let f=at(p,row)?;let r=state_rows(p,row)?;if !f.body_context_checked||r.len()!=f.count{return .None}
+    .Some(StateReceipt{row:row,id:f.id.clone(),root:f.root.clone(),sequence:f.sequence.clone(),count:f.count,digest:state_digest(r)?,skip_pow:true,live_adoption_allowed:false})
+}
+pub struct AdvanceReceipt{pub row:u64,pub old:u64,pub point:u64,pub selected:u64,pub history:Vec<u64>,pub ordered:Vec<u64>,pub state:StateReceipt,pub point_state:StateReceipt}
+pub fn advance_at(p:Proof,row:u64)->Option<AdvanceReceipt>{
+    let x=prune_at(p,row)?;let prior=prune_at(p,x.selected)?
+    if x.point<=320||prior.point>=x.point{return .None}
+    let history:Vec<u64>=[0];let prev:u64=0
+    for i in 1..row+1{
+        let h=prune_at(p,i)?;if h.point!=prev{if h.point==x.point&&i!=row{return .None};history.push(h.point);prev=h.point}
+    }
+    if history[history.len()-1]!=x.point||!kaspa.scalable_context.validate_history(p.context,x.point,row,history){return .None}
+    let ordered=kaspa.scalable_context.next_points(p.context,row,prior.point)?
+    if ordered!=[x.point]{return .None}
+    let a=state_receipt(p,row)?;let b=state_receipt(p,x.point)?;let c=context_at(p,row)?
+    if c.pruning_point!=b.id||a.id!=x.id{return .None}
+    .Some(AdvanceReceipt{row:row,old:prior.point,point:x.point,selected:x.selected,history:move history,ordered:move ordered,state:move a,point_state:move b})
+}
+pub fn request_network_adoption(_p:Proof)->Result<NetworkAdoption,Error>{.Err(.Scope)}

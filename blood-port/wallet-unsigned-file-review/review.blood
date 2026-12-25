@@ -1,0 +1,153 @@
+// Actual proof before any preimage review. No file-supplied UTXO claims or
+// PSKB id can issue a rooted capability. All inputs must be watched public
+// archive records and every output and exact fee explicitly expected.
+namespace kaspa.wallet_file
+
+pub struct Expected{recipient:str,change_address:str,amount:u64,fee:u64,fee_ceiling:u64}
+pub struct Preimage{index:u64,preimage:Vec<u8>,digest:Vec<u8>}
+pub struct Reviewed{
+    priv packet:Packet,priv draft:kaspa.rpc_transaction_admission.Draft,
+    priv row:u64,priv root:Vec<u8>,priv block_id:[u8;32],priv input_total:u64,priv fee:u64,
+    priv preimages:Vec<Preimage>
+}
+priv fn same_root(b:kaspa.historical_indexed.Bound,s:kaspa.utxo_availability.FullState)->bool{
+    let a=kaspa.utxo_availability.state_anchor(s)
+    kaspa.utxo_availability.anchor_scope(a)==kaspa.utxo_availability.Scope.ArchiveFixtureRoot&&
+    kaspa.utxo_availability.row(a)==kaspa.historical_indexed.at(b)&&
+    kaspa.utxo_availability.expected_root(a)==kaspa.historical_indexed.root(b)
+}
+priv fn proof(b:kaspa.historical_indexed.Bound,s:kaspa.utxo_availability.FullState,keys:[kaspa.utxo_availability.Key])->Result<kaspa.utxo_availability.Available,Error>{
+    if !same_root(b,s){return .Err(.WrongAnchor)}
+    let .Ok(p)=kaspa.utxo_availability.prove_available(s,keys) else{return .Err(.Unavailable)}
+    if !p.fixture_authenticated||p.live_admission_allowed||p.inputs.len()!=keys.len()||p.root!=kaspa.historical_indexed.root(b){return .Err(.WrongAnchor)}
+    .Ok(move p)
+}
+priv fn claim(r:kaspa.utxostate.Record)->Result<Claim,Error>{
+    let .Some(id)=a32(r.tx_id) else{return .Err(.RecordMismatch)}
+    if r.covenant_id.is_some()||r.script_version!=0||r.script.len()!=34||r.script[0]!=32||r.script[33]!=172{return .Err(.Unsupported)}
+    .Ok(Claim{id:id,index:r.index,amount:r.amount,script:r.script.clone(),daa:r.daa_score,coinbase:r.coinbase})
+}
+priv fn equal_claim(a:Claim,b:Claim)->bool{
+    a.id==b.id&&a.index==b.index&&a.amount==b.amount&&a.script==b.script&&a.daa==b.daa&&a.coinbase==b.coinbase
+}
+pub fn review_packet(p:Packet,b:kaspa.historical_indexed.Bound,s:kaspa.utxo_availability.FullState,
+    watch:kaspa.wallet_plan.Watch,e:Expected)->Result<Reviewed,Error>{
+    if kaspa.wallet_plan.network(watch)!=kaspa.wallet_readonly.Network.Devnet{return .Err(.WrongAnchor)}
+    if p.inputs.len()==0||p.inputs.len()>128||p.outputs.len()==0||p.outputs.len()>2{return .Err(.Bounds)}
+    if e.amount==0||e.fee==0||e.fee>e.fee_ceiling||e.recipient==e.change_address{return .Err(.ReviewPolicy)}
+    let .Ok(dest)=kaspa.wallet_readonly.script_for_address(.Devnet,e.recipient) else{return .Err(.ReviewPolicy)}
+    let .Ok(change)=kaspa.wallet_readonly.script_for_address(.Devnet,e.change_address) else{return .Err(.ReviewPolicy)}
+    let seen:std.BTreeMap<Vec<u8>,bool>=std.BTreeMap.new()
+    for addr in kaspa.wallet_plan.addresses(watch){
+        let .Ok(spk)=kaspa.wallet_readonly.script_for_address(.Devnet,addr) else{return .Err(.ReviewPolicy)}
+        seen.insert(spk.script.clone(),true)
+    }
+    if !seen.contains(change.script){return .Err(.ReviewPolicy)}
+    if p.outputs[0].amount!=e.amount||p.outputs[0].script!=dest.script{return .Err(.ReviewPolicy)}
+    if p.outputs.len()==2&&p.outputs[1].script!=change.script{return .Err(.ReviewPolicy)}
+    let keys:Vec<kaspa.utxo_availability.Key>=[]
+    for i in p.inputs{keys.push(kaspa.utxo_availability.Key{id:i.id,index:i.index})}
+    let actual=proof(b,s,keys)?
+    let tot:u64=0;let out:u64=0
+    let ina:Vec<u64>=[];let ins:Vec<u64>=[];let oa:Vec<u64>=[];let os:Vec<u64>=[]
+    let input:Vec<kaspa.txlab.Input>=[]
+    let digin:Vec<kaspa.script_crypto.PopulatedInput>=[]
+    let output:Vec<kaspa.txlab.Output>=[]
+    let digout:Vec<kaspa.script_crypto.Output>=[]
+    let daa=kaspa.historical_indexed.daa(b);let params=kaspa.wallet_readonly.parameters(.Devnet)
+    for j in 0..p.inputs.len(){
+        let r=actual.inputs[j];let x=claim(r)?
+        if !equal_claim(p.inputs[j],x){return .Err(.RecordMismatch)}
+        if !seen.contains(x.script)||!(kaspa.wallet_readonly.maturity(params,daa,x.daa,x.coinbase) is .Ok(.Confirmed))||
+          x.daa>daa||(x.coinbase&&daa-x.daa<200){return .Err(.ReviewPolicy)}
+        if x.amount==0||x.amount>kaspa.mass.max_sompi()-tot{return .Err(.Fee)}
+        tot+=x.amount;ina.push(x.amount);ins.push(x.script.len())
+        input.push(kaspa.txlab.Input{transaction_id:x.id.to_vec(),index:x.index,signature_script:[],sequence:0,sigops:1,budget:0})
+        digin.push(kaspa.script_crypto.PopulatedInput{txid:x.id,index:x.index,sequence:0,commit:.Sigops(1),
+             utxo_value:x.amount,utxo_script_version:0,utxo_script:x.script.clone()})
+    }
+    for j in 0..p.outputs.len(){
+        let x=p.outputs[j]
+        if x.amount==0||x.amount>tot-out{return .Err(.Fee)}
+        if !(kaspa.wallet_plan.sdk_output_dust(x.amount,x.script.len()) is .Ok(false))||
+          (j==1&&kaspa.wallet_plan.sdk_change_dust(x.amount)){return .Err(.ReviewPolicy)}
+        out+=x.amount;oa.push(x.amount);os.push(x.script.len())
+        output.push(kaspa.txlab.Output{value:x.amount,script_version:0,script:x.script.clone(),has_covenant:false})
+        digout.push(kaspa.script_crypto.Output{value:x.amount,script_version:0,script:x.script.clone(),covenant:.None})
+    }
+    if tot-out!=e.fee{return .Err(.Fee)}
+    let .Ok(estimate)=kaspa.wallet_plan.estimate_v0(ina,ins,oa,os) else{return .Err(.Mass)}
+    if estimate.compute>500000||estimate.transient>1000000||estimate.archive_storage>500000||estimate.sdk_storage>500000||
+       e.fee<estimate.min_relay_fee{return .Err(.Mass)}
+    let tx=kaspa.txlab.Tx{version:0,inputs:move input,outputs:move output,lock_time:0,subnet:[0u8;20].to_vec(),
+                        gas:0,payload:[],storage_mass:estimate.archive_storage}
+    let .Ok(d)=kaspa.rpc_transaction_admission.from_fields(tx) else{return .Err(.MalformedDraft)}
+    if kaspa.rpc_transaction_admission.id(d)!=p.id{return .Err(.IdMismatch)}
+    let .Ok(check)=kaspa.rpc_transaction_admission.review_fixture_economics(d,b,s) else{return .Err(.MalformedDraft)}
+    if check.input_total!=tot||check.output_total!=out||check.fee!=e.fee||
+       !check.storage_mass_matches||!check.coinbase_maturity_verified||!check.sequence_finalized||
+       check.signatures_verified||check.live_admission_allowed||
+       kaspa.rpc_transaction_admission.review(d).witness!=kaspa.rpc_transaction_admission.WitnessState.Unsigned{return .Err(.MalformedDraft)}
+    let dig=kaspa.script_crypto.DigestTx{version:0,inputs:move digin,outputs:move digout,lock_time:0,subnet:[0u8;20],gas:0,payload:[]}
+    let hashes:Vec<Preimage>=[]
+    // ALL only: never produce an ambiguous partial-commitment signing review.
+    for j in 0..p.inputs.len(){
+        let .Ok(pre)=kaspa.script_crypto.signature_preimage(dig,j,1) else{return .Err(.Digest)}
+        let .Ok(hash)=kaspa.script_crypto.schnorr_digest(dig,j,1) else{return .Err(.Digest)}
+        hashes.push(Preimage{index:j,preimage:move pre,digest:move hash})
+    }
+    .Ok(Reviewed{packet:p.clone(),draft:move d,row:kaspa.historical_indexed.at(b),root:kaspa.historical_indexed.root(b),
+       block_id:kaspa.historical_indexed.block_id(b),input_total:tot,fee:e.fee,preimages:move hashes})
+}
+// Export is a narrow translation of actual unsigned canonical fields;
+// the packet claims are sourced from the rooted snapshot, not caller rows.
+pub fn review_export(d:kaspa.rpc_transaction_admission.Draft,b:kaspa.historical_indexed.Bound,s:kaspa.utxo_availability.FullState,
+    w:kaspa.wallet_plan.Watch,e:Expected)->Result<Reviewed,Error>{
+    let f=kaspa.rpc_transaction_admission.fields(d)
+    if kaspa.rpc_transaction_admission.review(d).witness!=kaspa.rpc_transaction_admission.WitnessState.Unsigned||
+       f.version!=0||f.subnet!=[0u8;20]||f.lock_time!=0||f.gas!=0||f.payload.len()!=0{return .Err(.Unsupported)}
+    let keys:Vec<kaspa.utxo_availability.Key>=[]
+    for i in f.inputs{
+        let .Some(id)=a32(i.transaction_id) else{return .Err(.MalformedDraft)}
+        if i.sequence!=0||i.sigops!=1||i.budget!=0||i.signature_script.len()!=0{return .Err(.Unsupported)}
+        keys.push(kaspa.utxo_availability.Key{id:id,index:i.index})
+    }
+    let actual=proof(b,s,keys)?
+    let claims:Vec<Claim>=[]
+    for r in actual.inputs{claims.push(claim(r)?)}
+    let outs:Vec<Recipient>=[]
+    for o in f.outputs{
+        if o.script_version!=0||o.has_covenant{return .Err(.Unsupported)}
+        outs.push(Recipient{amount:o.value,script:o.script.clone()})
+    }
+    let p=Packet{id:kaspa.rpc_transaction_admission.id(d),inputs:move claims,outputs:move outs}
+    let r=review_packet(p,b,s,w,e)?
+    if kaspa.rpc_transaction_admission.canonical(r.draft)!=kaspa.rpc_transaction_admission.canonical(d){return .Err(.MalformedDraft)}
+    .Ok(move r)
+}
+pub fn reviewed_packet(r:Reviewed)->Packet{r.packet.clone()}
+pub fn reviewed_draft(r:Reviewed)->kaspa.rpc_transaction_admission.Draft{r.draft.clone()}
+pub fn reviewed_preimages(r:Reviewed)->Vec<Preimage>{r.preimages.clone()}
+pub fn reviewed_json(r:Reviewed)->str{
+    let keys="["
+    for j in 0..r.packet.inputs.len(){
+        if j>0{keys="${keys},"};let k=r.packet.inputs[j]
+        keys="${keys}{\"txid\":\"${hex(k.id)}\",\"index\":${k.index},\"amountSompi\":\"${k.amount}\",\"acceptingDaa\":${k.daa},\"coinbase\":${if k.coinbase{"true"}else{"false"}}}"
+    }
+    keys="${keys}]";let outputs="["
+    for j in 0..r.packet.outputs.len(){
+        if j>0{outputs="${outputs},"};let o=r.packet.outputs[j]
+        let address=kaspa.wallet_readonly.address_for_script(.Devnet,0,o.script)
+        let a=if address is .Ok(v){v}else{"invalid"}
+        outputs="${outputs}{\"address\":\"${a}\",\"amountSompi\":\"${o.amount}\",\"scriptPublicKey\":\"0000${hex(o.script)}\"}"
+    }
+    outputs="${outputs}]";let hashes="["
+    let preimages=reviewed_preimages(r)
+    for j in 0..preimages.len(){
+        if j>0{hashes="${hashes},"};let p=preimages[j]
+        hashes="${hashes}{\"input\":${p.index},\"sighashType\":1,\"preimageHex\":\"${hex(p.preimage)}\",\"digestHex\":\"${hex(p.digest)}\"}"
+    }
+    hashes="${hashes}]";let d=kaspa.rpc_transaction_admission.review(reviewed_draft(r))
+    "{\"scope\":\"public-archive-fixture-only\",\"network\":\"devnet-reference\",\"row\":${r.row},\"root\":\"${hex(r.root)}\",\"blockId\":\"${hex(r.block_id)}\",\"transactionId\":\"${hex(d.id)}\",\"unsignedFullHash\":\"${hex(d.full_hash)}\",\"canonicalUnsignedHex\":\"${hex(kaspa.rpc_transaction_admission.canonical(r.draft))}\",\"inputSompi\":\"${r.input_total}\",\"feeSompi\":\"${r.fee}\",\"storageMass\":${d.declared_storage_mass},\"inputs\":${keys},\"outputs\":${outputs},\"preimages\":${hashes},\"rootedFixtureInputs\":true,\"exactReviewPolicyMatched\":true,\"signaturesVerified\":false,\"ownershipVerified\":false,\"currentSpendability\":false,\"liveAdmissionAllowed\":false}"
+}
+

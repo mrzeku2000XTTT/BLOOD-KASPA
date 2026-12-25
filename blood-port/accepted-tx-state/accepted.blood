@@ -1,0 +1,252 @@
+// Offline, bounded replay of previously validated/accepted transactions.
+// NOT a validator or an authorization mechanism. Input witnesses must come
+// from the trusted consensus caller and match actual current UTXO entries.
+namespace kaspa.acceptedstate
+
+pub const MAX_ACCEPTED:u64=128
+pub const MAX_WIRE_TOTAL:u64=2097152
+pub const MAX_TOUCHED:u64=512
+pub const MAX_RECEIPT_PAYLOAD:u64=8388608
+pub const MAX_SIGNED_DAA:u64=9223372036854775807
+
+@derive(Copy)
+pub enum Error {
+    Bound, InvalidContext, Parse, WitnessMismatch, Isolation, DuplicateTx,
+    CoinbaseOrder, MissingInput, ImmatureCoinbase, SequenceLock, Amount,
+    FeeMismatch, StorageMass, NoncontextualMass, StateRejected
+}
+
+// These are caller attestations, not cryptographic/script validation.
+// The actual parser recomputes both hashes; exact prior UTXO witness and
+// expected fee are independently checked. Source block acceptance, lock
+// time, scripts, covenant rules, subsidy, and PoW/ordering are external.
+pub struct Accepted {
+    pub wire:Vec<u8>,
+    pub id:Vec<u8>,
+    pub full_hash:Vec<u8>,
+    pub inputs:Vec<kaspa.utxostate.Record>,
+    pub fee:u64
+}
+@derive(Copy)
+pub struct Context {
+    pub pov_daa_score:u64,
+    pub coinbase_maturity:u64,
+    pub byte_mass:u64,
+    pub script_mass:u64,
+    pub storage_parameter:u64
+}
+pub struct Receipt {
+    pub id:Vec<u8>,
+    pub full_hash:Vec<u8>,
+    pub fee:u64,
+    pub storage:u64,
+    pub compute:u64,
+    pub transient:u64,
+    pub diff:kaspa.utxostate.Diff
+}
+pub struct ResultState {
+    pub state:kaspa.utxostate.State,
+    pub net:kaspa.utxostate.Diff,
+    pub receipts:Vec<Receipt>,
+    pub total_fees:u64,
+    pub total_storage:u64,
+    pub total_compute:u64,
+    pub total_transient:u64
+}
+priv struct Point { id:Vec<u8>, index:u32 }
+
+pub fn ten_bps_context(pov:u64)->Context {
+    Context {pov_daa_score:pov,coinbase_maturity:1000,byte_mass:1,script_mass:10,
+             storage_parameter:kaspa.mass.storage_param()}
+}
+priv fn copy32(data:[u8])->Option<[u8;32]> {
+    if data.len()!=32 {return .None}
+    let out:[u8;32]=[0u8;32]
+    for i in 0..32 {out[i]=data[i]}
+    .Some(out)
+}
+priv fn copy20(data:[u8])->Option<[u8;20]> {
+    if data.len()!=20 {return .None}
+    let out:[u8;20]=[0u8;20]
+    for i in 0..20 {out[i]=data[i]}
+    .Some(out)
+}
+priv fn typed(tx:kaspa.txlab.Tx)->Option<kaspa.validation.Tx> {
+    let .Some(subnet)=copy20(tx.subnet) else {return .None}
+    let inputs:Vec<kaspa.validation.Input>=[]
+    let outputs:Vec<kaspa.validation.Output>=[]
+    for source in tx.inputs {
+        let .Some(id)=copy32(source.transaction_id) else {return .None}
+        let commit:kaspa.validation.Commit=if tx.version==0 {.Sigops(source.sigops)} else {.Budget(source.budget)}
+        inputs.push(kaspa.validation.Input {transaction_id:id,index:source.index,
+            signature_script:source.signature_script.clone(),sequence:source.sequence,commit:commit})
+    }
+    for out in tx.outputs {
+        if out.has_covenant {return .None}
+        outputs.push(kaspa.validation.Output {value:out.value,script_version:out.script_version,
+            script:out.script.clone(),covenant:.None})
+    }
+    .Some(kaspa.validation.Tx {version:tx.version,inputs:move inputs,outputs:move outputs,lock_time:tx.lock_time,
+        subnet:subnet,gas:tx.gas,payload:tx.payload.clone(),storage_mass:tx.storage_mass})
+}
+priv fn coinbase(tx:kaspa.txlab.Tx)->bool {
+    if tx.subnet.len()!=20 || tx.subnet[0]!=1 {return false}
+    for i in 1..20 {if tx.subnet[i]!=0 {return false}}
+    true
+}
+priv fn same(a:kaspa.utxostate.Record,b:kaspa.utxostate.Record)->bool {
+    a.tx_id==b.tx_id && a.index==b.index && a.amount==b.amount &&
+    a.script_version==b.script_version && a.script==b.script &&
+    a.daa_score==b.daa_score && a.coinbase==b.coinbase && a.covenant_id==b.covenant_id
+}
+priv fn add_checked(a:u64,b:u64)->Option<u64> {
+    if b>std.u64.MAX-a {return .None}
+    .Some(a+b)
+}
+priv fn witness_bytes(r:kaspa.utxostate.Record)->u64 {
+    r.tx_id.len()+r.script.len()+(if r.covenant_id.is_some() {32} else {0})
+}
+priv fn touch(mut points:Vec<Point>,row:kaspa.utxostate.Record)->bool {
+    for p in points {if p.id==row.tx_id && p.index==row.index {return true}}
+    if points.len()>=MAX_TOUCHED {return false}
+    points.push(Point {id:row.tx_id.clone(),index:row.index})
+    true
+}
+
+priv fn one(current:kaspa.utxostate.State, claim:Accepted, ctx:Context, slot:u64)->Result<Receipt,Error> {
+    let .Some(w)=kaspa.peerblockbody.decode_transaction(claim.wire) else {return .Err(.Parse)}
+    if w.id!=claim.id || w.full_hash!=claim.full_hash {return .Err(.WitnessMismatch)}
+    let tx=w.tx
+    let .Some(v)=typed(tx) else {return .Err(.Parse)}
+    let limits=kaspa.validation.default_limits()
+    if !(kaspa.validation.validate(v,limits) is .Ok) {return .Err(.Isolation)}
+    let cb=coinbase(tx)
+    // One selected-parent coinbase, optionally absent if caller supplies
+    // a subrange of an accepted order; never admit additional coinbases.
+    if cb && slot!=0 {return .Err(.CoinbaseOrder)}
+    if claim.inputs.len()!=tx.inputs.len() {return .Err(.WitnessMismatch)}
+    let remove:Vec<kaspa.utxostate.Record>=[]
+    let add:Vec<kaspa.utxostate.Record>=[]
+    let input_cells:Vec<kaspa.mass.Cell>=[]
+    let output_cells:Vec<kaspa.mass.Cell>=[]
+    let total_in:u64=0
+    let total_out:u64=0
+    for i in 0..tx.inputs.len() {
+        let prev=tx.inputs[i]
+        let .Some(r)=kaspa.utxostate.get(current,prev.transaction_id,prev.index) else {return .Err(.MissingInput)}
+        if !same(r,claim.inputs[i]) {return .Err(.WitnessMismatch)}
+        // Restrict to accepted, realistic signed-domain DAA scores. Rust
+        // casts to i64 in relative-lock test; refuse overflow rather than
+        // reproduce behavior outside network-scale score bounds.
+        if r.daa_score>MAX_SIGNED_DAA {return .Err(.InvalidContext)}
+        if r.coinbase {
+            let .Some(threshold)=add_checked(r.daa_score,ctx.coinbase_maturity) else {return .Err(.InvalidContext)}
+            if ctx.pov_daa_score<threshold {return .Err(.ImmatureCoinbase)}
+        }
+        if prev.sequence & (1u64<<63)==0 {
+            let delta=prev.sequence & 4294967295
+            if delta>MAX_SIGNED_DAA-r.daa_score {return .Err(.InvalidContext)}
+            if r.daa_score+delta>ctx.pov_daa_score {return .Err(.SequenceLock)}
+        }
+        if r.amount==0 || r.amount>kaspa.mass.max_sompi()-total_in {return .Err(.Amount)}
+        total_in+=r.amount
+        let .Some(plural)=kaspa.mass.plurality(r.script.len(),r.covenant_id.is_some()) else {return .Err(.StorageMass)}
+        input_cells.push(kaspa.mass.Cell {plurality:plural,amount:r.amount})
+        remove.push(r.clone())
+    }
+    for i in 0..tx.outputs.len() {
+        let out=tx.outputs[i]
+        if out.value==0 || out.value>kaspa.mass.max_sompi()-total_out {return .Err(.Amount)}
+        total_out+=out.value
+        let .Some(plural)=kaspa.mass.plurality(out.script.len(),false) else {return .Err(.StorageMass)}
+        output_cells.push(kaspa.mass.Cell {plurality:plural,amount:out.value})
+        // Actual ID and output index, not caller-supplied output identities.
+        if kaspa.utxostate.get(current,w.id,i.to_u32()).is_some() {return .Err(.StateRejected)}
+        add.push(kaspa.utxostate.Record {tx_id:w.id.clone(),index:i.to_u32(),amount:out.value,
+            script_version:out.script_version,script:out.script.clone(),daa_score:ctx.pov_daa_score,
+            coinbase:cb,covenant_id:.None})
+    }
+    if !cb && total_out>total_in {return .Err(.Amount)}
+    let fee=if cb {0} else {total_in-total_out}
+    if fee!=claim.fee {return .Err(.FeeMismatch)}
+    let .Some(storage)=kaspa.mass.calculate(cb,input_cells,output_cells,ctx.storage_parameter) else {return .Err(.StorageMass)}
+    if storage!=tx.storage_mass {return .Err(.StorageMass)}
+    let .Ok(m)=kaspa.validation.noncontextual_masses(v,limits,ctx.byte_mass,ctx.script_mass) else {return .Err(.NoncontextualMass)}
+    .Ok(Receipt {id:w.id.clone(),full_hash:w.full_hash.clone(),fee:fee,storage:storage,
+        compute:m.compute_mass,transient:m.transient_mass,
+        diff:kaspa.utxostate.Diff {add:move add,remove:move remove}})
+}
+
+pub fn replay(base:kaspa.utxostate.State, accepted:[Accepted],ctx:Context)->Result<ResultState,Error> {
+    if accepted.len()==0 || accepted.len()>MAX_ACCEPTED {return .Err(.Bound)}
+    if ctx.pov_daa_score>MAX_SIGNED_DAA || ctx.coinbase_maturity>MAX_SIGNED_DAA || ctx.storage_parameter==0 {return .Err(.InvalidContext)}
+    let bytes:u64=0
+    let witness_total:u64=0
+    for claim in accepted {
+        if claim.wire.len()>MAX_WIRE_TOTAL-bytes || claim.id.len()!=32 || claim.full_hash.len()!=32 || claim.inputs.len()>128 {return .Err(.Bound)}
+        bytes+=claim.wire.len()
+        for r in claim.inputs {
+            if r.tx_id.len()!=32 || r.script.len()>kaspa.utxostate.MAX_SCRIPT_BYTES {return .Err(.Bound)}
+            if r.covenant_id is .Some(id) {if id.len()!=32 {return .Err(.Bound)}}
+            let size=witness_bytes(r)
+            if size>MAX_RECEIPT_PAYLOAD-witness_total {return .Err(.Bound)}
+            witness_total+=size
+        }
+    }
+    let state=base.clone()
+    let receipts:Vec<Receipt>=[]
+    let points:Vec<Point>=[]
+    let total_fees:u64=0
+    let total_storage:u64=0
+    let total_compute:u64=0
+    let total_transient:u64=0
+    let payload:u64=0
+    for i in 0..accepted.len() {
+        let claim=accepted[i]
+        for seen in receipts {if seen.id==claim.id {return .Err(.DuplicateTx)}}
+        let result=one(state,claim,ctx,i)
+        if result is .Err(e) {return .Err(e)}
+        let .Ok(r)=result else {return .Err(.StateRejected)}
+        for row in r.diff.remove {
+            if !touch(mut points,row) {return .Err(.Bound)}
+            let size=witness_bytes(row)
+            if size>MAX_RECEIPT_PAYLOAD-payload {return .Err(.Bound)}
+            payload+=size
+        }
+        for row in r.diff.add {
+            if !touch(mut points,row) {return .Err(.Bound)}
+            let size=witness_bytes(row)
+            if size>MAX_RECEIPT_PAYLOAD-payload {return .Err(.Bound)}
+            payload+=size
+        }
+        let .Ok(next)=kaspa.utxostate.apply(state,r.diff) else {return .Err(.StateRejected)}
+        let .Some(fee)=add_checked(total_fees,r.fee) else {return .Err(.Bound)}
+        let .Some(storage)=add_checked(total_storage,r.storage) else {return .Err(.Bound)}
+        let .Some(compute)=add_checked(total_compute,r.compute) else {return .Err(.Bound)}
+        let .Some(transient)=add_checked(total_transient,r.transient) else {return .Err(.Bound)}
+        total_fees=fee;total_storage=storage;total_compute=compute;total_transient=transient
+        state=move next
+        receipts.push(move r)
+    }
+    // Compose touched outpoints extensionally, including cancellation of
+    // outputs created then spent in a subsequent accepted transaction.
+    let removes:Vec<kaspa.utxostate.Record>=[]
+    let adds:Vec<kaspa.utxostate.Record>=[]
+    for p in points {
+        let before=kaspa.utxostate.get(base,p.id,p.index)
+        let after=kaspa.utxostate.get(state,p.id,p.index)
+        if before is .Some(a) {
+            if after is .Some(b) {
+                if same(a,b) {continue}
+            }
+            removes.push(a.clone())
+        }
+        if after is .Some(b) {adds.push(b.clone())}
+    }
+    let net=kaspa.utxostate.Diff {remove:move removes,add:move adds}
+    let .Ok(aggregate)=kaspa.utxostate.apply(base,net) else {return .Err(.StateRejected)}
+    let .Ok(reverse)=kaspa.utxostate.revert(state,net) else {return .Err(.StateRejected)}
+    if !kaspa.utxostate.equal(aggregate,state) || !kaspa.utxostate.equal(reverse,base) {return .Err(.StateRejected)}
+    .Ok(ResultState {state:move state,net:move net,receipts:move receipts,
+        total_fees:total_fees,total_storage:total_storage,total_compute:total_compute,total_transient:total_transient})
+}

@@ -1,0 +1,126 @@
+// BLAKE3 keyed mode, fixed public Kaspa domains, 32-byte output.
+// Bounded to 1 MiB. No secret key API. Not audited.
+namespace kaspa.txhash3
+fn iv() -> Vec<u32> {
+    [0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19]
+}
+@overflow(wrap)
+fn add(a: u32, b: u32) -> u32 { a+b }
+fn ror(x: u32,n: u32) -> u32 { (x >> n) | (x << (32-n)) }
+fn g(mut v: Vec<u32>,a: u64,b: u64,c: u64,d: u64,x: u32,y: u32) {
+    v[a] = add(add(v[a],v[b]),x)
+    v[d] = ror(v[d]^v[a],16)
+    v[c] = add(v[c],v[d])
+    v[b] = ror(v[b]^v[c],12)
+    v[a] = add(add(v[a],v[b]),y)
+    v[d] = ror(v[d]^v[a],8)
+    v[c] = add(v[c],v[d])
+    v[b] = ror(v[b]^v[c],7)
+}
+fn compress(cv: [u32], words: [u32], counter: u64, length: u32, flags: u32) -> Vec<u32> {
+    let v: Vec<u32> = []
+    for i in 0..8 { v.push(cv[i]) }
+    let init = iv()
+    for i in 0..4 { v.push(init[i]) }
+    v.push((counter & 0xffffffff).to_u32())
+    v.push((counter >> 32).to_u32())
+    v.push(length)
+    v.push(flags)
+    let m: Vec<u32> = []
+    for i in 0..16 { m.push(words[i]) }
+    let perm: Vec<u64> = [2,6,3,10,7,0,4,13,1,11,12,5,9,14,15,8]
+    for round in 0..7 {
+        g(mut v,0,4,8,12,m[0],m[1])
+        g(mut v,1,5,9,13,m[2],m[3])
+        g(mut v,2,6,10,14,m[4],m[5])
+        g(mut v,3,7,11,15,m[6],m[7])
+        g(mut v,0,5,10,15,m[8],m[9])
+        g(mut v,1,6,11,12,m[10],m[11])
+        g(mut v,2,7,8,13,m[12],m[13])
+        g(mut v,3,4,9,14,m[14],m[15])
+        if round != 6 {
+            let temp: Vec<u32> = []
+            for i in 0..16 { temp.push(m[perm[i]]) }
+            m = move temp
+        }
+    }
+    let result: Vec<u32> = []
+    for i in 0..8 { result.push(v[i]^v[i+8]) }
+    result
+}
+fn words(data: [u8], count: u64, start: u64) -> Vec<u32> {
+    let result: Vec<u32> = []
+    for i in 0..16 {
+        let word: u32 = 0
+        for j in 0..4 {
+            let k = i*4+j
+            if k < count { word = word | (data[start+k].to_u32() << (j*8).to_u32()) }
+        }
+        result.push(word)
+    }
+    result
+}
+fn bytes8(w: [u32]) -> Vec<u8> {
+    let result: Vec<u8> = []
+    for i in 0..8 {
+        for j in 0..4 { result.push(((w[i] >> (8*j).to_u32()) & 255).to_u8()) }
+    }
+    result
+}
+fn chunk(data: [u8], key: [u32], first: u64, len: u64, chunk_id: u64, root: bool) -> Vec<u32> {
+    let cv: Vec<u32> = []
+    for i in 0..8 { cv.push(key[i]) }
+    let offset: u64 = 0
+    // Retain the final block, including an empty one.
+    while len-offset > 64 {
+        let flags: u32 = if offset==0 { 17 } else { 16 }
+        cv = compress(cv,words(data,64,first+offset),chunk_id,64,flags)
+        offset += 64
+    }
+    let flags: u32 = 16 | 2 | (if offset==0 { 1 } else { 0 }) | (if root { 8 } else { 0 })
+    let counter = if root { 0 } else { chunk_id }
+    compress(cv,words(data,len-offset,first+offset),counter,(len-offset).to_u32(),flags)
+}
+// Canonical tree: largest power of two strictly below subtree chunk count
+// is the left subtree. Root compression uses the ROOT flag and counter zero.
+fn subtree(data: [u8], key: [u32], first: u64, len: u64, chunk_id: u64, root: bool) -> Vec<u32> {
+    if len <= 1024 { return chunk(data,key,first,len,chunk_id,root) }
+    let chunks = (len+1023)/1024
+    let split: u64 = 1
+    while split*2 < chunks { split *= 2 }
+    let left_len = split*1024
+    let left = subtree(data,key,first,left_len,chunk_id,false)
+    let right = subtree(data,key,first+left_len,len-left_len,chunk_id+split,false)
+    let parent: Vec<u32> = []
+    for word in left { parent.push(word) }
+    for word in right { parent.push(word) }
+    let flags: u32 = if root { 28 } else { 20 }
+    compress(key,parent,0,64,flags)
+}
+fn keyed(data: [u8], domain: [u8]) -> Option<Vec<u8>> {
+    if data.len() > 1048576 || domain.len() > 32 { return .None }
+    let kw = words(domain,domain.len(),0)
+    let key: Vec<u32> = []
+    for i in 0..8 { key.push(kw[i]) }
+    .Some(bytes8(subtree(data,key,0,data.len(),0,true)))
+}
+pub fn payload_digest(data: [u8]) -> Option<Vec<u8>> {
+    keyed(data,[80,97,121,108,111,97,100,68,105,103,101,115,116])
+}
+pub fn rest_digest(data: [u8]) -> Option<Vec<u8>> {
+    keyed(data,[84,114,97,110,115,97,99,116,105,111,110,82,101,115,116])
+}
+pub fn v1_id_digests(payload: [u8], rest: [u8]) -> Option<Vec<u8>> {
+    if payload.len()!=32 || rest.len()!=32 { return .None }
+    let combined: Vec<u8> = []
+    for b in payload { combined.push(b) }
+    for b in rest { combined.push(b) }
+    keyed(combined,[84,114,97,110,115,97,99,116,105,111,110,86,49,73,100])
+}
+pub fn txid_v1(tx: kaspa.txlab.Tx) -> Option<Vec<u8>> {
+    if tx.version != 1 { return .None }
+    let .Some(payload) = payload_digest(tx.payload) else { return .None }
+    let .Some(preimage) = kaspa.txlab.preimage(tx,2) else { return .None }
+    let .Some(rest) = rest_digest(preimage) else { return .None }
+    v1_id_digests(payload,rest)
+}

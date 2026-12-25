@@ -1,0 +1,135 @@
+namespace kaspa.acceptedstate
+
+priv fn base_rows()->Vec<kaspa.utxostate.Record> {[old_coinbase(),untouched()]}
+priv fn base()->Result<kaspa.utxostate.State,kaspa.utxostate.Error> {kaspa.utxostate.from_rows(base_rows())}
+priv fn matches_mass(r:Receipt,expected:[u64;3])->bool {
+    r.storage==expected[0] && r.compute==expected[1] && r.transient==expected[2]
+}
+
+test "ordered synthetic v0 and v1 replay with exact fee-mass oracle and reversible net" {
+    let .Ok(s)=base() else {assert false;return}
+    let .Ok(r)=replay(s,[fixture_cb(),fixture_a(),fixture_b()],ten_bps_context(2000)) else {assert false;return}
+    assert r.receipts.len()==3
+    assert matches_mass(r.receipts[0],mass_cb())
+    assert matches_mass(r.receipts[1],mass_a())
+    assert matches_mass(r.receipts[2],mass_b())
+    assert r.total_fees==200000
+    assert r.total_storage==mass_a()[0]+mass_b()[0]
+    assert r.total_compute==mass_a()[1]+mass_b()[1]
+    assert r.total_transient==mass_a()[2]+mass_b()[2]
+    assert kaspa.utxostate.count(r.state)==3
+    assert r.net.remove.len()==1
+    assert same(r.net.remove[0],old_coinbase())
+    assert r.net.add.len()==2
+    assert kaspa.utxostate.get(r.state,fixture_a().id,0).is_none()
+    assert kaspa.utxostate.get(r.state,old_coinbase().tx_id,256).is_none()
+    let .Some(b)=kaspa.utxostate.get(r.state,fixture_b().id,0) else {assert false;return}
+    assert b.amount==800000
+    assert b.daa_score==2000
+    assert !b.coinbase
+    let .Some(cb)=kaspa.utxostate.get(r.state,fixture_cb().id,0) else {assert false;return}
+    assert cb.coinbase
+    assert cb.daa_score==2000
+    assert cb.amount==3000000
+    let .Some(other)=kaspa.utxostate.get(r.state,untouched().tx_id,0) else {assert false;return}
+    assert same(other,untouched())
+    let .Ok(undo)=kaspa.utxostate.revert(r.state,r.net) else {assert false;return}
+    assert kaspa.utxostate.equal(undo,s)
+}
+
+test "exact coinbase maturity boundary and unchanged base on refusal" {
+    let .Ok(s)=base() else {assert false;return}
+    assert replay(s,[fixture_a()],ten_bps_context(1999)) is .Err(.ImmatureCoinbase)
+    assert replay(s,[fixture_a()],ten_bps_context(2000)) is .Ok
+    let .Some(old)=kaspa.utxostate.get(s,old_coinbase().tx_id,256) else {assert false;return}
+    assert same(old,old_coinbase())
+}
+test "relative sequence lock boundary and disabled-bit version zero/version one" {
+    let .Ok(s)=kaspa.utxostate.from_rows([sequence_input()]) else {assert false;return}
+    assert replay(s,[fixture_seq()],ten_bps_context(1030)) is .Err(.SequenceLock)
+    let .Ok(r)=replay(s,[fixture_seq()],ten_bps_context(1031)) else {assert false;return}
+    assert r.total_fees==100000
+    assert matches_mass(r.receipts[0],mass_seq())
+    let .Some(out)=kaspa.utxostate.get(r.state,fixture_seq().id,0) else {assert false;return}
+    assert out.daa_score==1031
+}
+test "missing predecessor duplicate tx and additional coinbase rejected" {
+    let .Ok(s)=base() else {assert false;return}
+    assert replay(s,[fixture_b(),fixture_a()],ten_bps_context(2000)) is .Err(.MissingInput)
+    assert replay(s,[fixture_a(),fixture_a()],ten_bps_context(2000)) is .Err(.DuplicateTx)
+    assert replay(s,[fixture_cb(),fixture_other_coinbase()],ten_bps_context(2000)) is .Err(.CoinbaseOrder)
+    assert replay(s,[fixture_duplicate()],ten_bps_context(2000)) is .Err(.Isolation)
+}
+test "byte hash and full populated-input witness binding" {
+    let .Ok(s)=base() else {assert false;return}
+    let bad=fixture_a()
+    bad.id[0]=bad.id[0]^1
+    assert replay(s,[bad],ten_bps_context(2000)) is .Err(.WitnessMismatch)
+    let bad_hash=fixture_a()
+    bad_hash.full_hash[0]=bad_hash.full_hash[0]^1
+    assert replay(s,[bad_hash],ten_bps_context(2000)) is .Err(.WitnessMismatch)
+    let bad_entry=fixture_a()
+    bad_entry.inputs[0].script[0]=82
+    assert replay(s,[bad_entry],ten_bps_context(2000)) is .Err(.WitnessMismatch)
+    let malformed=fixture_a()
+    malformed.wire.push(255)
+    assert replay(s,[malformed],ten_bps_context(2000)) is .Err(.Parse)
+}
+test "overspend incorrect mass and fee claims rejected atomically" {
+    let .Ok(s)=base() else {assert false;return}
+    assert replay(s,[fixture_bad_mass()],ten_bps_context(2000)) is .Err(.StorageMass)
+    assert replay(s,[fixture_overspend()],ten_bps_context(2000)) is .Err(.Amount)
+    let fee=fixture_b()
+    fee.fee=100001
+    assert replay(s,[fixture_a(),fee],ten_bps_context(2000)) is .Err(.FeeMismatch)
+    let .Some(original)=kaspa.utxostate.get(s,old_coinbase().tx_id,256) else {assert false;return}
+    assert same(original,old_coinbase())
+    assert kaspa.utxostate.get(s,fixture_a().id,0).is_none()
+}
+test "noncanonical score or output collisions and bounded replay refuse" {
+    let .Ok(s)=base() else {assert false;return}
+    assert replay(s,[],ten_bps_context(2000)) is .Err(.Bound)
+    assert replay(s,[fixture_a()],ten_bps_context(9223372036854775808)) is .Err(.InvalidContext)
+    let rows=base_rows()
+    rows.push(a_output())
+    let .Ok(existing)=kaspa.utxostate.from_rows(rows) else {assert false;return}
+    assert replay(existing,[fixture_a()],ten_bps_context(2000)) is .Err(.StateRejected)
+    let before=base_rows()
+    before[0].daa_score=std.u64.MAX
+    let .Ok(invalid)=kaspa.utxostate.from_rows(before) else {assert false;return}
+    let claim=fixture_a()
+    claim.inputs[0].daa_score=std.u64.MAX
+    assert replay(invalid,[claim],ten_bps_context(2000)) is .Err(.InvalidContext)
+}
+
+test "multi-input generalized contextual mass with wide prevalidated covenant input" {
+    let .Ok(s)=kaspa.utxostate.from_rows([wide_input(),narrow_input()]) else {assert false;return}
+    let .Ok(r)=replay(s,[fixture_multi()],ten_bps_context(2000)) else {assert false;return}
+    assert matches_mass(r.receipts[0],mass_multi())
+    assert r.total_fees==5700000
+    assert r.net.remove.len()==2
+    assert r.net.add.len()==2
+    assert kaspa.utxostate.count(r.state)==2
+    let .Some(x)=kaspa.utxostate.get(r.state,fixture_multi().id,0) else {assert false;return}
+    let .Some(y)=kaspa.utxostate.get(r.state,fixture_multi().id,1) else {assert false;return}
+    assert x.amount==700000 && y.amount==600000
+    assert x.covenant_id.is_none() && y.covenant_id.is_none()
+    let .Ok(old)=kaspa.utxostate.revert(r.state,r.net) else {assert false;return}
+    assert kaspa.utxostate.equal(old,s)
+}
+
+// Static pinned public TN10 genesis bytes and hash/ID from the verified
+// protoc fixture. It is a zero-output coinbase, hence no UTXO creation.
+test "pinned public TN10 genesis coinbase leaves empty state" {
+    let genesis=Accepted {
+        wire:[42, 22, 10, 20, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 66, 33, 0, 0, 0, 0, 0, 0, 0, 0, 0, 225, 245, 5, 0, 0, 0, 0, 0, 0, 1, 0, 107, 97, 115, 112, 97, 45, 116, 101, 115, 116, 110, 101, 116],
+        id:[66,14,113,34,59,131,47,21,212,212,173,54,208,83,14,74,98,239,108,76,24,104,44,173,39,169,242,135,67,240,16,87],
+        full_hash:[23,52,20,8,165,114,69,86,80,77,244,214,207,81,92,191,187,34,4,48,220,69,28,116,60,34,213,233,17,114,12,42],
+        inputs:[],fee:0
+    }
+    let .Ok(s)=kaspa.utxostate.from_rows([]) else {assert false;return}
+    let .Ok(r)=replay(s,[genesis],ten_bps_context(0)) else {assert false;return}
+    assert kaspa.utxostate.count(r.state)==0
+    assert r.net.add.len()==0 && r.net.remove.len()==0
+    assert r.total_fees==0 && r.total_storage==0 && r.total_compute==0 && r.total_transient==0
+}

@@ -1,0 +1,268 @@
+namespace kaspa.ibd
+
+fn resp(field:u32,payload:[u8],route:u32)->Message { Message {field:field,request_id:0,response_id:route,payload:cp(payload)} }
+fn request_equals(m:Message,field:u32,route:u32,data:[u8])->bool {
+    m.field==field && m.response_id==0 && m.request_id==route && m.payload==cp(data)
+}
+fn next_equals(r:Received,field:u32,route:u32,data:[u8])->bool {
+    let .Some(m)=r.next else { return false }
+    request_equals(m,field,route,data)
+}
+fn negotiate(mut s:Session)->bool {
+    let .Some(r)=receive_locator(mut s,resp(54,locator_full(),0),[0,0,1],100) else { return false }
+    if !next_equals(r,53,0,zoom_request()) { return false }
+    let .Some(r2)=receive_locator(mut s,resp(54,locator_zoom(),0),[0,1],200) else { return false }
+    s.phase==.Negotiated && r2.next.is_none() && s.known==known_low() && s.sink==h1() && s.prune==known_low()
+}
+fn to_headers(mut s:Session,relay:[u8])->bool {
+    if !negotiate(mut s) { return false }
+    let .Some(q)=begin_headers(mut s,true,relay,300) else { return false }
+    request_equals(q,45,0,header_request())
+}
+fn header_flow(mut s:Session)->bool {
+    if !to_headers(mut s,h2()) { return false }
+    if receive_headers(mut s,resp(41,chunk0(),0),400).is_none() { return false }
+    let .Some(next)=acknowledge_headers(mut s,401) else { return false }
+    if !request_equals(next,42,0,[]) { return false }
+    if receive_headers(mut s,resp(41,chunk1(),0),500).is_none() { return false }
+    let .Some(next2)=acknowledge_headers(mut s,501) else { return false }
+    if !request_equals(next2,42,0,[]) { return false }
+    if receive_headers(mut s,resp(43,[],0),600).is_none() { return false }
+    s.phase==.HeaderGate && s.headers.len()==2
+}
+fn ready(mut s:Session)->bool {
+    if !header_flow(mut s) { return false }
+    if after_headers(mut s,HeaderGate {validated:true,relay_known:true},601).is_none() { return false }
+    allow_body_fetch(mut s,true)
+}
+test "supported version and nonblank route, no deadline overflow" {
+    assert start(9,1,0).is_none()
+    assert start(12,1,0).is_none()
+    assert start(11,0,0).is_none()
+    assert start(10,1,18446744073709551615).is_none()
+    let .Some(v10)=start(10,17,10) else { assert false; return }
+    assert request_equals(v10.request,53,0,[])
+    assert v10.session.deadline==120010
+    let .Some(v11)=start(11,17,10) else { assert false; return }
+    assert request_equals(v11.request,53,0,[])
+}
+test "protoc actual locator zoom bounds, negotiation ends on two responses" {
+    let .Some(start_s)=start(11,17,0) else { assert false; return }
+    let s=move start_s.session
+    assert negotiate(mut s)
+    assert s.zooms==1
+}
+test "locator response initially known and no shared" {
+    let .Some(start_a)=start(11,17,0) else { assert false; return }
+    let a=move start_a.session
+    assert receive_locator(mut a,resp(54,locator_known(),0),[1],1).is_some()
+    assert a.phase==.Negotiated
+    assert a.known==h1()
+    let .Some(start_b)=start(11,17,0) else { assert false; return }
+    let b=move start_b.session
+    assert receive_locator(mut b,resp(54,locator_known(),0),[0],1).is_some()
+    assert b.phase==.NoShared
+    assert begin_headers(mut b,true,h1(),2).is_none()
+}
+test "locator bounded restart and shorter request timeout" {
+    let .Some(start_s)=start(11,17,0) else { assert false; return }
+    let s=move start_s.session
+    let .Some(r)=receive_locator(mut s,resp(54,locator_full(),0),[0,0,1],100) else { assert false; return }
+    assert next_equals(r,53,0,zoom_request())
+    assert s.deadline==10100
+    let .Some(again)=receive_locator(mut s,resp(54,[],0),[],200) else { assert false; return }
+    assert next_equals(again,53,0,[])
+    assert s.restarts==1 && s.phase==.LocatorFull && s.deadline==10200
+    assert receive_locator(mut s,resp(54,locator_full(),0),[0,0,1],201).is_some()
+    assert receive_locator(mut s,resp(54,locator_zoom(),0),[0,1],202).is_some()
+    assert s.phase==.Negotiated
+}
+test "locator empty first, malformed, invalid local status and mismatched bounds" {
+    let .Some(start_a)=start(11,17,0) else { assert false; return }
+    let a=move start_a.session
+    assert receive_locator(mut a,resp(54,[],0),[],1).is_none()
+    let .Some(start_b)=start(11,17,0) else { assert false; return }
+    let b=move start_b.session
+    assert receive_locator(mut b,resp(54,[10,34],0),[],1).is_none()
+    let .Some(start_c)=start(11,17,0) else { assert false; return }
+    let c=move start_c.session
+    assert receive_locator(mut c,resp(54,locator_full(),0),[2,0,1],1).is_none()
+    let .Some(start_d)=start(11,17,0) else { assert false; return }
+    let d=move start_d.session
+    assert receive_locator(mut d,resp(54,locator_full(),0),[0,0,1],1).is_some()
+    assert receive_locator(mut d,resp(54,locator_bad_bound(),0),[0,1],2).is_none()
+}
+test "locators reject oversized lists and duplicates" {
+    let data:Vec<u8>=[]
+    for _ in 0..65 { append_hash(mut data,10,known_low()) }
+    assert decode_locator(data).is_none()
+    let two:Vec<u8>=[]
+    append_hash(mut two,10,h0())
+    append_hash(mut two,10,h0())
+    assert decode_locator(two).is_none()
+}
+test "locators timeout exactly at deadline and reject backward clock" {
+    let .Some(start_a)=start(11,17,0) else { assert false; return }
+    let a=move start_a.session
+    assert !timeout(mut a,119999)
+    assert timeout(mut a,120000) && a.phase==.Failed
+    let .Some(start_b)=start(11,17,0) else { assert false; return }
+    let b=move start_b.session
+    assert receive_locator(mut b,resp(54,locator_full(),0),[0,0,1],500).is_some()
+    assert receive_locator(mut b,resp(54,locator_zoom(),0),[0,1],499).is_none()
+    let .Some(start_c)=start(11,17,0) else { assert false; return }
+    let c=move start_c.session
+    assert receive_locator(mut c,resp(54,locator_full(),0),[0,0,1],500).is_some()
+    assert receive_locator(mut c,resp(54,locator_zoom(),0),[0,1],10500).is_none()
+}
+test "restart bound refuses the 33rd restart" {
+    let .Some(start_s)=start(11,17,0) else { assert false; return }
+    let s=move start_s.session
+    for i in 0..32 {
+        assert receive_locator(mut s,resp(54,locator_full(),0),[0,0,1],i*2+1).is_some()
+        assert receive_locator(mut s,resp(54,[],0),[],i*2+2).is_some()
+    }
+    assert s.restarts==32
+    assert receive_locator(mut s,resp(54,locator_full(),0),[0,0,1],65).is_some()
+    assert receive_locator(mut s,resp(54,[],0),[],66).is_none()
+}
+test "ordinary context required, not inferred from negotiation" {
+    let .Some(start_s)=start(11,17,0) else { assert false; return }
+    let s=move start_s.session
+    assert negotiate(mut s)
+    assert begin_headers(mut s,false,h2(),301).is_none()
+    assert s.phase==.Failed
+}
+test "two header chunks require ack including last before Done" {
+    let .Some(start_s)=start(11,17,0) else { assert false; return }
+    let s=move start_s.session
+    assert header_flow(mut s)
+    assert s.headers[0].hash==h0() && s.headers[1].hash==h1()
+}
+test "premature response before ack / empty chunk / missing sink / nonzero route" {
+    let .Some(start_a)=start(11,17,0) else { assert false; return }
+    let a=move start_a.session
+    assert to_headers(mut a,h2())
+    assert receive_headers(mut a,resp(41,chunk0(),0),301).is_some()
+    assert receive_headers(mut a,resp(43,[],0),302).is_none()
+    let .Some(start_b)=start(11,17,0) else { assert false; return }
+    let b=move start_b.session
+    assert to_headers(mut b,h2())
+    assert receive_headers(mut b,resp(41,[],0),301).is_none()
+    let .Some(start_c)=start(11,17,0) else { assert false; return }
+    let c=move start_c.session
+    assert to_headers(mut c,h2())
+    assert receive_headers(mut c,resp(43,[],0),301).is_none()
+    let .Some(start_d)=start(11,17,0) else { assert false; return }
+    let d=move start_d.session
+    assert to_headers(mut d,h2())
+    assert receive_headers(mut d,resp(41,chunk0(),17),301).is_none()
+}
+test "exact antipast request, one header chunk then Done without ack" {
+    let .Some(start_s)=start(11,17,0) else { assert false; return }
+    let s=move start_s.session
+    assert header_flow(mut s)
+    let .Some(r)=after_headers(mut s,HeaderGate {validated:true,relay_known:false},601) else { assert false; return }
+    assert next_equals(r,55,0,anti_request())
+    assert receive_headers(mut s,resp(41,chunk2(),0),602).is_some()
+    assert s.phase==.AntipastDone
+    assert receive_headers(mut s,resp(43,[],0),603).is_some()
+    assert s.phase==.ConsensusGate
+    assert allow_body_fetch(mut s,true)
+}
+test "antipast cannot ack or accept extra chunk, and missing relay refuses" {
+    let .Some(start_a)=start(11,17,0) else { assert false; return }
+    let a=move start_a.session
+    assert header_flow(mut a)
+    assert after_headers(mut a,HeaderGate {validated:true,relay_known:false},601).is_some()
+    assert receive_headers(mut a,resp(41,chunk2(),0),602).is_some()
+    assert acknowledge_headers(mut a,603).is_none()
+    let .Some(start_b)=start(11,17,0) else { assert false; return }
+    let b=move start_b.session
+    assert header_flow(mut b)
+    assert after_headers(mut b,HeaderGate {validated:true,relay_known:false},601).is_some()
+    assert receive_headers(mut b,resp(41,chunk2(),0),602).is_some()
+    assert receive_headers(mut b,resp(41,chunk2(),0),603).is_none()
+    let .Some(start_c)=start(11,17,0) else { assert false; return }
+    let c=move start_c.session
+    assert header_flow(mut c)
+    assert after_headers(mut c,HeaderGate {validated:true,relay_known:false},601).is_some()
+    assert receive_headers(mut c,resp(43,[],0),602).is_none()
+}
+test "full ordinary transport evidence, real genesis + synthetic body, exact route and order" {
+    let .Some(start_s)=start(11,17,0) else { assert false; return }
+    let s=move start_s.session
+    assert ready(mut s)
+    let .Some(q)=begin_body_batch(mut s,[header0(),header1()],700) else { assert false; return }
+    assert request_equals(q,58,17,body_request())
+    let .Some(r0)=receive_body(mut s,resp(57,body0(),17),701) else { assert false; return }
+    assert r0.matched_block_hash==h0()
+    let .Some(r1)=receive_body(mut s,resp(57,body1(),17),702) else { assert false; return }
+    assert r1.matched_block_hash==h1()
+    assert s.phase==.BatchEvidence && s.total_bodies==2
+    assert complete_batch(mut s,true)
+    let .Some(again)=begin_body_batch(mut s,[header2()],703) else { assert false; return }
+    assert request_equals(again,58,17,body_request_anti())
+    assert receive_body(mut s,resp(57,body2(),17),704).is_some()
+    assert complete_batch(mut s,true)
+    assert finish(mut s,true) && s.phase==.CompleteEvidence
+}
+test "body order mismatch, wrong route, empty body, and validation gate" {
+    let .Some(start_a)=start(11,17,0) else { assert false; return }
+    let a=move start_a.session
+    assert ready(mut a)
+    assert begin_body_batch(mut a,[header0(),header1()],700).is_some()
+    assert receive_body(mut a,resp(57,body1(),17),701).is_none()
+    let .Some(start_b)=start(11,17,0) else { assert false; return }
+    let b=move start_b.session
+    assert ready(mut b)
+    assert begin_body_batch(mut b,[header0()],700).is_some()
+    assert receive_body(mut b,resp(57,body0(),0),701).is_none()
+    let .Some(start_c)=start(11,17,0) else { assert false; return }
+    let c=move start_c.session
+    assert ready(mut c)
+    assert begin_body_batch(mut c,[header0()],700).is_some()
+    assert receive_body(mut c,resp(57,[],17),701).is_none()
+    let .Some(start_d)=start(11,17,0) else { assert false; return }
+    let d=move start_d.session
+    assert ready(mut d)
+    assert begin_body_batch(mut d,[header0()],700).is_some()
+    assert receive_body(mut d,resp(57,body0(),17),701).is_some()
+    assert !complete_batch(mut d,false)
+}
+test "body request bounded and no premature completion" {
+    let .Some(start_s)=start(11,17,0) else { assert false; return }
+    let s=move start_s.session
+    assert ready(mut s)
+    let many:Vec<Vec<u8>>=[]
+    for _ in 0..100 { many.push(header0()) }
+    assert begin_body_batch(mut s,many,700).is_none()
+    let .Some(start_t)=start(11,17,0) else { assert false; return }
+    let t=move start_t.session
+    assert ready(mut t)
+    assert begin_body_batch(mut t,[header0()],700).is_some()
+    assert !finish(mut t,true)
+}
+
+test "zoom iteration bound within initial locator size" {
+    let .Some(a)=start(11,17,0) else { assert false; return }
+    let s=move a.session
+    assert receive_locator(mut s,resp(54,locator_full(),0),[0,0,1],1).is_some()
+    for i in 0..6 {
+        let loc=if i%2==0 { locator_cycle_a() } else { locator_cycle_b() }
+        assert receive_locator(mut s,resp(54,loc,0),[0,0,1],i+2).is_some()
+    }
+    assert s.zooms==6
+    assert receive_locator(mut s,resp(54,locator_cycle_a(),0),[0,0,1],8).is_none()
+}
+test "already known sink can finish without header chunk" {
+    let .Some(a)=start(10,17,0) else { assert false; return }
+    let s=move a.session
+    assert receive_locator(mut s,resp(54,locator_known(),0),[1],1).is_some()
+    assert begin_headers(mut s,true,h1(),2).is_some()
+    assert receive_headers(mut s,resp(43,[],0),3).is_some()
+    assert s.headers.len()==0
+    assert after_headers(mut s,HeaderGate {validated:true,relay_known:true},4).is_some()
+    assert allow_body_fetch(mut s,true)
+    assert finish(mut s,true)
+}

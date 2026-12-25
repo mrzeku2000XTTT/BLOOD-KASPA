@@ -1,0 +1,297 @@
+// Deterministic offline subset of current v10/v11 ordinary IBD exchange.
+// An already-handshaken peer and externally validated local status/headers are preconditions.
+namespace kaspa.ibd
+
+pub const DEFAULT_MS:u64=120000
+pub const ZOOM_MS:u64=10000
+pub const MAX_LOCATOR:u64=64
+pub const MAX_RESTART:u64=32
+pub const MAX_HEADERS:u64=4096
+pub const MAX_BATCH:u64=99
+pub const MAX_BATCHES:u64=64
+@derive(Copy,Eq)
+pub enum Phase {
+    LocatorFull, LocatorZoom, Negotiated, NoShared,
+    Headers, HeadersAck, HeaderGate, Antipast, AntipastDone, ConsensusGate,
+    BodyReady, Bodies, BatchEvidence, CompleteEvidence, Failed
+}
+pub struct Message {field:u32,request_id:u32,response_id:u32,payload:Vec<u8>}
+pub struct HeaderRef {hash:Vec<u8>,root:Vec<u8>}
+@derive(Copy)
+pub struct HeaderGate {validated:bool,relay_known:bool}
+pub struct Session {
+    phase:Phase,protocol:u32,route:u32,last_ms:u64,deadline:u64,
+    initial_locator_len:u64,zooms:u64,restarts:u64,
+    sink:Vec<u8>,prune:Vec<u8>,known:Vec<u8>,low_bound:Vec<u8>,high_bound:Vec<u8>,
+    relay:Vec<u8>,headers:Vec<HeaderRef>,headers_chunks:u64,
+    batch:Vec<HeaderRef>,batch_index:u64,batches:u64,total_bodies:u64
+}
+pub struct Start {session:Session,request:Message}
+pub struct Received {
+    next:Option<Message>
+    // A structurally checked witness only; external consensus still required.
+    matched_block_hash:Vec<u8>
+}
+fn cp(data:[u8])->Vec<u8> {
+    let out:Vec<u8>=[]
+    for b in data { out.push(b) }
+    move out
+}
+fn append_hash(mut out:Vec<u8>,tag:u8,hash:[u8]) {
+    out.push(tag)
+    out.push(34)
+    out.push(10)
+    out.push(32)
+    for b in hash { out.push(b) }
+}
+fn pair(a:[u8],b:[u8])->Vec<u8> {
+    let out:Vec<u8>=[]
+    if a.len()==32 { append_hash(mut out,10,a) }
+    if b.len()==32 { append_hash(mut out,18,b) }
+    move out
+}
+fn request(field:u32,data:Vec<u8>,route:u32)->Message {
+    Message {field:field,request_id:route,response_id:0,payload:cp(data)}
+}
+fn incoming(msg:Message,field:u32,route:u32)->bool {
+    msg.field==field && msg.request_id==0 && msg.response_id==route
+}
+fn advance(mut s:Session,now:u64)->bool {
+    if now < s.last_ms { s.phase=.Failed; return false }
+    s.last_ms=now
+    true
+}
+fn arm(mut s:Session,now:u64,wait:u64)->bool {
+    if !advance(mut s,now) { return false }
+    if now>std.u64.MAX-wait { s.phase=.Failed; return false }
+    s.deadline=now+wait
+    true
+}
+fn on_time(mut s:Session,now:u64)->bool {
+    if !advance(mut s,now) { return false }
+    // Deterministic replay model: at the exact deadline, fail closed.
+    if now>=s.deadline { s.phase=.Failed; return false }
+    true
+}
+pub fn timeout(mut s:Session,now:u64)->bool {
+    if s.phase==.LocatorFull || s.phase==.LocatorZoom || s.phase==.Headers || s.phase==.Antipast || s.phase==.AntipastDone || s.phase==.Bodies {
+        return !on_time(mut s,now)
+    }
+    false
+}
+pub fn start(protocol:u32,route:u32,now:u64)->Option<Start> {
+    if (protocol!=10 && protocol!=11) || route==0 || now>std.u64.MAX-DEFAULT_MS { return .None }
+    let s=Session {phase:.LocatorFull,protocol:protocol,route:route,last_ms:now,deadline:now+DEFAULT_MS,
+        initial_locator_len:0,zooms:0,restarts:0,sink:[],prune:[],known:[],low_bound:[],high_bound:[],
+        relay:[],headers:[],headers_chunks:0,batch:[],batch_index:0,batches:0,total_bodies:0}
+    .Some(Start {session:move s,request:request(53,[],0)})
+}
+pub fn decode_locator(data:[u8])->Option<Vec<Vec<u8>>> {
+    if data.len()%36!=0 || data.len()/36>MAX_LOCATOR { return .None }
+    let out:Vec<Vec<u8>>=[]
+    let p:u64=0
+    while p<data.len() {
+        if data[p]!=10 || data[p+1]!=34 || data[p+2]!=10 || data[p+3]!=32 { return .None }
+        let hash=cp(data[p+4..p+36])
+        for h in out { if h==hash { return .None } }
+        out.push(move hash)
+        p+=36
+    }
+    .Some(move out)
+}
+fn result()->Received {
+    Received {next:.None,matched_block_hash:[]}
+}
+fn with_request(msg:Message)->Received {
+    Received {next:.Some(Message {field:msg.field,request_id:msg.request_id,response_id:msg.response_id,payload:cp(msg.payload)}),matched_block_hash:[]}
+}
+fn reject(mut s:Session)->Option<Received> {
+    s.phase=.Failed
+    .None
+}
+
+// Status vector is a caller's offline local consensus lookup for each locator
+// element: 0=not found, 1=known and not invalid, 2=invalid. Never from peer data.
+pub fn receive_locator(mut s:Session,msg:Message,statuses:[u8],now:u64)->Option<Received> {
+    if s.phase!=.LocatorFull && s.phase!=.LocatorZoom { return reject(mut s) }
+    if !incoming(msg,54,0) || !on_time(mut s,now) { return reject(mut s) }
+    let .Some(hashes)=decode_locator(msg.payload) else { return reject(mut s) }
+    if hashes.len()!=statuses.len() { return reject(mut s) }
+    for status in statuses { if status>2 { return reject(mut s) } }
+    if s.phase==.LocatorFull {
+        if hashes.len()==0 { return reject(mut s) }
+        s.initial_locator_len=hashes.len()
+        s.sink=cp(hashes[0])
+        s.prune=cp(hashes[hashes.len()-1])
+    } else {
+        if hashes.len()==0 {
+            if s.restarts>=MAX_RESTART { return reject(mut s) }
+            s.restarts+=1
+            s.zooms=0
+            s.phase=.LocatorFull
+            if !arm(mut s,now,ZOOM_MS) { return reject(mut s) }
+            return .Some(with_request(request(53,[],0)))
+        }
+        if hashes[0]!=s.high_bound || hashes[hashes.len()-1]!=s.low_bound { return reject(mut s) }
+        s.zooms+=1
+        // Upstream's 2-element locator finishes before the zoom-count rejection.
+        if hashes.len()==2 {
+            s.known=cp(s.low_bound)
+            s.phase=.Negotiated
+            return .Some(result())
+        }
+        if s.zooms>s.initial_locator_len*2 { return reject(mut s) }
+    }
+    let unknown:Vec<u8>=[]
+    let known:Vec<u8>=[]
+    for i in 0..hashes.len() {
+        if statuses[i]==2 { return reject(mut s) }
+        if statuses[i]==0 { unknown=cp(hashes[i]) }
+        else { known=cp(hashes[i]); break }
+    }
+    if known.len()==0 {
+        s.phase=.NoShared
+        return .Some(result())
+    }
+    if unknown.len()==0 || hashes.len()==1 {
+        s.known=move known
+        s.phase=.Negotiated
+        return .Some(result())
+    }
+    s.low_bound=move known
+    s.high_bound=move unknown
+    s.phase=.LocatorZoom
+    if !arm(mut s,now,ZOOM_MS) { return reject(mut s) }
+    .Some(with_request(request(53,pair(s.low_bound,s.high_bound),0)))
+}
+
+// This explicit gate is an assertion by a separate local consensus component:
+// ordinary sync allowed, pruning/SMT/UTXO/anticone stable. Never inferred from locator.
+pub fn begin_headers(mut s:Session,ordinary_sync_allowed:bool,relay:[u8],now:u64)->Option<Message> {
+    if s.phase!=.Negotiated || !ordinary_sync_allowed || relay.len()!=32 { s.phase=.Failed; return .None }
+    if !arm(mut s,now,DEFAULT_MS) { return .None }
+    s.relay=cp(relay)
+    s.phase=.Headers
+    .Some(request(45,pair(s.known,s.sink),0))
+}
+fn has_header(s:Session,hash:[u8])->bool {
+    if cp(hash)==s.known { return true }
+    for h in s.headers { if h.hash==cp(hash) { return true } }
+    false
+}
+fn ingest_headers(mut s:Session,data:[u8])->bool {
+    let .Some(chunk)=kaspa.peerheader.decode_headers_chunk(data) else { return false }
+    if chunk.len()>MAX_HEADERS-s.headers.len() { return false }
+    for w in chunk {
+        // Conservative subset refuses repeats across all chunks.
+        if has_header(s,w.hash) { return false }
+        s.headers.push(HeaderRef {hash:cp(w.hash),root:cp(w.header.hash_merkle_root)})
+    }
+    s.headers_chunks+=1
+    true
+}
+pub fn receive_headers(mut s:Session,msg:Message,now:u64)->Option<Received> {
+    if s.phase!=.Headers && s.phase!=.Antipast && s.phase!=.AntipastDone { return reject(mut s) }
+    if !on_time(mut s,now) || msg.request_id!=0 || msg.response_id!=0 { return reject(mut s) }
+    if s.phase==.Headers {
+        if msg.field==41 {
+            if !ingest_headers(mut s,msg.payload) { return reject(mut s) }
+            // A separate method emits the mandatory ack; no next chunk until it is issued.
+            s.phase=.HeadersAck
+            return .Some(result())
+        }
+        if msg.field==43 && msg.payload.len()==0 && has_header(s,s.sink) {
+            s.phase=.HeaderGate
+            return .Some(result())
+        }
+        return reject(mut s)
+    }
+    if s.phase==.Antipast {
+        if msg.field!=41 || !ingest_headers(mut s,msg.payload) { return reject(mut s) }
+        s.phase=.AntipastDone
+        if !arm(mut s,now,DEFAULT_MS) { return reject(mut s) }
+        return .Some(result())
+    }
+    if msg.field!=43 || msg.payload.len()!=0 || !has_header(s,s.relay) { return reject(mut s) }
+    s.phase=.ConsensusGate
+    .Some(result())
+}
+pub fn acknowledge_headers(mut s:Session,now:u64)->Option<Message> {
+    if s.phase!=.HeadersAck { s.phase=.Failed; return .None }
+    if !arm(mut s,now,DEFAULT_MS) { return .None }
+    s.phase=.Headers
+    .Some(request(42,[],0))
+}
+
+// After externally validating/inserting all header chunks, call with confirmed
+// relay-known status. When unknown issue exactly one antipast header request;
+// its single BlockHeaders followed by DoneHeaders does not use RequestNextHeaders.
+pub fn after_headers(mut s:Session,gate:HeaderGate,now:u64)->Option<Received> {
+    if s.phase!=.HeaderGate || !gate.validated || !advance(mut s,now) { return reject(mut s) }
+    if gate.relay_known {
+        s.phase=.ConsensusGate
+        return .Some(result())
+    }
+    if !arm(mut s,now,DEFAULT_MS) { return reject(mut s) }
+    s.phase=.Antipast
+    .Some(with_request(request(55,pair(s.sink,s.relay),0)))
+}
+// Additional explicit local validation gate after any optional antipast data.
+pub fn allow_body_fetch(mut s:Session,all_headers_consensus_checked:bool)->bool {
+    if s.phase!=.ConsensusGate || !all_headers_consensus_checked { s.phase=.Failed; return false }
+    s.phase=.BodyReady
+    true
+}
+
+// Local missing-body search supplies the *encoded, already consensus-validated*
+// headers in its required order. Recompute hashes and roots from exact bytes.
+// This is not a peer-supplied list and no body validation is claimed here.
+pub fn begin_body_batch(mut s:Session,headers:[Vec<u8>],now:u64)->Option<Message> {
+    if s.phase!=.BodyReady || headers.len()==0 || headers.len()>MAX_BATCH || s.batches>=MAX_BATCHES {
+        s.phase=.Failed; return .None
+    }
+    let out:Vec<u8>=[]
+    let batch:Vec<HeaderRef>=[]
+    let total:u64=0
+    for raw in headers {
+        if raw.len()>20971520-total { s.phase=.Failed; return .None }
+        total+=raw.len()
+        let .Some(w)=kaspa.peerheader.decode_header(raw) else { s.phase=.Failed; return .None }
+        for h in batch { if h.hash==w.hash { s.phase=.Failed; return .None } }
+        // If header was seen in this transcript, its root must match exactly.
+        for h in s.headers {
+            if h.hash==w.hash && h.root!=w.header.hash_merkle_root { s.phase=.Failed; return .None }
+        }
+        append_hash(mut out,10,w.hash)
+        batch.push(HeaderRef {hash:cp(w.hash),root:cp(w.header.hash_merkle_root)})
+    }
+    if !arm(mut s,now,DEFAULT_MS) { return .None }
+    s.batch=move batch
+    s.batch_index=0
+    s.batches+=1
+    s.phase=.Bodies
+    .Some(request(58,out,s.route))
+}
+pub fn receive_body(mut s:Session,msg:Message,now:u64)->Option<Received> {
+    if s.phase!=.Bodies || !incoming(msg,57,s.route) || !on_time(mut s,now) { return reject(mut s) }
+    if s.batch_index>=s.batch.len() { return reject(mut s) }
+    let expected=s.batch[s.batch_index]
+    if !kaspa.peerblockbody.matches_body_root(msg.payload,expected.root) { return reject(mut s) }
+    let matched=cp(expected.hash)
+    s.batch_index+=1
+    s.total_bodies+=1
+    if s.batch_index==s.batch.len() { s.phase=.BatchEvidence }
+    else { if !arm(mut s,now,DEFAULT_MS) { return reject(mut s) } }
+    .Some(Received {next:.None,matched_block_hash:move matched})
+}
+// Body Merkle parity is not full body consensus validation. Separate caller gates.
+pub fn complete_batch(mut s:Session,locally_validated:bool)->bool {
+    if s.phase!=.BatchEvidence || !locally_validated { s.phase=.Failed; return false }
+    s.phase=.BodyReady
+    true
+}
+pub fn finish(mut s:Session,local_missing_body_lists_exhausted:bool)->bool {
+    if s.phase!=.BodyReady || !local_missing_body_lists_exhausted { s.phase=.Failed; return false }
+    s.phase=.CompleteEvidence
+    true
+}

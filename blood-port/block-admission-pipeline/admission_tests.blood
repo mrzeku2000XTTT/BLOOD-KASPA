@@ -1,0 +1,113 @@
+namespace kaspa.block_admission
+
+struct Fixture {
+    pre:Vec<u8>,
+    identity:[u8;32],
+    body:Vec<Vec<u8>>,
+    root:[u8;32],
+    now_ms:u64,
+    totals:kaspa.block_body_validation.Totals
+}
+fn be(x:u64) -> Vec<u8> {
+    let w:Vec<u8>=Vec.filled(24,0u8)
+    for i in 0..8 {w[23-i]=((x>>(8*i))&255).to_u8()}
+    move w
+}
+fn ident(x:u64) -> Vec<u8> {
+    let w:Vec<u8>=Vec.filled(32,0u8)
+    for i in 0..8 {w[i]=((x>>(8*i))&255).to_u8()}
+    move w
+}
+fn genesis() -> Vec<u8> {
+    [0xf8,0x96,0xa3,0x03,0x48,0x73,0xbe,0x17,0x39,0xfc,0x43,0x59,0x23,0x68,0x99,0xfd,0x3d,0x65,0xd2,0xbc,0x94,0xf9,0x78,0x0d,0xf0,0xd0,0xda,0x3e,0xb1,0xcc,0x43,0x70]
+}
+fn genesis_anchor() -> kaspa.header_pipeline.Anchor {
+    kaspa.header_pipeline.Anchor {
+        record:kaspa.daa_consensus.TrustedRecord {block_id:genesis(),blue_work_be:be(0),
+            blue_score:0,daa_score:0,timestamp_ms:0x17c5f62fbb6,bits:0x1e7fffff},
+        difficulty_cache:[],median_cache:[],complete:true}
+}
+fn synthetic_anchor() -> kaspa.header_pipeline.Anchor {
+    kaspa.header_pipeline.Anchor {
+        record:kaspa.daa_consensus.TrustedRecord {block_id:ident(1),blue_work_be:be(1000),
+            blue_score:90000000,daa_score:88657098,timestamp_ms:10000,bits:0x207fffff},
+        difficulty_cache:[],median_cache:[],complete:true}
+}
+fn expect_missing_context(f:Fixture) {
+    let .Incomplete(r)=review_preimage_tn10(f.pre,f.identity,f.body,f.now_ms,
+        genesis_anchor(),[],bytes32(genesis())) else {assert false;return}
+    assert r.block_id==f.identity && r.header_merkle_root==f.root && r.transaction_count==f.body.len()
+    assert r.body==.Accepted(f.totals)
+    // This comes only after real candidate identity, header isolation and PoW success.
+    assert r.header is .ContextFailure(.Unavailable(.MissingParent))
+}
+
+test "bound body and context-only diagnostics both pass but fixed synthetic proof does not" {
+    let f=synthetic()
+    let .Some(h)=kaspa.header.parse_preimage(f.pre) else {assert false;return}
+    let .Ok(b)=check_bound_body(h,f.identity,f.body) else {assert false;return}
+    assert b.body==.Accepted(f.totals) && b.block_id==f.identity && b.header_merkle_root==f.root
+    let .PartialPass(c)=kaspa.header_pipeline.derive_context(h,synthetic_anchor(),[],bytes32(ident(1))) else {assert false;return}
+    assert c.blue_score==90000001 && c.daa_score==88657099 && c.mergeset_size==1
+    let .Incomplete(r)=review_tn10(h,f.identity,f.body,f.now_ms,synthetic_anchor(),[],bytes32(ident(1))) else {assert false;return}
+    assert r.body==.Accepted(f.totals)
+    assert r.header is .IsolationFailure(.Rejected(.InvalidPoW))
+}
+test "swapping two public valid bodies does not validate against the wrong header" {
+    let a=public_0()
+    let b=public_1()
+    let .Incomplete(r)=review_preimage_tn10(a.pre,a.identity,b.body,a.now_ms,
+        genesis_anchor(),[],bytes32(genesis())) else {assert false;return}
+    assert r.header is .ContextFailure(.Unavailable(.MissingParent))
+    assert r.block_id==a.identity && r.header_merkle_root==a.root
+    assert r.body==.Rejected(.BadMerkleRoot(a.root,b.root))
+}
+test "single canonical synthetic body mutation is rejected even with correct header identity" {
+    let f=synthetic()
+    let .Incomplete(r)=review_preimage_tn10(f.pre,f.identity,changed_body(),f.now_ms,
+        synthetic_anchor(),[],bytes32(ident(1))) else {assert false;return}
+    assert r.header is .IsolationFailure(.Rejected(.InvalidPoW))
+    assert r.body==.Rejected(.BadMerkleRoot(f.root,changed_root()))
+}
+test "stale claimed identity cannot review a header edited to match another valid body" {
+    let f=public_0()
+    let b=public_1()
+    let .Some(h)=kaspa.header.parse_preimage(f.pre) else {assert false;return}
+    // Set actual other body's root; the old header identity must not validate.
+    h.hash_merkle_root=[]
+    for byte in b.root {h.hash_merkle_root.push(byte)}
+    assert review_tn10(h,f.identity,b.body,f.now_ms,genesis_anchor(),[],bytes32(genesis())) is .IdentityFailure(.IdentityMismatch)
+}
+test "missing identity, malformed header, missing body and malformed tx fail closed" {
+    let f=public_2()
+    assert review_preimage_tn10(f.pre,[1],f.body,f.now_ms,genesis_anchor(),[],bytes32(genesis())) is .IdentityFailure(.MalformedHeader)
+    assert review_preimage_tn10(f.pre,ident(9),f.body,f.now_ms,genesis_anchor(),[],bytes32(genesis())) is .IdentityFailure(.IdentityMismatch)
+    assert review_preimage_tn10([1,2,3],f.identity,f.body,f.now_ms,genesis_anchor(),[],bytes32(genesis())) is .IdentityFailure(.MalformedHeader)
+    let .Incomplete(r)=review_preimage_tn10(f.pre,f.identity,[],f.now_ms,genesis_anchor(),[],bytes32(genesis())) else {assert false;return}
+    assert r.header is .ContextFailure(.Unavailable(.MissingParent))
+    assert r.body==.Rejected(.NoTransactions)
+    let .Some(h)=kaspa.header.parse_preimage(f.pre) else {assert false;return}
+    let .Ok(b)=check_bound_body(h,f.identity,[[1,2,3]]) else {assert false;return}
+    assert b.body==.MalformedOrUnsupported
+    h.hash_merkle_root=[1]
+    assert review_tn10(h,f.identity,f.body,f.now_ms,genesis_anchor(),[],bytes32(genesis())) is .IdentityFailure(.MalformedHeader)
+}
+
+// This is only an internal classification branch test. It intentionally
+// constructs component result values, not public block proof or admission.
+fn fake_report() -> kaspa.header_pipeline.Report {
+    kaspa.header_pipeline.Report {selected_parent:bytes32(ident(1)),blue_score:1,
+        blue_work_be:[0u8;24],daa_score:0,bits:0,median_time:1,mergeset_size:1,
+        difficulty_window_size:0,median_window_size:0}
+}
+fn review_value(header:kaspa.header_pipeline.PipelineResult,body:kaspa.block_body_validation.Outcome) -> Review {
+    Review {block_id:[0u8;32],header_merkle_root:[0u8;32],transaction_count:1,header:header.clone(),body:body}
+}
+test "classification only both implemented gates yield partial pass, never full acceptance" {
+    let body:kaspa.block_body_validation.Outcome=.Accepted(kaspa.block_body_validation.Totals {compute:0,transient:0,storage_commitment:0})
+    let header:kaspa.header_pipeline.PipelineResult=.PartialPass(0,fake_report())
+    assert classify(move review_value(header,body)) is .PartialPass(_)
+    assert classify(move review_value(header,.Rejected(.NoTransactions))) is .Incomplete(_)
+    assert classify(move review_value(.IsolationFailure(.IdentityMismatch),body)) is .Incomplete(_)
+    assert classify(move review_value(.ContextFailure(.Unavailable(.MissingParent)),body)) is .Incomplete(_)
+}

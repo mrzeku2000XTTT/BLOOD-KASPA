@@ -1,0 +1,78 @@
+// Offline block review: actual candidate header subset + actual body isolation.
+// Neither a persisted status, consensus acceptance, nor authorization to admit.
+namespace kaspa.block_admission
+
+@derive(Copy,Eq)
+pub enum IdentityError { MalformedHeader, IdentityMismatch }
+
+pub struct BoundBody {
+    block_id:[u8;32],
+    header_merkle_root:[u8;32],
+    transaction_count:u64,
+    body:kaspa.block_body_validation.Outcome
+}
+pub struct Review {
+    block_id:[u8;32],
+    header_merkle_root:[u8;32],
+    transaction_count:u64,
+    header:kaspa.header_pipeline.PipelineResult,
+    body:kaspa.block_body_validation.Outcome
+}
+pub enum Outcome {
+    IdentityFailure(IdentityError),
+    // Only implemented subset gates pass. Further context is always mandatory.
+    PartialPass(Review),
+    Incomplete(Review)
+}
+
+fn bytes32(v:[u8]) -> [u8;32] {
+    let out:[u8;32]=[0u8;32]
+    for i in 0..32 { out[i]=v[i] }
+    out
+}
+fn match_identity(h:kaspa.header.Header,claimed:[u8]) -> Result<[u8;32],IdentityError> {
+    if claimed.len()!=32 {return .Err(.MalformedHeader)}
+    let .Some(id)=kaspa.hash.header_hash(h) else {return .Err(.MalformedHeader)}
+    for i in 0..32 { if id[i]!=claimed[i] {return .Err(.IdentityMismatch)} }
+    .Ok(bytes32(id))
+}
+
+// Positive result means identity matches and body outcome was computed using
+// the root taken directly from this canonical header; never PoW or context.
+pub fn check_bound_body(h:kaspa.header.Header,claimed:[u8],preimages:[Vec<u8>]) -> Result<BoundBody,IdentityError> {
+    let id_result=match_identity(h,claimed)
+    if id_result is .Err(e) {return .Err(e)}
+    let .Ok(block_id)=id_result else {return .Err(.MalformedHeader)}
+    let body=kaspa.block_body_validation.validate_body(preimages,h.hash_merkle_root,
+            kaspa.block_body_validation.default_limits())
+    .Ok(BoundBody {block_id:block_id,header_merkle_root:bytes32(h.hash_merkle_root),
+        transaction_count:preimages.len(),body:body})
+}
+
+fn classify(move report:Review) -> Outcome {
+    if report.header is .PartialPass(_,_) && report.body is .Accepted(_) {
+        return .PartialPass(move report)
+    }
+    .Incomplete(move report)
+}
+
+// Canonical identity gate precedes both independent diagnostics. Once it
+// matches, run the actual header subset and body isolation on that same
+// immutable header. Never take a caller-supplied replacement Merkle root.
+pub fn review_tn10(h:kaspa.header.Header,claimed:[u8],preimages:[Vec<u8>],now_ms:u64,
+    anchor:kaspa.header_pipeline.Anchor,previous:[kaspa.header.Header],pruning:[u8;32]) -> Outcome {
+    let bound=check_bound_body(h,claimed,preimages)
+    if bound is .Err(e) {return .IdentityFailure(e)}
+    let .Ok(b)=bound else {return .IdentityFailure(.MalformedHeader)}
+    let header=kaspa.header_pipeline.check_tn10(h,claimed,now_ms,anchor,previous,pruning)
+    classify(move Review {block_id:b.block_id,header_merkle_root:b.header_merkle_root,
+        transaction_count:b.transaction_count,header:move header,body:b.body})
+}
+
+// Canonical preimages only, no wire/protobuf decoding. Reject trailing,
+// nonminimal or otherwise malformed header bytes through existing parser.
+pub fn review_preimage_tn10(header_preimage:[u8],claimed:[u8],preimages:[Vec<u8>],now_ms:u64,
+    anchor:kaspa.header_pipeline.Anchor,previous:[kaspa.header.Header],pruning:[u8;32]) -> Outcome {
+    let .Some(h)=kaspa.header.parse_preimage(header_preimage) else {return .IdentityFailure(.MalformedHeader)}
+    review_tn10(h,claimed,preimages,now_ms,anchor,previous,pruning)
+}

@@ -27,7 +27,4 @@ and broadcast commands returned refusal.
 Three actual external compiler-negative privacy probes rejected sealed
 Current construction, sealed Archive access and a private original-fixture
 helper. No bypass probe was executed. Logs are path-sanitized; source
-and fixture pins are unchanged. Corrected one-command clean runner rerun
-was started separately; original independent successful product build,
-unit tests, subprocess checks and privacy probes are the recorded evidence,
-not a claim that rerun finished before this receipt.
+and fixture pins are unchanged. A fresh corrected one-command runner completed independently with exit 0, repeating both VM/native tests, all 25 subprocess checks, both real archive roots and three privacy refusals. See final-verification.log; the production build and test-only writer were again isolated.

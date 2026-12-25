@@ -1,0 +1,309 @@
+// Scalable per-level proof geometry, exact Rusty Kaspa fixed PoW and
+// retained GHOSTDAG. No DAA-history authority, live proof adoption or import.
+namespace kaspa.scalable_proof
+pub const MAX_ROWS:u64=4096
+pub const MAX_REFS:u64=65536
+pub const MAX_SOURCE:u64=16777216
+@derive(Copy,Eq) pub enum Scope{OriginalCustom450SkipPow,CurrentTn10FixedPowGeometry}
+@derive(Copy,Eq) pub enum Error{Bounds,WrongScope,SourcePin,Identity,Header,InvalidPow,Work,Level,Duplicate,MissingParent,
+    ForwardParent,Coloring,Tip,DepthAnchor,InsufficientScore,ProofShape,Relay,MissingHistory}
+pub struct Raw{pub id:Vec<u8>,pub preimage:Vec<u8>}
+struct Meta{pub id:Vec<u8>,pub level:u64,pub bits:u32,pub score:u64,pub work:Vec<u8>,pub own:Vec<u8>,pub parents:Vec<Vec<u64>>,pub pruning:Vec<u8>,pub seq:Vec<u8>}
+pub struct Source{priv scope:Scope,priv pin:Vec<u8>,priv rows:Vec<Meta>,priv genesis:u64}
+pub struct LevelRow{pub row:u64,pub selected:Option<u64>,pub blue:Vec<u64>,pub red:Vec<u64>,pub score:u64,pub work:Vec<u8>}
+pub struct Geometry{priv scope:Scope,priv source:Vec<u8>,priv point:u64,priv levels:Vec<Vec<LevelRow>>,priv digest:Vec<u8>}
+pub struct Summary{pub scope:Scope,pub source:Vec<u8>,pub point:u64,pub levels:u64,pub occurrences:u64,pub level0_score:u64,pub digest:Vec<u8>,
+    pub fixed_pow_geometry_checked:bool,pub historical_daa_authenticated:bool,pub adoption_allowed:bool}
+pub struct Comparison{pub level:u64,pub common:u64,pub defender_period:Vec<u8>,pub challenger_period:Vec<u8>,pub defender_delta:Vec<u8>,
+    pub challenger_delta:Vec<u8>,pub defender_total:Vec<u8>,pub challenger_total:Vec<u8>,pub superior_conditional:bool,pub adoption_allowed:bool}
+priv fn bytes(v:[u8])->Vec<u8>{let b:Vec<u8>=[];for x in v{b.push(x)};b}
+priv fn unhex(v:[u8])->Vec<u8>{let b:Vec<u8>=[];for j in 0..v.len()/2{let a=v[2*j];let z=v[2*j+1];b.push((if a<=57{a-48}else{a-87})*16+(if z<=57{z-48}else{z-87}))};b}
+priv fn sha(v:[u8])->Vec<u8>{bytes(std.crypto.sha256(v))}
+priv fn append(mut b:Vec<u8>,v:[u8]){for x in v{b.push(x)}}
+priv fn le(mut b:Vec<u8>,n:u64){for k in 0..8{b.push(((n>>(8*k))&255).to_u8())}}
+priv fn nums(mut b:Vec<u8>,v:[u64]){le(mut b,v.len());for n in v{le(mut b,n)}}
+priv fn uint(b:[u8],p:u64,n:u64)->Option<u64>{
+    if p>b.len()||n>b.len()-p||n>8{return .None};let v:u64=0
+    for j in 0..n{v|=b[p+j].to_u64()<<(8*j)};.Some(v)
+}
+priv fn cmp(a:[u8],b:[u8])->std.Ordering{
+    for j in 0..a.len(){if a[j]<b[j]{return .Less};if a[j]>b[j]{return .Greater}};.Equal
+}
+priv fn rev(a:[u8])->Vec<u8>{let b:Vec<u8>=[];for j in 0..a.len(){b.push(a[a.len()-1-j])};b}
+priv fn maxlevel(s:Scope)->u64{if s is .OriginalCustom450SkipPow{254}else{250}}
+priv fn m(s:Scope)->u64{if s is .OriginalCustom450SkipPow{16}else{1000}}
+priv fn k(s:Scope)->u64{if s is .OriginalCustom450SkipPow{20}else{124}}
+priv fn gen(s:Scope)->Vec<u8>{
+    if s is .OriginalCustom450SkipPow{unhex(b"4cb48d0b2073b802360145a15ad1abdc01d89b5c2fe4722630ab9b5fe9dfc4f2")}
+    else{unhex(b"f896a3034873be1739fc4359236899fd3d65d2bc94f9780df0d0da3eb1cc4370")}
+}
+priv fn proof_level(p:[u8],max:u64)->u64{
+    let bitlen:u64=0
+    for i in 0..32{let x=p[i].to_u64();if x==0{continue};let w:u64=0;while x>0{x>>=1;w+=1};bitlen=i*8+w}
+    if bitlen>=max{0}else{max-bitlen}
+}
+priv fn by_hash(ids:[Vec<u8>],order:[u64],wanted:[u8])->Option<u64>{
+    let lo:u64=0;let hi=order.len()
+    while lo<hi{
+        let mid=(lo+hi)/2;let r=order[mid];let ord=cmp(ids[r],wanted)
+        if ord is .Equal{return .Some(r)}
+        if ord is .Less{lo=mid+1}else{hi=mid}
+    };.None
+}
+priv fn source_rows(scope:Scope,input:[Raw],known_levels:[u64],pin:[u8])->Result<Source,Error>{
+    let n=input.len()
+    if n==0||n>MAX_ROWS||known_levels.len()!=n{return .Err(.Bounds)}
+    let ids:Vec<Vec<u8>>=[];let hs:Vec<kaspa.header.Header>=[];let levels:Vec<u64>=[];let own:Vec<Vec<u8>>=[]
+    let refs:u64=0;let max=maxlevel(scope)
+    for i in 0..n{
+        let r=input[i]
+        if r.id.len()!=32||r.id==Vec.filled(32,254u8)||r.id==Vec.filled(32,0u8)||r.preimage.len()>16384{return .Err(.Header)}
+        let .Some(h)=kaspa.header.parse_preimage(r.preimage) else{return .Err(.Header)}
+        let .Some(id)=kaspa.hash.header_hash(h) else{return .Err(.Header)}
+        if id!=r.id{return .Err(.Identity)}
+        if h.blue_score>=9223372036854775807u64||h.daa_score>=9223372036854775807u64||h.level_counts.len()>max+1{return .Err(.Header)}
+        let actual=if id==gen(scope){
+            if h.level_counts.len()!=0||h.blue_score!=0||h.daa_score!=0{return .Err(.Header)}
+            max
+        }else{
+            let cap=if scope is .OriginalCustom450SkipPow{81u64}else{16u64}
+            if h.level_counts.len()==0||h.level_counts[0]==0||h.level_counts[0]>cap{return .Err(.Header)}
+            if scope is .OriginalCustom450SkipPow{
+                if known_levels[i]>max{return .Err(.Level)};known_levels[i]
+            }else{
+                let .Some(p)=kaspa.pow_validation.check_claimed_header(h,id) else{return .Err(.InvalidPow)}
+                if !p.passed{return .Err(.InvalidPow)};proof_level(p.pow_le,max)
+            }
+        }
+        refs+=h.parents.len()/32;if refs>MAX_REFS{return .Err(.Bounds)}
+        let .Some(w)=kaspa.blockwork.calc_work_be(h.bits) else{return .Err(.Work)}
+        ids.push(id);hs.push(h);levels.push(actual);own.push(w)
+    }
+    let order:Vec<u64>=[];for j in 0..n{order.push(j)};order.sort_by{a,b=>cmp(ids[a],ids[b])}
+    for i in 1..n{if ids[order[i-1]]==ids[order[i]]{return .Err(.Duplicate)}}
+    let genesis=by_hash(ids,order,gen(scope)) ?? n
+    if scope is .OriginalCustom450SkipPow&&genesis!=0{return .Err(.WrongScope)}
+    let metas:Vec<Meta>=[]
+    for i in 0..n{
+        let h=hs[i];let levels_ids:Vec<Vec<u64>>=[];let at:u64=0
+        for count in h.level_counts{
+            let l:Vec<u64>=[];let distinct:Vec<Vec<u8>>=[]
+            for j in at..at+count{
+                let wanted=bytes(h.parents[32*j..32*j+32])
+                if wanted==Vec.filled(32,254u8)||wanted==Vec.filled(32,0u8)||wanted==ids[i]||distinct.contains(wanted){return .Err(.Header)}
+                distinct.push(wanted.clone())
+                let idx=by_hash(ids,order,wanted) ?? n
+                if scope is .OriginalCustom450SkipPow&&(idx==n||idx>=i){return .Err(.MissingParent)}
+                l.push(idx)
+            }
+            levels_ids.push(l);at+=count
+        }
+        let pp=h.pruning_point.clone()
+        metas.push(Meta{id:ids[i].clone(),level:levels[i],bits:h.bits,score:h.blue_score,work:h.blue_work_be.clone(),own:own[i].clone(),
+            parents:levels_ids,pruning:pp,seq:h.accepted_id_merkle_root.clone()})
+    }
+    .Ok(Source{scope:scope,pin:bytes(pin),rows:metas,genesis:genesis})
+}
+pub fn open_archive(data:[u8],expected:[u8])->Result<Source,Error>{
+    if data.len()>MAX_SOURCE||data.len()<16||data[0..8]!=b"KBSPS001"{return .Err(.Bounds)}
+    let pin=sha(data)
+    if pin!=expected||pin!=unhex(b"27a1673fe21f4bb2a01d1c04745a28d48737b0291a0ce3f47992eadd532c70a2"){return .Err(.SourcePin)}
+    let .Some(n)=uint(data,8,8) else{return .Err(.Bounds)}
+    if n!=3056{return .Err(.Bounds)}
+    let p:u64=16;let input:Vec<Raw>=[];let levels:Vec<u64>=[]
+    for i in 0..n{
+        if data.len()-p<37{return .Err(.Bounds)}
+        let id=bytes(data[p..p+32]);levels.push(data[p+32].to_u64())
+        let .Some(size)=uint(data,p+33,4) else{return .Err(.Bounds)}
+        p+=37
+        if size>16384||size>data.len()-p{return .Err(.Bounds)}
+        input.push(Raw{id:id,preimage:bytes(data[p..p+size])});p+=size
+    }
+    if p!=data.len(){return .Err(.Bounds)}
+    source_rows(.OriginalCustom450SkipPow,input,levels,pin)
+}
+pub fn current_pin(input:[Raw])->Option<Vec<u8>>{
+    if input.len()==0||input.len()>MAX_ROWS{return .None}
+    let b=bytes(b"KBSCUR01");le(mut b,input.len());let total:u64=0
+    for r in input{
+        if r.id.len()!=32||r.preimage.len()>16384||r.preimage.len()>MAX_SOURCE-total{return .None}
+        total+=r.preimage.len();append(mut b,r.id);le(mut b,r.preimage.len());append(mut b,r.preimage)
+    };.Some(sha(b))
+}
+pub fn open_current(input:[Raw],expected:[u8])->Result<Source,Error>{
+    let .Some(pin)=current_pin(input) else{return .Err(.Bounds)}
+    if pin!=expected{return .Err(.SourcePin)}
+    source_rows(.CurrentTn10FixedPowGeometry,input,Vec.filled(input.len(),0u64),pin)
+}
+priv fn parents(s:Source,i:u64,l:u64)->Vec<u64>{
+    let h=s.rows[i]
+    if l<h.parents.len(){h.parents[l].clone()}else{if h.parents.len()==0{[]}else{[s.genesis]}}
+}
+priv fn color_level(s:Source,roster:[u64],lev:u64)->Result<Vec<LevelRow>,Error>{
+    let n=s.rows.len();let nr=roster.len()
+    if nr==0||nr>MAX_ROWS{return .Err(.ProofShape)}
+    let pos=Vec.filled(n,nr);let keys:Vec<kaspa.fullarchive_ghostdag.BlockKey>=[];let edges:Vec<u64>=[];let offsets:Vec<u64>=[0]
+    let floor=kaspa.blockwork.level_work_be(lev.to_u8(),maxlevel(s.scope).to_u8())
+    for i in 0..nr{
+        let j=roster[i]
+        if j>=n||s.rows[j].level<lev{return .Err(.Level)}
+        if pos[j]!=nr{return .Err(.Duplicate)}
+        pos[j]=i
+        let own=s.rows[j].own;let w=if cmp(own,floor) is .Less{rev(floor)}else{rev(own)}
+        keys.push(kaspa.fullarchive_ghostdag.BlockKey{hash:s.rows[j].id.clone(),own_work_le:w})
+    }
+    for i in 0..nr{
+        let j=roster[i];let first=edges.len()
+        for p in parents(s,j,lev){
+            if p==n||pos[p]==nr{continue}
+            if pos[p]>=i{return .Err(.ForwardParent)}
+            if !(cmp(s.rows[p].work,s.rows[j].work) is .Less){return .Err(.Work)}
+            edges.push(pos[p])
+        }
+        if i!=0&&edges.len()==first{return .Err(.MissingParent)}
+        offsets.push(edges.len())
+    }
+    let .Some(c)=kaspa.fullarchive_ghostdag.color_dag(keys,offsets,edges,k(s.scope)) else{return .Err(.Coloring)}
+    let out:Vec<LevelRow>=[]
+    for i in 0..nr{
+        let v=c[i];let b:Vec<u64>=[];let r:Vec<u64>=[]
+        for j in v.blues{b.push(roster[j])};for j in v.reds{r.push(roster[j])}
+        out.push(LevelRow{row:roster[i],selected:if i==0{.None}else{.Some(roster[v.selected_parent])},
+            blue:b,red:r,score:v.blue_score,work:rev(v.blue_work_le)})
+    }
+    .Ok(out)
+}
+priv fn best(s:Source,r:[LevelRow])->u64{
+    let b:u64=0
+    for i in 1..r.len(){
+        let c=cmp(r[i].work,r[b].work)
+        if c is .Greater||(c is .Equal&&cmp(s.rows[r[i].row].id,s.rows[r[b].row].id) is .Greater){b=i}
+    };b
+}
+priv fn depth_anchor(l:[LevelRow],n:u64,d:u64)->Option<u64>{
+    let tip=l[l.len()-1];let pos=Vec.filled(n,l.len())
+    for i in 0..l.len(){pos[l[i].row]=i}
+    let j=l.len()-1
+    while l[j].score+d>=tip.score{
+        let .Some(sp)=l[j].selected else{break}
+        if pos[sp]>=l.len(){return .None};j=pos[sp]
+    }
+    .Some(l[j].row)
+}
+priv fn geometry(s:Source,point:u64,rosters:[Vec<u64>],extract:bool)->Result<Geometry,Error>{
+    if point>=s.rows.len()||rosters.len()!=maxlevel(s.scope)+1{return .Err(.ProofShape)}
+    let out:Vec<Vec<LevelRow>>=[];let total:u64=0
+    let encoded=bytes(b"KBSPL001");le(mut encoded,point);le(mut encoded,rosters.len())
+    for lev in 0..rosters.len(){
+        let roster=rosters[lev]
+        if roster.len()==0||roster.len()>MAX_REFS-total{return .Err(.Bounds)};total+=roster.len()
+        let r=color_level(s,roster,lev)?
+        let tip=best(s,r)
+        if extract&&tip!=r.len()-1{
+            // Max local work implies a terminal vertex. Reordering that
+            // terminal tip last is topological and leaves coloring intact.
+            let old=r;let reordered:Vec<LevelRow>=[]
+            for i in 0..old.len(){if i!=tip{reordered.push(old[i].clone())}}
+            reordered.push(old[tip].clone());r=reordered
+        }else if tip!=r.len()-1{return .Err(.Tip)}
+        let t=r[r.len()-1]
+        if lev<=s.rows[point].level{if t.row!=point{return .Err(.Tip)}}
+        else{if !parents(s,point,lev).contains(t.row){return .Err(.Tip)}}
+        if r[0].row!=s.genesis&&t.score<2*m(s.scope){return .Err(.InsufficientScore)}
+        le(mut encoded,r.len())
+        for row in r{
+            le(mut encoded,row.row);le(mut encoded,row.selected ?? 18446744073709551615u64)
+            nums(mut encoded,row.blue);nums(mut encoded,row.red);le(mut encoded,row.score);append(mut encoded,row.work)
+        }
+        out.push(r)
+    }
+    for l in 0..out.len()-1{
+        let .Some(a)=depth_anchor(out[l+1],s.rows.len(),m(s.scope)) else{return .Err(.DepthAnchor)}
+        let ok=for x in out[l]{if x.row==a{break true}}else{false}
+        if !ok{return .Err(.DepthAnchor)}
+    }
+    .Ok(Geometry{scope:s.scope,source:s.pin.clone(),point:point,levels:out,digest:sha(encoded)})
+}
+// Actual complete original archive: derive full ancestor proof candidate
+// instead of supplying arbitrary proof rows. Not minimal builder output.
+pub fn archive_geometry(s:Source,point:u64)->Result<Geometry,Error>{
+    if !(s.scope is .OriginalCustom450SkipPow)||point>=s.rows.len(){return .Err(.WrongScope)}
+    let n=s.rows.len();let seen=Vec.filled(n,false);let pending:Vec<u64>=[point];seen[point]=true
+    let i:u64=0
+    while i<pending.len(){
+        let j=pending[i];i+=1
+        for p in parents(s,j,0){
+            if p>=n{return .Err(.MissingParent)}
+            if !seen[p]{seen[p]=true;pending.push(p)}
+        }
+    }
+    let rosters:Vec<Vec<u64>>=[]
+    for lev in 0..maxlevel(s.scope)+1{
+        let r:Vec<u64>=[]
+        for j in 0..n{if seen[j]&&s.rows[j].level>=lev{r.push(j)}}
+        rosters.push(r)
+    }
+    geometry(s,point,rosters,true)
+}
+// Current supplied proof geometry only, even if every fixed target proof
+// and weighted level rule passes. Historical authority is separate.
+pub fn current_geometry(s:Source,point:u64,rosters:[Vec<u64>])->Result<Geometry,Error>{
+    if !(s.scope is .CurrentTn10FixedPowGeometry){return .Err(.WrongScope)}
+    geometry(s,point,rosters,false)
+}
+pub fn summary(g:Geometry)->Summary{
+    let total:u64=0;for l in g.levels{total+=l.len()}
+    Summary{scope:g.scope,source:g.source.clone(),point:g.point,levels:g.levels.len(),occurrences:total,
+        level0_score:g.levels[0][g.levels[0].len()-1].score,digest:g.digest.clone(),
+        fixed_pow_geometry_checked:g.scope is .CurrentTn10FixedPowGeometry,historical_daa_authenticated:false,adoption_allowed:false}
+}
+priv fn sub(a:[u8],b:[u8])->Vec<u8>{
+    let out=Vec.filled(24,0u8);if cmp(a,b) is .Less{return out}
+    let borrow:u64=0
+    for j in 0..24{
+        let i=23-j;let x=a[i].to_u64();let y=b[i].to_u64()+borrow
+        if x<y{out[i]=(x+256-y).to_u8();borrow=1}else{out[i]=(x-y).to_u8();borrow=0}
+    };out
+}
+priv fn add_sat(a:[u8],b:[u8])->Vec<u8>{
+    let out=Vec.filled(24,0u8);let carry:u64=0
+    for j in 0..24{let i=23-j;let x=a[i].to_u64()+b[i].to_u64()+carry;out[i]=(x&255).to_u8();carry=x>>8}
+    if carry!=0{Vec.filled(24,255u8)}else{out}
+}
+priv fn relay_ok(s:Source,point:u64,relay:u64)->bool{
+    if relay>=s.rows.len()||s.rows[relay].pruning!=s.rows[point].id{return false}
+    let j=relay
+    while j!=point{
+        let ps=parents(s,j,0);if ps.len()==0{return false};let q=ps[0]
+        for p in ps{if p>=s.rows.len(){return false};let c=cmp(s.rows[p].work,s.rows[q].work);if c is .Greater||(c is .Equal&&cmp(s.rows[p].id,s.rows[q].id) is .Greater){q=p}}
+        if q>=j{return false};j=q
+    };true
+}
+// Exact first qualifying common level MLS comparison, only using actual
+// source-specific archived selected-chain relay work. No current relay
+// authority exists and no public compare can promote current geometry.
+pub fn compare_archive(s:Source,d:Geometry,c:Geometry,dr:u64,cr:u64)->Result<Comparison,Error>{
+    if !(s.scope is .OriginalCustom450SkipPow)||!(d.scope is .OriginalCustom450SkipPow)||!(c.scope is .OriginalCustom450SkipPow)||d.source!=s.pin||c.source!=s.pin{return .Err(.WrongScope)}
+    if !relay_ok(s,d.point,dr)||!relay_ok(s,c.point,cr){return .Err(.Relay)}
+    let dp=sub(s.rows[dr].work,s.rows[d.point].work);let cp=sub(s.rows[cr].work,s.rows[c.point].work)
+    for lev in 0..d.levels.len(){
+        let dl=d.levels[lev];let cl=c.levels[lev];let ct=cl[cl.len()-1]
+        if ct.score<2*m(s.scope){continue}
+        let dt=dl[dl.len()-1];let ds=Vec.filled(s.rows.len(),dl.len());let cs=Vec.filled(s.rows.len(),cl.len())
+        for j in 0..dl.len(){ds[dl[j].row]=j};for j in 0..cl.len(){cs[cl[j].row]=j}
+        let j=cl.len()-1
+        while ds[cl[j].row]>=dl.len(){
+            let .Some(p)=cl[j].selected else{break};j=cs[p]
+        }
+        let common=cl[j].row;if ds[common]>=dl.len(){continue}
+        let dd=sub(dt.work,dl[ds[common]].work);let cd=sub(ct.work,cl[j].work)
+        let dtotal=add_sat(dd,dp);let ctotal=add_sat(cd,cp)
+        return .Ok(Comparison{level:lev,common:common,defender_period:dp.clone(),challenger_period:cp.clone(),defender_delta:dd,challenger_delta:cd,
+            defender_total:dtotal.clone(),challenger_total:ctotal.clone(),superior_conditional:cmp(ctotal,dtotal) is .Greater,adoption_allowed:false})
+    }
+    // Full known archived genesis-rooted projections have a common
+    // genesis at all levels. Return missing comparable context if no
+    // qualifying common-level decision; no guessed current relay authority.
+    .Err(.MissingHistory)
+}
+pub fn current_adoption(g:Geometry)->Result<(),Error>{let r=summary(g);if r.scope is .CurrentTn10FixedPowGeometry{.Err(.MissingHistory)}else{.Err(.WrongScope)}}

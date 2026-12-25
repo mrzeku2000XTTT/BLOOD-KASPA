@@ -1,0 +1,122 @@
+// Exact protobuf request fields and error-only response, no block template,
+// miner-data creation, signing, mining, or SubmitBlock. Current scope is
+// the actual independently reopened unsynchronized unified node.
+namespace kaspa.mining_rpc
+
+pub const REQUEST_FIELD:u32=1005
+pub const RESPONSE_FIELD:u32=1006
+pub const MAX_PAYLOAD:u64=4096
+@derive(Copy,Eq)
+pub enum Phase{GenesisOnly,PartialWaitingRoutes,PartialStagedReplies}
+pub struct Gate{
+    priv phase:Phase,priv epoch:u64,priv marker:Vec<u8>,priv generation:Option<Vec<u8>>
+}
+pub struct Status{
+    phase:Phase,epoch:u64,marker:Vec<u8>,generation:Option<Vec<u8>>,
+    synced:bool,current_virtual_state:bool,template_available:bool
+}
+@derive(Copy,Eq)
+pub enum Error{NotReadOnly,UnexpectedState,Malformed}
+@derive(Eq)
+pub enum AddressStatus{ValidTestnet,Invalid,WrongPrefix(str)}
+pub struct Inspection{address:AddressStatus,extra_bytes:u64}
+pub enum Outcome{Message(Vec<u8>),Malformed,Unsupported}
+@derive(Copy)
+priv struct Var{value:u64,next:u64}
+// Only actual opaque startup View from durable read-only reopening. A
+// caller-supplied Readiness report cannot mint this gate.
+pub fn bind(v:kaspa.tn10_node_startup.View)->Result<Gate,Error>{
+    let .Ok(r)=kaspa.tn10_node_startup.readiness(v) else{return .Err(.UnexpectedState)}
+    if r.origin!=kaspa.tn10_node_startup.Origin.ReadOnly{return .Err(.NotReadOnly)}
+    if r.clean_shutdown||!r.genesis_checkpoint_verified||r.local_known_status_rows!=1||
+       r.synced||r.current_active_utxo||r.current_admission_allowed||r.public_network_started||
+       !r.historical_routes_replay_only||r.genesis.genesis_id.len()!=32{return .Err(.UnexpectedState)}
+    let marker=kaspa.tn10_node_startup.startup_digest(v)
+    if marker.len()!=32{return .Err(.UnexpectedState)}
+    let phase=match r.phase{
+        .GenesisOnly=>Phase.GenesisOnly,.PartialWaitingRoutes=>Phase.PartialWaitingRoutes,.PartialStagedReplies=>Phase.PartialStagedReplies}
+    if phase==Phase.GenesisOnly{
+        if r.progress.is_some()||r.progress_generation.is_some()||r.catalogue.is_some(){return .Err(.UnexpectedState)}
+    }else{
+        let .Some(g)=r.progress_generation else{return .Err(.UnexpectedState)}
+        let .Some(c)=r.catalogue else{return .Err(.UnexpectedState)}
+        if !r.progress.is_some()||g.len()!=32||c.len()!=32{return .Err(.UnexpectedState)}
+    }
+    .Ok(Gate{phase:phase,epoch:r.epoch,marker:marker,generation:r.progress_generation.clone()})
+}
+pub fn status(g:Gate)->Status{
+    Status{phase:g.phase,epoch:g.epoch,marker:g.marker.clone(),generation:g.generation.clone(),
+       synced:false,current_virtual_state:false,template_available:false}
+}
+priv fn var(d:[u8],at:u64)->Option<Var>{
+    let p=at;let value:u64=0
+    for i in 0..10{
+        if p>=d.len(){return .None}
+        let b=d[p].to_u64();p+=1
+        if i==9&&b>1{return .None}
+        value=value|((b&127)<<(7*i))
+        if b<128{if i>0&&b==0{return .None};return .Some(Var{value:value,next:p})}
+    };.None
+}
+priv fn utf8(v:[u8])->Option<str>{
+    let b=std.bytes.Bytes.new();for x in v{b.push_byte(x)}
+    try{.Some(b.to_str()?)}catch{std.Malformed{..}=>.None}
+}
+priv fn address_status(a:str)->AddressStatus{
+    let .Some(d)=kaspa.address.decode(a) else{return .Invalid}
+    if kaspa.address.encode(d.prefix,d.version,d.payload)!=.Some(a.clone()){return .Invalid}
+    if d.prefix!="kaspatest"{return .WrongPrefix(d.prefix.clone())}
+    .ValidTestnet
+}
+// Pinned proto3 GetBlockTemplateRequestMessage: payAddress string1,
+// extraData string2. Omitted/explicit empty string permitted structurally;
+// an invalid address is a structured RPCError rather than a malformed frame.
+// Duplicate/unknown fields, invalid UTF-8 and non-minimal varints are
+// deliberately refused by the existing bounded read-only protocol policy.
+pub fn inspect_request(payload:[u8])->Result<Inspection,Error>{
+    if payload.len()>MAX_PAYLOAD{return .Err(.Malformed)}
+    let at:u64=0;let pay_seen=false;let extra_seen=false;let pay="";let extra:u64=0
+    while at<payload.len(){
+        let .Some(k)=var(payload,at) else{return .Err(.Malformed)}
+        if k.value!=10&&k.value!=18{return .Err(.Malformed)}
+        let .Some(n)=var(payload,k.next) else{return .Err(.Malformed)}
+        if n.value>payload.len()-n.next{return .Err(.Malformed)}
+        let .Some(s)=utf8(payload[n.next..n.next+n.value]) else{return .Err(.Malformed)}
+        if k.value==10{if pay_seen{return .Err(.Malformed)};pay_seen=true;pay=s}
+        else{if extra_seen{return .Err(.Malformed)};extra_seen=true;extra=n.value}
+        at=n.next+n.value
+    }
+    .Ok(Inspection{address:address_status(pay),extra_bytes:extra})
+}
+priv fn put_var(mut d:Vec<u8>,v:u64){
+    let n=v;while n>=128{d.push(((n&127)|128).to_u8());n=n>>7};d.push(n.to_u8())
+}
+priv fn msg(mut d:Vec<u8>,field:u32,v:[u8]){
+    put_var(mut d,8*field.to_u64()+2);put_var(mut d,v.len());d.push_bytes(v)
+}
+// Pinned conversion convention: Err(RpcError) => default response + error.
+// Only RPCError.message field1 within response.error1000, envelope field1006;
+// isSynced=false (proto3 default omitted), no block field3, ID exact.
+priv fn refusal_wire(id:u64,message:str)->Vec<u8>{
+    let e:Vec<u8>=[];msg(mut e,1,std.bytes.of_str(message))
+    let p:Vec<u8>=[];msg(mut p,1000,e)
+    let w:Vec<u8>=[];if id!=0{put_var(mut w,101*8);put_var(mut w,id)};msg(mut w,RESPONSE_FIELD,p);move w
+}
+priv fn unavailable(phase:Phase)->str{
+    if phase==Phase.GenesisOnly{"Current block template unavailable: node is unsynchronized (configured genesis only; no authenticated current virtual state)"}
+    else{"Current block template unavailable: node is unsynchronized (partial evidence; no authenticated current virtual state)"}
+}
+pub fn handle(g:Gate,id:u64,payload:[u8])->Outcome{
+    let .Ok(q)=inspect_request(payload) else{return .Malformed}
+    let v=status(g)
+    if v.synced||v.current_virtual_state||v.template_available||v.marker.len()!=32{return .Unsupported}
+    let error=match q.address{
+        .Invalid=>"The address is invalid",
+        .WrongPrefix(p)=>"The address has an invalid prefix ${p}",
+        .ValidTestnet=>unavailable(v.phase)
+    }
+    // Request address/extraData is not logged, stored or used to construct
+    // miner data. Only official protobuf-shaped structured refusal.
+    .Message(refusal_wire(id,error))
+}
+

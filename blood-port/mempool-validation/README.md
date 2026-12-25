@@ -211,3 +211,7 @@ Pinned Rust reference:
 <https://github.com/kaspanet/rusty-kaspa/blob/v2.3.0/mining/src/mempool/model/orphan_pool.rs>,
 <https://github.com/kaspanet/rusty-kaspa/blob/v2.3.0/mining/src/mempool/replace_by_fee.rs>,
 <https://github.com/kaspanet/rusty-kaspa/blob/v2.3.0/mining/src/mempool/model/frontier/feerate_key.rs>.
+
+Fresh source-only clone prerequisite: from repository root, run
+`python3 blood-port/cli-replay/fetch_public_corpus.py` to restore the
+allowlisted pinned upstream public reference files before running tests.

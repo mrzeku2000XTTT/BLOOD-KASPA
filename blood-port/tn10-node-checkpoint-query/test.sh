@@ -100,6 +100,7 @@ cp "$here"/../tn10-window-acquisition/{package,acquisition}.blood "$scratch/acqu
 cp "$here"/../tn10-numeric-window-service/{package,handoff,window}.blood "$scratch/numeric/"
 cp "$here"/../tn10-sync-progress-store/{package,progress,disk}.blood "$scratch/progress/"
 cp "$here"/*.blood "$scratch/query/"
+python3 "$here/../tn10-transaction-evidence/materialize.py"
 python3 "$here/generate.py" --check --emit "$scratch/query"
 printf 'Workspace { members: ["header","pow","isolation","context","reachability","order","ghostdag","work","daa","pipeline","body","txcodec","merkle","transaction-validation","block-body-validation","admission","queue","wire-body","wire-header","utxo","commitment","coinbase","bootstrap","seq","bundle","pruning","window","checkpoint","frontier","sync","grpc","envelope","node","relay","txevidence","digest","verification","mass","sigcontext","txcontext","historical","key","value","persist","journal","archive-disk","catalog","coordinator","keepalive","genesis-protocol","availability","acquisition","numeric","progress","query"], toolchain:"0.0.22" }\n' > "$scratch/workspace.blood"
 export BLOOD_OFFLINE=1 BLOOD_TOOLCHAIN_AUTO=0 BLOOD_NO_VERDICT_CACHE=1

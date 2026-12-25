@@ -123,3 +123,16 @@ default test workspace is temporary and cleaned. No network installation,
 keys, signing, mining, funds, external sends or current consensus
 state writes are required. Linux x86-64 test execution does not
 claim verified Windows/macOS builds.
+
+Fresh clean-checkout prerequisite: the original TN10 public body/source
+receipt files are intentionally checkpointed as bounded verified ASCII
+chunks, not committed materialized files. From this package directory run
+`python3 ../tn10-transaction-evidence/materialize.py` before invoking
+`generate.py --check` directly. The test script performs this prerequisite
+automatically. The restored public-body-source.json must have SHA256
+`14ee3f2d5d64ebdab0d2a10c1ffc2b38e3eadcb6f1ed9f41e0c1b26e63cf3801`;
+source-receipt.json must have SHA256
+`c2b3ec3f8c4ff9859b320cc19c610d17fb1e5d5ac6795d50b709c58f16808dc8`.
+Materializer checks every chunk/compressed/plain byte length and SHA,
+refuses different existing bytes, and requires no network. Do not add
+materialized files to version control.

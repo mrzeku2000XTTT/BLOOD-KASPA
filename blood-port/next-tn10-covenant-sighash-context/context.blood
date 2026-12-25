@@ -1,0 +1,74 @@
+// Read-only v0 legacy sighash over actual resolved covenant input context.
+// The separate evidence pin is NOT a Kaspa sighash or chain authority.
+namespace kaspa.tn10_covenant_sighash
+@derive(Copy,Eq)
+pub enum Error{Context(kaspa.tn10_covenant_authorization.Error),Shape,Input,Mode,Missing(u64),Ambiguous(u64),Group,Bounds,Digest,Current}
+pub struct Review{priv context_pin:Vec<u8>,priv txid:Vec<u8>,priv full_hash:Vec<u8>,priv input_index:u64,priv mode:u8,priv schnorr:Vec<u8>,priv ecdsa:Vec<u8>,priv preimage:Vec<u8>,priv covenant_id:Option<[u8;32]>,priv group:Vec<u64>,priv covered_outputs:u64}
+pub struct Report{pub context_pin:Vec<u8>,pub txid:Vec<u8>,pub full_hash:Vec<u8>,pub input_index:u64,pub mode:u8,pub schnorr:Vec<u8>,pub ecdsa:Vec<u8>,pub preimage:Vec<u8>,pub covenant_id:Option<[u8;32]>,pub group:Vec<u64>,pub covered_outputs:u64,pub content_only:bool,pub current_accepted_past_authenticated:bool,pub spend_authorized:bool}
+fn cp(x:[u8])->Vec<u8>{let b:Vec<u8>=[];b.push_bytes(x);move b}
+fn sha(x:[u8])->Vec<u8>{let b:Vec<u8>=[];for v in std.crypto.sha256(x){b.push(v)};move b}
+fn same(a:[u8;32],b:[u8;32])->bool{for i in 0..32{if a[i]!=b[i]{return false}};true}
+fn entry_for(t:kaspa.validation.Input,view:[kaspa.context_validation.UtxoEntry],index:u64)->Result<kaspa.context_validation.UtxoEntry,Error>{
+ let found:Option<u64>=.None
+ for i in 0..view.len(){if t.index==view[i].index&&same(t.transaction_id,view[i].transaction_id){if found.is_some(){return .Err(.Ambiguous(index))};found=.Some(i)}}
+ let .Some(i)=found else{return .Err(.Missing(index))}
+ if !view[i].unspent{return .Err(.Missing(index))}
+ .Ok(view[i].clone())
+}
+fn blob(mut b:Vec<u8>,x:[u8]){b.push_u64_le(x.len());b.push_bytes(x)}
+pub fn review_content(tx:kaspa.validation.Tx,view:[kaspa.context_validation.UtxoEntry],index:u64,mode:u8)->Result<Review,Error>{
+ if !kaspa.script_crypto.valid_type(mode){return .Err(.Mode)}
+ if index>=tx.inputs.len(){return .Err(.Input)}
+ let r=kaspa.tn10_covenant_authorization.build_content(tx,view)
+ if r is .Err(e){return .Err(.Context(e))}
+ let .Ok(c)=r else{return .Err(.Shape)}
+ if kaspa.tn10_covenant_authorization.current_authority(c)||kaspa.tn10_covenant_authorization.input_count(c)!=tx.inputs.len(){return .Err(.Group)}
+ let d=kaspa.script_crypto.DigestTx{version:0,inputs:[],outputs:[],lock_time:tx.lock_time,subnet:tx.subnet,gas:tx.gas,payload:tx.payload.clone()}
+ let t=kaspa.txlab.Tx{version:0,inputs:[],outputs:[],lock_time:tx.lock_time,subnet:cp(tx.subnet),gas:tx.gas,payload:tx.payload.clone(),storage_mass:tx.storage_mass}
+ let rows:Vec<u8>=[];rows.push_u64_le(tx.inputs.len())
+ let chosen:Option<[u8;32]>=.None
+ for i in 0..tx.inputs.len(){
+  let q=tx.inputs[i];let e=entry_for(q,view,i)?
+  if e.script.len()>65536||rows.len()+e.script.len()+100>1048576{return .Err(.Bounds)}
+  let .Sigops(s)=q.commit else{return .Err(.Shape)}
+  d.inputs.push(kaspa.script_crypto.PopulatedInput{txid:q.transaction_id,index:q.index,sequence:q.sequence,commit:.Sigops(s),utxo_value:e.amount,utxo_script_version:e.script_version,utxo_script:e.script.clone()})
+  t.inputs.push(kaspa.txlab.Input{transaction_id:cp(q.transaction_id),index:q.index,signature_script:q.signature_script.clone(),sequence:q.sequence,sigops:s,budget:0})
+  // Bind ALL exact matched evidence in transaction order, not just the
+  // hash-covered data. View reordering cannot alter this receipt.
+  rows.push_bytes(e.transaction_id);rows.push_u32_le(e.index);rows.push_u64_le(e.amount);rows.push_u16_le(e.script_version);blob(mut rows,e.script)
+  rows.push_u64_le(e.block_daa_score);rows.push(if e.is_coinbase{1u8}else{0u8});rows.push(1u8)
+  if e.covenant_id is .Some(cid){
+   let g=kaspa.tn10_covenant_authorization.group_inputs(c,cid);let found=false
+   for j in g{if j==i{found=true}}
+   if !found{return .Err(.Group)}
+   rows.push(1u8);rows.push_bytes(cid)
+  }else{rows.push(0u8)}
+  if i==index{chosen=e.covenant_id}
+ }
+ for o in tx.outputs{
+  if o.covenant.is_some(){return .Err(.Shape)}
+  d.outputs.push(kaspa.script_crypto.Output{value:o.value,script_version:o.script_version,script:o.script.clone(),covenant:.None})
+  t.outputs.push(kaspa.txlab.Output{value:o.value,script_version:o.script_version,script:o.script.clone(),has_covenant:false})
+ }
+ let .Some(pre)=kaspa.txlab.preimage(t,0) else{return .Err(.Bounds)}
+ let .Some(id)=kaspa.txhash.txid_v0(t) else{return .Err(.Digest)}
+ let .Some(full)=kaspa.txhash.full_hash(t) else{return .Err(.Digest)}
+ // Canonical unsigned/signed transaction bytes together with every exact
+ // old row. This local independent pin never substitutes for MuHash/history.
+ let witness=cp(b"KBV0COVSIG1");blob(mut witness,pre);blob(mut witness,rows)
+ let .Ok(p)=kaspa.script_crypto.signature_preimage(d,index,mode) else{return .Err(.Digest)}
+ let .Ok(s)=kaspa.script_crypto.schnorr_digest(d,index,mode) else{return .Err(.Digest)}
+ let .Ok(e)=kaspa.script_crypto.ecdsa_digest(d,index,mode) else{return .Err(.Digest)}
+ let group=if chosen is .Some(cid){kaspa.tn10_covenant_authorization.group_inputs(c,cid)}else{[]}
+ let base=mode&7
+ let covered=if base==2{0}else if base==4{if index<tx.outputs.len(){1}else{0}}else{tx.outputs.len()}
+ .Ok(Review{context_pin:sha(witness),txid:move id,full_hash:move full,input_index:index,mode:mode,schnorr:move s,ecdsa:move e,preimage:move p,covenant_id:chosen,group:move group,covered_outputs:covered})
+}
+pub fn report(r:Review)->Report{
+ Report{context_pin:r.context_pin.clone(),txid:r.txid.clone(),full_hash:r.full_hash.clone(),input_index:r.input_index,mode:r.mode,schnorr:r.schnorr.clone(),ecdsa:r.ecdsa.clone(),preimage:r.preimage.clone(),covenant_id:r.covenant_id,group:r.group.clone(),covered_outputs:r.covered_outputs,content_only:true,current_accepted_past_authenticated:false,spend_authorized:false}
+}
+pub fn wait_current(header:[u8],id:[u8],body:[Vec<u8>],ordinal:u64,input:u64)->Result<kaspa.tn10_covenant_context.CurrentInput,Error>{
+ let .Ok(d)=kaspa.tn10_covenant_authorization.wait_current(header,id,body,ordinal,input) else{return .Err(.Current)}
+ if d.selected_context_authenticated||d.spent_output_authenticated||d.opcode_execution_allowed||d.live_admission{return .Err(.Current)}
+ .Ok(move d)
+}

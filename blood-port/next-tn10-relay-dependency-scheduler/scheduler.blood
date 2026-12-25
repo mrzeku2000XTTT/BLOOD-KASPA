@@ -1,0 +1,154 @@
+// Source-bound offline orphan-root BFS. Pool membership is candidate
+// evidence only. Neither requests nor current consensus status are minted.
+namespace kaspa.relaydeps
+pub const MAX_POOL:u64=128
+pub const MAX_PARENTS:u64=16
+pub const MAX_VISITED:u64=2048
+pub const MAX_SOURCE_BYTES:u64=2097152
+@derive(Copy,Eq)
+pub enum Error{Authority,Mode,Scope,Identity,Parents,Duplicate,Bounds,Clock}
+priv struct Row{hash:Vec<u8>,parents:Vec<Vec<u8>>,records:Vec<kaspa.relayorphan.Record>,start_ms:u64,end_ms:u64}
+pub struct RootReview{
+ priv local:kaspa.tn10_local_authority.LocalSummary,
+ priv target:Vec<u8>,priv pool_ids:Vec<Vec<u8>>,priv roster_digest:Vec<u8>,
+ priv roots:Vec<Vec<u8>>,priv candidate_ancestors:Vec<Vec<u8>>,priv visited:Vec<Vec<u8>>,
+ priv locally_known:Vec<Vec<u8>>,priv source_bytes:u64,priv start_ms:u64,priv end_ms:u64
+}
+pub struct Summary{
+ pub target:Vec<u8>,pub candidate_pool_rows:u64,pub missing_roots:u64,pub candidate_ancestors:u64,
+ pub visited:u64,pub authenticated_local_bodies:u64,pub source_bytes:u64,
+ pub pool_membership_authenticated:bool,pub independently_missing_parents_authenticated:bool,
+ pub roots_request_allowed:bool,pub consensus_retry_allowed:bool,pub orphan_insert_allowed:bool,
+ pub current_admission_allowed:bool,pub synced:bool
+}
+pub fn reviewed_local(r:RootReview)->kaspa.tn10_local_authority.LocalSummary{r.local.clone()}
+pub fn reviewed_target(r:RootReview)->Vec<u8>{r.target.clone()}
+pub fn reviewed_pool_ids(r:RootReview)->Vec<Vec<u8>>{r.pool_ids.clone()}
+pub fn reviewed_roster_digest(r:RootReview)->Vec<u8>{r.roster_digest.clone()}
+pub fn reviewed_roots(r:RootReview)->Vec<Vec<u8>>{r.roots.clone()}
+pub fn reviewed_ancestors(r:RootReview)->Vec<Vec<u8>>{r.candidate_ancestors.clone()}
+pub fn reviewed_visited(r:RootReview)->Vec<Vec<u8>>{r.visited.clone()}
+pub fn reviewed_local_bodies(r:RootReview)->Vec<Vec<u8>>{r.locally_known.clone()}
+pub fn reviewed_window(r:RootReview)->Vec<u64>{[r.start_ms,r.end_ms]}
+pub fn summary(r:RootReview)->Summary{
+ Summary{target:r.target.clone(),candidate_pool_rows:r.pool_ids.len(),missing_roots:r.roots.len(),candidate_ancestors:r.candidate_ancestors.len(),
+ visited:r.visited.len(),authenticated_local_bodies:r.locally_known.len(),source_bytes:r.source_bytes,
+ pool_membership_authenticated:false,independently_missing_parents_authenticated:false,roots_request_allowed:false,
+ consensus_retry_allowed:false,orphan_insert_allowed:false,current_admission_allowed:false,synced:false}
+}
+priv fn cp(x:[u8])->Vec<u8>{let r:Vec<u8>=[];for b in x{r.push(b)};move r}
+priv fn take_le(mut b:Vec<u8>,x:u64){for i in 0..8{b.push(((x>>(8*i))&255).to_u8())}}
+priv fn blob(mut b:Vec<u8>,x:[u8]){take_le(mut b,x.len());for v in x{b.push(v)}}
+priv fn digest(x:[u8])->Vec<u8>{cp(std.crypto.sha256(x))}
+priv fn has(xs:[Vec<u8>],id:[u8])->bool{for x in xs{if x==id{return true}};false}
+priv fn local(a:kaspa.tn10_local_authority.LocalAuthority)->Option<kaspa.tn10_local_authority.LocalSummary>{
+ let s=kaspa.tn10_local_authority.local_summary(a)
+ if s.genesis_id.len()!=32||s.capture_pin.len()!=32||s.checkpoint_image_sha256.len()!=32||s.empty_utxo_root.len()!=32||
+    s.local_pruning_point!=s.genesis_id||s.known_status_rows!=1||!s.local_genesis_body_known||
+    s.current_history_authenticated||s.proof_adoption_allowed||
+    kaspa.tn10_local_authority.local_status(a,s.genesis_id)!=.AuthenticatedLocalGenesisBody{return .None}
+ .Some(move s)
+}
+priv fn same(a:kaspa.tn10_local_authority.LocalSummary,b:kaspa.tn10_local_authority.LocalSummary)->bool{
+ a.genesis_id==b.genesis_id&&a.capture_pin==b.capture_pin&&a.checkpoint_image_sha256==b.checkpoint_image_sha256&&
+ a.empty_utxo_root==b.empty_utxo_root&&a.local_pruning_point==b.local_pruning_point&&a.known_status_rows==b.known_status_rows&&
+ a.genesis_pruning_comparison_verified==b.genesis_pruning_comparison_verified&&a.genesis_proof_pin==b.genesis_proof_pin&&
+ a.local_genesis_body_known==b.local_genesis_body_known&&a.current_history_authenticated==b.current_history_authenticated&&a.proof_adoption_allowed==b.proof_adoption_allowed
+}
+priv fn row(a:kaspa.tn10_local_authority.LocalAuthority,s:kaspa.tn10_local_authority.LocalSummary,o:kaspa.relayorphan.Observation)->Result<Row,Error>{
+ let q=kaspa.relayorphan.report(o)
+ if q.mode!=.ArchiveCandidateDiagnostic{return .Err(.Mode)}
+ if !same(s,kaspa.relayorphan.observation_local(o)){return .Err(.Scope)}
+ if q.target.len()!=32||q.initial_local_status!=.MissingAuthenticatedStatus||
+    kaspa.tn10_local_authority.local_status(a,q.target)!=.MissingAuthenticatedStatus{return .Err(.Identity)}
+ let b=kaspa.relayorphan.observation_block(o)
+ if b.header.hash!=q.target||b.body.hash_merkle_root!=b.header.header.hash_merkle_root||b.body.transactions.len()==0{return .Err(.Identity)}
+ let h=b.header.header
+ if h.level_counts.len()==0||h.level_counts[0]==0||h.level_counts[0]>MAX_PARENTS||h.parents.len()<h.level_counts[0]*32{return .Err(.Parents)}
+ let parents:Vec<Vec<u8>>=[]
+ for i in 0..h.level_counts[0]{
+  let p=cp(h.parents[i*32..(i+1)*32])
+  if p==q.target||has(parents,p){return .Err(.Parents)}
+  parents.push(p)
+ }
+ let records=kaspa.relayorphan.observation_records(o)
+ let window=kaspa.relayorphan.observation_window(o)
+ if records.len()!=5||window.len()!=2||window[0]>window[1]{return .Err(.Clock)}
+ let last=window[0]
+ for i in 0..records.len(){
+  let r=records[i]
+  if r.monotonic_ms<last||r.monotonic_ms>window[1]||r.incoming!=(i==0||i==2||i==4){return .Err(.Clock)}
+  last=r.monotonic_ms
+ }
+ .Ok(Row{hash:q.target.clone(),parents:move parents,records:move records,start_ms:window[0],end_ms:window[1]})
+}
+priv fn row_bytes(r:Row)->u64{
+ let n:u64=0
+ for x in r.records{n+=x.bytes.len()}
+ n
+}
+priv fn append_row(mut b:Vec<u8>,r:Row){
+ blob(mut b,r.hash);take_le(mut b,r.parents.len());for p in r.parents{blob(mut b,p)}
+ take_le(mut b,r.start_ms);take_le(mut b,r.end_ms);take_le(mut b,r.records.len())
+ for x in r.records{
+  b.push(if x.incoming{1u8}else{0u8});take_le(mut b,x.monotonic_ms);blob(mut b,x.bytes)
+ }
+}
+priv fn append_local(mut b:Vec<u8>,s:kaspa.tn10_local_authority.LocalSummary){
+ for x in [s.genesis_id.clone(),s.capture_pin.clone(),s.checkpoint_image_sha256.clone(),s.empty_utxo_root.clone(),s.local_pruning_point.clone(),s.genesis_proof_pin.clone()]{blob(mut b,x)}
+ take_le(mut b,s.known_status_rows);b.push(if s.genesis_pruning_comparison_verified{1u8}else{0u8})
+}
+priv fn index(rows:[Row],id:[u8])->Option<u64>{for i in 0..rows.len(){if rows[i].hash==id{return .Some(i)}};.None}
+// Pinned Rust get_orphan_roots uses a FIFO of direct parents, global
+// dedup on discovery, then expands known orphan rows; absent or
+// header-only consensus nodes become roots. Our roster is explicitly
+// REPORTED candidate membership, not actual orphan pool. Only prior
+// opaque validated local genesis body is a non-root; all other local
+// status is MissingAuthenticatedStatus. Peer locators are never used
+// as a source of parent links or local statuses.
+pub fn review_roots(a:kaspa.tn10_local_authority.LocalAuthority,target:kaspa.relayorphan.Observation,pool:[kaspa.relayorphan.Observation])->Result<RootReview,Error>{
+ let .Some(s)=local(a) else{return .Err(.Authority)}
+ if pool.len()>MAX_POOL{return .Err(.Bounds)}
+ let t=match row(a,s,target){.Ok(v)=>v,.Err(e)=>return .Err(e)}
+ let rows:Vec<Row>=[]
+ let ids:Vec<Vec<u8>>=[]
+ let used=row_bytes(t);let earliest=t.start_ms;let latest=t.end_ms
+ if used>MAX_SOURCE_BYTES{return .Err(.Bounds)}
+ for o in pool{
+  let r=match row(a,s,o){.Ok(v)=>v,.Err(e)=>return .Err(e)}
+  if r.hash==t.hash||has(ids,r.hash){return .Err(.Duplicate)}
+  let n=row_bytes(r)
+  if n>MAX_SOURCE_BYTES-used{return .Err(.Bounds)}
+  used+=n;if r.start_ms<earliest{earliest=r.start_ms};if r.end_ms>latest{latest=r.end_ms};ids.push(r.hash.clone());rows.push(move r)
+ }
+ let queue=t.parents.clone()
+ let visited=t.parents.clone()
+ let roots:Vec<Vec<u8>>=[]
+ let ancestors:Vec<Vec<u8>>=[]
+ let known:Vec<Vec<u8>>=[]
+ let cursor:u64=0
+ while cursor<queue.len(){
+  let cur=queue[cursor];cursor+=1
+  if cur==t.hash{return .Err(.Parents)}
+  if index(rows,cur) is .Some(i){
+   ancestors.push(cur.clone())
+   for p in rows[i].parents{
+    if p==t.hash{return .Err(.Parents)}
+    if !has(visited,p){
+     if visited.len()>=MAX_VISITED{return .Err(.Bounds)}
+     visited.push(p.clone());queue.push(p.clone())
+    }
+   }
+  }else{
+   if kaspa.tn10_local_authority.local_status(a,cur)==.AuthenticatedLocalGenesisBody{known.push(cur.clone())}
+   else{roots.push(cur.clone())}
+  }
+ }
+ // Commit exact reported roster order and all previous raw record bytes,
+ // not an issuer signature, state version or proof of historical authority.
+ let raw:Vec<u8>=[75,66,82,68,69,80,48,49] // KBRDEP01
+ append_local(mut raw,s);append_row(mut raw,t);take_le(mut raw,rows.len())
+ for r in rows{append_row(mut raw,r)}
+ .Ok(RootReview{local:s.clone(),target:t.hash.clone(),pool_ids:move ids,roster_digest:digest(raw),
+ roots:move roots,candidate_ancestors:move ancestors,visited:move visited,locally_known:move known,source_bytes:used,start_ms:earliest,end_ms:latest})
+}

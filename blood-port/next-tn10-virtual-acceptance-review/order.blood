@@ -1,0 +1,78 @@
+// Virtual acceptance order projection, not validation/authority.
+// Only opaque archive proof and current refusal wrappers may seal reports.
+namespace kaspa.virtualacceptance
+@derive(Copy,Eq)
+pub enum Error{Scope,Source,Order,Identity,Context,Overflow,Proof,Binding,CurrentAuthority}
+@derive(Copy,Eq)
+pub enum Mode{SelectedReplayWithoutScript,Full}
+pub struct TxRef{pub id:Vec<u8>,pub full_hash:Vec<u8>,pub canonical_pin:Vec<u8>,pub coinbase:bool}
+pub struct Accepted{pub ordinal:u64,pub id:Vec<u8>,pub full_hash:Vec<u8>,pub fee:u64}
+pub struct Source{pub id:Vec<u8>,pub daa:u64,pub txs:Vec<TxRef>,pub accepted:Vec<Accepted>}
+pub struct Entry{pub source:Vec<u8>,pub ordinal:u64,pub global:u64,pub id:Vec<u8>,pub full_hash:Vec<u8>,pub canonical_pin:Vec<u8>,pub fee:u64}
+pub struct Batch{
+ pub source:Vec<u8>,pub block_daa:u64,pub pov_daa:u64,pub seq_context:Vec<u8>,pub mode:Mode,
+ pub pre_source_diff_ids:Vec<Vec<u8>>,pub accepted:Vec<Entry>,pub fees:u64
+}
+pub struct Plan{pub selected:Vec<u8>,pub pov:u64,pub batches:Vec<Batch>,pub applied_ids:Vec<Vec<u8>>,pub fees:u64}
+fn hx(s:[u8])->Vec<u8>{let o:Vec<u8>=[];for j in 0..s.len()/2{let a=s[2*j];let b=s[2*j+1];o.push(((if a<=57{a-48}else{a-87})<<4)|(if b<=57{b-48}else{b-87}))};move o}
+fn sha(v:[u8])->Vec<u8>{let o:Vec<u8>=[];for x in std.crypto.sha256(v){o.push(x)};move o}
+fn cp(v:[u8])->Vec<u8>{let o:Vec<u8>=[];for x in v{o.push(x)};move o}
+fn n(mut b:Vec<u8>,v:u64){for j in 0..8{b.push(((v>>(8*j))&255).to_u8())}}
+fn blob(mut b:Vec<u8>,v:[u8]){n(mut b,v.len());for x in v{b.push(x)}}
+fn hashes(mut b:Vec<u8>,v:[Vec<u8>]){n(mut b,v.len());for x in v{blob(mut b,x)}}
+// Input order is already consensus-derived by the caller. A projection is
+// diagnostic only. Enforce increasing canonical ordinary source ordinals,
+// exactly selected-parent coinbase and all selected-parent ordinary entries;
+// do not infer acceptance from a body or claim Rayon scheduling parity.
+pub fn project(selected:[u8],pov:u64,sources:[Source])->Result<Plan,Error>{
+ if selected.len()!=32||sources.len()==0||sources.len()>64||sources[0].id!=selected{return .Err(.Scope)}
+ let seen:Vec<Vec<u8>>=[];let applied:Vec<Vec<u8>>=[];let batches:Vec<Batch>=[];let total:u64=0;let count:u64=0
+ for i in 0..sources.len(){
+  let s=sources[i]
+  if s.id.len()!=32||seen.contains(s.id)||s.daa>pov||s.txs.len()==0||s.txs.len()>128||s.accepted.len()>=s.txs.len(){return .Err(.Order)}
+  seen.push(s.id.clone())
+  if !s.txs[0].coinbase{return .Err(.Identity)}
+  for j in 0..s.txs.len(){let t=s.txs[j];if t.id.len()!=32||t.full_hash.len()!=32||t.canonical_pin.len()!=32||(j>0&&t.coinbase){return .Err(.Identity)}}
+  let accepted:Vec<Entry>=[]
+  // The selected parent coinbase is applied before validating source0.
+  if i==0{
+   if s.accepted.len()!=s.txs.len()-1{return .Err(.Order)}
+   let t=s.txs[0]
+   applied.push(t.id.clone())
+   accepted.push(Entry{source:s.id.clone(),ordinal:0,global:0,id:t.id.clone(),full_hash:t.full_hash.clone(),canonical_pin:t.canonical_pin.clone(),fee:0})
+   count=1
+  }
+  let before=applied.clone();let prev:u64=0;let fees:u64=0
+  for a in s.accepted{
+   if a.ordinal<=prev||a.ordinal>=s.txs.len()||count>=4096{return .Err(.Order)}
+   let t=s.txs[a.ordinal]
+   if t.id!=a.id||t.full_hash!=a.full_hash||applied.contains(a.id){return .Err(.Identity)}
+   for e in accepted{if e.id==a.id{return .Err(.Identity)}}
+   if a.fee>std.u64.MAX-fees{return .Err(.Overflow)}
+   fees+=a.fee;prev=a.ordinal
+   accepted.push(Entry{source:s.id.clone(),ordinal:a.ordinal,global:count,id:a.id.clone(),full_hash:a.full_hash.clone(),canonical_pin:t.canonical_pin.clone(),fee:a.fee});count+=1
+  }
+  // All source ordinary validation uses the same pre-source view.
+  // Only once the batch is accepted do its transactions advance the diff.
+  for e in accepted{if e.ordinal!=0{applied.push(e.id.clone())}}
+  if fees>std.u64.MAX-total{return .Err(.Overflow)}
+  total+=fees
+  batches.push(Batch{source:s.id.clone(),block_daa:s.daa,pov_daa:pov,seq_context:cp(selected),
+   mode:if i==0{.SelectedReplayWithoutScript}else{.Full},pre_source_diff_ids:move before,accepted:move accepted,fees:fees})
+ }
+ .Ok(Plan{selected:cp(selected),pov:pov,batches:move batches,applied_ids:move applied,fees:total})
+}
+fn plan_to(mut d:Vec<u8>,p:Plan){
+ blob(mut d,p.selected);n(mut d,p.pov);n(mut d,p.batches.len())
+ for b in p.batches{
+  blob(mut d,b.source);n(mut d,b.block_daa);n(mut d,b.pov_daa);blob(mut d,b.seq_context)
+  d.push(if b.mode==.SelectedReplayWithoutScript{0u8}else{1u8});hashes(mut d,b.pre_source_diff_ids);n(mut d,b.accepted.len())
+  for e in b.accepted{blob(mut d,e.source);n(mut d,e.ordinal);n(mut d,e.global);blob(mut d,e.id);blob(mut d,e.full_hash);blob(mut d,e.canonical_pin);n(mut d,e.fee)}
+  n(mut d,b.fees)
+ }
+ hashes(mut d,p.applied_ids);n(mut d,p.fees)
+}
+pub fn projection_pin(p:Plan)->Vec<u8>{
+ let d:Vec<u8>=[75,66,86,65,79,82,48,49] // KBVAOR01
+ plan_to(mut d,p);sha(d)
+}

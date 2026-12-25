@@ -1,0 +1,89 @@
+// Exact existing rooted historical archive replay, separate from current TN10.
+namespace kaspa.virtualacceptance
+pub struct ArchiveSummary{
+ pub digest:Vec<u8>,pub plan_pin:Vec<u8>,pub plan:Plan,pub parent:Vec<u8>,pub child:Vec<u8>,
+ pub parent_root:Vec<u8>,pub child_root:Vec<u8>,pub parent_sequence:Vec<u8>,pub child_sequence:Vec<u8>,
+ pub parent_utxos:u64,pub child_utxos:u64,pub own_txids:Vec<Vec<u8>>,pub child_ordinary_excluded:u64,
+ pub archive_utxo_root_checked:bool,pub current_authority:bool
+}
+pub struct ArchiveReceipt{priv summary:ArchiveSummary}
+pub fn archive_summary(r:ArchiveReceipt)->ArchiveSummary{r.summary.clone()}
+pub fn archive_current_authority(_r:ArchiveReceipt)->Result<Vec<u8>,Error>{.Err(.CurrentAuthority)}
+fn block_refs(b:kaspa.historical_indexed.ArchiveBlock)->Result<Vec<TxRef>,Error>{
+ let .Some(h)=kaspa.header.parse_preimage(b.header)else{return .Err(.Source)}
+ if b.body.len()==0||b.body.len()>128||!kaspa.body.matches_body(b.body,h.hash_merkle_root){return .Err(.Source)}
+ let out:Vec<TxRef>=[]
+ for raw in b.body{
+  let .Some(t)=kaspa.body.parse_full(raw)else{return .Err(.Identity)}
+  let .Some(id)=(if t.version==0{kaspa.txhash.txid_v0(t)}else{kaspa.txhash3.txid_v1(t)})else{return .Err(.Identity)}
+  let .Some(f)=kaspa.txhash.full_hash(t)else{return .Err(.Identity)}
+  let cb=Vec.filled(20,0u8);cb[0]=1
+  out.push(TxRef{id:move id,full_hash:move f,canonical_pin:sha(raw),coinbase:t.subnet==cb})
+ }
+ .Ok(move out)
+}
+// Actual archive profile only; the existing opaque indexed replay must
+// independently reconstruct the predecessor and child declared MuHash.
+// No status/UTXO data from this profile can be substituted for TN10.
+pub fn review_archive_691(parent:kaspa.historical_indexed.ArchiveBlock,rows:[kaspa.utxostate.Record],
+ merged:[kaspa.historical_indexed.ArchiveBlock],child:kaspa.historical_indexed.ArchiveBlock,expected:[u8])->Result<ArchiveReceipt,Error>{
+ if parent.row!=688||child.row!=691||merged.len()!=3||merged[0].row!=690||merged[1].row!=687||merged[2].row!=689{return .Err(.Scope)}
+ let .Some(ph)=kaspa.header.parse_preimage(parent.header)else{return .Err(.Source)}
+ let .Some(h)=kaspa.header.parse_preimage(child.header)else{return .Err(.Source)}
+ let .Some(pid)=kaspa.hash.header_hash(ph)else{return .Err(.Identity)}
+ let .Some(cid)=kaspa.hash.header_hash(h)else{return .Err(.Identity)}
+ if pid!=hx(b"e98ed753eb0a3c50c495b14017891c1bdc31fe8a2444259558142ad9f0b02c98")||
+  cid!=hx(b"b221a50c0b328911a37f0b776dcae610db3bf3340922164b74c0e3e390d617a5")||
+  h.level_counts.len()==0||h.level_counts[0]==0||h.parents[0..32]!=pid{return .Err(.Scope)}
+ let .Ok(base)=kaspa.historical_indexed.bind_source(.Custom450,parent,rows)else{return .Err(.Proof)}
+ if kaspa.historical_indexed.root(base)!=ph.utxo_commitment||cp(kaspa.historical_indexed.block_id(base))!=pid{return .Err(.Proof)}
+ let .Ok(proof)=kaspa.historical_indexed.accept_child(base,merged,child)else{return .Err(.Proof)}
+ let next=kaspa.historical_indexed.child_bound(proof)
+ if cp(kaspa.historical_indexed.block_id(next))!=cid||kaspa.historical_indexed.root(next)!=h.utxo_commitment||
+  kaspa.historical_indexed.source_count(proof)!=4||kaspa.historical_indexed.accepted_count(proof)!=4||
+  kaspa.historical_indexed.declined_count(proof)!=0{return .Err(.Proof)}
+ let blocks=[parent.clone(),merged[0].clone(),merged[1].clone(),merged[2].clone()]
+ let src:Vec<Source>=[]
+ for i in 0..blocks.len(){
+  let b=blocks[i]
+  let .Some(bh)=kaspa.header.parse_preimage(b.header)else{return .Err(.Source)}
+  let .Some(id)=kaspa.hash.header_hash(bh)else{return .Err(.Identity)}
+  let txs=block_refs(b)?
+  let .Some(r)=kaspa.historical_indexed.source_receipt(proof,i)else{return .Err(.Proof)}
+  if cp(r.id)!=id||r.row!=b.row||r.accepted.len()+r.declined.len()!=txs.len()-1||r.declined.len()!=0{return .Err(.Proof)}
+  let asrc:Vec<Accepted>=[];let fee:u64=0
+  for a in r.accepted{
+   if a.row!=b.row||a.ordinal==0||a.ordinal>=txs.len()||cp(a.id)!=txs[a.ordinal].id||cp(a.full_hash)!=txs[a.ordinal].full_hash{return .Err(.Identity)}
+   // Actual accepted ordinary outputs are contextualized at child POV,
+   // not the archived source header DAA; prior replay checks spent rows.
+   for x in a.diff.add{if x.tx_id!=cp(a.id)||x.daa_score!=h.daa_score||x.coinbase{return .Err(.Context)}}
+   if a.fee>std.u64.MAX-fee{return .Err(.Overflow)};fee+=a.fee
+   asrc.push(Accepted{ordinal:a.ordinal,id:cp(a.id),full_hash:cp(a.full_hash),fee:a.fee})
+  }
+  if fee!=r.fees{return .Err(.Proof)}
+  src.push(Source{id:move id,daa:bh.daa_score,txs:move txs,accepted:move asrc})
+ }
+ let cb=kaspa.historical_indexed.coinbase_diff(proof)
+ if cb.remove.len()!=0||cb.add.len()==0{return .Err(.Proof)}
+ for x in cb.add{if x.tx_id!=src[0].txs[0].id||x.daa_score!=h.daa_score||!x.coinbase{return .Err(.Context)}}
+ let plan=project(pid,h.daa_score,src)?
+ if plan.fees!=kaspa.historical_indexed.fees(proof)||plan.applied_ids.len()!=5{return .Err(.Proof)}
+ let own=block_refs(child)?;let own_ids:Vec<Vec<u8>>=[]
+ for t in own{if plan.applied_ids.contains(t.id){return .Err(.Identity)};own_ids.push(t.id.clone())}
+ let own_spends=kaspa.historical_indexed.own_spends(proof)
+ if own_spends.len()!=own.len()-1{return .Err(.Proof)}
+ for s in own_spends{if s.ordinal==0||s.ordinal>=own.len()||cp(s.id)!=own[s.ordinal].id||cp(s.full_hash)!=own[s.ordinal].full_hash{return .Err(.Identity)}}
+ let plan_pin=projection_pin(plan)
+ let d:Vec<u8>=[75,66,86,65,65,82,48,49]
+ blob(mut d,hx(b"b52e16ae7d88d457426ed1e9180e2b3d98f6629331b0e3d7db57d2b62d286970"))
+ blob(mut d,hx(b"67c5e580fe55a943ca97bfb64addc67b0dfb42d920832b5db5a44c6c78d6bd53"))
+ blob(mut d,hx(b"dc018541a13ddf7f06eaae96d6f427eff57d3ab63302cfab3fc5bbbcd8bcd2a0"))
+ blob(mut d,pid);blob(mut d,cid);blob(mut d,ph.utxo_commitment);blob(mut d,h.utxo_commitment)
+ blob(mut d,ph.accepted_id_merkle_root);blob(mut d,h.accepted_id_merkle_root)
+ n(mut d,kaspa.historical_indexed.count(base));n(mut d,kaspa.historical_indexed.count(next));blob(mut d,plan_pin);hashes(mut d,own_ids)
+ let digest=sha(d);if digest!=expected{return .Err(.Binding)}
+ .Ok(ArchiveReceipt{summary:ArchiveSummary{digest:move digest,plan_pin:move plan_pin,plan:move plan,parent:move pid,child:move cid,
+  parent_root:ph.utxo_commitment.clone(),child_root:h.utxo_commitment.clone(),parent_sequence:ph.accepted_id_merkle_root.clone(),child_sequence:h.accepted_id_merkle_root.clone(),
+  parent_utxos:kaspa.historical_indexed.count(base),child_utxos:kaspa.historical_indexed.count(next),own_txids:move own_ids,
+  child_ordinary_excluded:own_spends.len(),archive_utxo_root_checked:true,current_authority:false}})
+}

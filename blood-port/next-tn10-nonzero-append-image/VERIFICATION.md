@@ -6,10 +6,10 @@ Environment: `BLOOD_OFFLINE=1`, `BLOOD_TOOLCHAIN_AUTO=0`, `BLOOD_NO_VERDICT_CACH
 
 ```
 blood test --engine vm
-listed=0 picked=70 executed=68 passed=68 failed=0 skipped=0 refused=2
+listed=0 picked=75 executed=72 passed=72 failed=0 skipped=0 refused=3
 ```
 
-Exit code 2. Both cold temp-dir tests are refused: host effects require native execution. The other sixty-eight tests passed.
+Exit code 2. The two cold temp-dir tests and the store-name stage are refused: host effects require native execution. The other seventy-two tests passed.
 
 ```
 blood check
@@ -25,7 +25,7 @@ Native engine, with `vcvars64.bat` and `BLOOD_CC=C:\Program Files\LLVM\bin\clang
 
 ```
 blood test --engine native
-ok listed=0 picked=70 executed=70 passed=70 failed=0 skipped=0 refused=0
+ok listed=0 picked=75 executed=75 passed=75 failed=0 skipped=0 refused=0
 ```
 
-Native pass count: 70 passed, 0 failed. One test writes the two map objects and seven changed shard objects into a temp directory and reads them back. Another writes all 64 shard objects into one temp directory, reads each file back, and checks SHA-256 and length against the `child_shards()` entries. Lint findings: none.
+Native pass count: 75 passed, 0 failed. One test writes the two map objects and seven changed shard objects into a temp directory and reads them back. Another writes all 64 shard objects into one temp directory, reads each file back, and checks SHA-256 and length against the `child_shards()` entries. The store-name stage writes both map objects and all 64 shard objects under `reorg-forward-`, `reorg-reverse-`, and `state-shard-`, reads them with the nofollow reader, and refuses `reorg-active.marker`. Lint findings: none.

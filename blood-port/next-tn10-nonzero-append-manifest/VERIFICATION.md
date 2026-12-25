@@ -6,10 +6,10 @@ Environment: `BLOOD_OFFLINE=1`, `BLOOD_TOOLCHAIN_AUTO=0`, `BLOOD_NO_VERDICT_CACH
 
 ```
 blood test --engine vm
-listed=0 picked=12 executed=11 passed=11 failed=0 skipped=0 refused=1
+listed=0 picked=15 executed=13 passed=13 failed=0 skipped=0 refused=2
 ```
 
-Exit code 2. The cold temp-dir test is refused: host effects require native execution. The other eleven tests passed.
+Exit code 2. The cold temp-dir test and the store-name stage are refused: host effects require native execution. The other thirteen tests passed.
 
 ```
 blood check
@@ -25,7 +25,7 @@ Native engine, with `vcvars64.bat` and `BLOOD_CC=C:\Program Files\LLVM\bin\clang
 
 ```
 blood test --engine native
-ok listed=0 picked=12 executed=12 passed=12 failed=0 skipped=0 refused=0
+ok listed=0 picked=15 executed=15 passed=15 failed=0 skipped=0 refused=0
 ```
 
-Native pass count: 12 passed, 0 failed. The extra test writes the manifest into a temp directory and reads it back. Lint findings: none. The manifest digest is `fa3581e4d54bf30e6ead827c9b0f7a48afb7876b393a5e09b637abfda8bbe0e1`.
+Native pass count: 15 passed, 0 failed. One test writes the manifest into a temp directory and reads it back. The store-name stage writes it as `state-manifest-fa3581e4d54bf30e6ead827c9b0f7a48afb7876b393a5e09b637abfda8bbe0e1`, reads it with the nofollow reader, and refuses `reorg-active.marker`. Lint findings: none. The manifest digest is `fa3581e4d54bf30e6ead827c9b0f7a48afb7876b393a5e09b637abfda8bbe0e1`.

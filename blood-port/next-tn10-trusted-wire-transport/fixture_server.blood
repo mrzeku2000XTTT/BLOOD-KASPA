@@ -1,0 +1,118 @@
+// Test-only synthetic server. This namespace is not linked into the unified
+// reference diagnostic. No actual current proof authority or public bind.
+namespace kaspa.reference
+const TRUSTED_FIXTURE_LIMIT:u64=3145728
+priv fn fixture_bytes(s:str)->Vec<u8>{let d:Vec<u8>=[];for i in 0..s.len(){d.push(s.byte(i))};move d}
+priv fn fixture_agent(a:[u8])->bool{a==b"/BloodTrustedReplayFixture:0.0.22/"}
+priv fn fixture_version()->Option<Vec<u8>>{
+ kaspa.peerhandshake.encode_version(kaspa.peerhandshake.VersionInfo{protocol_version:11,services:0,timestamp_bits:123,address:.None,peer_id:Vec.filled(16,90u8),user_agent:fixture_bytes("/BloodTrustedReplayFixture:0.0.22/"),disable_relay_tx:true,subnetwork_id:.None,network:kaspa.peerhandshake.tn10_name()})
+}
+struct TrustedFixtureHandler{stage:u8=0,mode:str,proofs:u64=0,trusted:u64=0,credits:u64=0}
+impl grpc.ServerHandler for TrustedFixtureHandler{
+ fn start(mut h:Self,mut call:grpc.ServerCall) fails {grpc.Status}{
+  if h.stage!=0||!call.path_eq(PATH){fail grpc.Status.unimplemented("one fixture stream")}
+  call.negotiate_response_encoding(.IdentityOnly)
+  let .Some(v)=fixture_version() else{fail grpc.Status.internal("fixture Version")}
+  call.send_message(v)?;h.stage=1
+ }
+ fn message(mut h:Self,mut call:grpc.ServerCall,payload:Vec<u8>) fails {grpc.Status}{
+  if h.stage==1{
+   let .Some(.Version(v))=kaspa.peerhandshake.decode_message(payload) else{fail grpc.Status.invalid_argument("Version expected")}
+   if !(kaspa.peerhandshake.gate(v,Vec.filled(16,90u8),[127,0,0,1],[]) is .Accepted(11)){fail grpc.Status.invalid_argument("Wrong peer")}
+   call.send_message(kaspa.peerhandshake.encode_verack())?;h.stage=2;return
+  }
+  if h.stage==2{
+   if !(kaspa.peerhandshake.decode_message(payload) is .Some(.Verack)){fail grpc.Status.invalid_argument("Verack expected")}
+   call.send_message(kaspa.peerhandshake.encode_ready())?;h.stage=3;return
+  }
+  if h.stage==3{
+   if !(kaspa.peerhandshake.decode_message(payload) is .Some(.Ready)){fail grpc.Status.invalid_argument("Ready expected")}
+   h.stage=4;return
+  }
+  if h.stage==4{
+   let .Some(v)=kaspa.p2pcodec.decode_keepalive(payload) else{fail grpc.Status.invalid_argument("Ping expected")}
+   if v.pong||v.nonce!=271{fail grpc.Status.invalid_argument("Ping mismatch")}
+   call.send_message(ping(true,271))?;h.stage=5;return
+  }
+  if h.stage==5{
+   let .Some(m)=kaspa.peerstream.decode_envelope(payload,128) else{fail grpc.Status.invalid_argument("Proof request")}
+   if m.payload_field!=48||m.request_id!=71||m.response_id!=0||m.payload.len()!=0{fail grpc.Status.invalid_argument("Unexpected proof route")}
+   h.proofs+=1;h.stage=6
+   let frames=trusted_fixture_proof()
+   if h.mode=="proof-incomplete"{call.send_message(frames[0].clone())?;call.finish(grpc.Status.ok());return}
+   if h.mode=="proof-wrong-route"{
+    let .Some(m)=kaspa.peerstream.decode_envelope(frames[0],65536) else{fail grpc.Status.internal("Fixture decode")}
+    m.response_id=72
+    let .Some(w)=kaspa.peerstream.encode_envelope(m,65536) else{fail grpc.Status.internal("Fixture route")}
+    call.send_message(w)?;return
+   }
+   if h.mode=="proof-wrong-point"{
+    for f in fixture_proof_frames(){call.send_message(f.clone())?}
+    return
+   }
+   for f in frames{call.send_message(f.clone())?}
+   return
+  }
+  if h.stage==6{
+   let .Some(w)=trusted_request_wire() else{fail grpc.Status.internal("Request encode")}
+   if payload!=w{fail grpc.Status.invalid_argument("Trusted field40 exact request expected")}
+   h.trusted+=1;h.stage=7
+   if h.mode=="trusted-timeout"{return}
+   if h.mode=="trusted-oversize"{call.send_message(Vec.filled(2097153,0u8))?;return}
+   if h.mode=="trusted-wrong-route"{call.send_message(trusted_fixture_history0())?;return}
+   if h.mode=="trusted-wrong-point"{call.send_message(trusted_fixture_real_0())?;return}
+   if h.mode=="trusted-order"{call.send_message(trusted_fixture_chunk_a73())?;return}
+   if h.mode=="trusted-disconnect"{call.send_message(trusted_fixture_history73())?;call.finish(grpc.Status.ok());return}
+   if h.mode=="trusted-duplicate"{
+    call.send_message(trusted_fixture_history73())?;call.send_message(trusted_fixture_chunk_a73())?;call.send_message(trusted_fixture_chunk_a73())?;return
+   }
+   if h.mode=="trusted-early-done"||h.mode=="trusted-bad-merkle"{
+    call.send_message(trusted_fixture_history73())?;call.send_message(trusted_fixture_chunk_a73())?;call.send_message(trusted_fixture_chunk_b73())?
+    call.send_message(trusted_fixture_meta_end73())?
+    if h.mode=="trusted-early-done"{call.send_message(trusted_fixture_done73())?}
+    else{call.send_message(trusted_fixture_bad_merkle73())?}
+    return
+   }
+   for f in trusted_fixture_first(){call.send_message(f.clone())?}
+   return
+  }
+  if h.stage==7{
+   if payload!=[194,3,0]{fail grpc.Status.invalid_argument("Exact blank field56 required")}
+   h.credits+=1;h.stage=8
+   if h.mode=="trusted-no-credit-reply"{return}
+   for f in trusted_fixture_last(){call.send_message(f.clone())?}
+   return
+  }
+  fail grpc.Status.invalid_argument("No additional requests")
+ }
+ fn half_close(mut h:Self,mut call:grpc.ServerCall) fails {grpc.Status}{call.finish(grpc.Status.ok())}
+ fn cancel(mut h:Self,mut call:grpc.ServerCall,cause:grpc.CancelCause){}
+}
+priv fn fixture_port_wait(listener:std.os.Fd)->bool needs {std.sys.Poll} fails {std.sys.IoError}{
+ let p=std.sys.Poll.open()?
+ std.sys.Poll.register_fd(mut p,listener.borrow(),std.sys.Token{raw:1},std.sys.Interest.of(.Readable))?
+ let events:Vec<std.sys.PollEvent>=[]
+ let n=std.sys.Poll.wait(mut p,mut events,.Some(3000000000))?
+ std.sys.Poll.close(mut p)?
+ n>0&&events.len()>0&&events[0].readable
+}
+priv fn serve_trusted_fixture(mode:str)->u8 needs {std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Stdio} fails {std.sys.IoError}{
+ let l=std.sys.Net.listen(std.sys.SocketAddr.localhost(0),std.sys.ListenOptions{backlog:1,reuse_addr:false})?
+ defer std.sys.Net.close_quiet(move l)
+ let port=std.sys.Net.local_port(l)?
+ mark("READY ${port}\n")?
+ if !fixture_port_wait(l)?{mark("TRUSTED END connections=0 proofs=0 trusted=0 credits=0\n")?;return 0}
+ let fd=std.sys.Net.accept_nonblocking(l)?
+ let cfg=http.H2Config{mode:.Streaming,max_streams:1,max_body:3145728,max_send_body:3145728,max_buffered:4194304,max_send_buffered:4194304}
+ let socket:http.H2Socket=try{http.H2Socket.accept(move fd,cfg)?}catch{_=>{mark("TRUSTED END connections=1 proofs=0 trusted=0 credits=0\n")?;return 1}}
+ let h=grpc.ServerConnection.new_with_limits(move socket,TrustedFixtureHandler{mode:mode.clone()},grpc.EnvelopeLimits{max_send_message_bytes:TRUSTED_FIXTURE_LIMIT,max_recv_message_bytes:TRUSTED_FIXTURE_LIMIT})
+ defer h.close()
+ let started=std.sys.Clock.now()
+ while !h.is_closed()&&std.sys.Clock.now()-started<22000000000{
+  h.poll(std.sys.Clock.now()+2000000)
+ }
+ let p=grpc.ServerConnection.dual_read(h,|v:TrustedFixtureHandler|v.proofs)
+ let t=grpc.ServerConnection.dual_read(h,|v:TrustedFixtureHandler|v.trusted)
+ let c=grpc.ServerConnection.dual_read(h,|v:TrustedFixtureHandler|v.credits)
+ mark("TRUSTED END connections=1 proofs=${p} trusted=${t} credits=${c}\n")?;0
+}

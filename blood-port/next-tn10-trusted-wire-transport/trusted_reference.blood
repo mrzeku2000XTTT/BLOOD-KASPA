@@ -1,0 +1,108 @@
+// Reference-only public diagnostic; no public address, current proof,
+// signing, admission or snapshot import. The private helpers preserve
+// the same h2c stream across two deliberately bounded diagnostic requests.
+namespace kaspa.reference
+
+@derive(Copy,Eq)
+pub enum TrustedWireError {Config,Handshake,Timeout,Bounds,Route,Transport,Incomplete,Proof,Capture(kaspa.trustedcapture.Error),UnexpectedRefusal}
+pub struct TrustedGenesisRefusal {
+ priv proof:kaspa.pruningwire.ProofReview,priv history:Vec<u8>,priv refusal:Vec<u8>
+}
+pub fn trusted_genesis_proof(r:TrustedGenesisRefusal)->kaspa.pruningwire.ProofReview {r.proof.clone()}
+pub fn trusted_genesis_history(r:TrustedGenesisRefusal)->Vec<u8> {r.history.clone()}
+pub fn trusted_genesis_refusal(r:TrustedGenesisRefusal)->Vec<u8> {r.refusal.clone()}
+
+priv fn trusted_status(e:grpc.Status)->TrustedWireError {
+ if e.code==.DeadlineExceeded{return .Timeout}
+ if e.code==.ResourceExhausted{return .Bounds}
+ .Transport
+}
+priv fn trusted_proof_on_call(mut ch:grpc.Channel,tx:grpc.CallSender,rx:grpc.CallReceiver,point:[u8])->Result<kaspa.pruningwire.ProofReview,TrustedWireError> needs {std.sys.Net,std.sys.Poll,std.sys.Clock}{
+ let .Ok(a)=kaspa.pruningwire.start_proof(11,71,point,0) else{return .Err(.Config)}
+ let .Some(w)=kaspa.peerstream.encode_envelope(a.request,128) else{return .Err(.Config)}
+ let .Ok(s)=kaspa.pruningwire.begin_budgeted(11,71,point,w,now(),1048576,512) else{return .Err(.Config)}
+ try{
+  grpc.Channel.send(mut ch,tx,w)?
+  for _ in 0..512{
+   let .Some(raw)=data(mut ch,tx,rx)? else{return .Err(.Incomplete)}
+   let r=kaspa.pruningwire.receive_budgeted(mut s,raw,now())
+   if r is .Err(e){
+    return .Err(match e{.FirstTimeout|.ChunkTimeout|.TotalTimeout=>.Timeout,.Bounds=>.Bounds,.Wire(.Route)=>.Route,_=>.Proof})
+   }
+   if r is .Ok(.Done){
+    let .Some(q)=kaspa.pruningwire.budget_review(s) else{return .Err(.Incomplete)}
+    // This is an intentionally restricted *diagnostic* singleton shape.
+    // No proof validity, finality, PoW or current consensus authority implied.
+    let hs=kaspa.pruningwire.proof_headers(q);let lv=kaspa.pruningwire.proof_levels(q)
+    if kaspa.pruningwire.proof_point(q)!=point||hs.len()!=1||hs[0].hash!=point||
+       lv.len()!=251||kaspa.pruningwire.proof_refs(q)!=251||kaspa.pruningwire.proof_chunks(q)!=251||
+       kaspa.pruningwire.proof_import_allowed(q){return .Err(.Proof)}
+    for row in lv{if row!=[0]{return .Err(.Proof)}}
+    return .Ok(move q)
+   }
+  }
+  .Err(.Incomplete)
+ }catch{e=>.Err(trusted_status(e))}
+}
+priv fn trusted_request_wire()->Option<Vec<u8>>{
+ kaspa.peerstream.encode_envelope(kaspa.peerstream.Envelope{payload_field:40,request_id:73,response_id:0,payload:[]},64)
+}
+priv fn trusted_open(mut ch:grpc.Channel,max_ms:u64,replay:bool)->Result<(grpc.CallSender,grpc.CallReceiver),TrustedWireError> needs {std.sys.Net,std.sys.Poll,std.sys.Clock}{
+ let c:Result<(grpc.CallSender,grpc.CallReceiver),TrustedWireError>=try{.Ok(grpc.Channel.bidi_stream(mut ch,PATH,grpc.CallOptions.default().with_timeout_ms(max_ms))?)}catch{e=>.Err(trusted_status(e))}
+ let .Ok(call)=c else{return move c}
+ let tx=call.0;let rx=call.1
+ let h:Result<(),TrustedWireError>=try{budget_handshake(mut ch,tx,rx,11,replay)?;.Ok(())}catch{e=>{let k=trusted_status(e);.Err(if k==.Timeout{.Timeout}else{.Handshake})}}
+ if h is .Err(e){grpc.Channel.cancel(mut ch,rx);grpc.Channel.release(mut ch,rx);return .Err(e)}
+ .Ok(move call)
+}
+priv fn trusted_expected_genesis_reject()->Option<Vec<u8>>{
+ // Independent pinned rejection reason, not a fabricated server response.
+ let reason="local pruning point is genesis ${hex(genesis_hash())}"
+ let text:Vec<u8>=[10,reason.len().to_u8()]
+ for i in 0..reason.len(){text.push(reason.byte(i))}
+ kaspa.peerstream.encode_envelope(kaspa.peerstream.Envelope{payload_field:22,request_id:0,response_id:0,payload:move text},256)
+}
+priv fn trusted_genesis_on_call(mut ch:grpc.Channel,tx:grpc.CallSender,rx:grpc.CallReceiver)->Result<TrustedGenesisRefusal,TrustedWireError> needs {std.sys.Net,std.sys.Poll,std.sys.Clock}{
+ let g=genesis_hash()
+ let result=trusted_proof_on_call(mut ch,tx,rx,g)
+ if result is .Err(e){return .Err(e)}
+ let .Ok(proof)=result else{return .Err(.Proof)}
+ let hs=kaspa.pruningwire.proof_headers(proof)
+ if hs[0].canonical!=genesis_canonical_header(){return .Err(.Proof)}
+ // Only after *exact configured genesis*, not merely any complete wire
+ // receipt. This diagnostic probes refusal, not the actual IBD transition.
+ let .Some(w)=trusted_request_wire() else{return .Err(.Config)}
+ let .Ok(c)=kaspa.trustedcapture.start(11,.GenesisDiagnostic,g,w,now()) else{return .Err(.Config)}
+ try{
+  grpc.Channel.send(mut ch,tx,w)?
+  let .Some(history)=data(mut ch,tx,rx)? else{return .Err(.Incomplete)}
+  let h=kaspa.trustedcapture.receive(mut c,history,now())
+  if h is .Err(e){return .Err(.Capture(e))}
+  if !(h is .Ok(.GenesisHistory)){return .Err(.UnexpectedRefusal)}
+  let .Some(m)=kaspa.peerstream.decode_envelope(history,kaspa.trustedcapture.MAX_PACKET) else{return .Err(.UnexpectedRefusal)}
+  let .Some(rows)=kaspa.trustedwire.decode_points(m.payload) else{return .Err(.UnexpectedRefusal)}
+  if rows.len()!=1||rows[0].witness.canonical!=genesis_canonical_header(){return .Err(.UnexpectedRefusal)}
+  let .Some(refusal)=data(mut ch,tx,rx)? else{return .Err(.Incomplete)}
+  let rr=kaspa.trustedcapture.receive(mut c,refusal,now())
+  let .Some(expected)=trusted_expected_genesis_reject() else{return .Err(.Config)}
+  if !(rr is .Err(.PeerReject))||refusal!=expected||kaspa.trustedcapture.phase(c)!=.Failed{return .Err(.UnexpectedRefusal)}
+  .Ok(TrustedGenesisRefusal{proof:move proof,history:move history,refusal:move refusal})
+ }catch{e=>.Err(trusted_status(e))}
+}
+priv fn trusted_local_channel(port:u16,max_ms:u64)->Result<grpc.Channel,TrustedWireError> needs {std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Random,http.HostLookup}{
+ if port<1024||max_ms<100||max_ms>20000{return .Err(.Config)}
+ try{
+  let cfg=grpc.ChannelConfig.cleartext("127.0.0.1",port)?.with_private_ips().with_connect_timeout_ms(2000).with_default_timeout_ms(max_ms)
+    .with_envelope_limits(grpc.EnvelopeLimits{max_send_message_bytes:2097152,max_recv_message_bytes:2097152}).with_queue_limits(512,16777216)
+  .Ok(grpc.Channel.open(move cfg)?)
+ }catch{e=>.Err(trusted_status(e))}
+}
+pub fn retrieve_reference_genesis_trusted_diagnostic(port:u16,max_ms:u64)->Result<TrustedGenesisRefusal,TrustedWireError> needs {std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Random,http.HostLookup}{
+ let ch=match trusted_local_channel(port,max_ms){.Ok(v)=>move v,.Err(e)=>return .Err(e)}
+ let opened=trusted_open(mut ch,max_ms,false)
+ if opened is .Err(e){grpc.Channel.close(move ch);return .Err(e)}
+ let .Ok(call)=opened else{grpc.Channel.close(move ch);return .Err(.Transport)}
+ let result=trusted_genesis_on_call(mut ch,call.0,call.1)
+ grpc.Channel.cancel(mut ch,call.1);grpc.Channel.release(mut ch,call.1)
+ grpc.Channel.close(move ch);move result
+}

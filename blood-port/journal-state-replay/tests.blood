@@ -1,0 +1,175 @@
+namespace kaspa.journalstate
+
+priv fn repeat(n: u64,b: u8) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for _ in 0..n { out.push(b) }
+    move out
+}
+priv fn put(mut out: Vec<u8>, input: [u8]) {
+    for i in 0..input.len() { out.push(input[i]) }
+}
+priv fn rec(id:u8,index:u32,amount:u64,score:u64) -> kaspa.utxostate.Record {
+    kaspa.utxostate.Record {
+        tx_id: repeat(32,id),index:index,amount:amount,
+        script_version:0,script:[81,82,83],daa_score:score,
+        coinbase:false,covenant_id:.Some(repeat(32,70))
+    }
+}
+priv fn idx(n: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..8 { out.push(((n >> (8*i)) & 255).to_u8()) }
+    move out
+}
+priv fn chain_hash(n: u64,id:u8) -> kaspa.persist.Row {
+    let key: Vec<u8> = [20]
+    put(mut key,idx(n))
+    kaspa.persist.Row {key:move key,value:repeat(32,id)}
+}
+priv fn chain_index(n:u64,id:u8) -> kaspa.persist.Row {
+    let key: Vec<u8> = [21]
+    put(mut key,repeat(32,id))
+    kaspa.persist.Row {key:move key,value:idx(n)}
+}
+priv fn top(n:u64) -> kaspa.persist.Row {kaspa.persist.Row {key:[22],value:idx(n)}}
+priv fn mark(n:u8) -> kaspa.persist.Row {kaspa.persist.Row {key:[28,1],value:[n,16,19]}}
+priv fn orig_meta() -> Vec<kaspa.persist.Row> {
+    [chain_hash(255,9),chain_index(255,9),top(255),mark(1)]
+}
+priv fn advanced_meta() -> Vec<kaspa.persist.Row> {
+    [chain_hash(255,9),chain_index(255,9),chain_hash(256,8),chain_index(256,8),top(256),mark(2)]
+}
+priv fn start() -> Witness {
+    Witness {records:[rec(1,256,100,1),rec(2,0,30,1),rec(3,4294967295,5,1)],metadata:orig_meta()}
+}
+priv fn transition() -> kaspa.utxostate.Diff {
+    kaspa.utxostate.Diff {
+        remove:[rec(1,256,100,1),rec(2,0,30,1)],
+        add:[rec(1,256,100,2),rec(4,0,25,2)]
+    }
+}
+priv fn alternate() -> kaspa.utxostate.Diff {
+    let d = transition()
+    d.add[1].amount=26
+    move d
+}
+priv fn fixture_base() -> Result<kaspa.persist.Snapshot,kaspa.replay.Error> {
+    let w = start()
+    kaspa.replay.open_initial(w.records,w.metadata)
+}
+priv fn first(base:kaspa.persist.Snapshot) -> Result<Plan,Error> {
+    plan(base,0,start(),transition(),advanced_meta(),false)
+}
+priv fn reverse(p:Plan) -> Result<Plan,Error> {
+    plan(p.after,1,next_witness(p),transition(),orig_meta(),true)
+}
+priv fn journal_bytes(base:kaspa.persist.Snapshot,p:Plan) -> Vec<u8> {
+    let out = kaspa.journal.wal_header(base)
+    put(mut out,planned_frame(p))
+    move out
+}
+priv fn verify_new(o:Outcome) -> bool {
+    let w = Witness {records:[rec(3,4294967295,5,1),rec(1,256,100,2),rec(4,0,25,2)],metadata:advanced_meta()}
+    valid_witness(o.snapshot,1,w)
+}
+
+test "pure canonical witness and actual forward inverse replay" {
+    let .Ok(base) = fixture_base() else { assert false; return }
+    let .Ok(p) = first(base) else { assert false; return }
+    let wal = journal_bytes(base,p)
+    let .Ok(prior) = classify(p,base,kaspa.journal.wal_header(base)) else { assert false; return }
+    assert prior.status is .BeforeClean
+    let .Ok(committed) = classify(p,base,wal) else { assert false; return }
+    assert committed.status is .AfterClean
+    assert verify_new(committed)
+    let .Ok(back) = reverse(p) else { assert false; return }
+    put(mut wal,planned_frame(back))
+    let .Ok(restored) = classify(back,base,wal) else { assert false; return }
+    assert restored.status is .AfterClean
+    assert valid_witness(restored.snapshot,2,start())
+    assert kaspa.persist.encode(restored.snapshot) == after_image(back)
+    let .Ok(stale_receipt) = classify(p,base,wal) else { assert false; return }
+    assert stale_receipt.status is .Diverged
+}
+
+test "pure same generation foreign state and stale or wrong preimage refuse" {
+    let .Ok(base) = fixture_base() else { assert false; return }
+    let .Ok(p) = first(base) else { assert false; return }
+    let .Ok(other) = plan(base,0,start(),alternate(),advanced_meta(),false) else { assert false; return }
+    let .Ok(r) = classify(p,base,journal_bytes(base,other)) else { assert false; return }
+    assert r.status is .Diverged
+    assert !valid_witness(r.snapshot,1,next_witness(p))
+    let w=start()
+    w.records[0].amount=101
+    assert restore_plan(before_image(p),0,w,transition(),advanced_meta(),false) is .Err(.InvalidWitness)
+    assert restore_plan(before_image(p),1,start(),transition(),advanced_meta(),false) is .Err(.Stale)
+    let bytes=before_image(p)
+    bytes[10]=bytes[10]^1
+    assert restore_plan(bytes,0,start(),transition(),advanced_meta(),false) is .Err(.BadPreimage)
+    let invalid=transition()
+    invalid.remove[0].amount=99
+    assert plan(base,0,start(),invalid,advanced_meta(),false) is .Err(.TransitionRejected)
+}
+
+test "pure exact preimage restores identical after image and WAL bytes" {
+    let .Ok(base) = fixture_base() else { assert false; return }
+    let .Ok(p) = first(base) else { assert false; return }
+    let .Ok(rebuilt) = restore_plan(before_image(p),0,start(),transition(),advanced_meta(),false) else { assert false; return }
+    assert before_image(rebuilt)==before_image(p)
+    assert after_image(rebuilt)==after_image(p)
+    assert planned_frame(rebuilt)==planned_frame(p)
+    let .Ok(back)=reverse(p) else { assert false; return }
+    // Reconstruct a nonzero generation plan from the canonical before image.
+    let .Ok(rebuilt_back)=restore_plan(before_image(back),1,next_witness(p),transition(),orig_meta(),true) else { assert false; return }
+    assert after_image(rebuilt_back)==after_image(back)
+    assert planned_frame(rebuilt_back)==planned_frame(back)
+}
+
+test "pure matching truncation versus foreign tail and corruption" {
+    let .Ok(base)=fixture_base() else { assert false; return }
+    let .Ok(p)=first(base) else { assert false; return }
+    let frame=planned_frame(p)
+    let wal=kaspa.journal.wal_header(base)
+    // A torn final byte can only be treated as a possible unfinished record.
+    put(mut wal,frame[0..frame.len()-1])
+    let .Ok(r)=classify(p,base,wal) else { assert false; return }
+    assert r.status is .BeforeMatchingTail
+    assert valid_witness(r.snapshot,0,start())
+    let .Ok(other)=plan(base,0,start(),alternate(),advanced_meta(),false) else { assert false; return }
+    let foreign=planned_frame(other)
+    let tail=kaspa.journal.wal_header(base)
+    put(mut tail,foreign[0..foreign.len()-1])
+    let .Ok(f)=classify(p,base,tail) else { assert false; return }
+    assert f.status is .BeforeForeignTail
+    let bad=journal_bytes(base,p)
+    bad[bad.len()-1]=bad[bad.len()-1]^1
+    assert classify(p,base,bad) is .Err(.JournalRejected)
+}
+
+test "pure checkpoint rollover exact match and unrelated after tail" {
+    let .Ok(base)=fixture_base() else { assert false; return }
+    let .Ok(p)=first(base) else { assert false; return }
+    let old_wal=journal_bytes(base,p)
+    let .Ok(roll)=classify(p,p.after,old_wal) else { assert false; return }
+    assert roll.status is .AfterClean
+    let .Ok(clean)=classify(p,p.after,kaspa.journal.wal_header(p.after)) else { assert false; return }
+    assert clean.status is .AfterClean
+    let .Ok(back)=reverse(p) else { assert false; return }
+    let frame=planned_frame(back)
+    put(mut old_wal,frame[0..frame.len()-1])
+    let .Ok(unknown)=classify(p,p.after,old_wal) else { assert false; return }
+    assert unknown.status is .AfterTail
+    assert valid_witness(unknown.snapshot,1,next_witness(p))
+}
+
+test "pure canonical witness bound and invalid metadata rejection" {
+    let .Ok(base)=fixture_base() else { assert false; return }
+    let w=start()
+    w.records.push(rec(8,0,1,1))
+    assert !valid_witness(base,0,w)
+    let missing=start()
+    missing.records.pop()?
+    assert !valid_witness(base,0,missing)
+    let meta=advanced_meta()
+    meta[3].value[0]=99
+    assert plan(base,0,start(),transition(),meta,false) is .Err(.TransitionRejected)
+}

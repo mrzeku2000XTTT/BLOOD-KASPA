@@ -1,0 +1,189 @@
+// Bounded current Kaspa BlockHeader protobuf -> canonical Header -> BlockHash.
+// Structural conversion and public hash finalization only, never consensus validation.
+namespace kaspa.peerheader
+
+pub const MAX_WIRE_BYTES:u64 = 20971520
+pub const MAX_EXPANDED_PARENTS:u64 = 522240
+pub const MAX_CHUNK_HEADERS:u64 = 1024
+pub const MAX_CANONICAL_CHUNK_BYTES:u64 = 20971520
+
+pub struct HeaderWitness {
+    header: kaspa.header.Header
+    canonical: Vec<u8>
+    hash: Vec<u8>
+}
+
+@derive(Copy)
+struct Varint { value:u64, next:u64 }
+@derive(Copy)
+struct Span { start:u64, end:u64 }
+struct ParentRun { cumulative:u64, flat:Vec<u8> }
+
+fn read_varint(data:[u8],from:u64)->Option<Varint> {
+    let pos=from
+    let value:u64=0
+    for i in 0..10 {
+        if pos>=data.len() { return .None }
+        let b=data[pos].to_u64()
+        pos+=1
+        if i==9 && b>1 { return .None }
+        if b<128 {
+            if i!=0 && b==0 { return .None }
+            value=value | (b << (7*i))
+            return .Some(Varint {value:value,next:pos})
+        }
+        value=value | ((b&127) << (7*i))
+    }
+    .None
+}
+
+fn read_span(data:[u8],from:u64)->Option<Span> {
+    let .Some(n)=read_varint(data,from) else { return .None }
+    if n.value>data.len()-n.next { return .None }
+    .Some(Span {start:n.next,end:n.next+n.value})
+}
+
+fn hash_field(data:[u8])->Option<Vec<u8>> {
+    if data.len()!=34 || data[0]!=10 || data[1]!=32 { return .None }
+    let hash:Vec<u8> = []
+    for i in 2..34 { hash.push(data[i]) }
+    .Some(move hash)
+}
+
+fn zeros(n:u64)->Vec<u8> {
+    let out:Vec<u8>=[]
+    for i in 0..n { out.push(0) }
+    move out
+}
+
+fn decode_run(data:[u8])->Option<ParentRun> {
+    let pos:u64=0
+    let cumulative:u64=0
+    let seen_cumulative=false
+    let flat:Vec<u8>=[]
+    while pos<data.len() {
+        let .Some(key)=read_varint(data,pos) else { return .None }
+        pos=key.next
+        if key.value==10 {
+            if flat.len()/32>=MAX_EXPANDED_PARENTS { return .None }
+            let .Some(s)=read_span(data,pos) else { return .None }
+            let .Some(hash)=hash_field(data[s.start..s.end]) else { return .None }
+            for b in hash { flat.push(b) }
+            pos=s.end
+        } else if key.value==16 {
+            if seen_cumulative { return .None }
+            let .Some(n)=read_varint(data,pos) else { return .None }
+            pos=n.next
+            if n.value>255 { return .None }
+            cumulative=n.value
+            seen_cumulative=true
+        } else { return .None }
+    }
+    if cumulative==0 { return .None }
+    .Some(ParentRun {cumulative:cumulative,flat:move flat})
+}
+
+pub fn decode_header(data:[u8])->Option<HeaderWitness> {
+    if data.len()>MAX_WIRE_BYTES { return .None }
+    let h=kaspa.header.Header {
+        version:0,level_counts:[],parents:[],hash_merkle_root:[],accepted_id_merkle_root:[],utxo_commitment:[],
+        timestamp:0,bits:0,nonce:0,daa_score:0,blue_score:0,blue_work_be:zeros(24),pruning_point:[]
+    }
+    let seen:u64=0
+    let previous_level:u64=0
+    let previous_flat:Vec<u8>=[]
+    let expanded:u64=0
+    let pos:u64=0
+    while pos<data.len() {
+        let .Some(key)=read_varint(data,pos) else { return .None }
+        pos=key.next
+        let number=key.value >> 3
+        if number==0 || number>14 { return .None }
+        if key.value!=98 {
+            let flag=1u64 << number
+            if seen&flag!=0 { return .None }
+            seen=seen|flag
+        }
+        if key.value==8 || key.value==48 || key.value==56 || key.value==64 || key.value==72 || key.value==104 {
+            let .Some(f)=read_varint(data,pos) else { return .None }
+            pos=f.next
+            if key.value==8 {
+                if f.value>65535 { return .None }
+                h.version=f.value.to_u16()
+            } else if key.value==48 {
+                if f.value>9223372036854775807 { return .None }
+                h.timestamp=f.value
+            } else if key.value==56 {
+                if f.value>4294967295 { return .None }
+                h.bits=f.value.to_u32()
+            } else if key.value==64 { h.nonce=f.value }
+            else if key.value==72 { h.daa_score=f.value }
+            else { h.blue_score=f.value }
+        } else if key.value==98 {
+            let .Some(s)=read_span(data,pos) else { return .None }
+            pos=s.end
+            let .Some(run)=decode_run(data[s.start..s.end]) else { return .None }
+            if run.cumulative<=previous_level { return .None }
+            if previous_level!=0 && previous_flat==run.flat { return .None }
+            let delta=run.cumulative-previous_level
+            let count=run.flat.len()/32
+            // Check expanded budget before allocating copies for represented levels.
+            if count>(MAX_EXPANDED_PARENTS-expanded)/delta { return .None }
+            expanded+=count*delta
+            for i in 0..delta {
+                h.level_counts.push(count)
+                for b in run.flat { h.parents.push(b) }
+            }
+            previous_level=run.cumulative
+            previous_flat=move run.flat
+        } else if key.value==82 {
+            let .Some(s)=read_span(data,pos) else { return .None }
+            pos=s.end
+            let n=s.end-s.start
+            if n>24 { return .None }
+            // Rust accepts BE zero padding and normalizes variable bytes.
+            for i in 0..n { h.blue_work_be[24-n+i]=data[s.start+i] }
+        } else if key.value==26 || key.value==34 || key.value==42 || key.value==114 {
+            let .Some(s)=read_span(data,pos) else { return .None }
+            pos=s.end
+            let .Some(hash)=hash_field(data[s.start..s.end]) else { return .None }
+            if key.value==26 { h.hash_merkle_root=move hash }
+            else if key.value==34 { h.accepted_id_merkle_root=move hash }
+            else if key.value==42 { h.utxo_commitment=move hash }
+            else { h.pruning_point=move hash }
+        } else { return .None }
+    }
+    // Required nested hash fields and expanded shape checked by the reused
+    // canonical preimage implementation (exact unchanged source snapshot).
+    let .Some(canonical)=kaspa.header.preimage(h) else { return .None }
+    let .Some(hash)=kaspa.hash.block_hash(canonical) else { return .None }
+    .Some(HeaderWitness {header:move h,canonical:move canonical,hash:move hash})
+}
+
+pub fn matches_header_hash(data:[u8],expected:[u8])->bool {
+    if expected.len()!=32 { return false }
+    let .Some(w)=decode_header(data) else { return false }
+    for i in 0..32 { if w.hash[i]!=expected[i] { return false } }
+    true
+}
+
+// A non-empty BlockHeadersMessage (P2P field 41) body. Upstream sync consumer
+// rejects an empty chunk, which must instead be signaled by DoneHeaders.
+pub fn decode_headers_chunk(data:[u8])->Option<Vec<HeaderWitness>> {
+    if data.len()==0 || data.len()>MAX_WIRE_BYTES { return .None }
+    let pos:u64=0
+    let total:u64=0
+    let out:Vec<HeaderWitness>=[]
+    while pos<data.len() {
+        if out.len()>=MAX_CHUNK_HEADERS { return .None }
+        let .Some(key)=read_varint(data,pos) else { return .None }
+        if key.value!=10 { return .None }
+        let .Some(s)=read_span(data,key.next) else { return .None }
+        pos=s.end
+        let .Some(w)=decode_header(data[s.start..s.end]) else { return .None }
+        if w.canonical.len()>MAX_CANONICAL_CHUNK_BYTES-total { return .None }
+        total+=w.canonical.len()
+        out.push(move w)
+    }
+    .Some(move out)
+}

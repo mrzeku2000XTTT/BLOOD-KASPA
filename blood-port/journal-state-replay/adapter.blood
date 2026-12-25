@@ -1,0 +1,202 @@
+// A logical transition receipt around the actual validated batch WAL.
+// Local synthetic laboratory: no consensus admission or actual RocksDB.
+namespace kaspa.journalstate
+
+@derive(Copy)
+pub enum Error {
+    InvalidWitness, Stale, TransitionRejected, BadPreimage,
+    JournalRejected, NeedsCheckpoint, IncompleteTail,
+    Diverged, CommitUnknown
+}
+
+@derive(Copy)
+pub enum Status {
+    BeforeClean,
+    BeforeMatchingTail,
+    BeforeForeignTail,
+    AfterClean,
+    AfterTail,
+    Diverged
+}
+
+pub struct Witness {
+    pub records: Vec<kaspa.utxostate.Record>,
+    pub metadata: Vec<kaspa.persist.Row>
+}
+
+// Only plan() constructs these: the old image and transition are validated
+// together by the actual prior logical-state adapter.
+pub struct Plan {
+    priv before: kaspa.persist.Snapshot,
+    priv after: kaspa.persist.Snapshot,
+    priv batch: kaspa.persist.Batch,
+    priv frame: Vec<u8>,
+    priv next: Witness
+}
+
+pub struct Outcome {
+    pub status: Status,
+    pub snapshot: kaspa.persist.Snapshot
+}
+
+pub fn before_image(p: Plan) -> Vec<u8> { kaspa.persist.encode(p.before) }
+pub fn after_image(p: Plan) -> Vec<u8> { kaspa.persist.encode(p.after) }
+pub fn next_witness(p: Plan) -> Witness { p.next.clone() }
+pub fn planned_frame(p: Plan) -> Vec<u8> { p.frame.clone() }
+
+pub fn valid_witness(s: kaspa.persist.Snapshot, expected: u64, w: Witness) -> bool {
+    kaspa.persist.revision(s) == expected && kaspa.replay.matches(s,w.records,w.metadata)
+}
+
+pub fn plan(base: kaspa.persist.Snapshot, expected: u64, old: Witness,
+            diff: kaspa.utxostate.Diff, next_meta: [kaspa.persist.Row],
+            reverse: bool) -> Result<Plan,Error> {
+    if kaspa.persist.revision(base) != expected { return .Err(.Stale) }
+    if !valid_witness(base,expected,old) { return .Err(.InvalidWitness) }
+    let .Ok(p) = kaspa.replay.prepare(base,expected,old.records,old.metadata,diff,next_meta,reverse) else {
+        return .Err(.TransitionRejected)
+    }
+    let staged = kaspa.journal.encode_frame(base,expected,p.batch)
+    let .Ok(wal) = staged else { return .Err(.JournalRejected) }
+    if kaspa.persist.encode(p.snapshot) != kaspa.persist.encode(wal.snapshot) {
+        return .Err(.TransitionRejected)
+    }
+    let metadata: Vec<kaspa.persist.Row> = []
+    for i in 0..next_meta.len() { metadata.push(next_meta[i].clone()) }
+    let next = Witness {records: p.rows.clone(), metadata: move metadata}
+    if !valid_witness(p.snapshot,expected+1,next) { return .Err(.InvalidWitness) }
+    .Ok(Plan {before:base.clone(), after:p.snapshot.clone(),
+              batch:p.batch.clone(), frame:wal.frame.clone(), next:move next})
+}
+
+// On an uncertain restart, the caller can retain the original canonical
+// preimage and logical request and rebuild the plan from exactly those bytes.
+// The preimage is not trusted unless its witness and expected revision match.
+pub fn restore_plan(preimage: [u8], expected: u64, old: Witness,
+                    diff: kaspa.utxostate.Diff, next_meta: [kaspa.persist.Row],
+                    reverse: bool) -> Result<Plan,Error> {
+    let .Ok(base) = kaspa.persist.decode(preimage) else { return .Err(.BadPreimage) }
+    plan(base,expected,old,diff,next_meta,reverse)
+}
+
+// An incomplete WAL suffix can only be considered candidate bytes of the
+// intended record when every extant nonzero byte agrees. A shared prefix (or
+// zeros only) does not establish the intent identity, even if it matches.
+priv fn matching_tail(p: Plan, bytes: [u8], begin: u64) -> bool {
+    if begin >= bytes.len() || bytes.len()-begin > p.frame.len() { return false }
+    let saw_zero = false
+    for i in 0..bytes.len()-begin {
+        let v = bytes[begin+i]
+        if v == 0 { saw_zero=true }
+        else if saw_zero || v != p.frame[i] { return false }
+    }
+    true
+}
+
+// Replay is real, not a comparison of expected row counts or revisions.
+// Complete snapshots must match byte for byte including revision. Do not
+// discard an unrelated tail that follows an already-committed transition.
+pub fn classify(p: Plan, checkpoint: kaspa.persist.Snapshot, wal: [u8]) -> Result<Outcome,Error> {
+    let .Ok(r) = kaspa.journal.replay(checkpoint,wal) else { return .Err(.JournalRejected) }
+    let actual = kaspa.persist.encode(r.snapshot)
+    let status: Status = if actual == before_image(p) {
+        if !r.incomplete_tail { .BeforeClean }
+        else if matching_tail(p,wal,r.valid_bytes) { .BeforeMatchingTail }
+        else { .BeforeForeignTail }
+    } else if actual == after_image(p) {
+        if r.incomplete_tail { .AfterTail } else { .AfterClean }
+    } else { .Diverged }
+    .Ok(Outcome {status:status,snapshot:move r.snapshot})
+}
+
+// The prior adapter does not expose its private row builder. Materialize its
+// validated initial image via public canonical outpoint keys and get(); retain
+// metadata only after checking complete equality via the actual adapter.
+priv fn initial_rows(w: Witness) -> Result<Vec<kaspa.persist.Row>,Error> {
+    let .Ok(base) = kaspa.replay.open_initial(w.records,w.metadata) else { return .Err(.InvalidWitness) }
+    let rows = w.metadata.clone()
+    for i in 0..w.records.len() {
+        let record = w.records[i]
+        let .Some(raw) = kaspa.utxokey.encode_key(record.tx_id,record.index) else { return .Err(.InvalidWitness) }
+        let key: Vec<u8> = [27]
+        for value in raw { key.push(value) }
+        let .Some(value) = kaspa.persist.get(base,key) else { return .Err(.InvalidWitness) }
+        rows.push(kaspa.persist.Row {key:move key,value:move value})
+    }
+    let .Ok(rebuilt) = kaspa.persist.initial(rows) else { return .Err(.InvalidWitness) }
+    if kaspa.persist.encode(rebuilt) != kaspa.persist.encode(base) { return .Err(.InvalidWitness) }
+    .Ok(move rows)
+}
+
+pub fn create(cp: str, wal: str, w: Witness) -> Result<kaspa.persist.Snapshot,Error> needs {std.sys.Fs} {
+    let .Ok(rows) = initial_rows(w) else { return .Err(.InvalidWitness) }
+    let result = kaspa.journal.create_pair(cp,wal,rows)
+    if result is .Err(.CommitUnknown) { return .Err(.CommitUnknown) }
+    let .Ok(base) = result else { return .Err(.JournalRejected) }
+    if !valid_witness(base,0,w) { return .Err(.CommitUnknown) }
+    .Ok(move base)
+}
+
+pub fn inspect(cp: str, wal: str, p: Plan) -> Result<Outcome,Error> needs {std.sys.Fs} {
+    if cp == wal { return .Err(.JournalRejected) }
+    let .Ok(base) = kaspa.persist.reopen(cp) else { return .Err(.JournalRejected) }
+    let .Ok(data) = try std.sys.Fs.read_regular_bounded_nofollow(wal,kaspa.journal.MAX_WAL) else {
+        return .Err(.JournalRejected)
+    }
+    classify(p,base,data.view_of())
+}
+
+// Idempotent *exact image* retry, not transaction identity. A later revision
+// or a different image at either intended generation always refuses to write.
+pub fn commit(cp: str, wal: str, p: Plan) -> Result<Outcome,Error> needs {std.sys.Fs} {
+    let checked = inspect(cp,wal,p)
+    if checked is .Err(e) { return .Err(e) }
+    let .Ok(current) = checked else { return .Err(.JournalRejected) }
+    if current.status is .AfterClean { return .Ok(move current) }
+    if current.status is .Diverged { return .Err(.Diverged) }
+    if !(current.status is .BeforeClean) { return .Err(.IncompleteTail) }
+    let saved = kaspa.journal.append_commit(cp,wal,kaspa.persist.revision(p.before),p.batch)
+    if saved is .Err(.CommitUnknown) { return .Err(.CommitUnknown) }
+    if saved is .Err(.NeedsCheckpoint) { return .Err(.NeedsCheckpoint) }
+    let .Ok(actual) = saved else { return .Err(.JournalRejected) }
+    if kaspa.persist.encode(actual) != after_image(p) { return .Err(.CommitUnknown) }
+    let .Ok(verified) = inspect(cp,wal,p) else { return .Err(.CommitUnknown) }
+    if !(verified.status is .AfterClean) { return .Err(.CommitUnknown) }
+    .Ok(move verified)
+}
+
+// Explicit caller decision AFTER external evidence reconciliation. Refuse
+// foreign tail, completed transition, later generation, or full corruption.
+// Prefix match only excludes known mismatches; it does not prove identity.
+pub fn discard_candidate_tail(cp: str, wal: str, p: Plan) -> Result<Outcome,Error> needs {std.sys.Fs} {
+    let checked = inspect(cp,wal,p)
+    if checked is .Err(e) { return .Err(e) }
+    let .Ok(current) = checked else { return .Err(.JournalRejected) }
+    if current.status is .Diverged { return .Err(.Diverged) }
+    if !(current.status is .BeforeMatchingTail) { return .Err(.IncompleteTail) }
+    let result = kaspa.journal.discard_incomplete_tail(cp,wal,kaspa.persist.revision(p.before))
+    if result is .Err(.CommitUnknown) { return .Err(.CommitUnknown) }
+    let .Ok(actual) = result else { return .Err(.JournalRejected) }
+    if kaspa.persist.encode(actual) != before_image(p) { return .Err(.CommitUnknown) }
+    let .Ok(verified) = inspect(cp,wal,p) else { return .Err(.CommitUnknown) }
+    if !(verified.status is .BeforeClean) { return .Err(.CommitUnknown) }
+    .Ok(move verified)
+}
+
+// Either exact clean boundary may be checkpointed. This also provides a way
+// to free a full WAL at the before-image without silently discarding a tail.
+pub fn checkpoint(cp: str, wal: str, p: Plan) -> Result<Outcome,Error> needs {std.sys.Fs} {
+    let checked = inspect(cp,wal,p)
+    if checked is .Err(e) { return .Err(e) }
+    let .Ok(current) = checked else { return .Err(.JournalRejected) }
+    if current.status is .Diverged { return .Err(.Diverged) }
+    if !(current.status is .BeforeClean) && !(current.status is .AfterClean) { return .Err(.IncompleteTail) }
+    let result = kaspa.journal.checkpoint(cp,wal,kaspa.persist.revision(current.snapshot))
+    if result is .Err(.CommitUnknown) { return .Err(.CommitUnknown) }
+    let .Ok(actual) = result else { return .Err(.JournalRejected) }
+    if kaspa.persist.encode(actual) != kaspa.persist.encode(current.snapshot) { return .Err(.CommitUnknown) }
+    let .Ok(verified) = inspect(cp,wal,p) else { return .Err(.CommitUnknown) }
+    if kaspa.persist.encode(verified.snapshot) != kaspa.persist.encode(current.snapshot) { return .Err(.CommitUnknown) }
+    if !(verified.status is .BeforeClean) && !(verified.status is .AfterClean) { return .Err(.CommitUnknown) }
+    .Ok(move verified)
+}

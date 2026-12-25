@@ -1,0 +1,307 @@
+// Offline structural P2P TransactionMessage / BlockBodyMessage / BlockMessage subset.
+// Hash-linked evidence only; no consensus validation, signing or networking.
+namespace kaspa.peerblockbody
+
+pub const MAX_TX_WIRE:u64=1048576
+pub const MAX_BODY_WIRE:u64=2097152
+pub const MAX_TX_COUNT:u64=128
+pub const MAX_CANONICAL_BODY:u64=1048576
+pub const MAX_SCRIPT:u64=8192
+pub const MAX_PAYLOAD:u64=65536
+pub struct TxWitness {
+    tx:kaspa.txlab.Tx,
+    canonical:Vec<u8>,
+    full_hash:Vec<u8>,
+    id:Vec<u8>
+}
+pub struct BodyWitness {
+    transactions:Vec<TxWitness>,
+    hash_merkle_root:Vec<u8>
+}
+pub struct BlockWitness {
+    header:kaspa.peerheader.HeaderWitness,
+    body:BodyWitness
+}
+@derive(Copy)
+struct Varint {value:u64,next:u64}
+@derive(Copy)
+struct Span {start:u64,end:u64}
+struct Outpoint {id:Vec<u8>,index:u32}
+struct KeyScript {script:Vec<u8>,version:u16}
+struct RawInput {point:Outpoint,script:Vec<u8>,seq:u64,commit:u64}
+
+fn varint(data:[u8],start:u64)->Option<Varint> {
+    let p=start
+    let value:u64=0
+    for i in 0..10 {
+        if p>=data.len() { return .None }
+        let b=data[p].to_u64()
+        p+=1
+        if i==9 && b>1 { return .None }
+        if b<128 {
+            if i>0 && b==0 { return .None }
+            return .Some(Varint {value:value|(b<<(7*i)),next:p})
+        }
+        value=value|((b&127)<<(7*i))
+    }
+    .None
+}
+fn span(data:[u8],start:u64)->Option<Span> {
+    let .Some(n)=varint(data,start) else { return .None }
+    if n.value>data.len()-n.next { return .None }
+    .Some(Span {start:n.next,end:n.next+n.value})
+}
+fn cp(data:[u8])->Vec<u8> {
+    let out:Vec<u8>=[]
+    for b in data { out.push(b) }
+    move out
+}
+fn fixed_nested(data:[u8],width:u64)->Option<Vec<u8>> {
+    if data.len()!=width+2 || data[0]!=10 || data[1].to_u64()!=width { return .None }
+    .Some(cp(data[2..data.len()]))
+}
+fn outpoint(data:[u8])->Option<Outpoint> {
+    let p:u64=0
+    let seen:u64=0
+    let out=Outpoint {id:[],index:0}
+    while p<data.len() {
+        let .Some(k)=varint(data,p) else { return .None }
+        p=k.next
+        if k.value==10 {
+            if seen&1!=0 { return .None }
+            seen=seen|1
+            let .Some(s)=span(data,p) else { return .None }
+            p=s.end
+            let .Some(id)=fixed_nested(data[s.start..s.end],32) else { return .None }
+            out.id=move id
+        } else if k.value==16 {
+            if seen&2!=0 { return .None }
+            seen=seen|2
+            let .Some(n)=varint(data,p) else { return .None }
+            p=n.next
+            if n.value>4294967295 { return .None }
+            out.index=n.value.to_u32()
+        } else { return .None }
+    }
+    if out.id.len()!=32 { return .None }
+    .Some(move out)
+}
+fn script_key(data:[u8])->Option<KeyScript> {
+    let p:u64=0
+    let seen:u64=0
+    let out=KeyScript {script:[],version:0}
+    while p<data.len() {
+        let .Some(k)=varint(data,p) else { return .None }
+        p=k.next
+        if k.value==10 {
+            if seen&1!=0 { return .None }
+            seen=seen|1
+            let .Some(s)=span(data,p) else { return .None }
+            p=s.end
+            if s.end-s.start>MAX_SCRIPT { return .None }
+            out.script=cp(data[s.start..s.end])
+        } else if k.value==16 {
+            if seen&2!=0 { return .None }
+            seen=seen|2
+            let .Some(n)=varint(data,p) else { return .None }
+            p=n.next
+            if n.value>65535 { return .None }
+            out.version=n.value.to_u16()
+        } else { return .None }
+    }
+    .Some(move out)
+}
+fn input(data:[u8])->Option<RawInput> {
+    let p:u64=0
+    let seen:u64=0
+    let out=RawInput {point:Outpoint {id:[],index:0},script:[],seq:0,commit:0}
+    while p<data.len() {
+        let .Some(k)=varint(data,p) else { return .None }
+        p=k.next
+        let f=k.value>>3
+        if f==0 || f>4 { return .None }
+        let flag=1u64<<f
+        if seen&flag!=0 { return .None }
+        seen=seen|flag
+        if k.value==10 || k.value==18 {
+            let .Some(s)=span(data,p) else { return .None }
+            p=s.end
+            if k.value==10 {
+                let .Some(o)=outpoint(data[s.start..s.end]) else { return .None }
+                out.point=move o
+            } else {
+                if s.end-s.start>MAX_SCRIPT { return .None }
+                out.script=cp(data[s.start..s.end])
+            }
+        } else if k.value==24 || k.value==32 {
+            let .Some(n)=varint(data,p) else { return .None }
+            p=n.next
+            if k.value==24 { out.seq=n.value } else {
+                // Version is finalized after parsing all fields.
+                if n.value>65535 { return .None }
+                out.commit=n.value
+            }
+        } else { return .None }
+    }
+    if out.point.id.len()!=32 { return .None }
+    .Some(move out)
+}
+fn output(data:[u8])->Option<kaspa.txlab.Output> {
+    let p:u64=0
+    let seen:u64=0
+    let out=kaspa.txlab.Output {value:0,script_version:0,script:[],has_covenant:false}
+    while p<data.len() {
+        let .Some(k)=varint(data,p) else { return .None }
+        p=k.next
+        let f=k.value>>3
+        if f==0 || f>2 { return .None } // covenant rejected, even if v0 would ignore it
+        let flag=1u64<<f
+        if seen&flag!=0 { return .None }
+        seen=seen|flag
+        if k.value==8 {
+            let .Some(n)=varint(data,p) else { return .None }
+            p=n.next
+            out.value=n.value
+        } else if k.value==18 {
+            let .Some(s)=span(data,p) else { return .None }
+            p=s.end
+            let .Some(key)=script_key(data[s.start..s.end]) else { return .None }
+            out.script=move key.script
+            out.script_version=key.version
+        } else { return .None }
+    }
+    if seen&4==0 { return .None } // Nested ScriptPublicKey presence mandatory, even if empty.
+    .Some(move out)
+}
+
+pub fn decode_transaction(data:[u8])->Option<TxWitness> {
+    if data.len()>MAX_TX_WIRE { return .None }
+    let p:u64=0
+    let seen:u64=0
+    let tx=kaspa.txlab.Tx {version:0,inputs:[],outputs:[],lock_time:0,subnet:[],gas:0,payload:[],storage_mass:0}
+    let raw_inputs:Vec<RawInput>=[]
+    while p<data.len() {
+        let .Some(k)=varint(data,p) else { return .None }
+        p=k.next
+        let f=k.value>>3
+        if f==0 || f>9 { return .None }
+        if k.value!=18 && k.value!=26 {
+            let flag=1u64<<f
+            if seen&flag!=0 { return .None }
+            seen=seen|flag
+        }
+        if k.value==8 || k.value==32 || k.value==48 || k.value==72 {
+            let .Some(n)=varint(data,p) else { return .None }
+            p=n.next
+            if k.value==8 {
+                if n.value>1 { return .None }
+                tx.version=n.value.to_u16()
+            } else if k.value==32 { tx.lock_time=n.value }
+            else if k.value==48 { tx.gas=n.value }
+            else { tx.storage_mass=n.value }
+        } else if k.value==18 || k.value==26 || k.value==42 || k.value==66 {
+            let .Some(s)=span(data,p) else { return .None }
+            p=s.end
+            if k.value==18 {
+                if raw_inputs.len()>=MAX_TX_COUNT { return .None }
+                let .Some(x)=input(data[s.start..s.end]) else { return .None }
+                raw_inputs.push(move x)
+            } else if k.value==26 {
+                if tx.outputs.len()>=MAX_TX_COUNT { return .None }
+                let .Some(x)=output(data[s.start..s.end]) else { return .None }
+                tx.outputs.push(move x)
+            } else if k.value==42 {
+                let .Some(x)=fixed_nested(data[s.start..s.end],20) else { return .None }
+                tx.subnet=move x
+            } else {
+                if s.end-s.start>MAX_PAYLOAD { return .None }
+                tx.payload=cp(data[s.start..s.end])
+            }
+        } else { return .None }
+    }
+    if tx.subnet.len()!=20 { return .None }
+    for x in raw_inputs {
+        if tx.version==0 && x.commit>255 { return .None }
+        tx.inputs.push(kaspa.txlab.Input {
+            transaction_id:cp(x.point.id),index:x.point.index,
+            signature_script:cp(x.script),sequence:x.seq,
+            sigops:if tx.version==0 { x.commit.to_u8() } else { 0 },
+            budget:if tx.version==1 { x.commit.to_u16() } else { 0 }
+        })
+    }
+    let .Some(canonical)=kaspa.txlab.preimage(tx,0) else { return .None }
+    let .Some(full)=kaspa.txhash.full_hash(tx) else { return .None }
+    let id_result=if tx.version==0 { kaspa.txhash.txid_v0(tx) } else { kaspa.txhash3.txid_v1(tx) }
+    let .Some(id)=id_result else { return .None }
+    .Some(TxWitness {tx:move tx,canonical:move canonical,full_hash:move full,id:move id})
+}
+
+fn body_finish(move transactions:Vec<TxWitness>,leaves:Vec<u8>)->Option<BodyWitness> {
+    if transactions.len()==0 { return .None }
+    let .Some(root)=kaspa.merkle.root(leaves) else { return .None }
+    .Some(BodyWitness {transactions:move transactions,hash_merkle_root:move root})
+}
+fn append_tx(mut txs:Vec<TxWitness>,mut leaves:Vec<u8>,mut total:u64,data:[u8])->bool {
+    if txs.len()>=MAX_TX_COUNT { return false }
+    let .Some(w)=decode_transaction(data) else { return false }
+    if w.canonical.len()>MAX_CANONICAL_BODY-total { return false }
+    total+=w.canonical.len()
+    for b in w.full_hash { leaves.push(b) }
+    txs.push(move w)
+    true
+}
+
+pub fn decode_body(data:[u8])->Option<BodyWitness> {
+    if data.len()>MAX_BODY_WIRE { return .None }
+    let p:u64=0
+    let total:u64=0
+    let txs:Vec<TxWitness>=[]
+    let leaves:Vec<u8>=[]
+    while p<data.len() {
+        let .Some(k)=varint(data,p) else { return .None }
+        if k.value!=10 { return .None }
+        let .Some(s)=span(data,k.next) else { return .None }
+        p=s.end
+        if !append_tx(mut txs,mut leaves,mut total,data[s.start..s.end]) { return .None }
+    }
+    body_finish(move txs,leaves)
+}
+
+pub fn matches_body_root(data:[u8],expected:[u8])->bool {
+    if expected.len()!=32 { return false }
+    let .Some(w)=decode_body(data) else { return false }
+    for i in 0..32 { if w.hash_merkle_root[i]!=expected[i] { return false } }
+    true
+}
+
+// BlockMessage includes one required header and a non-empty transaction set.
+// Return only after the exact decoded full hashes bind to the header root.
+pub fn decode_block(data:[u8])->Option<BlockWitness> {
+    if data.len()>kaspa.peerheader.MAX_WIRE_BYTES+MAX_BODY_WIRE { return .None }
+    let p:u64=0
+    let total:u64=0
+    let saved:Option<kaspa.peerheader.HeaderWitness>=.None
+    let raw_body:u64=0
+    let txs:Vec<TxWitness>=[]
+    let leaves:Vec<u8>=[]
+    while p<data.len() {
+        let old=p
+        let .Some(k)=varint(data,p) else { return .None }
+        let .Some(s)=span(data,k.next) else { return .None }
+        p=s.end
+        if k.value==10 {
+            if saved.is_some() { return .None }
+            let .Some(w)=kaspa.peerheader.decode_header(data[s.start..s.end]) else { return .None }
+            saved=.Some(move w)
+        } else if k.value==18 {
+            if p-old>MAX_BODY_WIRE-raw_body { return .None }
+            raw_body+=p-old
+            if !append_tx(mut txs,mut leaves,mut total,data[s.start..s.end]) { return .None }
+        } else { return .None }
+    }
+    
+    let .Some(body)=body_finish(move txs,leaves) else { return .None }
+    let .Some(header)=saved else { return .None }
+    if body.hash_merkle_root!=header.header.hash_merkle_root { return .None }
+    .Some(BlockWitness {header:move header,body:move body})
+}

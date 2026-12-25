@@ -1,0 +1,163 @@
+namespace kaspa.journalstate
+
+test "host native create commit replay exact retry checkpoint and inverse" {
+    provide {std.sys.Host} {
+        let dir=std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let cp=dir.join("state.snap")?
+        let wal=dir.join("state.wal")?
+        let .Ok(base)=create(cp,wal,start()) else { assert false; return }
+        let .Ok(p)=first(base) else { assert false; return }
+        let .Ok(before)=inspect(cp,wal,p) else { assert false; return }
+        assert before.status is .BeforeClean
+        let .Ok(saved)=commit(cp,wal,p) else { assert false; return }
+        assert saved.status is .AfterClean
+        assert verify_new(saved)
+        let raw=std.sys.Fs.read(wal)?
+        let .Ok(reconstructed)=restore_plan(before_image(p),0,start(),transition(),advanced_meta(),false) else { assert false; return }
+        let .Ok(retry)=commit(cp,wal,reconstructed) else { assert false; return }
+        assert retry.status is .AfterClean
+        assert std.sys.Fs.read(wal)?==raw
+        let .Ok(rolled)=checkpoint(cp,wal,p) else { assert false; return }
+        assert rolled.status is .AfterClean
+        assert std.sys.Fs.read(wal)?.len()==kaspa.journal.HEADER_BYTES
+        let .Ok(back)=reverse(p) else { assert false; return }
+        let .Ok(reversed)=commit(cp,wal,back) else { assert false; return }
+        assert valid_witness(reversed.snapshot,2,start())
+        assert commit(cp,wal,p) is .Err(.Diverged)
+        assert checkpoint(cp,wal,p) is .Err(.Diverged)
+        let .Ok(reopened)=inspect(cp,wal,back) else { assert false; return }
+        assert reopened.status is .AfterClean
+        assert kaspa.persist.encode(reopened.snapshot)==after_image(back)
+    }
+}
+
+test "host candidate tail discard requires explicit action and rejects unrelated tail" {
+    provide {std.sys.Host} {
+        let dir=std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let cp=dir.join("state.snap")?
+        let wal=dir.join("state.wal")?
+        let .Ok(base)=create(cp,wal,start()) else { assert false; return }
+        let .Ok(p)=first(base) else { assert false; return }
+        let .Ok(other)=plan(base,0,start(),alternate(),advanced_meta(),false) else { assert false; return }
+        let foreign=kaspa.journal.wal_header(base)
+        let frame=planned_frame(other)
+        put(mut foreign,frame[0..frame.len()-1])
+        std.sys.Fs.write(wal,foreign)?
+        let .Ok(observed)=inspect(cp,wal,p) else { assert false; return }
+        assert observed.status is .BeforeForeignTail
+        assert discard_candidate_tail(cp,wal,p) is .Err(.IncompleteTail)
+        assert commit(cp,wal,p) is .Err(.IncompleteTail)
+        assert checkpoint(cp,wal,p) is .Err(.IncompleteTail)
+        assert std.sys.Fs.read(wal)?==foreign
+
+        let correct=kaspa.journal.wal_header(base)
+        let frame2=planned_frame(p)
+        put(mut correct,frame2[0..frame2.len()-1])
+        std.sys.Fs.write(wal,correct)?
+        assert commit(cp,wal,p) is .Err(.IncompleteTail)
+        assert std.sys.Fs.read(wal)?==correct
+        let .Ok(discarded)=discard_candidate_tail(cp,wal,p) else { assert false; return }
+        assert discarded.status is .BeforeClean
+        let .Ok(saved)=commit(cp,wal,p) else { assert false; return }
+        assert saved.status is .AfterClean
+        let .Ok(back)=reverse(p) else { assert false; return }
+        let after_tail=std.sys.Fs.read(wal)?
+        let next_frame=planned_frame(back)
+        put(mut after_tail,next_frame[0..next_frame.len()-1])
+        std.sys.Fs.write(wal,after_tail)?
+        let .Ok(reopened)=inspect(cp,wal,p) else { assert false; return }
+        assert reopened.status is .AfterTail
+        assert discard_candidate_tail(cp,wal,p) is .Err(.IncompleteTail)
+        assert checkpoint(cp,wal,p) is .Err(.IncompleteTail)
+        assert commit(cp,wal,p) is .Err(.IncompleteTail)
+        assert std.sys.Fs.read(wal)?==after_tail
+    }
+}
+
+priv layer ForwardCut: std.sim.CutSweepTarget needs {std.sys.Fs} {
+    fn setup() fails {std.sys.IoError} {
+        if !(create("/cp","/wal",start()) is .Ok) {fail std.sys.io(std.sys.IoKind.Invalid,"setup")}
+    }
+    fn run() fails {std.sys.IoError} {
+        let .Ok(base)=fixture_base() else {fail std.sys.io(std.sys.IoKind.Invalid,"base")}
+        let .Ok(p)=first(base) else {fail std.sys.io(std.sys.IoKind.Invalid,"plan")}
+        if !(commit("/cp","/wal",p) is .Ok) {fail std.sys.io(std.sys.IoKind.Other {code:91},"cut")}
+    }
+    fn verify() -> bool fails {std.sys.IoError} {
+        let .Ok(base)=fixture_base() else {return false}
+        let .Ok(p)=first(base) else {return false}
+        let .Ok(o)=inspect("/cp","/wal",p) else {return false}
+        if o.status is .AfterClean {return verify_new(o)}
+        if o.status is .BeforeClean || o.status is .BeforeMatchingTail {return valid_witness(o.snapshot,0,start())}
+        false
+    }
+}
+
+priv layer ReverseCut: std.sim.CutSweepTarget needs {std.sys.Fs} {
+    fn setup() fails {std.sys.IoError} {
+        let .Ok(base)=create("/cp","/wal",start()) else {fail std.sys.io(std.sys.IoKind.Invalid,"setup")}
+        let .Ok(p)=first(base) else {fail std.sys.io(std.sys.IoKind.Invalid,"plan")}
+        if !(commit("/cp","/wal",p) is .Ok) {fail std.sys.io(std.sys.IoKind.Invalid,"forward")}
+    }
+    fn run() fails {std.sys.IoError} {
+        let .Ok(base)=fixture_base() else {fail std.sys.io(std.sys.IoKind.Invalid,"base")}
+        let .Ok(p)=first(base) else {fail std.sys.io(std.sys.IoKind.Invalid,"plan")}
+        let .Ok(back)=reverse(p) else {fail std.sys.io(std.sys.IoKind.Invalid,"reverse")}
+        if !(commit("/cp","/wal",back) is .Ok) {fail std.sys.io(std.sys.IoKind.Other {code:91},"cut")}
+    }
+    fn verify() -> bool fails {std.sys.IoError} {
+        let .Ok(base)=fixture_base() else {return false}
+        let .Ok(p)=first(base) else {return false}
+        let .Ok(back)=reverse(p) else {return false}
+        let .Ok(o)=inspect("/cp","/wal",back) else {return false}
+        if o.status is .AfterClean {return valid_witness(o.snapshot,2,start())}
+        if o.status is .BeforeClean || o.status is .BeforeMatchingTail {return verify_new(o)}
+        false
+    }
+}
+
+priv layer CheckpointCut: std.sim.CutSweepTarget needs {std.sys.Fs} {
+    fn setup() fails {std.sys.IoError} {
+        let .Ok(base)=create("/cp","/wal",start()) else {fail std.sys.io(std.sys.IoKind.Invalid,"setup")}
+        let .Ok(p)=first(base) else {fail std.sys.io(std.sys.IoKind.Invalid,"plan")}
+        if !(commit("/cp","/wal",p) is .Ok) {fail std.sys.io(std.sys.IoKind.Invalid,"forward")}
+    }
+    fn run() fails {std.sys.IoError} {
+        let .Ok(base)=fixture_base() else {fail std.sys.io(std.sys.IoKind.Invalid,"base")}
+        let .Ok(p)=first(base) else {fail std.sys.io(std.sys.IoKind.Invalid,"plan")}
+        if !(checkpoint("/cp","/wal",p) is .Ok) {fail std.sys.io(std.sys.IoKind.Other {code:91},"cut")}
+    }
+    fn verify() -> bool fails {std.sys.IoError} {
+        let .Ok(base)=fixture_base() else {return false}
+        let .Ok(p)=first(base) else {return false}
+        let .Ok(o)=inspect("/cp","/wal",p) else {return false}
+        o.status is .AfterClean && verify_new(o)
+    }
+}
+
+test "host integrated forward append cut sweep" {
+    provide {std.sim.SimDisk,std.sys.SimFs,ForwardCut} {
+        let s=std.sim.sim_fs_cut_sweep()?
+        dbg(s.edges()); dbg(s.checks()); dbg(s.first_bad())
+        assert s.baseline()
+        assert s.passed()
+    }
+}
+test "host integrated inverse append cut sweep" {
+    provide {std.sim.SimDisk,std.sys.SimFs,ReverseCut} {
+        let s=std.sim.sim_fs_cut_sweep()?
+        dbg(s.edges()); dbg(s.checks()); dbg(s.first_bad())
+        assert s.baseline()
+        assert s.passed()
+    }
+}
+test "host integrated checkpoint cut sweep" {
+    provide {std.sim.SimDisk,std.sys.SimFs,CheckpointCut} {
+        let s=std.sim.sim_fs_cut_sweep()?
+        dbg(s.edges()); dbg(s.checks()); dbg(s.first_bad())
+        assert s.baseline()
+        assert s.passed()
+    }
+}

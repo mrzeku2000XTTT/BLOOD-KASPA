@@ -1,0 +1,142 @@
+namespace kaspa.tn10_native_acquisition
+priv const ARCHIVE_ADMISSION_FIXTURE:str="911f116d08930f71e592a7e255aadf544f5c5e930f1d4122a4ec3406e561f382"
+priv const ARCHIVE_QUALIFICATION_SUFFIX:str="438f78a377f459062a3cc976dc602b32660f30b6bb120ac4b1b2a17ff077574c"
+priv const ARCHIVE_PARENT_SORTED:str="2be9ad0129bfde4c7f686d97a0702d0552d54c5ae4fce472ffbc0a8bbe65dbb1"
+priv const ARCHIVE_CHILD_SORTED:str="05343e1d3a90f0804bc7726c6042c16137df8aad8dc0304fbc6af1d27d733969"
+priv fn ha_outcome(x:kaspa.tn10_archive_admission.Outcome)->str{
+ match x{.AcceptedSelectedCoinbase=>"AcceptedSelectedCoinbase",.AcceptedOrdinary=>"AcceptedOrdinary",.ExcludedNonselectedCoinbase=>"ExcludedNonselectedCoinbase",.DeclinedOrdinary=>"DeclinedOrdinary",.OwnCoinbaseCheckedNotApplied=>"OwnCoinbaseCheckedNotApplied",.OwnOrdinaryCheckedNotApplied=>"OwnOrdinaryCheckedNotApplied"}
+}
+priv fn ha_slots_json(slots:[kaspa.tn10_archive_admission.Slot],f:ArchiveAdmissionInput)->Option<str>{
+ let out="[";let blocks=[f.parent.clone(),f.merges[0].clone(),f.merges[1].clone(),f.merges[2].clone(),f.child.clone()]
+ for i in 0..slots.len(){let x=slots[i];let found:Option<Vec<u8>>=.None
+  for b in blocks{if b.row==x.row{if x.ordinal>=b.body.len(){return .None};found=.Some(sha(b.body[x.ordinal]))}}
+  let .Some(pin)=found else{return .None};if i>0{out="${out},"}
+  out="${out}{\"row\":${x.row},\"ordinal\":${x.ordinal},\"id\":${quote(x.id)},\"fullHash\":${quote(x.full_hash)},\"canonicalPin\":${quote(pin)},\"outcome\":\"${ha_outcome(x.outcome)}\",\"fee\":${x.fee}}"
+ };.Some("${out}]")
+}
+priv fn ha_admission_json(r:kaspa.tn10_archive_admission.Report,f:ArchiveAdmissionInput)->Option<str>{
+ let batches="[";let accepted:Vec<Vec<u8>>=[]
+ for i in 0..r.batches.len(){let b=r.batches[i];if i>0{batches="${batches},"};let .Some(sl)=ha_slots_json(b.slots,f) else{return .None}
+  batches="${batches}{\"row\":${b.row},\"id\":${quote(b.id)},\"sourceDaa\":${b.source_daa},\"povDaa\":${b.pov_daa},\"slots\":${sl},\"fee\":${b.fee},\"subsidy\":${b.subsidy},\"reward\":${b.reward}}"
+  for s in b.slots{if s.outcome==.AcceptedSelectedCoinbase||s.outcome==.AcceptedOrdinary{accepted.push(s.id.clone())}}
+ };batches="${batches}]"
+ let .Some(own)=ha_slots_json(r.own,f) else{return .None};let payouts="[";let excl:Vec<Vec<u8>>=[]
+ for i in 0..r.payouts.len(){if i>0{payouts="${payouts},"};payouts="${payouts}${r.payouts[i]}"}
+ for s in r.own{excl.push(s.id.clone())}
+ .Some("{\"row\":${r.row},\"id\":${quote(r.id)},\"parentId\":${quote(r.parent_id)},\"priorRoot\":${quote(r.prior_root)},\"priorRows\":${r.prior_rows},\"root\":${quote(r.root)},\"rows\":${r.rows},\"batches\":${batches},\"own\":${own},\"acceptedIds\":${hashes(accepted)},\"ownExcludedIds\":${hashes(excl)},\"fees\":${r.fees},\"ownFees\":${r.own_fees},\"accepted\":${r.accepted},\"ordinaryDeclines\":${r.ordinary_declines},\"excludedCoinbases\":${r.excluded_coinbases},\"payouts\":${payouts}],\"payoutTotal\":${r.payout_total},\"ownSubsidy\":${r.own_subsidy},\"coinbaseHash\":${quote(r.coinbase_hash)},\"archiveTransactionQualified\":${jb(r.archive_transaction_qualified)},\"chainQualifiedByTransactionGate\":${jb(r.chain_qualified)},\"virtualTransitionAppliedByTransactionGate\":${jb(r.virtual_transition_applied)},\"currentAuthorized\":${jb(r.current_authorized)}}")
+}
+priv fn ha_current_wait(b:PostbodyCurrent)->Option<kaspa.tn10_archive_admission.CurrentWait>{
+ let .Some(st)=kaspa.tn10_node_startup.query(b.view) else{return .None}
+ let p=kaspa.tn10_sync_progress.progress(st)
+ let rows=kaspa.tn10_sync_progress.current_inputs(p);let bundle=kaspa.tn10_sync_progress.current_bundle(p)
+ let items=kaspa.node_candidates.items(kaspa.tn10_sync_progress.catalog_view(st));let answer:Option<kaspa.tn10_archive_admission.CurrentWait>=.None
+ for c in items{
+  if c.kind!=.BodyIsolated||c.current_admission_allowed||c.source_pin!=b.terminal.source||c.row>=rows.len()||c.id!=rows[c.row].id||c.header!=rows[c.row].preimage{continue}
+  let .Ok(q)=kaspa.tn10_node_startup.candidate(b.view,c.id) else{return .None}
+  if q.local_status!=.MissingAuthenticatedStatus||q.admitted_current||q.row.write_allowed||q.row.live_admission_allowed||
+     q.write_blocked.barriers.contains(.BoundBody)||!q.write_blocked.barriers.contains(.DurableCurrentTn10Authority){return .None}
+  let .Some(e)=q.row.body else{return .None}
+  if !(e.outcome is .Accepted(_))||e.block_id!=c.id||e.root!=c.merkle{return .None}
+  let .Ok(ctx)=kaspa.tn10_bundle.context_for(bundle,rows[c.row]) else{return .None}
+  if !ctx.proof.passed_declared_target||ctx.proof.hash!=c.id||ctx.live_admission_allowed{return .None}
+  let d=cp(b"BTN10BODY1");d.push_bytes(c.id);d.push_u64_le(c.body.len());for raw in c.body{d.push_u64_le(raw.len());d.push_bytes(raw)}
+  if sha(d)!=e.body_digest{return .None}
+  let .Ok(w)=kaspa.tn10_archive_admission.wait_current(c.header,c.id,c.body) else{return .None}
+  if w.current_authorized||w.archive_transaction_qualified||w.block_id!=c.id||w.declared_root!=q.row.declared_utxo{return .None}
+  answer=.Some(w.clone());if w.unresolved_input_count>0{return answer}
+ };move answer
+}
+priv fn ha_u64_list(rows:[u64])->str{let s="[";for i in 0..rows.len(){if i>0{s="${s},"};s="${s}${rows[i]}"};"${s}]"}
+priv fn ha_qual_json(r:kaspa.archivequalify.Report)->str{
+ "{\"digest\":${quote(r.digest)},\"parentId\":${quote(r.parent_id)},\"childId\":${quote(r.child_id)},\"parentRoot\":${quote(r.parent_root)},\"childRoot\":${quote(r.child_root)},\"parentSequence\":${quote(r.parent_sequence)},\"childSequence\":${quote(r.child_sequence)},\"sourcePin\":${quote(r.source_pin)},\"headerPin\":${quote(r.header_pin)},\"powPin\":${quote(r.pow_pin)},\"pruningPoint\":${quote(r.pruning_point)},\"pruningRow\":${r.pruning_row},\"pruningSampleRow\":${r.pruning_sample_row},\"selectedRow\":${r.selected_row},\"orderedSources\":${ha_u64_list(r.ordered_sources)},\"headerCount\":${r.header_count},\"fixedPowChecked\":${r.fixed_pow_checked},\"powMetTarget\":${r.pow_met_target},\"powSkippedByArchive\":${jb(r.pow_skipped_by_archive)},\"kip21Required\":${jb(r.kip21_required)},\"archiveQualified\":${jb(r.archive_qualified)},\"currentAuthorized\":${jb(r.current_authorized)},\"physicalWriteAllowed\":${jb(r.physical_write_allowed)},\"laneReceipt\":${quote(r.lane_receipt)},\"branchReceipt\":${quote(r.branch_receipt)},\"sequenceReceipt\":${quote(r.sequence_receipt)},\"acceptedReceipt\":${quote(r.accepted_receipt)}}"
+}
+priv fn ha_readback_json(r:kaspa.archive_indexed_disk.CustomReadback)->str{
+ "{\"row\":${r.row},\"id\":${quote(r.id)},\"root\":${quote(r.root)},\"sequence\":${quote(r.sequence)},\"revision\":${r.revision},\"rows\":${r.rows},\"previous\":${quote(r.previous)},\"manifest\":${quote(r.manifest)},\"imageDigests\":${hashes(r.image_digests)},\"evidencePin\":${quote(r.evidence_pin)},\"scopePin\":${quote(r.scope_pin)},\"archivedStateDurable\":${jb(r.archived_state_durable)},\"currentAuthorized\":${jb(r.current_authorized)},\"stateImportAllowed\":${jb(r.state_import_allowed)},\"synced\":${jb(r.synced)}}"
+}
+priv fn ha_plan_json(r:kaspa.archive_indexed_disk.CustomPlanSummary)->str{
+ "{\"parentManifest\":${quote(r.parent_manifest)},\"nextManifest\":${quote(r.next_manifest)},\"changed\":${r.changed},\"changedIndexes\":${ha_u64_list(r.changed_indexes)},\"imageDigests\":${hashes(r.image_digests)},\"stagingBytes\":${r.staging_bytes},\"proofPin\":${quote(r.proof_pin)},\"currentAuthorized\":${jb(r.current_authorized)},\"stateImportAllowed\":${jb(r.state_import_allowed)}}"
+}
+priv fn ha_scope_json(r:kaspa.archive_indexed_disk.CustomScope)->str{
+ "{\"parentId\":${quote(r.parent_id)},\"childId\":${quote(r.child_id)},\"parentRoot\":${quote(r.parent_root)},\"childRoot\":${quote(r.child_root)},\"parentSequence\":${quote(r.parent_sequence)},\"childSequence\":${quote(r.child_sequence)},\"parentRows\":${r.parent_rows},\"childRows\":${r.child_rows},\"sourcePin\":${quote(r.source_pin)},\"evidencePin\":${quote(r.evidence_pin)},\"qualificationPin\":${quote(r.qualification_pin)},\"parentManifest\":${quote(r.parent_manifest)},\"archiveQualified\":${jb(r.archive_qualified)},\"currentAuthorized\":${jb(r.current_authorized)},\"liveStoreAllowed\":${jb(r.live_store_allowed)}}"
+}
+priv fn ha_same_entry(a:kaspa.utxostate.Record,b:kaspa.utxovalue.Entry)->bool{
+ a.amount==b.amount&&a.script_version==b.version&&a.script==b.script&&a.daa_score==b.block_daa_score&&a.coinbase==b.is_coinbase&&a.covenant_id==b.covenant_id
+}
+priv fn ha_check_delta(path:str,p:kaspa.archive_indexed_disk.CustomPair,after:bool,immutable_parent:bool,d:ArchiveRowDiff)->bool needs{std.sys.Fs}{
+ let query:Vec<kaspa.archive_indexed_disk.CustomOutpoint>=[]
+ for r in d.removed{query.push(kaspa.archive_indexed_disk.CustomOutpoint{id:r.tx_id.clone(),index:r.index})}
+ for r in d.added{query.push(kaspa.archive_indexed_disk.CustomOutpoint{id:r.tx_id.clone(),index:r.index})}
+ let result=if immutable_parent{kaspa.archive_indexed_disk.custom_lookup_parent_generation_batch(path,p,query)}else{kaspa.archive_indexed_disk.custom_lookup_batch(path,p,after,query)}
+ let .Ok(entries)=result else{return false}
+ if entries.len()!=query.len(){return false}
+ for i in 0..d.removed.len(){
+  let e=entries[i]
+  if after{if e.is_some(){return false}}else{let .Some(x)=e else{return false};if !ha_same_entry(d.removed[i],x){return false}}
+ }
+ for i in 0..d.added.len(){
+  let e=entries[d.removed.len()+i]
+  if after{let .Some(x)=e else{return false};if !ha_same_entry(d.added[i],x){return false}}else{if e.is_some(){return false}}
+ };true
+}
+pub fn offline_archive_admission_command()->u8 needs{std.sys.Fs,std.sys.Env,std.sys.Stdio}{
+ let args:Vec<str>=[];for i in 0..12{let .Some(a)=std.sys.Env.arg(i) else{break};args.push(a)}
+ if args.len()!=8&&args.len()!=11{return err("Expected offline-archive-admission LOOKAHEAD_PIN ARCHIVE_FILE SHA [initialize|stage|commit|reopen-parent|reopen PATH --archive-diagnostic-only]")}
+ let mode=if args.len()==11{args[8].clone()}else{"review"};let path=if args.len()==11{args[9].clone()}else{""}
+ if args.len()==11{
+  if (mode!="initialize"&&mode!="stage"&&mode!="commit"&&mode!="reopen-parent"&&mode!="reopen")||args[10]!="--archive-diagnostic-only"||args[1].starts_with(path)||
+    !path.starts_with("/tmp/blood-archive-admission-"){return err("Explicit separate private archive directory required")}
+  let .Ok(st)=try std.sys.Fs.lstat(path) else{return err("Private archive directory required")}
+  if st.kind!=.Dir{return err("Private archive directory required")}
+ }
+ let .Some(pin)=parse_hex(args[5]) else{return err("Invalid lookahead pin")}
+ let .Some(ap)=parse_hex(args[7]) else{return err("Invalid historical fixture pin")}
+ if hex(ap)!=ARCHIVE_ADMISSION_FIXTURE{return err("Exact historical archive fixture pin refused")}
+ let .Ok(raw)=read_pinned(args[6],2097152,ap) else{return err("Exact historical archive bytes refused")}
+ if raw.len()!=552098{return err("Historical archive fixture length refused")}
+ let .Some(f)=ha_input(raw) else{return err("Malformed exact historical archive fixture")}
+ if hex(sha(f.qualification))!=ARCHIVE_QUALIFICATION_SUFFIX{return err("Historical qualification source refused")}
+ let before=match read_postbody_guard(args[1],args[2],args[3],pin){.Ok(v)=>move v,.Err(e)=>return err(e)}
+ let .Some(wait)=ha_current_wait(before) else{return err("Exact current isolated body context refusal unavailable")}
+ let .Ok(a)=kaspa.tn10_archive_admission.review(f.parent,f.rows,f.merges,f.child) else{return err("Exact historical signed transaction admission review refused")}
+ let report=kaspa.tn10_archive_admission.report(a)
+ if !report.archive_transaction_qualified||report.chain_qualified||report.virtual_transition_applied||report.current_authorized||
+ report.prior_rows!=1158||report.rows!=1164||report.row!=691||report.ordinary_declines!=0||report.accepted!=5{return err("Historical admission attempted current authority")}
+ let .Some(aj)=ha_admission_json(report,f) else{return err("Historical admission report identity refused")}
+ let next=kaspa.tn10_archive_admission.archive_rows(a)
+ let .Some(d)=ha_diff(f.rows,next) else{return err("Exact historical row transition refused")}
+ if d.removed.len()!=4||d.added.len()!=10||hex(d.old_pin)!=ARCHIVE_PARENT_SORTED||hex(d.new_pin)!=ARCHIVE_CHILD_SORTED{return err("Independent canonical historical row image mismatch")}
+ let .Ok(q)=kaspa.archivequalify.review_bytes(a,f.parent,f.rows,f.merges,f.child,f.qualification) else{return err("Historical consensus qualification refused")}
+ let qr=kaspa.archivequalify.report(q)
+ if !qr.archive_qualified||qr.current_authorized||qr.physical_write_allowed||!qr.pow_skipped_by_archive||qr.pow_met_target!=0||qr.header_count!=693||
+ !(kaspa.archivequalify.current_authority(q) is .Err(.Authority))||qr.parent_id!=report.parent_id||qr.child_id!=report.id||qr.parent_root!=report.prior_root||qr.child_root!=report.root{return err("Historical consensus qualification attempted current authority")}
+ let .Ok(pair)=kaspa.archive_indexed_disk.custom_pair(f.parent,f.rows,f.child.header,a,q) else{return err("Private archive pair proof refused")}
+ let scope=kaspa.archive_indexed_disk.custom_scope(pair)
+ if !scope.archive_qualified||scope.current_authorized||scope.live_store_allowed||scope.parent_id!=report.parent_id||scope.child_id!=report.id||
+ scope.parent_root!=report.prior_root||scope.child_root!=report.root||scope.parent_sequence!=qr.parent_sequence||scope.child_sequence!=qr.child_sequence||scope.qualification_pin!=qr.digest||!(kaspa.archive_indexed_disk.custom_current_authority(pair) is .Err(.Authority)){return err("Archive pair attempted current authority")}
+ let disk_json="null";let parent_json="null";let plan_json="null";let found_disk=false;let checked:u64=0;let checked_parent:u64=0;let writes=mode=="initialize"||mode=="stage"||mode=="commit"
+ if mode!="review"{
+  if !(stable_dependency_view(args,pin,before) is .Ok){return err("Stale before separate archival disk operation")}
+  let result=match mode{
+   "initialize"=>kaspa.archive_indexed_disk.custom_initialize(path,pair),
+   "stage"=>kaspa.archive_indexed_disk.custom_stage(path,pair,1),
+   "commit"=>kaspa.archive_indexed_disk.custom_commit(path,pair),
+   "reopen-parent"=>kaspa.archive_indexed_disk.custom_reopen(path,pair,false),
+   _=>kaspa.archive_indexed_disk.custom_reopen(path,pair,true)
+  }
+  let .Ok(r)=result else{return err("Exact separate archive operation refused")}
+  let after=mode=="commit"||mode=="reopen"
+  if !r.archived_state_durable||r.current_authorized||r.state_import_allowed||r.synced||
+   r.row!=if after{691}else{688}||r.rows!=if after{1164}else{1158}||r.root!=if after{report.root}else{report.prior_root}||r.id!=if after{report.id}else{report.parent_id}||r.sequence!=if after{qr.child_sequence}else{qr.parent_sequence}{return err("Archive durable readback disagrees")}
+  let .Ok(p)=kaspa.archive_indexed_disk.custom_plan_summary(path,pair) else{return err("Exact archive transition plan unavailable")}
+  if p.changed!=8||p.changed_indexes!=[0u64,7,18,24,28,30,39,58]||p.staging_bytes!=56640||p.current_authorized||p.state_import_allowed{return err("Exact archive COW shard plan mismatch")}
+  if !ha_check_delta(path,pair,after,false,d){return err("Actual archival outpoint readback refused")}
+  checked=d.added.len()+d.removed.len();disk_json=ha_readback_json(r);plan_json=ha_plan_json(p);found_disk=true
+  if after{
+   let .Ok(old)=kaspa.archive_indexed_disk.custom_reopen_parent_generation(path,pair) else{return err("Immutable historical parent readback refused")}
+   if old.row!=688||old.root!=report.prior_root||old.rows!=1158||old.manifest!=r.previous||old.current_authorized||old.state_import_allowed{return err("Immutable historical parent readback disagrees")}
+   if !ha_check_delta(path,pair,false,true,d){return err("Immutable parent outpoint readback refused")};checked_parent=checked;parent_json=ha_readback_json(old)
+  }
+ }
+ let .Ok(after)=stable_dependency_view(args,pin,before) else{return err("Stale current authority after archive diagnostic")}
+ emit("{\"event\":\"offline-archive-admission\",\"network\":\"kaspa-testnet-10\",${postbody_current_json(after)},\"archiveProfile\":\"Custom450-Go-reference-skip-PoW\",\"archiveFixturePin\":${quote(ap)},\"archiveQualificationSuffixPin\":${quote(qr.source_pin)},\"archiveAdmission\":${aj},\"qualification\":${ha_qual_json(qr)},\"derivedUtxoDiff\":{\"parentSortedPin\":${quote(d.old_pin)},\"childSortedPin\":${quote(d.new_pin)},\"removed\":${ha_rows_json(d.removed)},\"added\":${ha_rows_json(d.added)}},\"archiveScope\":${ha_scope_json(scope)},\"archiveDiskMode\":\"${mode}\",\"archiveDiskReadback\":${disk_json},\"archivePlan\":${plan_json},\"immutableParentReadback\":${parent_json},\"archiveOutpointReadbackChecks\":${checked},\"immutableParentOutpointChecks\":${checked_parent},\"archivePhysicalWriteRequested\":${jb(writes)},\"archivedStateDurable\":${jb(found_disk)},\"currentWait\":{\"blockId\":${quote(wait.block_id)},\"declaredRoot\":${quote(wait.declared_root)},\"unresolvedInputs\":${wait.unresolved_input_count},\"archiveTransactionQualified\":false,\"currentAuthorized\":false},\"currentHistoryAuthenticated\":false,\"currentArchiveAdoptionAllowed\":false,\"currentAdmissionAllowedByArchive\":false,\"currentSignedInputsAuthenticated\":false,\"postTransferAuthorityRechecked\":true}")
+}

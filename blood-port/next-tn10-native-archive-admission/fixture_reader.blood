@@ -1,0 +1,72 @@
+// Read-only explicit public historical Custom450 admission material.
+// Exact outer SHA checked by final entrypoint. No TN10 current UTXO input.
+namespace kaspa.tn10_native_acquisition
+priv struct ArchiveAdmissionInput{
+ parent:kaspa.historical_indexed.ArchiveBlock,merges:Vec<kaspa.historical_indexed.ArchiveBlock>,
+ child:kaspa.historical_indexed.ArchiveBlock,rows:Vec<kaspa.utxostate.Record>,qualification:Vec<u8>
+}
+priv fn ha_input(raw:[u8])->Option<ArchiveAdmissionInput>{
+ if raw.len()<32||raw.len()>2097152||raw[0..8]!=b"KBNHA251"{return .None}
+ let r=MempoolReader{raw:cp(raw),pos:8}
+ let .Some(n)=mp_num(mut r,2) else{return .None};if n!=5{return .None}
+ let expected:Vec<u64>=[688,690,687,689,691];let bs:Vec<kaspa.historical_indexed.ArchiveBlock>=[]
+ for k in expected{
+  let .Some(row)=mp_num(mut r,2) else{return .None};if row!=k{return .None}
+  let .Some(size)=mp_num(mut r,4) else{return .None};if size==0||size>65536{return .None}
+  let .Some(h)=mp_read(mut r,size) else{return .None}
+  let .Some(count)=mp_num(mut r,2) else{return .None};if count==0||count>128{return .None}
+  let body:Vec<Vec<u8>>=[]
+  for _ in 0..count{
+   let .Some(n)=mp_num(mut r,4) else{return .None};if n==0||n>65536{return .None}
+   let .Some(t)=mp_read(mut r,n) else{return .None};body.push(move t)
+  }
+  bs.push(kaspa.historical_indexed.ArchiveBlock{row:row,header:move h,body:move body})
+ }
+ let .Some(n)=mp_num(mut r,4) else{return .None};if n!=1158{return .None}
+ let rows:Vec<kaspa.utxostate.Record>=[]
+ for _ in 0..n{
+  let .Some(id)=mp_read(mut r,32) else{return .None};let .Some(index)=mp_num(mut r,4) else{return .None}
+  let .Some(amount)=mp_num(mut r,8) else{return .None};let .Some(version)=mp_num(mut r,2) else{return .None}
+  let .Some(size)=mp_num(mut r,4) else{return .None};if size>65536{return .None}
+  let .Some(script)=mp_read(mut r,size) else{return .None};let .Some(daa)=mp_num(mut r,8) else{return .None};let .Some(coin)=mp_num(mut r,1) else{return .None}
+  let .Some(cov)=mp_num(mut r,1) else{return .None};if coin>1||cov!=0{return .None}
+  rows.push(kaspa.utxostate.Record{tx_id:move id,index:index.to_u32(),amount:amount,script_version:version.to_u16(),script:move script,daa_score:daa,coinbase:coin==1,covenant_id:.None})
+ }
+ let .Some(n)=mp_num(mut r,4) else{return .None};if n==0{return .None}
+ let .Some(q)=mp_read(mut r,n) else{return .None}
+ if r.pos!=raw.len(){return .None}
+ .Some(ArchiveAdmissionInput{parent:bs[0].clone(),merges:[bs[1].clone(),bs[2].clone(),bs[3].clone()],child:bs[4].clone(),rows:move rows,qualification:move q})
+}
+priv fn ha_row_bytes(r:kaspa.utxostate.Record)->Vec<u8>{
+ let d=r.tx_id.clone();d.push_u32_le(r.index);d.push_u64_le(r.amount)
+ d.push_u16_le(r.script_version);d.push_u32_le(r.script.len().to_u32());d.push_bytes(r.script);d.push_u64_le(r.daa_score);d.push(if r.coinbase{1}else{0});d.push(if r.covenant_id.is_some(){1}else{0})
+ if r.covenant_id is .Some(id){d.push_bytes(id)};move d
+}
+priv fn ha_sorted_pin(rows:[kaspa.utxostate.Record])->Option<Vec<u8>>{
+ let .Ok(index)=kaspa.historical_indexed.index_from_rows(rows) else{return .None};let b:Vec<u8>=[]
+ for r in kaspa.historical_indexed.index_rows(index){b.push_bytes(ha_row_bytes(r))};.Some(sha(b))
+}
+priv struct ArchiveRowDiff{old_pin:Vec<u8>,new_pin:Vec<u8>,removed:Vec<kaspa.utxostate.Record>,added:Vec<kaspa.utxostate.Record>}
+priv fn ha_diff(old:[kaspa.utxostate.Record],next:[kaspa.utxostate.Record])->Option<ArchiveRowDiff>{
+ let .Ok(a)=kaspa.historical_indexed.index_from_rows(old) else{return .None}
+ let .Ok(b)=kaspa.historical_indexed.index_from_rows(next) else{return .None}
+ let removed:Vec<kaspa.utxostate.Record>=[];let added:Vec<kaspa.utxostate.Record>=[]
+ let x:Vec<u8>=[];let y:Vec<u8>=[]
+ for r in kaspa.historical_indexed.index_rows(a){
+  let raw=ha_row_bytes(r);x.push_bytes(raw)
+  if kaspa.historical_indexed.index_lookup(b,r.tx_id,r.index) is .Some(t){if ha_row_bytes(t)!=raw{return .None}}
+  else{removed.push(r.clone())}
+ }
+ for r in kaspa.historical_indexed.index_rows(b){
+  y.push_bytes(ha_row_bytes(r))
+  if kaspa.historical_indexed.index_lookup(a,r.tx_id,r.index).is_none(){added.push(r.clone())}
+ }
+ if old.len()-removed.len()+added.len()!=next.len(){return .None}
+ .Some(ArchiveRowDiff{old_pin:sha(x),new_pin:sha(y),removed:move removed,added:move added})
+}
+priv fn ha_row_json(r:kaspa.utxostate.Record)->str{
+ "{\"id\":${quote(r.tx_id)},\"index\":${r.index},\"value\":${r.amount},\"scriptVersion\":${r.script_version},\"script\":${quote(r.script)},\"daaScore\":${r.daa_score},\"coinbase\":${jb(r.coinbase)},\"covenantId\":${optional_id(r.covenant_id)}}"
+}
+priv fn ha_rows_json(rows:[kaspa.utxostate.Record])->str{
+ let out="[";for i in 0..rows.len(){if i>0{out="${out},"};out="${out}${ha_row_json(rows[i])}"};"${out}]"
+}

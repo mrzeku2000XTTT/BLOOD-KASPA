@@ -1,0 +1,251 @@
+// Structure-only conditional check over trusted header and reconstructed
+// per-level Ghostdag metadata. NOT an MLS proof validator or PoW gate.
+namespace kaspa.pruningproofstructure
+
+pub const MAX_HEADERS:u64=128
+pub const MAX_HASHES:u64=512
+pub const MAX_LEVELS:u64=256
+pub const MAX_PARENT_REFS:u64=8192
+pub const MAX_LEVEL_OCCURRENCES:u64=2048
+pub const ORIGIN_PARENT:u64=65535
+pub const SCORE_LIMIT:u64=std.u64.MAX/2
+
+pub struct HeaderMeta {
+    hash_id:u64,
+    level:u64,
+    blue_score:u64,
+    daa_score:u64,
+    work_be:Vec<u8>, // actual header work, 24-byte Uint192 BE
+    offsets:Vec<u64>, // expanded parent lists, [0] denotes empty
+    parents:Vec<u64> // ids in the unique raw Hash32 pool
+}
+pub struct LevelWitness {
+    headers:Vec<u64>, // indexes in HeaderMeta table, in proof order
+    selected:Vec<u64>, // header indexes, ORIGIN_PARENT on first
+    scores:Vec<u64>, // reconstructed level-local GHOSTDAG score
+    work_be:Vec<u8> // flat 24-byte BE reconstructed level-local work
+}
+pub struct StructureOnly {
+    pruning_point:u64,
+    roots:Vec<u64>,
+    tips:Vec<u64>,
+    counts:Vec<u64>,
+    next_level_anchors:Vec<u64>
+}
+@derive(Copy)
+pub enum Error {
+    Bound,
+    MalformedHash,
+    InvalidHeaderMeta,
+    DirectParents,
+    OriginParent,
+    HeaderScore,
+    LevelCount,
+    EmptyLevel,
+    WrongBlockLevel,
+    DuplicateLevelHeader,
+    ForwardParent,
+    NoKnownParent,
+    HeaderWork,
+    RelatedParents,
+    WitnessMismatch,
+    MissingDepthAnchor,
+    WrongPruningTip,
+    WrongPruningParent,
+    TipNotLast,
+    InsufficientScore
+}
+fn cmp(a:[u8],b:[u8])->i64 {
+    for j in 0..a.len() {
+        if a[j]<b[j]{return -1}
+        if a[j]>b[j]{return 1}
+    }
+    0
+}
+fn all_zero(a:[u8])->bool {
+    for b in a{if b!=0{return false}}
+    true
+}
+fn is_origin(a:[u8])->bool {
+    for b in a{if b!=254{return false}}
+    true
+}
+fn contains_row(a:[u64],row:u64)->bool {
+    for x in a{if x==row{return true}}
+    false
+}
+fn pos(a:[u64],row:u64)->Option<u64> {
+    for j in 0..a.len(){if a[j]==row{return .Some(j)}}
+    .None
+}
+fn zeros(n:u64)->Vec<u8> {
+    let result:Vec<u8>=[]
+    for j in 0..n{result.push(0)}
+    move result
+}
+fn parent_ids(h:HeaderMeta,level:u64,genesis:u64)->Vec<u64> {
+    let n=h.offsets.len()-1
+    if level>=n {
+        if n==0{return []}
+        return [genesis] // pinned ParentsManager fallback
+    }
+    let out:Vec<u64>=[]
+    for j in h.offsets[level]..h.offsets[level+1]{out.push(h.parents[j])}
+    move out
+}
+fn better(pool:[u8],headers:[HeaderMeta],w:LevelWitness,a:u64,b:u64)->bool {
+    let r=cmp(w.work_be[a*24..a*24+24],w.work_be[b*24..b*24+24])
+    if r!=0{return r>0}
+    let x=headers[w.headers[a]].hash_id
+    let y=headers[w.headers[b]].hash_id
+    cmp(pool[x*32..x*32+32],pool[y*32..y*32+32])>0
+}
+fn validate_meta(pool:[u8],headers:[HeaderMeta],genesis:u64,max_level:u64,max_parents:u64)->Result<(),Error> {
+    if pool.len()==0||pool.len()%32!=0||pool.len()/32>MAX_HASHES||headers.len()==0||headers.len()>MAX_HEADERS
+        ||genesis>=pool.len()/32||max_level>=MAX_LEVELS||max_parents==0||max_parents>255{return .Err(.Bound)}
+    let n=pool.len()/32
+    if is_origin(pool[genesis*32..genesis*32+32]){return .Err(.MalformedHash)}
+    for a in 0..n {
+        for b in 0..a{if cmp(pool[a*32..a*32+32],pool[b*32..b*32+32])==0{return .Err(.MalformedHash)}}
+    }
+    let refs:u64=0
+    for i in 0..headers.len() {
+        let h=headers[i]
+        if h.hash_id>=n||h.level>max_level||h.work_be.len()!=24||h.offsets.len()==0||h.offsets.len()>MAX_LEVELS
+            ||h.offsets[0]!=0||h.offsets[h.offsets.len()-1]!=h.parents.len(){return .Err(.InvalidHeaderMeta)}
+        if is_origin(pool[h.hash_id*32..h.hash_id*32+32]){return .Err(.MalformedHash)}
+        for j in 0..i{if headers[j].hash_id==h.hash_id{return .Err(.InvalidHeaderMeta)}}
+        if h.blue_score>=SCORE_LIMIT||h.daa_score>=SCORE_LIMIT{return .Err(.HeaderScore)}
+        if h.parents.len()>MAX_PARENT_REFS-refs{return .Err(.Bound)}
+        refs+=h.parents.len()
+        for j in 0..h.offsets.len()-1 {
+            if h.offsets[j+1]<h.offsets[j]||h.offsets[j+1]>h.parents.len(){return .Err(.InvalidHeaderMeta)}
+        }
+        let direct=parent_ids(h,0,genesis)
+        if direct.len()>max_parents||direct.len()==0&&h.hash_id!=genesis{return .Err(.DirectParents)}
+        // Trusted hash-bound genesis is the actual parentless max-level
+        // header; unrelated metadata for that same hash is unsupported.
+        if h.hash_id==genesis&&(h.offsets.len()!=1||h.level!=max_level){return .Err(.InvalidHeaderMeta)}
+        if h.offsets.len()==1&&h.level!=max_level{return .Err(.WrongBlockLevel)}
+        for p in h.parents {
+            if p>=n{return .Err(.InvalidHeaderMeta)}
+            if is_origin(pool[p*32..p*32+32]){return .Err(.OriginParent)}
+        }
+    }
+    .Ok(())
+}
+// Strictly greater than M score-distance when possible; clamp at first
+// origin child. Source while current_score + depth >= high_score.
+fn block_at_depth(w:LevelWitness,depth:u64)->Option<u64> {
+    if w.headers.len()==0{return .None}
+    let high=w.scores[w.scores.len()-1]
+    let current=w.headers.len()-1
+    while high-w.scores[current]<=depth {
+        if w.selected[current]==ORIGIN_PARENT{break}
+        let .Some(p)=pos(w.headers,w.selected[current]) else {return .None}
+        if p>=current{return .None}
+        current=p
+    }
+    .Some(w.headers[current])
+}
+fn check_level(pool:[u8],headers:[HeaderMeta],w:LevelWitness,level:u64,genesis:u64,pp:u64,m:u64)->Result<(),Error> {
+    let n=w.headers.len()
+    if n==0{return .Err(.EmptyLevel)}
+    if n>MAX_HEADERS||w.selected.len()!=n||w.scores.len()!=n||w.work_be.len()!=24*n{return .Err(.WitnessMismatch)}
+    for i in 0..n {
+        if w.headers[i]>=headers.len()||w.scores[i]>i{return .Err(.WitnessMismatch)}
+        if headers[w.headers[i]].level<level{return .Err(.WrongBlockLevel)}
+        for j in 0..i{if w.headers[i]==w.headers[j]{return .Err(.DuplicateLevelHeader)}}
+    }
+    let past=zeros(n*n)
+    let best:u64=0
+    for i in 0..n {
+        let h=headers[w.headers[i]]
+        let raw=parent_ids(h,level,genesis)
+        let known:Vec<u64>=[]
+        for pid in raw {
+            for j in 0..n {
+                if headers[w.headers[j]].hash_id!=pid {continue}
+                // Refuse a proof-visible self or forward reference rather
+                // than relying on the upstream later apply gate.
+                if j>=i{return .Err(.ForwardParent)}
+                if cmp(headers[w.headers[j]].work_be,h.work_be)>=0{return .Err(.HeaderWork)}
+                for q in known {
+                    if past[q*n+j]!=0||past[j*n+q]!=0{return .Err(.RelatedParents)}
+                }
+                known.push(j)
+            }
+        }
+        past[i*n+i]=1
+        if known.len()==0 {
+            if i!=0{return .Err(.NoKnownParent)}
+            if w.selected[i]!=ORIGIN_PARENT||w.scores[i]!=0||!all_zero(w.work_be[i*24..i*24+24]){return .Err(.WitnessMismatch)}
+        } else {
+            let sp=known[0]
+            for p in known {
+                if better(pool,headers,w,p,sp){sp=p}
+                for a in 0..i{if past[p*n+a]!=0{past[i*n+a]=1}}
+            }
+            if w.selected[i]!=w.headers[sp]||w.scores[i]<=w.scores[sp]
+                ||cmp(w.work_be[i*24..i*24+24],w.work_be[sp*24..sp*24+24])<=0{return .Err(.WitnessMismatch)}
+            // Every increment consists of selected parent + subset of
+            // mergeset blocks; only necessary consistency, no coloring.
+            let possible:u64=0
+            for a in 0..i {
+                if past[i*n+a]!=0&&(a==sp||past[sp*n+a]==0){possible+=1}
+            }
+            if w.scores[i]-w.scores[sp]>possible{return .Err(.WitnessMismatch)}
+        }
+        if better(pool,headers,w,i,best){best=i}
+    }
+    let tip=w.headers[best]
+    if level<=headers[pp].level {
+        if tip!=pp{return .Err(.WrongPruningTip)}
+    } else {
+        if !contains_row(parent_ids(headers[pp],level,genesis),headers[tip].hash_id){return .Err(.WrongPruningParent)}
+    }
+    if best!=n-1{return .Err(.TipNotLast)}
+    if headers[w.headers[0]].hash_id!=genesis&&w.scores[best]<2*m{return .Err(.InsufficientScore)}
+    .Ok(())
+}
+// Shape/consistency receipt only. Caller must establish authenticity,
+// valid header hashing/PoW, truthful local GHOSTDAG metadata, MLS work
+// comparison and correct pruning import independently.
+pub fn inspect(pool:[u8],headers:[HeaderMeta],levels:[LevelWitness],genesis:u64,max_level:u64,m:u64,max_parents:u64)->Result<StructureOnly,Error> {
+    if m==0||m>SCORE_LIMIT{return .Err(.Bound)}
+    if max_level>=MAX_LEVELS{return .Err(.Bound)}
+    if levels.len()!=max_level+1{return .Err(.LevelCount)}
+    if levels[0].headers.len()==0{return .Err(.EmptyLevel)}
+    let metadata=validate_meta(pool,headers,genesis,max_level,max_parents)
+    if metadata is .Err(e){return .Err(e)}
+    let total:u64=0
+    for w in levels {
+        if w.headers.len()>MAX_HEADERS||w.headers.len()>MAX_LEVEL_OCCURRENCES-total{return .Err(.Bound)}
+        total+=w.headers.len()
+    }
+    let pp=levels[0].headers[levels[0].headers.len()-1]
+    if pp>=headers.len(){return .Err(.InvalidHeaderMeta)}
+    let roots:Vec<u64>=[]
+    let tips:Vec<u64>=[]
+    let counts:Vec<u64>=[]
+    let anchors:Vec<u64>=[]
+    for w in levels {
+        if w.headers.len()==0{return .Err(.EmptyLevel)}
+        roots.push(w.headers[0])
+        tips.push(w.headers[w.headers.len()-1])
+        counts.push(w.headers.len())
+        anchors.push(ORIGIN_PARENT)
+    }
+    for k in 0..levels.len() {
+        let level=max_level-k
+        let w=levels[level]
+        let checked=check_level(pool,headers,w,level,genesis,pp,m)
+        if checked is .Err(e){return .Err(e)}
+        if level<max_level {
+            let .Some(anchor)=block_at_depth(levels[level+1],m) else {return .Err(.WitnessMismatch)}
+            if !contains_row(w.headers,anchor){return .Err(.MissingDepthAnchor)}
+            anchors[level]=anchor
+        }
+    }
+    .Ok(StructureOnly {pruning_point:pp,roots:move roots,tips:move tips,counts:move counts,next_level_anchors:move anchors})
+}

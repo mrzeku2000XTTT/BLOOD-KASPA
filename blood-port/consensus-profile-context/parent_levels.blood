@@ -1,0 +1,101 @@
+// Exact higher-parent antichain on an unpruned complete authenticated
+// root graph. Source header identities checked; proof levels supplied
+// by caller and must be independently authenticated. Archive wrapper
+// below constructs measured levels from actual immutable public proof.
+namespace kaspa.profile_context
+
+pub struct ParentLevelReceipt {
+    pub row:u64,pub id:Vec<u8>,pub measured_level:u64,
+    pub derived_parent_rows_by_level:Vec<Vec<u64>>,
+    pub exact_level_sets_match:bool
+}
+fn index(ids:[Vec<u8>],id:[u8])->Option<u64> {
+    for j in 0..ids.len() {if ids[j]==id {return .Some(j)}}
+    .None
+}
+fn anc(past:[u64],words:u64,older:u64,newer:u64)->bool {
+    past[newer*words+older/64]&(1u64<<(older%64))!=0
+}
+fn level_rows(headers:[kaspa.header.Header],ids:[Vec<u8>],row:u64,lev:u64)->Option<Vec<u64>> {
+    let h=headers[row]
+    if lev>=h.level_counts.len() {
+        if row==0 {return .Some([])}
+        return .Some([0u64])
+    }
+    let start:u64=0
+    for j in 0..lev {start+=h.level_counts[j]}
+    let out:Vec<u64>=[]
+    for j in start..start+h.level_counts[lev] {
+        let .Some(i)=index(ids,h.parents[32*j..32*j+32]) else {return .None}
+        if i>=row || out.contains(i) {return .None}
+        out.push(i)
+    }
+    .Some(move out)
+}
+pub fn check_complete_parent_levels(p:Profile,input:[HeaderInput],measured_levels:[u64])->Result<Vec<ParentLevelReceipt>,Error> {
+    let cfg=params(p);let cap=cfg.max_block_level
+    let n=input.len();let words=(n+63)/64
+    if n==0 || n>512 || measured_levels.len()!=n || cap>254 || measured_levels[0]!=cap {return .Err(.Bounds)}
+    // Configured mainnet root is a historical checkpoint, not full
+    // genesis-rooted unpruned state. Cannot assert its absent past.
+    if cfg.genesis.daa_score!=0 {return .Err(.MissingHistory)}
+    if input[0].id!=cfg.genesis.hash {return .Err(.MissingHistory)}
+    let ids:Vec<Vec<u8>>=[];let headers:Vec<kaspa.header.Header>=[]
+    let past=Vec.filled(n*words,0u64)
+    for r in 0..n {
+        let s=input[r]
+        if s.id.len()!=32 || s.preimage.len()>65536 || measured_levels[r]>cap {return .Err(.Bounds)}
+        if !kaspa.header.matches_preimage_hash(s.preimage,s.id) || index(ids,s.id).is_some() {return .Err(.IdentityMismatch)}
+        let .Some(h)=kaspa.header.parse_preimage(s.preimage) else {return .Err(.MalformedHeader)}
+        headers.push(h);ids.push(s.id.clone())
+    }
+    if headers[0].level_counts.len()!=0 {return .Err(.ParentHistory)}
+    past[0]=1
+    let receipts:Vec<ParentLevelReceipt>=[ParentLevelReceipt{row:0,id:ids[0].clone(),measured_level:cap,
+        derived_parent_rows_by_level:[],exact_level_sets_match:true}]
+    for r in 1..n {
+        let h=headers[r];let direct=h.level_counts.len()
+        if direct==0 || direct>cap+1 || h.level_counts[0]==0 || h.level_counts[0]>cfg.blockrate.max_block_parents {return .Err(.ParentHistory)}
+        let .Some(ps)=level_rows(headers,ids,r,0) else {return .Err(.ParentHistory)}
+        let levels:Vec<Vec<u64>>=[ps.clone()]
+        past[r*words+r/64]=1u64<<(r%64)
+        for j in 0..ps.len() {
+            let parent=ps[j]
+            for a in 0..j {if anc(past,words,parent,ps[a]) || anc(past,words,ps[a],parent) {return .Err(.ParentHistory)}}
+            for w in 0..words {past[r*words+w]=past[r*words+w]|past[parent*words+w]}
+        }
+        // At level L, take the direct parent if its measured level
+        // covers L, otherwise take that parent's previously verified
+        // level L parents (implicit genesis beyond stored arrays).
+        // The complete unpruned context makes candidate references
+        // exact, so remove only strict ancestors via the actual DAG.
+        for lev in 1..cap+1 {
+            let candidates:Vec<u64>=[]
+            for parent in ps {
+                if measured_levels[parent]>=lev {
+                    if !candidates.contains(parent) {candidates.push(parent)}
+                } else {
+                    let .Some(lr)=level_rows(headers,ids,parent,lev) else {return .Err(.ParentHistory)}
+                    for x in lr {if !candidates.contains(x) {candidates.push(x)}}
+                }
+            }
+            let retained:Vec<u64>=[]
+            for a in candidates {
+                let old=for b in candidates {
+                    if a!=b && anc(past,words,a,b) {break true}
+                } else {false}
+                if !old {retained.push(a)}
+            }
+            if retained==[0u64] {break}
+            if retained.len()==0 || lev>=h.level_counts.len() || h.level_counts[lev]!=retained.len() {return .Err(.ParentLevelMismatch)}
+            let .Some(declared)=level_rows(headers,ids,r,lev) else {return .Err(.ParentHistory)}
+            for x in declared {if !retained.contains(x) {return .Err(.ParentLevelMismatch)}}
+            retained.sort()
+            levels.push(retained)
+        }
+        if levels.len()!=h.level_counts.len() {return .Err(.ParentLevelMismatch)}
+        receipts.push(ParentLevelReceipt{row:r,id:ids[r].clone(),measured_level:measured_levels[r],
+            derived_parent_rows_by_level:move levels,exact_level_sets_match:true})
+    }
+    .Ok(move receipts)
+}

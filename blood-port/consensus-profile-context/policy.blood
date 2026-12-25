@@ -1,0 +1,165 @@
+// Pinned-release parameter/activation dispatch. Current header windows
+// are fixed service configuration, not fictitious historical forks.
+namespace kaspa.profile_context
+
+@derive(Copy,Eq)
+pub enum Profile {Mainnet,Testnet10,Devnet,Simnet,ArchiveCustomPruning,ArchiveGoReference}
+@derive(Copy,Eq)
+pub enum RateEra {PreCrescendoHistory,PostCrescendoHistory,AlwaysActiveDefault,ArchiveAlwaysActiveOverride}
+@derive(Copy,Eq)
+pub enum VersionPolicy {LegacyV0,CodedToccataV1,Unsupported}
+@derive(Copy,Eq)
+pub enum HeaderVersionClass {GenesisAnchor,HistoricalVersionOnly,CurrentVersion2,UnsupportedVersion}
+@derive(Copy,Eq)
+pub enum HistoryRequirement {
+    ConfiguredGenesisOnly,CheckpointImportRequired,LegacyRulesUnavailable,
+    CurrentPredecessorHistoryMissing,ArchiveRequiresPinnedHistory,RejectedCurrentIsolation
+}
+@derive(Copy,Eq)
+pub enum TxShapeScope {CurrentPinnedReleaseOnly,LegacyHistoricalContextUnavailable,ExplicitArchiveOverrideOnly}
+@derive(Copy,Eq)
+pub enum Error {MalformedHeader,IdentityMismatch,WrongProfile,MissingHistory,UnknownArchivePin,
+    ArchiveContext,ParentHistory,ParentLevelMismatch,ProofUnavailable,Bounds}
+pub struct ProfileSnapshot {
+    pub profile:Profile,pub parameters:kaspa.consensus_params.Params,
+    pub window_rules:kaspa.archive_windows.Rules,pub rate_era:RateEra,
+    pub historical_bps:u64,pub current_service_bps:u64,pub crescendo_active:bool,
+    pub crescendo_activation:u64,pub configurable_toccata_activation:bool,
+    pub release_header_version:u16,pub legacy_tx_version:u16,pub toccata_tx_version:u16
+}
+pub struct HeaderInput {pub id:Vec<u8>,pub preimage:Vec<u8>}
+pub struct HeaderInspection {
+    pub profile:Profile,pub id:Vec<u8>,pub version_class:HeaderVersionClass,
+    pub policy:ProfileSnapshot,pub declared_daa:u64,pub declared_blue:u64,pub actual_version:u16,
+    pub isolation:Option<kaspa.block_validation.Outcome>,pub evaluated_pow:Option<Vec<u8>>,
+    pub proof_valid:Option<bool>,pub measured_level:Option<u64>,pub history:HistoryRequirement,
+    pub exact_indirect_parents_checked:bool,pub daa_pmt_context_checked:bool,
+    pub historical_wallclock_verified:bool,pub live_admission_allowed:bool
+}
+@derive(Copy)
+pub struct TxShapeReport {
+    pub profile:Profile,pub rate_era:RateEra,pub version:VersionPolicy,pub scope:TxShapeScope,
+    pub outcome:Result<(),kaspa.validation.Rule>,pub independent_toccata_activation_proven:bool,
+    pub accepted_transaction:bool
+}
+pub fn is_archive(p:Profile)->bool {p is .ArchiveCustomPruning || p is .ArchiveGoReference}
+fn network(p:Profile)->kaspa.consensus_params.Network {
+    if p is .Mainnet {return .Mainnet}
+    if p is .Testnet10 {return .Testnet10}
+    if p is .Simnet {return .Simnet}
+    .Devnet
+}
+pub fn params(p:Profile)->kaspa.consensus_params.Params {
+    let out=kaspa.consensus_params.parameters(network(p))
+    if !is_archive(p) {return out}
+    // Exact original public Go-reference fixture OverrideParams. Both
+    // GoReference corpora share configuration; custom pruning profile
+    // differs only in the following documented overrides.
+    let custom=p is .ArchiveCustomPruning
+    out.timestamp_deviation_tolerance=if custom {16} else {600}
+    out.difficulty_window_size=if custom {32} else {661}
+    out.min_difficulty_window_size=if custom {16} else {150}
+    out.past_median_time_window_size=27
+    out.storage_mass_parameter=10000
+    out.deflationary_phase_daa_score=0
+    out.pre_deflationary_phase_base_subsidy=5000000000
+    out.skip_proof_of_work=true
+    out.max_block_level=254
+    out.pruning_proof_m=if custom {16} else {1000}
+    out.blockrate=kaspa.consensus_params.BlockrateParams{
+        target_time_per_block:1000,ghostdag_k:if custom {20} else {124},
+        past_median_time_sample_rate:10,difficulty_sample_rate:2,max_block_parents:81,
+        mergeset_size_limit:if custom {64} else {1240},merge_depth:if custom {128} else {36000},
+        finality_depth:if custom {200} else {432000},pruning_depth:if custom {450} else {1080000},coinbase_maturity:200}
+    out.pre_crescendo_target_time_per_block=100
+    out.crescendo_activation=kaspa.consensus_params.always()
+    out
+}
+pub fn policy(p:Profile,daa:u64)->ProfileSnapshot {
+    let cfg=params(p);let constants=kaspa.consensus_params.core_constants()
+    let active=kaspa.consensus_params.active(cfg.crescendo_activation,daa)
+    let era:RateEra=if is_archive(p) {.ArchiveAlwaysActiveOverride}
+        else if cfg.crescendo_activation.daa_score==0 {.AlwaysActiveDefault}
+        else if active {.PostCrescendoHistory} else {.PreCrescendoHistory}
+    // ConsensusServices::new passes the configured current window
+    // values unconditionally. BPS history is separate (coinbase manager).
+    let window=kaspa.archive_windows.Rules{
+        difficulty_capacity:cfg.difficulty_window_size,
+        difficulty_min:if cfg.min_difficulty_window_size<cfg.difficulty_window_size {cfg.min_difficulty_window_size} else {cfg.difficulty_window_size},
+        difficulty_interval:cfg.blockrate.difficulty_sample_rate,pmt_capacity:cfg.past_median_time_window_size,
+        pmt_interval:cfg.blockrate.past_median_time_sample_rate,target_time_ms:cfg.blockrate.target_time_per_block,
+        max_target_be:cfg.max_difficulty_target_be.clone(),k:cfg.blockrate.ghostdag_k}
+    ProfileSnapshot{profile:p,parameters:cfg.clone(),window_rules:move window,rate_era:era,
+        historical_bps:kaspa.consensus_params.forked_get(kaspa.consensus_params.bps_history(cfg),daa),
+        current_service_bps:kaspa.consensus_params.bps(cfg),crescendo_active:active,
+        crescendo_activation:cfg.crescendo_activation.daa_score,configurable_toccata_activation:false,
+        release_header_version:constants.block_version,legacy_tx_version:constants.tx_version,toccata_tx_version:constants.tx_version_toccata}
+}
+// Delegate actual pinned transaction-isolation shape validation; no
+// historic HF schedule invented from a tx version or DAA. No script,
+// acceptance, contextual mass, finality or funds claim.
+pub fn check_tx_shape(p:Profile,daa:u64,tx:kaspa.validation.Tx)->TxShapeReport {
+    let cfg=policy(p,daa);let a=cfg.parameters
+    let v:VersionPolicy=if tx.version==cfg.legacy_tx_version {.LegacyV0} else if tx.version==cfg.toccata_tx_version {.CodedToccataV1} else {.Unsupported}
+    let scope:TxShapeScope=if is_archive(p) {.ExplicitArchiveOverrideOnly}
+        else if cfg.rate_era is .PreCrescendoHistory {.LegacyHistoricalContextUnavailable}
+        else {.CurrentPinnedReleaseOnly}
+    let limits=kaspa.validation.Limits{max_inputs:a.max_tx_inputs,max_outputs:a.max_tx_outputs,
+        max_signature_script_len:a.max_signature_script_len,max_script_public_key_len:a.max_script_public_key_len,
+        coinbase_script_max_len:a.coinbase_payload_script_public_key_max_len,ghostdag_k:a.blockrate.ghostdag_k.to_u16()}
+    let result=kaspa.validation.validate(tx,limits)
+    TxShapeReport{profile:p,rate_era:cfg.rate_era,version:v,scope:scope,outcome:move result,
+        independent_toccata_activation_proven:false,accepted_transaction:false}
+}
+fn level(v:[u8],cap:u64)->Option<u64> {
+    if v.len()!=32 || cap>254 {return .None}
+    for j in 0..32 {
+        let x=v[31-j].to_u64()
+        if x!=0 {
+            let bits:u64=0
+            while x>0 {x=x>>1;bits+=1}
+            bits+=8*(31-j)
+            return .Some(if bits>=cap {0} else {cap-bits})
+        }
+    }
+    .Some(cap)
+}
+pub fn inspect_header(p:Profile,source:HeaderInput,clock_ms:u64)->Result<HeaderInspection,Error> {
+    if source.id.len()!=32 || source.preimage.len()>65536 {return .Err(.MalformedHeader)}
+    let .Some(h)=kaspa.header.parse_preimage(source.preimage) else {return .Err(.MalformedHeader)}
+    if !kaspa.header.matches_preimage_hash(source.preimage,source.id) {return .Err(.IdentityMismatch)}
+    let cfg=policy(p,h.daa_score);let a=cfg.parameters
+    let genesis=source.id==a.genesis.hash
+    let class:HeaderVersionClass=if genesis {.GenesisAnchor}
+        else if h.version<cfg.release_header_version {.HistoricalVersionOnly}
+        else if h.version==cfg.release_header_version {.CurrentVersion2}
+        else {.UnsupportedVersion}
+    let iso:Option<kaspa.block_validation.Outcome>=.None
+    let pow:Option<Vec<u8>>=.None;let passed:Option<bool>=.None;let measured:Option<u64>=.None
+    let history:HistoryRequirement=.RejectedCurrentIsolation
+    if genesis {
+        history=if a.genesis.daa_score!=0 {.CheckpointImportRequired} else {.ConfiguredGenesisOnly}
+    } else {
+        // Reuse prior pinned isolation implementation with typed profile
+        // limits. Its Outcome requires PoW; if explicit testing profile
+        // skips PoW, retain actual negative proof and status separately.
+        let limits=kaspa.block_validation.Limits{expected_version:cfg.release_header_version,now_ms:clock_ms,
+            timestamp_deviation_tolerance_sec:a.timestamp_deviation_tolerance,max_direct_parents:a.blockrate.max_block_parents.to_u8(),
+            max_block_level:a.max_block_level.to_u8()}
+        let result=kaspa.block_validation.validate_preimage(source.preimage,source.id,limits)
+        iso=.Some(result)
+        if result is .Accepted(_) || (a.skip_proof_of_work && (result is .Rejected(.InvalidPoW))) {
+            let .Some(proof)=kaspa.pow_validation.check_claimed_header(h,source.id) else {return .Err(.ProofUnavailable)}
+            let .Some(lv)=level(proof.pow_le,a.max_block_level) else {return .Err(.ProofUnavailable)}
+            pow=.Some(proof.pow_le.clone());passed=.Some(proof.passed);measured=.Some(lv)
+            history=if is_archive(p) {.ArchiveRequiresPinnedHistory}
+                else if cfg.rate_era is .PreCrescendoHistory {.LegacyRulesUnavailable}
+                else {.CurrentPredecessorHistoryMissing}
+        } else if cfg.rate_era is .PreCrescendoHistory && class is .HistoricalVersionOnly {
+            history=.LegacyRulesUnavailable
+        }
+    }
+    .Ok(HeaderInspection{profile:p,id:source.id.clone(),version_class:class,policy:cfg,declared_daa:h.daa_score,declared_blue:h.blue_score,
+        actual_version:h.version,isolation:move iso,evaluated_pow:move pow,proof_valid:move passed,measured_level:move measured,
+        history:history,exact_indirect_parents_checked:false,daa_pmt_context_checked:false,historical_wallclock_verified:false,live_admission_allowed:false})
+}

@@ -1,0 +1,94 @@
+namespace kaspa.journal
+
+priv fn write_stable(path: str, bytes: [u8]) -> bool needs { std.sys.Fs } {
+    (try std.sys.Fs.write_durable(path,bytes,std.os.SyncMode.Stable)) is .Ok
+}
+priv fn read_wal(path: str) -> Result<Vec<u8>,Error> needs { std.sys.Fs } {
+    let .Ok(bytes) = try std.sys.Fs.read_regular_bounded_nofollow(path,MAX_WAL) else { return .Err(.ReadFailed) }
+    .Ok(copy_bytes(bytes.view_of()))
+}
+pub fn recover(checkpoint_path: str, wal_path: str) -> Result<Replay,Error> needs { std.sys.Fs } {
+    if checkpoint_path == wal_path { return .Err(.ReadFailed) }
+    let .Ok(base) = kaspa.persist.reopen(checkpoint_path) else { return .Err(.ReadFailed) }
+    let data = read_wal(wal_path)
+    if data is .Err(e) { return .Err(e) }
+    let .Ok(wal) = data else { return .Err(.ReadFailed) }
+    replay(base,wal)
+}
+
+// Initial pair creation is explicitly not atomic across two names: if setup
+// is interrupted, recovery refuses a missing WAL. Do not adopt unknown files.
+pub fn create_pair(checkpoint_path: str, wal_path: str, rows: [kaspa.persist.Row]) -> Result<kaspa.persist.Snapshot,Error> needs {std.sys.Fs} {
+    if checkpoint_path == wal_path { return .Err(.ReadFailed) }
+    let wal_status = try std.sys.Fs.lstat(wal_path)
+    if wal_status is .Ok { return .Err(.ReadFailed) }
+    if wal_status is .Err(err) { if !(err.kind is .NotFound) { return .Err(.ReadFailed) } }
+    let .Ok(base) = kaspa.persist.create(checkpoint_path,rows) else { return .Err(.CommitUnknown) }
+    if !write_stable(wal_path,wal_header(base)) { return .Err(.CommitUnknown) }
+    .Ok(move base)
+}
+
+pub fn append_commit(checkpoint_path: str, wal_path: str, expected: u64,
+                     batch: kaspa.persist.Batch) -> Result<kaspa.persist.Snapshot,Error> needs {std.sys.Fs} {
+    let result = recover(checkpoint_path,wal_path)
+    if result is .Err(e) { return .Err(e) }
+    let .Ok(current) = result else { return .Err(.ReadFailed) }
+    if current.incomplete_tail { return .Err(.IncompleteTail) }
+    if current.frames >= MAX_FRAMES { return .Err(.NeedsCheckpoint) }
+    let next = encode_frame(current.snapshot,expected,batch)
+    if next is .Err(e) { return .Err(e) }
+    let .Ok(staged) = next else { return .Err(.InvalidBatch) }
+    if staged.frame.len() > MAX_WAL-current.valid_bytes { return .Err(.NeedsCheckpoint) }
+    let .Ok(fd) = try std.sys.Fs.open(wal_path,std.sys.OpenHow.ReadWriteNoFollow) else { return .Err(.ReadFailed) }
+    // One writer / private-directory contract. Check the held descriptor's
+    // size against the validated bytes before the positional append.
+    let size = try std.sys.Fs.size(fd)
+    if !(size is .Ok) {
+        std.sys.Fs.close_quiet(move fd)
+        return .Err(.ReadFailed)
+    }
+    let .Ok(nbytes) = size else { std.sys.Fs.close_quiet(move fd); return .Err(.ReadFailed) }
+    if nbytes != current.valid_bytes { std.sys.Fs.close_quiet(move fd); return .Err(.ReadFailed) }
+    let outcome = try {
+        // Conservative lab protocol: never have two physical 512-byte
+        // sectors of an append dirty at once. Sync each chunk before the
+        // next, avoiding interior-zero holes under the simulated crash model.
+        let done = 0u64
+        while done < staged.frame.len() {
+            let at = current.valid_bytes+done
+            let room = 512-(at%512)
+            let remaining = staged.frame.len()-done
+            let width = if room < remaining { room } else { remaining }
+            let n = std.sys.Fs.write_at(fd,at,staged.frame[done..done+width])?
+            if n != width { fail std.sys.io(std.sys.IoKind.Invalid,wal_path) }
+            std.sys.Fs.sync(fd,std.os.SyncMode.Stable)?
+            done = done+width
+        }
+    }
+    let close = try std.sys.Fs.close(move fd)
+    if outcome is .Err || close is .Err { return .Err(.CommitUnknown) }
+    .Ok(move staged.snapshot)
+}
+
+// Publish checkpoint first with stable replacement, THEN rotate WAL to the
+// new anchor. A crash between the two leaves an old WAL whose matching
+// after-image is validated against this checkpoint on reopen.
+priv fn checkpoint_impl(checkpoint_path: str, wal_path: str, expected: u64, discard_tail: bool) -> Result<kaspa.persist.Snapshot,Error> needs {std.sys.Fs} {
+    let result = recover(checkpoint_path,wal_path)
+    if result is .Err(e) { return .Err(e) }
+    let .Ok(current) = result else { return .Err(.ReadFailed) }
+    if kaspa.persist.revision(current.snapshot) != expected { return .Err(.Stale) }
+    if current.incomplete_tail && !discard_tail { return .Err(.IncompleteTail) }
+    if !write_stable(checkpoint_path,kaspa.persist.encode(current.snapshot)) { return .Err(.CommitUnknown) }
+    if !write_stable(wal_path,wal_header(current.snapshot)) { return .Err(.CommitUnknown) }
+    .Ok(move current.snapshot)
+}
+
+// No silent removal of incomplete bytes. A caller must reconcile an uncertain
+// commit and explicitly select discard_incomplete_tail before replacing it.
+pub fn checkpoint(checkpoint_path: str, wal_path: str, expected: u64) -> Result<kaspa.persist.Snapshot,Error> needs {std.sys.Fs} {
+    checkpoint_impl(checkpoint_path,wal_path,expected,false)
+}
+pub fn discard_incomplete_tail(checkpoint_path: str, wal_path: str, expected: u64) -> Result<kaspa.persist.Snapshot,Error> needs {std.sys.Fs} {
+    checkpoint_impl(checkpoint_path,wal_path,expected,true)
+}

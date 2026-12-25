@@ -1,0 +1,175 @@
+namespace kaspa.journal
+
+test "host actual durable append checkpoint and reopen" {
+    provide {std.sys.Host} {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let cp = dir.join("state.snap")?
+        let wal = dir.join("state.wal")?
+        let .Ok(base) = create_pair(cp,wal,start_rows()) else { assert false; return }
+        let .Ok(r1) = append_commit(cp,wal,0,batch1()) else { assert false; return }
+        let .Ok(r2) = append_commit(cp,wal,1,batch2()) else { assert false; return }
+        let .Ok(on_disk) = kaspa.persist.reopen(cp) else { assert false; return }
+        assert same(on_disk,base)
+        let .Ok(recovered) = recover(cp,wal) else { assert false; return }
+        assert same(recovered.snapshot,r2)
+        assert recovered.frames == 2
+        assert append_commit(cp,wal,0,batch3()) is .Err(.Stale)
+        let .Ok(saved) = checkpoint(cp,wal,2) else { assert false; return }
+        assert same(saved,r2)
+        let .Ok(after) = recover(cp,wal) else { assert false; return }
+        assert same(after.snapshot,r2)
+        assert after.frames == 0
+        assert std.sys.Fs.read(wal)?.len() == HEADER_BYTES
+        let .Ok(r3) = append_commit(cp,wal,2,batch3()) else { assert false; return }
+        let .Ok(latest) = recover(cp,wal) else { assert false; return }
+        assert same(latest.snapshot,r3)
+        assert kaspa.persist.revision(r1) == 1
+    }
+}
+
+test "host explicit tail discard and complete-corruption refusal" {
+    provide {std.sys.Host} {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let cp = dir.join("state.snap")?
+        let wal = dir.join("state.wal")?
+        let .Ok(base) = create_pair(cp,wal,start_rows()) else { assert false; return }
+        let .Ok(r1) = append_commit(cp,wal,0,batch1()) else { assert false; return }
+        let .Ok(r2) = encode_frame(r1,1,batch2()) else { assert false; return }
+        let raw = std.sys.Fs.read(wal)?
+        append_bytes(mut raw,r2.frame[0..r2.frame.len()-1])
+        std.sys.Fs.write(wal,raw)?
+        let .Ok(prior) = recover(cp,wal) else { assert false; return }
+        assert prior.incomplete_tail
+        assert same(prior.snapshot,r1)
+        assert append_commit(cp,wal,1,batch2()) is .Err(.IncompleteTail)
+        assert checkpoint(cp,wal,1) is .Err(.IncompleteTail)
+        let .Ok(saved) = discard_incomplete_tail(cp,wal,1) else { assert false; return }
+        assert same(saved,r1)
+        let .Ok(recovered) = recover(cp,wal) else { assert false; return }
+        assert same(recovered.snapshot,r1)
+        assert !recovered.incomplete_tail
+        let .Ok(again) = append_commit(cp,wal,1,batch2()) else { assert false; return }
+        let bytes = std.sys.Fs.read(wal)?
+        bytes[bytes.len()-1] = bytes[bytes.len()-1]^1
+        std.sys.Fs.write(wal,bytes)?
+        assert recover(cp,wal) is .Err(.Corrupt)
+        assert discard_incomplete_tail(cp,wal,1) is .Err(.Corrupt)
+        assert std.sys.Fs.read(wal)? == bytes
+        assert kaspa.persist.revision(base) == 0
+        assert kaspa.persist.revision(again) == 2
+    }
+}
+
+priv layer AppendCrash: std.sim.CutSweepTarget needs {std.sys.Fs} {
+    fn setup() fails {std.sys.IoError} {
+        if !(create_pair("/cp","/wal",start_rows()) is .Ok) { fail std.sys.io(std.sys.IoKind.Invalid,"setup") }
+    }
+    fn run() fails {std.sys.IoError} {
+        if !(append_commit("/cp","/wal",0,batch1()) is .Ok) { fail std.sys.io(std.sys.IoKind.Other {code:91},"cut") }
+    }
+    fn verify() -> bool fails {std.sys.IoError} {
+        let .Ok(base) = kaspa.persist.initial(start_rows()) else { return false }
+        let .Ok(next) = encode_frame(base,0,batch1()) else { return false }
+        let .Ok(after) = recover("/cp","/wal") else { return false }
+        same(after.snapshot,base) || same(after.snapshot,next.snapshot)
+    }
+}
+
+test "host simulated actual WAL append cut sweep" {
+    provide {std.sim.SimDisk,std.sys.SimFs,AppendCrash} {
+        let s = std.sim.sim_fs_cut_sweep()?
+        dbg(s.edges())
+        dbg(s.checks())
+        dbg(s.first_bad())
+        assert s.baseline()
+        assert s.edges()>0
+        assert s.passed()
+    }
+}
+
+priv layer CheckpointCrash: std.sim.CutSweepTarget needs {std.sys.Fs} {
+    fn setup() fails {std.sys.IoError} {
+        if !(create_pair("/cp","/wal",start_rows()) is .Ok) { fail std.sys.io(std.sys.IoKind.Invalid,"setup") }
+        if !(append_commit("/cp","/wal",0,batch1()) is .Ok) { fail std.sys.io(std.sys.IoKind.Invalid,"append 1") }
+        if !(append_commit("/cp","/wal",1,batch2()) is .Ok) { fail std.sys.io(std.sys.IoKind.Invalid,"append 2") }
+    }
+    fn run() fails {std.sys.IoError} {
+        if !(checkpoint("/cp","/wal",2) is .Ok) { fail std.sys.io(std.sys.IoKind.Other {code:91},"cut") }
+    }
+    fn verify() -> bool fails {std.sys.IoError} {
+        let .Ok(base) = kaspa.persist.initial(start_rows()) else { return false }
+        let .Ok(r1) = encode_frame(base,0,batch1()) else { return false }
+        let .Ok(r2) = encode_frame(r1.snapshot,1,batch2()) else { return false }
+        let .Ok(after) = recover("/cp","/wal") else { return false }
+        same(after.snapshot,r2.snapshot) && !after.incomplete_tail
+    }
+}
+
+test "host simulated actual checkpoint rollover cut sweep" {
+    provide {std.sim.SimDisk,std.sys.SimFs,CheckpointCrash} {
+        let s = std.sim.sim_fs_cut_sweep()?
+        dbg(s.edges())
+        dbg(s.checks())
+        dbg(s.first_bad())
+        assert s.baseline()
+        assert s.edges()>0
+        assert s.passed()
+    }
+}
+
+priv fn large_batch() -> kaspa.persist.Batch {
+    let big = mark(2)
+    big.value = fill(1024,90)
+    kaspa.persist.Batch { remove:[mark(1)], add:[big] }
+}
+priv layer LargeAppendCrash: std.sim.CutSweepTarget needs {std.sys.Fs} {
+    fn setup() fails {std.sys.IoError} {
+        if !(create_pair("/cp","/wal",start_rows()) is .Ok) { fail std.sys.io(std.sys.IoKind.Invalid,"setup") }
+    }
+    fn run() fails {std.sys.IoError} {
+        if !(append_commit("/cp","/wal",0,large_batch()) is .Ok) { fail std.sys.io(std.sys.IoKind.Other {code:91},"cut") }
+    }
+    fn verify() -> bool fails {std.sys.IoError} {
+        let .Ok(base) = kaspa.persist.initial(start_rows()) else { return false }
+        let .Ok(next) = encode_frame(base,0,large_batch()) else { return false }
+        let .Ok(after) = recover("/cp","/wal") else { return false }
+        same(after.snapshot,base) || same(after.snapshot,next.snapshot)
+    }
+}
+
+test "host simulated actual multi-sector append cut sweep" {
+    provide {std.sim.SimDisk,std.sys.SimFs,LargeAppendCrash} {
+        let s = std.sim.sim_fs_cut_sweep()?
+        dbg(s.edges())
+        dbg(s.checks())
+        assert s.baseline()
+        assert s.passed()
+    }
+}
+test "host simulated acknowledged append survives 32 restarts" {
+    for seed in 0..32 {
+        provide {std.sim.SimDisk,std.sys.SimFs} {
+            let .Ok(base) = create_pair("/cp","/wal",start_rows()) else { assert false; return }
+            let .Ok(next) = append_commit("/cp","/wal",0,batch1()) else { assert false; return }
+            std.sim.Disk.crash(seed)
+            let .Ok(after) = recover("/cp","/wal") else { assert false; return }
+            assert same(after.snapshot,next)
+            assert !after.incomplete_tail
+            assert kaspa.persist.revision(base) == 0
+        }
+    }
+}
+
+test "host simulated ENOSPC append returns commit unknown and preserves prefix" {
+    provide {std.sim.SimDisk,std.sys.SimFs} {
+        let .Ok(base) = create_pair("/cp","/wal",start_rows()) else { assert false; return }
+        std.sim.Disk.faults(std.sim.SimFsFaults {eio_at:0,space:kaspa.persist.encode(base).len()+HEADER_BYTES})
+        assert append_commit("/cp","/wal",0,batch1()) is .Err(.CommitUnknown)
+        std.sim.Disk.faults(std.sim.SimFsFaults {eio_at:0,space:0})
+        std.sim.Disk.crash(3)
+        let .Ok(after) = recover("/cp","/wal") else { assert false; return }
+        assert same(after.snapshot,base)
+    }
+}

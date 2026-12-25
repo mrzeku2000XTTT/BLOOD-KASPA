@@ -1,0 +1,252 @@
+// Bounded write-ahead redo log: immutable snapshot after-image + actual batch.
+// CRCs detect accidental corruption, not adversarial authentication.
+namespace kaspa.journal
+
+pub const MAX_WAL: u64 = 8388608
+pub const MAX_FRAME: u64 = 3145728
+pub const MAX_FRAMES: u64 = 64
+pub const HEADER_BYTES: u64 = 24
+pub const FRAME_HEADER: u64 = 12
+pub const MIN_PHYSICAL_FRAME: u64 = 146 // 2*(12+57+4)
+
+@derive(Copy)
+pub enum Error {
+    Bound, Corrupt, WrongCheckpoint, InvalidBatch, Stale, NeedsCheckpoint,
+    IncompleteTail, ReadFailed, CommitUnknown
+}
+
+pub struct Replay {
+    pub snapshot: kaspa.persist.Snapshot,
+    pub frames: u64,
+    pub valid_bytes: u64,
+    pub incomplete_tail: bool
+}
+
+pub struct Appended {
+    pub snapshot: kaspa.persist.Snapshot,
+    pub frame: Vec<u8>
+}
+
+priv fn le(mut out: Vec<u8>, n: u64, width: u64) {
+    for i in 0..width { out.push(((n >> (8*i)) & 255).to_u8()) }
+}
+priv fn read(data: [u8], at: u64, width: u64) -> u64 {
+    let n: u64 = 0
+    for i in 0..width { n = n | (data[at+i].to_u64() << (8*i)) }
+    n
+}
+priv fn copy_bytes(bytes: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..bytes.len() { out.push(bytes[i]) }
+    move out
+}
+priv fn append_bytes(mut out: Vec<u8>, bytes: [u8]) {
+    for i in 0..bytes.len() { out.push(bytes[i]) }
+}
+// Physical frames encode each nibble as A0..AF, so no valid physical
+// frame contains zero. A crash-extended zero suffix cannot masquerade as a
+// complete checksummed record; a zero hole followed by data is corrupt.
+priv fn physical(raw: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..raw.len() {
+        out.push(160 | (raw[i] >> 4))
+        out.push(160 | (raw[i] & 15))
+    }
+    move out
+}
+priv struct Unpacked { raw: Vec<u8>, trailing: bool, zero_count: u64 }
+priv fn unpack(data: [u8]) -> Option<Unpacked> {
+    let present = data.len()
+    for i in 0..data.len() {
+        if data[i] == 0 { present=i; break }
+        if data[i] < 160 || data[i] > 175 { return .None }
+    }
+    for i in present..data.len() { if data[i] != 0 { return .None } }
+    let raw: Vec<u8> = []
+    for i in 0..present/2 {
+        raw.push(((data[2*i] & 15)<<4) | (data[2*i+1] & 15))
+    }
+    .Some(Unpacked { raw:move raw, trailing:present != data.len() || present%2 != 0, zero_count:data.len()-present })
+}
+priv fn seal(mut bytes: Vec<u8>) {
+    le(mut bytes,std.hash.crc32(bytes).to_u64(),4)
+}
+// CRC over encoded snapshot *excluding its own checksum footer*;
+// CRC(data||CRC(data)) would give an invariant residue.
+priv fn snapshot_crc(snapshot: kaspa.persist.Snapshot) -> u32 {
+    let bytes = kaspa.persist.encode(snapshot)
+    std.hash.crc32(bytes[0..bytes.len()-4])
+}
+
+pub fn wal_header(snapshot: kaspa.persist.Snapshot) -> Vec<u8> {
+    let bytes = copy_bytes(b"KBPWAL01")
+    le(mut bytes,kaspa.persist.revision(snapshot),8)
+    le(mut bytes,snapshot_crc(snapshot).to_u64(),4)
+    seal(mut bytes)
+    move bytes
+}
+
+priv fn emit_rows(mut out: Vec<u8>, rows: [kaspa.persist.Row]) {
+    for i in 0..rows.len() {
+        let r = rows[i]
+        le(mut out,r.key.len(),2)
+        le(mut out,r.value.len(),4)
+        append_bytes(mut out,r.key)
+        append_bytes(mut out,r.value)
+    }
+}
+
+pub fn encode_frame(base: kaspa.persist.Snapshot, expected: u64, batch: kaspa.persist.Batch) -> Result<Appended,Error> {
+    if expected != kaspa.persist.revision(base) { return .Err(.Stale) }
+    let .Ok(next) = kaspa.persist.stage(base,expected,batch) else { return .Err(.InvalidBatch) }
+    let after = kaspa.persist.encode(next)
+    let body_size: u64 = 32 + after.len()
+    for r in batch.remove { body_size = body_size+6+r.key.len()+r.value.len() }
+    for r in batch.add { body_size = body_size+6+r.key.len()+r.value.len() }
+    if body_size+FRAME_HEADER+4 > MAX_FRAME { return .Err(.Bound) }
+    let bytes = copy_bytes(b"FRM1")
+    le(mut bytes,body_size,4)
+    seal(mut bytes)
+    le(mut bytes,expected,8)
+    le(mut bytes,kaspa.persist.revision(next),8)
+    le(mut bytes,snapshot_crc(base).to_u64(),4)
+    le(mut bytes,snapshot_crc(next).to_u64(),4)
+    le(mut bytes,batch.remove.len(),2)
+    le(mut bytes,batch.add.len(),2)
+    le(mut bytes,after.len(),4)
+    emit_rows(mut bytes,batch.remove)
+    emit_rows(mut bytes,batch.add)
+    append_bytes(mut bytes,after)
+    seal(mut bytes)
+    .Ok(Appended { snapshot: move next, frame: physical(bytes) })
+}
+
+priv struct DecodedRows { rows: Vec<kaspa.persist.Row>, end: u64 }
+priv fn rows(data: [u8], start: u64, count: u64, end: u64) -> Option<DecodedRows> {
+    if count > kaspa.persist.MAX_SIDE_ROWS { return .None }
+    let pos = start
+    let out: Vec<kaspa.persist.Row> = []
+    for _ in 0..count {
+        if pos > end || end-pos < 6 { return .None }
+        let k = read(data,pos,2)
+        let v = read(data,pos+2,4)
+        pos = pos+6
+        if k == 0 || k > 37 || v > kaspa.persist.MAX_VALUE_BYTES || k > end-pos || v > end-pos-k { return .None }
+        out.push(kaspa.persist.Row {
+            key: copy_bytes(data[pos..pos+k]),
+            value: copy_bytes(data[pos+k..pos+k+v])
+        })
+        pos = pos+k+v
+    }
+    .Some(DecodedRows { rows: move out, end: pos })
+}
+priv struct Frame {
+    from: u64, to: u64, before_crc: u32, after_crc: u32,
+    batch: kaspa.persist.Batch, image: Vec<u8>,
+}
+priv fn decode_frame(body: [u8]) -> Option<Frame> {
+    if body.len() < 32 { return .None }
+    let before = read(body,0,8)
+    let after = read(body,8,8)
+    if before == 18446744073709551615 || after != before+1 { return .None }
+    let before_crc = read(body,16,4).to_u32()
+    let after_crc = read(body,20,4).to_u32()
+    let nr = read(body,24,2)
+    let na = read(body,26,2)
+    let image_len = read(body,28,4)
+    if image_len < 25 || image_len > kaspa.persist.MAX_IMAGE_BYTES || image_len > body.len()-32 { return .None }
+    let end = body.len()-image_len
+    let .Some(remove) = rows(body,32,nr,end) else { return .None }
+    let .Some(add) = rows(body,remove.end,na,end) else { return .None }
+    if add.end != end { return .None }
+    let image = copy_bytes(body[end..body.len()])
+    let .Ok(snapshot) = kaspa.persist.decode(image) else { return .None }
+    if kaspa.persist.revision(snapshot) != after || snapshot_crc(snapshot) != after_crc { return .None }
+    // Reject malformed/duplicate row shapes even on checkpoint-obsolete log
+    // frames for which the previous logical snapshot is no longer available.
+    if !(kaspa.persist.initial(remove.rows) is .Ok) || !(kaspa.persist.initial(add.rows) is .Ok) { return .None }
+    .Some(Frame {
+        from: before, to: after, before_crc: before_crc, after_crc: after_crc,
+        batch: kaspa.persist.Batch { remove: move remove.rows, add: move add.rows },
+        image: move image
+    })
+}
+
+pub fn replay(checkpoint: kaspa.persist.Snapshot, wal: [u8]) -> Result<Replay,Error> {
+    if wal.len() < HEADER_BYTES || wal.len() > MAX_WAL { return .Err(.Corrupt) }
+    if wal[0..8] != b"KBPWAL01" || read(wal,20,4).to_u32() != std.hash.crc32(wal[0..20]) {
+        return .Err(.Corrupt)
+    }
+    let anchor = read(wal,8,8)
+    let seq = anchor
+    let chain_crc = read(wal,16,4).to_u32()
+    let checkpoint_rev = kaspa.persist.revision(checkpoint)
+    if anchor > checkpoint_rev { return .Err(.WrongCheckpoint) }
+    let matched = anchor == checkpoint_rev
+    if matched && chain_crc != snapshot_crc(checkpoint) { return .Err(.WrongCheckpoint) }
+    let .Some(unpacked) = unpack(wal[HEADER_BYTES..wal.len()]) else { return .Err(.Corrupt) }
+    let stream = unpacked.raw
+    let current = checkpoint.clone()
+    let pos = 0u64
+    let frames: u64 = 0
+    let truncated = false
+    while pos < stream.len() {
+        if frames >= MAX_FRAMES { return .Err(.Corrupt) }
+        let left = stream.len()-pos
+        if left < FRAME_HEADER {
+            // Only incomplete header at the final EOF with a matching known
+            // prefix is an unacknowledged-tail candidate. Full corrupt frames
+            // never get skipped.
+            let n = if left < 4 { left } else { 4 }
+            if stream[pos..pos+n] != b"FRM1"[0..n] { return .Err(.Corrupt) }
+            if left >= 8 {
+                let len = read(stream,pos+4,4)
+                if len < 57 || len+FRAME_HEADER+4 > MAX_FRAME { return .Err(.Corrupt) }
+                let crc = std.hash.crc32(stream[pos..pos+8]).to_u64()
+                for i in 8..left {
+                    if stream[pos+i] != ((crc >> (8*(i-8))) & 255).to_u8() { return .Err(.Corrupt) }
+                }
+            }
+            truncated = true
+            break
+        }
+        if stream[pos..pos+4] != b"FRM1" ||
+           read(stream,pos+8,4).to_u32() != std.hash.crc32(stream[pos..pos+8]) { return .Err(.Corrupt) }
+        let len = read(stream,pos+4,4)
+        if len < 57 || len+FRAME_HEADER+4 > MAX_FRAME { return .Err(.Corrupt) }
+        let frame_len = FRAME_HEADER+len+4
+        if left < frame_len { truncated = true; break }
+        let footer = pos+FRAME_HEADER+len
+        if read(stream,footer,4).to_u32() != std.hash.crc32(stream[pos..footer]) { return .Err(.Corrupt) }
+        let .Some(frame) = decode_frame(stream[pos+FRAME_HEADER..footer]) else { return .Err(.Corrupt) }
+        if seq != frame.from || chain_crc != frame.before_crc { return .Err(.Corrupt) }
+        seq = frame.to
+        chain_crc = frame.after_crc
+        if !matched {
+            // Checkpoint may be newer than the still-present old journal if
+            // interrupted between checkpoint publish and WAL reset. Match
+            // exact checkpoint image, not merely revision/CRC.
+            if frame.to == checkpoint_rev {
+                if frame.image != kaspa.persist.encode(checkpoint) { return .Err(.WrongCheckpoint) }
+                matched = true
+            }
+        } else {
+            let .Ok(next) = kaspa.persist.stage(current,frame.from,frame.batch) else { return .Err(.Corrupt) }
+            if kaspa.persist.encode(next) != frame.image { return .Err(.Corrupt) }
+            current = move next
+        }
+        pos = pos+frame_len
+        frames = frames+1
+    }
+    if !matched { return .Err(.WrongCheckpoint) }
+    // A zero-only extension beginning after a complete frame needs at least
+    // the minimum physical record length; a stray short zero is corruption.
+    if unpacked.zero_count > 0 && pos == stream.len() && unpacked.zero_count < MIN_PHYSICAL_FRAME {
+        // First append chunk may occupy only the last bytes in a sector.
+        // Such zero extension is plausible only to that known boundary.
+        let extent = HEADER_BYTES+2*pos
+        if unpacked.zero_count != 512-(extent%512) { return .Err(.Corrupt) }
+    }
+    .Ok(Replay { snapshot: move current, frames: frames,
+         valid_bytes: HEADER_BYTES+2*pos, incomplete_tail: truncated || unpacked.trailing })
+}

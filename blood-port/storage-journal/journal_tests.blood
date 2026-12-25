@@ -1,0 +1,182 @@
+namespace kaspa.journal
+
+priv fn fill(n: u64,b: u8) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for _ in 0..n { out.push(b) }
+    move out
+}
+priv fn utxo(id:u8,n:u8) -> kaspa.persist.Row {
+    let key: Vec<u8> = [27]
+    append_bytes(mut key,fill(32,id))
+    key.push(n)
+    kaspa.persist.Row {
+        key:move key,
+        value:[239,205,171,137,103,69,35,1,0,0,6,0,0,0,0,0,0,0,118,169,20,1,2,3,42,0,0,0,0,0,0,0,1,0]
+    }
+}
+priv fn mark(n:u8) -> kaspa.persist.Row { kaspa.persist.Row { key:[28,1], value:[n,2,3] } }
+priv fn start_rows() -> Vec<kaspa.persist.Row> { [utxo(1,0),mark(1)] }
+priv fn batch1() -> kaspa.persist.Batch {
+    kaspa.persist.Batch { remove:[utxo(1,0),mark(1)], add:[utxo(2,1),mark(2)] }
+}
+priv fn batch2() -> kaspa.persist.Batch {
+    kaspa.persist.Batch { remove:[utxo(2,1),mark(2)], add:[utxo(3,2),mark(3)] }
+}
+priv fn batch3() -> kaspa.persist.Batch {
+    kaspa.persist.Batch { remove:[utxo(3,2),mark(3)], add:[utxo(4,3),mark(4)] }
+}
+priv fn same(a:kaspa.persist.Snapshot,b:kaspa.persist.Snapshot) -> bool {
+    kaspa.persist.encode(a) == kaspa.persist.encode(b)
+}
+
+test "pure validated append records replay and revision sequence" {
+    let .Ok(base) = kaspa.persist.initial(start_rows()) else { assert false; return }
+    let wal = wal_header(base)
+    let .Ok(empty) = replay(base,wal) else { assert false; return }
+    assert same(empty.snapshot,base)
+    assert empty.frames == 0
+    let .Ok(r1) = encode_frame(base,0,batch1()) else { assert false; return }
+    append_bytes(mut wal,r1.frame)
+    let .Ok(r2) = encode_frame(r1.snapshot,1,batch2()) else { assert false; return }
+    append_bytes(mut wal,r2.frame)
+    let .Ok(restored) = replay(base,wal) else { assert false; return }
+    assert same(restored.snapshot,r2.snapshot)
+    assert restored.frames == 2
+    assert restored.valid_bytes == wal.len()
+    assert !restored.incomplete_tail
+    assert encode_frame(r2.snapshot,1,batch3()) is .Err(.Stale)
+    assert encode_frame(r2.snapshot,2,batch1()) is .Err(.InvalidBatch)
+    assert snapshot_crc(base) != snapshot_crc(r1.snapshot)
+}
+
+test "pure checkpoint rollover recognizes exact after-image" {
+    let .Ok(base) = kaspa.persist.initial(start_rows()) else { assert false; return }
+    let wal = wal_header(base)
+    let .Ok(r1) = encode_frame(base,0,batch1()) else { assert false; return }
+    append_bytes(mut wal,r1.frame)
+    let .Ok(r2) = encode_frame(r1.snapshot,1,batch2()) else { assert false; return }
+    append_bytes(mut wal,r2.frame)
+    let .Ok(after_mid) = replay(r1.snapshot,wal) else { assert false; return }
+    assert same(after_mid.snapshot,r2.snapshot)
+    let .Ok(after_final) = replay(r2.snapshot,wal) else { assert false; return }
+    assert same(after_final.snapshot,r2.snapshot)
+    let .Ok(rotated) = replay(r2.snapshot,wal_header(r2.snapshot)) else { assert false; return }
+    assert same(rotated.snapshot,r2.snapshot)
+    let .Ok(other) = kaspa.persist.stage(base,0,kaspa.persist.Batch { remove:[mark(1)],add:[mark(99)] }) else { assert false; return }
+    assert replay(other,wal) is .Err(.WrongCheckpoint)
+    assert replay(base,wal_header(r2.snapshot)) is .Err(.WrongCheckpoint)
+    let .Ok(r3) = encode_frame(r2.snapshot,2,batch3()) else { assert false; return }
+    assert replay(r3.snapshot,wal) is .Err(.WrongCheckpoint)
+}
+
+priv fn truncation_part(part: u64) {
+    let .Ok(base) = kaspa.persist.initial(start_rows()) else { assert false; return }
+    let wal = wal_header(base)
+    let .Ok(r1) = encode_frame(base,0,batch1()) else { assert false; return }
+    append_bytes(mut wal,r1.frame)
+    let .Ok(r2) = encode_frame(r1.snapshot,1,batch2()) else { assert false; return }
+    let good = wal.len()
+    for n in 1..r2.frame.len() {
+        if n%4 != part { continue }
+        let cut = wal.clone()
+        append_bytes(mut cut,r2.frame[0..n])
+        let .Ok(recovered) = replay(base,cut) else { assert false; return }
+        assert recovered.incomplete_tail
+        assert recovered.valid_bytes == good
+        assert recovered.frames == 1
+        assert same(recovered.snapshot,r1.snapshot)
+    }
+}
+
+test "pure truncated frame suffix partition zero" { truncation_part(0) }
+test "pure truncated frame suffix partition one" { truncation_part(1) }
+test "pure truncated frame suffix partition two" { truncation_part(2) }
+test "pure truncated frame suffix partition three" { truncation_part(3) }
+
+test "pure flipped bytes in complete WAL refused, not silently dropped" {
+    let .Ok(base) = kaspa.persist.initial(start_rows()) else { assert false; return }
+    let wal = wal_header(base)
+    let .Ok(r1) = encode_frame(base,0,batch1()) else { assert false; return }
+    append_bytes(mut wal,r1.frame)
+    for i in 0..wal.len() {
+        let bad = wal.clone()
+        bad[i] = bad[i] ^ 1
+        assert replay(base,bad) is .Err
+    }
+    let duplicate = wal.clone()
+    append_bytes(mut duplicate,r1.frame)
+    assert replay(base,duplicate) is .Err(.Corrupt)
+    let tail = wal.clone()
+    tail.push(0)
+    assert replay(base,tail) is .Err(.Corrupt)
+}
+
+test "pure valid outer CRC cannot substitute a different old-row witness" {
+    let .Ok(base) = kaspa.persist.initial(start_rows()) else { assert false; return }
+    let .Ok(r1) = encode_frame(base,0,batch1()) else { assert false; return }
+    let .Some(u) = unpack(r1.frame) else { assert false; return }
+    let frame = u.raw.clone()
+    // First remove value follows 12-byte frame header, 32 body header,
+    // 6 row header and 34-byte physical key. Alter the amount byte.
+    frame[84] = frame[84] ^ 1
+    frame.truncate(frame.len()-4)
+    seal(mut frame)
+    let wal = wal_header(base)
+    append_bytes(mut wal,physical(frame))
+    assert replay(base,wal) is .Err(.Corrupt)
+}
+
+test "pure bounded record count prevents endless replay" {
+    let .Ok(base) = kaspa.persist.initial([]) else { assert false; return }
+    let wal = wal_header(base)
+    let current = base.clone()
+    let empty = kaspa.persist.Batch { remove:[],add:[] }
+    for i in 0..MAX_FRAMES {
+        let .Ok(frame) = encode_frame(current,i,empty) else { assert false; return }
+        append_bytes(mut wal,frame.frame)
+        current = move frame.snapshot
+    }
+    let .Ok(decoded) = replay(base,wal) else { assert false; return }
+    assert decoded.frames == MAX_FRAMES
+    let .Ok(overflow) = encode_frame(current,MAX_FRAMES,empty) else { assert false; return }
+    append_bytes(mut wal,overflow.frame)
+    assert replay(base,wal) is .Err(.Corrupt)
+}
+
+test "pure zero-filled extension is uncertain while interior hole is corruption" {
+    let .Ok(base) = kaspa.persist.initial(start_rows()) else { assert false; return }
+    let .Ok(r1) = encode_frame(base,0,batch1()) else { assert false; return }
+    let wal = wal_header(base)
+    let zero_tail = fill(r1.frame.len(),0)
+    append_bytes(mut wal,zero_tail)
+    let .Ok(after) = replay(base,wal) else { assert false; return }
+    assert after.incomplete_tail
+    assert same(after.snapshot,base)
+    let mixed = wal_header(base)
+    let bad = r1.frame.clone()
+    bad[52] = 0
+    append_bytes(mut mixed,bad)
+    assert replay(base,mixed) is .Err(.Corrupt)
+    // Prefix received, storage reports zeroed lost suffix to the allocated EOF.
+    let partial = wal_header(base)
+    let p = r1.frame.clone()
+    for i in 150..p.len() { p[i]=0 }
+    append_bytes(mut partial,p)
+    let .Ok(after_partial) = replay(base,partial) else { assert false; return }
+    assert after_partial.incomplete_tail
+    assert same(after_partial.snapshot,base)
+}
+
+test "pure independent packed WAL header and frame fixture" {
+    let .Ok(base) = kaspa.persist.initial([kaspa.persist.Row {key:[28,1],value:[1]}]) else { assert false; return }
+    let batch = kaspa.persist.Batch { remove:[kaspa.persist.Row {key:[28,1],value:[1]}], add:[kaspa.persist.Row {key:[28,1],value:[2]}] }
+    let .Ok(frame) = encode_frame(base,0,batch) else { assert false; return }
+    // Constructed independently with Python struct.pack and zlib.crc32.
+    let header: Vec<u8> = [75, 66, 80, 87, 65, 76, 48, 49, 0, 0, 0, 0, 0, 0, 0, 0, 221, 32, 228, 20, 93, 230, 210, 125]
+    let body: Vec<u8> = [164, 166, 165, 162, 164, 173, 163, 161, 165, 164, 160, 160, 160, 160, 160, 160, 174, 172, 175, 172, 167, 162, 165, 165, 160, 160, 160, 160, 160, 160, 160, 160, 160, 160, 160, 160, 160, 160, 160, 160, 160, 161, 160, 160, 160, 160, 160, 160, 160, 160, 160, 160, 160, 160, 160, 160, 173, 173, 162, 160, 174, 164, 161, 164, 175, 169, 175, 162, 163, 167, 161, 162, 160, 161, 160, 160, 160, 161, 160, 160, 162, 162, 160, 160, 160, 160, 160, 160, 160, 162, 160, 160, 160, 161, 160, 160, 160, 160, 160, 160, 161, 172, 160, 161, 160, 161, 160, 162, 160, 160, 160, 161, 160, 160, 160, 160, 160, 160, 161, 172, 160, 161, 160, 162, 164, 171, 164, 162, 165, 160, 163, 161, 163, 160, 164, 164, 164, 162, 162, 161, 160, 161, 160, 161, 160, 160, 160, 160, 160, 160, 160, 160, 160, 160, 160, 160, 160, 160, 160, 161, 160, 160, 160, 160, 160, 160, 160, 162, 160, 160, 160, 161, 160, 160, 160, 160, 160, 160, 161, 172, 160, 161, 160, 162, 175, 169, 175, 162, 163, 167, 161, 162, 167, 165, 165, 174, 166, 161, 172, 172]
+    assert wal_header(base) == header
+    assert frame.frame == body
+    append_bytes(mut header,body)
+    let .Ok(restored) = replay(base,header) else { assert false; return }
+    assert same(restored.snapshot,frame.snapshot)
+}

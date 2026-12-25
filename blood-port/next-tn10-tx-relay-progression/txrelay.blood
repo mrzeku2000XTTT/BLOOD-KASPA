@@ -1,0 +1,212 @@
+// Pinned v2.3.0 transaction relay observation. No live queries,
+// relay, mempool admission, signing, or authority from reported status.
+namespace kaspa.txrelaycapture
+pub const UPSTREAM_MAX_INV:u64=131072
+pub const MAX_IDS:u64=1024
+pub const MAX_IDS_WIRE:u64=4718608 // full official canonical list plus envelope
+pub const MAX_PACKET:u64=2097152
+pub const MAX_TOTAL:u64=2097152
+pub const READ_MS:u64=120000
+pub const TOTAL_MS:u64=900000
+pub const TPS_THRESHOLD:u64=3000
+@derive(Copy,Eq)
+pub enum Error{Authority,Scope,Protocol,Route,Malformed,Bounds,Clock,Timeout,Identity,Request,Order,PeerReject,Incomplete,Terminal}
+@derive(Copy,Eq)
+pub enum Phase{Receiving,Complete,Sealed,Failed}
+@derive(Copy,Eq)
+pub enum Kind{Transaction,NotFound}
+pub struct Scope{pub owner:u64,pub protocol:u32,pub generation:Vec<u8>,pub source:Vec<u8>,pub lifecycle:Vec<u8>}
+@derive(Copy)
+pub struct Policy{pub reported_nearly_synced:bool,pub reported_throttle:bool,pub reported_tps:u64}
+pub struct Filters{pub ready:Vec<Vec<u8>>,pub orphan:Vec<Vec<u8>>,pub accepted:Vec<Vec<u8>>,pub in_flight:Vec<Vec<u8>>}
+pub struct Record{pub bytes:Vec<u8>,pub incoming:bool,pub monotonic_ms:u64}
+pub struct Inventory{
+ priv local:kaspa.tn10_local_authority.LocalSummary,priv scope:Scope,
+ priv ids:Vec<Vec<u8>>,priv record:Record
+}
+pub struct Plan{
+ priv inventory:Inventory,priv policy:Policy,priv filters:Filters,priv requested:Vec<Vec<u8>>,priv planned_ms:u64,
+ priv throttle_limit:u64,priv skipped_near_sync:bool,priv suppressed_known:u64,priv suppressed_in_flight:u64
+}
+pub struct Response{
+ pub id:Vec<u8>,pub kind:Kind,pub transaction:Option<kaspa.peerblockbody.TxWitness>
+}
+pub struct Capture{
+ priv phase:Phase,priv plan:Plan,priv records:Vec<Record>,priv returned:Vec<Response>,
+ priv bytes:u64,priv last_ms:u64,priv failure:Option<Error>
+}
+pub struct Review{
+ priv plan:Plan,priv records:Vec<Record>,priv returned:Vec<Response>,priv end_ms:u64
+}
+pub struct Summary{
+ pub announced:u64,pub requested:u64,pub returned_transactions:u64,pub not_found:u64,
+ pub reported_throttle_limit:u64,pub skipped_reported_unsynced:bool,pub suppressed_reported_known:u64,
+ pub suppressed_reported_in_flight:u64,pub transcript_structurally_complete:bool,
+ pub nearly_synced_authenticated:bool,pub local_tx_status_authenticated:bool,pub request_scope_authenticated:bool,
+ pub requests_allowed:bool,pub mempool_admission_allowed:bool,pub broadcast_allowed:bool,pub synced:bool
+}
+pub fn inventory_ids(i:Inventory)->Vec<Vec<u8>>{i.ids.clone()}
+pub fn planned_ids(p:Plan)->Vec<Vec<u8>>{p.requested.clone()}
+pub fn request_allowed(_p:Plan)->bool{false}
+pub fn capture_phase(c:Capture)->Phase{c.phase}
+pub fn capture_failure(c:Capture)->Option<Error>{c.failure}
+pub fn reviewed_scope(r:Review)->Scope{r.plan.inventory.scope.clone()}
+pub fn reviewed_local(r:Review)->kaspa.tn10_local_authority.LocalSummary{r.plan.inventory.local.clone()}
+pub fn reviewed_plan(r:Review)->Plan{r.plan.clone()}
+pub fn reviewed_records(r:Review)->Vec<Record>{r.records.clone()}
+pub fn reviewed_responses(r:Review)->Vec<Response>{r.returned.clone()}
+pub fn reviewed_window(r:Review)->Vec<u64>{[r.plan.inventory.record.monotonic_ms,r.end_ms]}
+pub fn plan_summary(p:Plan)->Summary{
+ Summary{announced:p.inventory.ids.len(),requested:p.requested.len(),returned_transactions:0,not_found:0,
+ reported_throttle_limit:p.throttle_limit,skipped_reported_unsynced:p.skipped_near_sync,suppressed_reported_known:p.suppressed_known,
+ suppressed_reported_in_flight:p.suppressed_in_flight,transcript_structurally_complete:false,
+ nearly_synced_authenticated:false,local_tx_status_authenticated:false,request_scope_authenticated:false,requests_allowed:false,
+ mempool_admission_allowed:false,broadcast_allowed:false,synced:false}
+}
+pub fn summary(r:Review)->Summary{
+ let s=plan_summary(r.plan)
+ s.transcript_structurally_complete=true
+ for x in r.returned{if x.kind==.Transaction{s.returned_transactions+=1}else{s.not_found+=1}}
+ move s
+}
+priv fn cp(x:[u8])->Vec<u8>{let out:Vec<u8>=[];for b in x{out.push(b)};move out}
+priv fn contains(xs:[Vec<u8>],id:[u8])->bool{for x in xs{if x==id{return true}};false}
+priv fn local(a:kaspa.tn10_local_authority.LocalAuthority)->Option<kaspa.tn10_local_authority.LocalSummary>{
+ let s=kaspa.tn10_local_authority.local_summary(a)
+ if s.genesis_id.len()!=32||s.capture_pin.len()!=32||s.checkpoint_image_sha256.len()!=32||s.empty_utxo_root.len()!=32||
+    s.local_pruning_point!=s.genesis_id||s.known_status_rows!=1||!s.local_genesis_body_known||
+    s.current_history_authenticated||s.proof_adoption_allowed||
+    kaspa.tn10_local_authority.local_status(a,s.genesis_id)!=.AuthenticatedLocalGenesisBody{return .None}
+ .Some(move s)
+}
+priv fn same_local(a:kaspa.tn10_local_authority.LocalSummary,b:kaspa.tn10_local_authority.LocalSummary)->bool{
+ a.genesis_id==b.genesis_id&&a.capture_pin==b.capture_pin&&a.checkpoint_image_sha256==b.checkpoint_image_sha256&&
+ a.empty_utxo_root==b.empty_utxo_root&&a.local_pruning_point==b.local_pruning_point&&a.known_status_rows==b.known_status_rows&&
+ a.genesis_pruning_comparison_verified==b.genesis_pruning_comparison_verified&&a.genesis_proof_pin==b.genesis_proof_pin
+}
+priv fn scope_valid(s:Scope)->bool{s.owner!=0&&(s.protocol==10||s.protocol==11)&&s.generation.len()==32&&s.source.len()==32&&s.lifecycle.len()==32}
+priv fn same_scope(a:Scope,b:Scope)->bool{a.owner==b.owner&&a.protocol==b.protocol&&a.generation==b.generation&&a.source==b.source&&a.lifecycle==b.lifecycle}
+// Exact canonical repeated TransactionId nested protobuf field1:
+// key 0a, length 22 hex, inner bytes field key0a, length20 hex,
+// 32-byte ID. Validate the full official max count without storing IDs.
+pub fn inventory_count(payload:[u8])->Option<u64>{
+ if payload.len()%36!=0||payload.len()/36>UPSTREAM_MAX_INV{return .None}
+ let count=payload.len()/36
+ for i in 0..count{
+  let j=i*36
+  if payload[j]!=10||payload[j+1]!=34||payload[j+2]!=10||payload[j+3]!=32{return .None}
+ }
+ .Some(count)
+}
+priv fn ids(payload:[u8])->Result<Vec<Vec<u8>>,Error>{
+ let .Some(n)=inventory_count(payload) else{return .Err(.Malformed)}
+ if n>MAX_IDS{return .Err(.Bounds)}
+ let out:Vec<Vec<u8>>=[]
+ for i in 0..n{out.push(cp(payload[i*36+4..(i+1)*36]))}
+ .Ok(move out)
+}
+priv fn exact(m:kaspa.peerstream.Envelope,raw:[u8],limit:u64)->bool{
+ let .Some(w)=kaspa.peerstream.encode_envelope(m,limit) else{return false}
+ w==raw
+}
+pub fn observe_inv(a:kaspa.tn10_local_authority.LocalAuthority,s:Scope,raw:[u8],now:u64)->Result<Inventory,Error>{
+ let .Some(l)=local(a) else{return .Err(.Authority)}
+ if !scope_valid(s){return .Err(.Scope)}
+ if now>std.u64.MAX-TOTAL_MS{return .Err(.Clock)}
+ if raw.len()>MAX_IDS_WIRE{return .Err(.Bounds)}
+ let .Some(m)=kaspa.peerstream.decode_envelope(raw,MAX_IDS_WIRE) else{return .Err(.Malformed)}
+ if m.payload_field!=15||m.request_id!=0||m.response_id!=0{return .Err(.Route)}
+ let list=match ids(m.payload){.Ok(v)=>v,.Err(e)=>return .Err(e)}
+ if !exact(m,raw,MAX_IDS_WIRE){return .Err(.Malformed)}
+ .Ok(Inventory{local:move l,scope:s.clone(),ids:move list,record:Record{bytes:cp(raw),incoming:true,monotonic_ms:now}})
+}
+priv fn valid_filter(xs:[Vec<u8>])->bool{
+ if xs.len()>MAX_IDS{return false}
+ let seen:Vec<Vec<u8>>=[]
+ for x in xs{if x.len()!=32||contains(seen,x){return false};seen.push(x.clone())}
+ true
+}
+pub fn throttle_limit(p:Policy)->u64{
+ if !p.reported_throttle||p.reported_tps<=TPS_THRESHOLD{return TPS_THRESHOLD}
+ let over=p.reported_tps-TPS_THRESHOLD
+ if over>=TPS_THRESHOLD{0}else{TPS_THRESHOLD-over}
+}
+// Exact reported filtering and order only. Pinned reference first
+// unknown_transactions (ready, orphan, accepted), then acquires unique
+// request scopes. At zero throttle limit the actual loop still checks
+// its first unknown candidate before breaking; retain that quirk.
+pub fn make_plan(a:kaspa.tn10_local_authority.LocalAuthority,s:Scope,i:Inventory,p:Policy,f:Filters,now:u64)->Result<Plan,Error>{
+ let .Some(l)=local(a) else{return .Err(.Authority)}
+ if !same_local(l,i.local)||!same_scope(s,i.scope){return .Err(.Scope)}
+ if now<i.record.monotonic_ms||now-i.record.monotonic_ms>=READ_MS||now>std.u64.MAX-TOTAL_MS{return .Err(.Clock)}
+ if !valid_filter(f.ready)||!valid_filter(f.orphan)||!valid_filter(f.accepted)||!valid_filter(f.in_flight){return .Err(.Bounds)}
+ let requested:Vec<Vec<u8>>=[]
+ let unknown:Vec<Vec<u8>>=[]
+ let skip_known:u64=0;let skip_inflight:u64=0
+ let limit=throttle_limit(p)
+ if p.reported_nearly_synced{
+  for id in i.ids{
+   if contains(f.ready,id)||contains(f.orphan,id)||contains(f.accepted,id){skip_known+=1}else{unknown.push(id.clone())}
+  }
+  for id in unknown{
+   if contains(f.in_flight,id)||contains(requested,id){skip_inflight+=1}else{requested.push(id.clone())}
+   if p.reported_throttle&&requested.len()>=limit{break}
+  }
+ }
+ .Ok(Plan{inventory:i.clone(),policy:p,filters:f.clone(),requested:move requested,planned_ms:now,throttle_limit:limit,
+ skipped_near_sync:!p.reported_nearly_synced,suppressed_known:skip_known,suppressed_in_flight:skip_inflight})
+}
+priv fn poison(mut c:Capture,e:Error){c.phase=.Failed;c.failure=.Some(e);c.returned=[];c.records=[];c.bytes=0}
+priv fn bind(a:kaspa.tn10_local_authority.LocalAuthority,s:Scope,p:Plan)->Option<Error>{
+ let .Some(l)=local(a) else{return .Some(.Authority)}
+ if !same_local(l,p.inventory.local)||!same_scope(s,p.inventory.scope){return .Some(.Scope)}
+ .None
+}
+priv fn checked(c:Capture,a:kaspa.tn10_local_authority.LocalAuthority,s:Scope,now:u64)->Option<Error>{
+ if bind(a,s,c.plan) is .Some(e){return .Some(e)}
+ if now<c.last_ms||now>std.u64.MAX-TOTAL_MS{return .Some(.Clock)}
+ if now-c.last_ms>=READ_MS||now-c.plan.inventory.record.monotonic_ms>=TOTAL_MS{return .Some(.Timeout)}
+ .None
+}
+pub fn start(a:kaspa.tn10_local_authority.LocalAuthority,s:Scope,p:Plan,raw:[u8],now:u64)->Result<Capture,Error>{
+ if bind(a,s,p) is .Some(e){return .Err(e)}
+ if p.requested.len()==0{return .Err(.Request)}
+ if now<p.planned_ms||now-p.planned_ms>=READ_MS||now-p.inventory.record.monotonic_ms>=TOTAL_MS||now>std.u64.MAX-TOTAL_MS{return .Err(.Clock)}
+ if raw.len()+p.inventory.record.bytes.len()>MAX_TOTAL{return .Err(.Bounds)}
+ let .Some(m)=kaspa.peerstream.decode_envelope(raw,MAX_PACKET) else{return .Err(.Malformed)}
+ if m.payload_field!=12||m.request_id!=0||m.response_id!=0{return .Err(.Route)}
+ let r=match ids(m.payload){.Ok(v)=>v,.Err(e)=>return .Err(e)}
+ if r!=p.requested||!exact(m,raw,MAX_PACKET){return .Err(.Request)}
+ .Ok(Capture{phase:.Receiving,plan:p.clone(),records:[p.inventory.record.clone(),Record{bytes:cp(raw),incoming:false,monotonic_ms:now}],
+ returned:[],bytes:p.inventory.record.bytes.len()+raw.len(),last_ms:now,failure:.None})
+}
+pub fn receive(mut c:Capture,a:kaspa.tn10_local_authority.LocalAuthority,s:Scope,raw:[u8],now:u64)->Result<(),Error>{
+ if c.phase==.Failed||c.phase==.Sealed{return .Err(.Terminal)}
+ if checked(c,a,s,now) is .Some(e){poison(mut c,e);return .Err(e)}
+ if c.phase!=.Receiving{poison(mut c,.Order);return .Err(.Order)}
+ if raw.len()==0||raw.len()>MAX_PACKET||raw.len()>MAX_TOTAL-c.bytes{poison(mut c,.Bounds);return .Err(.Bounds)}
+ let .Some(m)=kaspa.peerstream.decode_envelope(raw,MAX_PACKET) else{poison(mut c,.Malformed);return .Err(.Malformed)}
+ if m.request_id!=0||m.response_id!=0{poison(mut c,.Route);return .Err(.Route)}
+ if m.payload_field==22{poison(mut c,.PeerReject);return .Err(.PeerReject)}
+ let expected=c.plan.requested[c.returned.len()]
+ let result:Response=if m.payload_field==3{
+  let .Some(t)=kaspa.peerblockbody.decode_transaction(m.payload) else{poison(mut c,.Malformed);return .Err(.Malformed)}
+  if t.id!=expected{poison(mut c,.Identity);return .Err(.Identity)}
+  Response{id:t.id.clone(),kind:.Transaction,transaction:.Some(move t)}
+ }else if m.payload_field==21{
+  let list=match ids(m.payload){.Ok(v)=>v,.Err(e)=>{poison(mut c,e);return .Err(e)}}
+  if list.len()!=1||!exact(m,raw,MAX_PACKET){poison(mut c,.Malformed);return .Err(.Malformed)}
+  if list[0]!=expected{poison(mut c,.Identity);return .Err(.Identity)}
+  Response{id:list[0].clone(),kind:.NotFound,transaction:.None}
+ }else{poison(mut c,.Route);return .Err(.Route)}
+ c.returned.push(move result);c.records.push(Record{bytes:cp(raw),incoming:true,monotonic_ms:now});c.bytes+=raw.len();c.last_ms=now
+ if c.returned.len()==c.plan.requested.len(){c.phase=.Complete}
+ .Ok(())
+}
+pub fn finish(mut c:Capture,a:kaspa.tn10_local_authority.LocalAuthority,s:Scope,now:u64)->Result<Review,Error>{
+ if c.phase==.Failed||c.phase==.Sealed{return .Err(.Terminal)}
+ if checked(c,a,s,now) is .Some(e){poison(mut c,e);return .Err(e)}
+ if c.phase!=.Complete||c.returned.len()!=c.plan.requested.len(){poison(mut c,.Incomplete);return .Err(.Incomplete)}
+ c.phase=.Sealed
+ .Ok(Review{plan:c.plan.clone(),records:c.records.clone(),returned:c.returned.clone(),end_ms:now})
+}

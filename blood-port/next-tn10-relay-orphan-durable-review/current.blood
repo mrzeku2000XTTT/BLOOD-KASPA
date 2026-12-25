@@ -1,0 +1,72 @@
+// Only real sealed local View + opaque scheduler RootReview can issue
+// a current-source DIAGNOSTIC retention plan. No read/import of peer
+// authorization, no actual orphan insertion or current node journal writes.
+namespace kaspa.tn10_relay_durable
+priv fn local_pin(s:kaspa.tn10_local_authority.LocalSummary)->Result<Vec<u8>,Error>{
+ if s.known_status_rows!=1||!s.local_genesis_body_known||s.proof_adoption_allowed||s.current_history_authenticated||s.local_pruning_point!=s.genesis_id{return .Err(.Scope)}
+ let x=cp(b"KBRORLC1")
+ for a in [s.genesis_id.clone(),s.capture_pin.clone(),s.checkpoint_image_sha256.clone(),s.empty_utxo_root.clone(),s.local_pruning_point.clone()]{
+  if !valid_hash(a){return .Err(.Scope)};x.push_bytes(a)
+ }
+ if s.genesis_pruning_comparison_verified&&!valid_hash(s.genesis_proof_pin){return .Err(.Scope)}
+ if !s.genesis_pruning_comparison_verified&&s.genesis_proof_pin.len()!=0{return .Err(.Scope)}
+ x.push(if s.genesis_pruning_comparison_verified{1}else{0});x.push_u64_le(s.genesis_proof_pin.len());x.push_bytes(s.genesis_proof_pin)
+ .Ok(sha(x))
+}
+priv fn current_scope(v:kaspa.tn10_node_startup.View)->Result<Scope,Error>{
+ let .Ok(s)=kaspa.tn10_node_startup.readiness(v) else{return .Err(.Scope)}
+ if !s.clean_shutdown||!s.genesis_checkpoint_verified||s.local_known_status_rows!=1||s.synced||s.current_admission_allowed||s.current_active_utxo{return .Err(.Scope)}
+ let auth=kaspa.tn10_node_startup.local_authority(v);let local=kaspa.tn10_local_authority.local_summary(auth);let lp=local_pin(local)?
+ let .Some(st)=kaspa.tn10_node_startup.query(v) else{return .Err(.Scope)}
+ let p=kaspa.tn10_sync_progress.progress(st);let .Ok(r)=kaspa.tn10_sync_progress.inspect(p) else{return .Err(.Scope)}
+ make_scope(1,kaspa.tn10_sync_progress.generation_digest(st),r.source_pin,kaspa.tn10_sync_progress.catalog_digest(st),kaspa.tn10_node_startup.startup_digest(v),lp)
+}
+// A known same-source isolated body remains unaccepted. Do not import the
+// scheduler's hypothetical pool member unless its exact id/body context
+// is in the current sealed dossier, not a different archived graph.
+pub struct CurrentInput{pub target:kaspa.relayorphan.Observation,pub pool:Vec<kaspa.relayorphan.Observation>}
+priv fn has_isolated_source(v:kaspa.tn10_node_startup.View,o:kaspa.relayorphan.Observation)->bool{
+ let r=kaspa.relayorphan.report(o);let b=kaspa.relayorphan.observation_block(o);let id=r.target
+ if r.mode!=.ArchiveCandidateDiagnostic||r.initial_local_status!=.MissingAuthenticatedStatus||b.header.hash!=id||r.peer_ancestry_authenticated||r.current_admission_allowed||r.synced{return false}
+ let .Ok(q)=kaspa.tn10_node_startup.candidate(v,id) else{return false}
+ if q.local_status!=.MissingAuthenticatedStatus||q.row.id!=id||q.admitted_current||q.row.write_allowed||q.row.live_admission_allowed||q.write_blocked.barriers.contains(.BoundBody)||!q.write_blocked.barriers.contains(.DurableCurrentTn10Authority){return false}
+ let .Some(e)=q.row.body else{return false}
+ if !(e.outcome is .Accepted(_))||e.block_id!=id||e.root!=b.body.hash_merkle_root||e.root!=b.header.header.hash_merkle_root||q.row.declared_utxo!=b.header.header.utxo_commitment||e.tx_ids.len()!=b.body.transactions.len()||e.full_hashes.len()!=e.tx_ids.len(){return false}
+ let .Some(st)=kaspa.tn10_node_startup.query(v) else{return false}
+ let p=kaspa.tn10_sync_progress.progress(st);let rows=kaspa.tn10_sync_progress.current_inputs(p)
+ if q.row.row>=rows.len()||rows[q.row.row].id!=id||rows[q.row.row].preimage!=b.header.canonical{return false}
+ let d=cp(b"BTN10BODY1");d.push_bytes(id);d.push_u64_le(b.body.transactions.len())
+ for i in 0..b.body.transactions.len(){let t=b.body.transactions[i]
+  if t.id!=e.tx_ids[i]||t.full_hash!=e.full_hashes[i]{return false}
+  d.push_u64_le(t.canonical.len());d.push_bytes(t.canonical)
+ }
+ sha(d)==e.body_digest
+}
+priv fn from_root(s:Scope,r:kaspa.relaydeps.RootReview,now:u64)->Result<Review,Error>{
+ let q=kaspa.relaydeps.summary(r);let l=kaspa.relaydeps.reviewed_local(r)
+ let w=kaspa.relaydeps.reviewed_window(r);if w.len()!=2||w[0]>w[1]||now<w[1]||now-w[1]>=RETENTION_MS{return .Err(.Clock)}
+ if local_pin(l)!=.Ok(s.local.clone())||q.pool_membership_authenticated||q.independently_missing_parents_authenticated||q.roots_request_allowed||q.consensus_retry_allowed||q.orphan_insert_allowed||q.current_admission_allowed||q.synced{return .Err(.Scope)}
+ let target=kaspa.relaydeps.reviewed_target(r);let pool=kaspa.relaydeps.reviewed_pool_ids(r)
+ let roots=kaspa.relaydeps.reviewed_roots(r);let a=kaspa.relaydeps.reviewed_ancestors(r)
+ for x in a{if !has(pool,x){return .Err(.Scope)}}
+ if roots.len()!=q.missing_roots||a.len()!=q.candidate_ancestors||pool.len()!=q.candidate_pool_rows{return .Err(.Scope)}
+ make_review(s,target,kaspa.relaydeps.reviewed_roster_digest(r),roots,a)
+}
+pub fn current_begin(v:kaspa.tn10_node_startup.View,now:u64)->Result<Plan,Error>{start(current_scope(v)?,now)}
+pub fn current_stage(mut p:Plan,v:kaspa.tn10_node_startup.View,items:[CurrentInput],now:u64)->Result<(),Error>{
+ let s=current_scope(v)?;if s.pin!=p.m.scope.pin{return .Err(.Stale)}
+ let reviews:Vec<Review>=[];if items.len()>MAX_BATCH{return .Err(.Bounds)}
+ let auth=kaspa.tn10_node_startup.local_authority(v)
+ for item in items{
+  if item.pool.len()>kaspa.relaydeps.MAX_POOL||!has_isolated_source(v,item.target){return .Err(.Scope)}
+  for o in item.pool{if !has_isolated_source(v,o){return .Err(.Scope)}}
+  let .Ok(r)=kaspa.relaydeps.review_roots(auth,item.target,item.pool) else{return .Err(.Scope)}
+  reviews.push(from_root(s,r,now)?)
+ };stage(mut p,s,reviews,now)
+}
+pub fn current_expire(mut p:Plan,v:kaspa.tn10_node_startup.View,now:u64)->Result<(),Error>{
+ let s=current_scope(v)?;if s.pin!=p.m.scope.pin{return .Err(.Stale)};expire(mut p,s,now)
+}
+pub fn current_recover(p:Paths,plan:Plan,v:kaspa.tn10_node_startup.View)->Result<Receipt,Error> needs{std.sys.Fs}{
+ let s=current_scope(v)?;if s.pin!=plan.m.scope.pin{return .Err(.Stale)};recover(p,plan)
+}

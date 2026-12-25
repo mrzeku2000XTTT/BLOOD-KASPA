@@ -1,0 +1,75 @@
+// Bounded read-only DAA-aware UTXO diff composition. The raw algebra is
+// not validation or authority. Exact same-DAA row content is additionally
+// required by this guard before performing any cancellation.
+namespace kaspa.virtualdiff
+@derive(Copy,Eq)
+pub enum Error{Bounds,Malformed,DuplicateKey,DuplicateRemove,DuplicateAdd,ValueMismatch,Scope,Proof,Root,Order,Binding,CurrentAuthority}
+fn hx(s:[u8])->Vec<u8>{let o:Vec<u8>=[];for i in 0..s.len()/2{let a=s[2*i];let b=s[2*i+1];o.push(((if a<=57{a-48}else{a-87})<<4)|(if b<=57{b-48}else{b-87}))};move o}
+fn sha(v:[u8])->Vec<u8>{let o:Vec<u8>=[];for x in std.crypto.sha256(v){o.push(x)};move o}
+fn cp(v:[u8])->Vec<u8>{let o:Vec<u8>=[];for x in v{o.push(x)};move o}
+fn n(mut b:Vec<u8>,v:u64){for j in 0..8{b.push(((v>>(8*j))&255).to_u8())}}
+fn blob(mut b:Vec<u8>,v:[u8]){n(mut b,v.len());for x in v{b.push(x)}}
+fn hashes(mut b:Vec<u8>,v:[Vec<u8>]){n(mut b,v.len());for x in v{blob(mut b,x)}}
+fn key(a:kaspa.utxostate.Record,b:kaspa.utxostate.Record)->bool{a.tx_id==b.tx_id&&a.index==b.index}
+fn exact(a:kaspa.utxostate.Record,b:kaspa.utxostate.Record)->bool{key(a,b)&&a.amount==b.amount&&a.script_version==b.script_version&&a.script==b.script&&a.daa_score==b.daa_score&&a.coinbase==b.coinbase&&a.covenant_id==b.covenant_id}
+fn locate(s:[kaspa.utxostate.Record],r:kaspa.utxostate.Record)->Option<u64>{for i in 0..s.len(){if key(s[i],r){return .Some(i)}};.None}
+fn has_daa(s:[kaspa.utxostate.Record],r:kaspa.utxostate.Record)->bool{if locate(s,r)is .Some(i){s[i].daa_score==r.daa_score}else{false}}
+fn separate(s:[kaspa.utxostate.Record],r:kaspa.utxostate.Record)->Vec<kaspa.utxostate.Record>{
+ let o:Vec<kaspa.utxostate.Record>=[];for x in s{if !key(x,r){o.push(x.clone())}};move o
+}
+fn insert(mut s:Vec<kaspa.utxostate.Record>,r:kaspa.utxostate.Record){if locate(s,r)is .Some(i){s[i]=r.clone()}else{s.push(r.clone())}}
+fn row_cmp(a:kaspa.utxostate.Record,b:kaspa.utxostate.Record)->std.Ordering{
+ for i in 0..32{if a.tx_id[i]<b.tx_id[i]{return .Less};if a.tx_id[i]>b.tx_id[i]{return .Greater}}
+ if a.index<b.index{.Less}else{if a.index>b.index{.Greater}else{.Equal}}
+}
+fn checked(d:kaspa.utxostate.Diff)->Result<(),Error>{
+ if d.add.len()>kaspa.utxostate.MAX_SIDE_ROWS||d.remove.len()>kaspa.utxostate.MAX_SIDE_ROWS{return .Err(.Bounds)}
+ let total:u64=0
+ for side in [d.add.clone(),d.remove.clone()]{
+  let seen:Vec<kaspa.utxostate.Record>=[]
+  for r in side{
+   if r.tx_id.len()!=32||r.script.len()>kaspa.utxostate.MAX_SCRIPT_BYTES{return .Err(.Malformed)}
+   if r.covenant_id is .Some(c){if c.len()!=32{return .Err(.Malformed)}}
+   if locate(seen,r).is_some(){return .Err(.DuplicateKey)}
+   let bytes=63+r.script.len()+(if r.covenant_id.is_some(){32}else{0})
+   if bytes>kaspa.utxostate.MAX_STATE_PAYLOAD-total{return .Err(.Bounds)}
+   total+=bytes;seen.push(r.clone())
+  }
+ }
+ .Ok(())
+}
+pub fn empty()->kaspa.utxostate.Diff{kaspa.utxostate.Diff{add:[],remove:[]}}
+pub fn reversed(d:kaspa.utxostate.Diff)->Result<kaspa.utxostate.Diff,Error>{let _=checked(d)?;.Ok(kaspa.utxostate.Diff{add:d.remove.clone(),remove:d.add.clone()})}
+// Exact pinned with_diff_in_place duplicate-check precedence and DAA-aware
+// cancellation/insertion. Return a new value; no partial mutation.
+pub fn compose(a:kaspa.utxostate.Diff,b:kaspa.utxostate.Diff)->Result<kaspa.utxostate.Diff,Error>{
+ let _=checked(a)?;let _=checked(b)?
+ for r in b.remove{if locate(a.remove,r).is_some()&&!has_daa(a.add,r){return .Err(.DuplicateRemove)}}
+ for r in b.add{if locate(a.add,r)is .Some(i){if !has_daa(b.remove,a.add[i]){return .Err(.DuplicateAdd)}}}
+ // The Rust set algebra compares only the DAA dimension; authenticated
+ // callers must never allow inconsistent same-key/same-DAA entry values.
+ for r in b.remove{if locate(a.add,r)is .Some(i){if a.add[i].daa_score==r.daa_score&&!exact(a.add[i],r){return .Err(.ValueMismatch)}}}
+ for r in b.add{if locate(a.remove,r)is .Some(i){if a.remove[i].daa_score==r.daa_score&&!exact(a.remove[i],r){return .Err(.ValueMismatch)}}}
+ let add=a.add.clone();let remove=a.remove.clone()
+ for r in b.remove{
+  if has_daa(add,r){add=separate(add,r)}else{insert(mut remove,r)}
+ }
+ for r in b.add{
+  if has_daa(remove,r){let .Some(i)=locate(remove,r)else{return .Err(.Malformed)};if !exact(remove[i],r){return .Err(.ValueMismatch)};remove=separate(remove,r)}
+  else{insert(mut add,r)}
+ }
+ add.sort_by{a,b=>row_cmp(a,b)};remove.sort_by{a,b=>row_cmp(a,b)}
+ let d=kaspa.utxostate.Diff{add:move add,remove:move remove};let _=checked(d)?;.Ok(move d)
+}
+fn encode_row(mut d:Vec<u8>,r:kaspa.utxostate.Record){
+ blob(mut d,r.tx_id);n(mut d,r.index.to_u64());n(mut d,r.amount);n(mut d,r.script_version.to_u64());blob(mut d,r.script);n(mut d,r.daa_score)
+ d.push(if r.coinbase{1u8}else{0u8})
+ match r.covenant_id{.None=>{d.push(0)},.Some(c)=>{d.push(1);blob(mut d,c)}}
+}
+pub fn diff_pin(v:kaspa.utxostate.Diff)->Result<Vec<u8>,Error>{
+ let _=checked(v)?;let a=v.add.clone();let r=v.remove.clone()
+ a.sort_by{a,b=>row_cmp(a,b)};r.sort_by{a,b=>row_cmp(a,b)}
+ let d:Vec<u8>=[75,66,86,68,73,70,48,49] // KBVDIF01
+ n(mut d,a.len());for x in a{encode_row(mut d,x)};n(mut d,r.len());for x in r{encode_row(mut d,x)}
+ .Ok(sha(d))
+}

@@ -1,0 +1,86 @@
+// Source-body content review. Only an independently authenticated accepted
+// roster may assign true global merge indices; the inputs here are proposals.
+namespace kaspa.tn10_user_lane_admission
+@derive(Copy,Eq)
+pub enum Error{Body(kaspa.tn10_covenant_body.Rule),Malformed,Ordinal,MergeIndex,Context(kaspa.tn10_v1_lane_script.Error),Lane,Order,Identity,Hash,Header}
+pub struct Bound{
+ priv source_root:Vec<u8>,priv ordinal:u64,priv proposed_merge_index:u32,
+ priv id:Vec<u8>,priv full:Vec<u8>,priv lane:[u8;20],priv lane_key:Vec<u8>,
+ priv payload_digest:Vec<u8>,priv rest_digest:Vec<u8>,priv activity_leaf:Vec<u8>,
+ priv budgets:Vec<u16>,priv gas:u64,priv body_totals:kaspa.tn10_covenant_body.Totals,
+ priv execution:kaspa.tn10_v1_lane_script.LaneReview
+}
+pub struct Report{
+ pub source_merkle_root:Vec<u8>,pub ordinal:u64,pub proposed_merge_index:u32,
+ pub id:Vec<u8>,pub full_hash:Vec<u8>,pub lane:[u8;20],pub lane_key:Vec<u8>,
+ pub payload_digest:Vec<u8>,pub rest_digest:Vec<u8>,pub activity_leaf:Vec<u8>,
+ pub budgets:Vec<u16>,pub gas:u64,pub body_totals:kaspa.tn10_covenant_body.Totals,
+ pub fee:u64,pub storage_mass:u64,pub execution:kaspa.tn10_v1_lane_script.LaneReview,
+ pub content_only:bool,pub accepted_roster_authenticated:bool,pub live_admission:bool
+}
+pub struct LaneProposal{pub lane:[u8;20],pub key:Vec<u8>,pub root:Vec<u8>,pub count:u64,pub content_only:bool,pub accepted_roster_authenticated:bool,pub live_admission:bool}
+pub struct CurrentReview{pub id:Vec<u8>,pub full_hash:Vec<u8>,pub version:u16,pub lane:[u8;20],pub canonical_body_bound:bool,pub accepted_roster_authenticated:bool,pub selected_state_authenticated:bool,pub live_admission:bool}
+fn bytes(a:[u8])->Vec<u8>{let b:Vec<u8>=[];b.push_bytes(a);move b}
+fn body_review(body:[Vec<u8>],root:[u8])->Result<kaspa.tn10_covenant_body.Totals,Error>{
+    match kaspa.tn10_covenant_body.validate_body(body,root,kaspa.tn10_covenant_body.default_limits()){
+        .Accepted(t)=>.Ok(t),.Rejected(e)=>.Err(.Body(e)),.MalformedOrUnsupported=>.Err(.Malformed)
+    }
+}
+pub fn review_content(body:[Vec<u8>],root:[u8],ordinal:u64,proposed_idx:u32,
+ view:[kaspa.context_validation.UtxoEntry],ctx:kaspa.v1_context.V1Context)->Result<Bound,Error>{
+    let totals=body_review(body,root)?
+    if ordinal==0||ordinal>=body.len(){return .Err(.Ordinal)}
+    if proposed_idx==0{return .Err(.MergeIndex)}
+    let .Some(c)=kaspa.tn10_covenant_codec.decode(body[ordinal]) else{return .Err(.Malformed)}
+    let tx=kaspa.tn10_covenant_codec.transaction(c)
+    let v=kaspa.tn10_v1_lane_script.review_lane_content(tx,view,ctx)
+    if v is .Err(e){return .Err(.Context(e))}
+    let .Ok(r)=v else{return .Err(.Malformed)}
+    if !r.content_only||r.current_authority||r.inputs.len()!=tx.inputs.len()||r.storage_mass!=tx.storage_mass{return .Err(.Identity)}
+    let budget:Vec<u16>=[]
+    for i in 0..tx.inputs.len(){
+        let .Budget(n)=tx.inputs[i].commit else{return .Err(.Identity)}
+        if r.inputs[i].execution.input_index!=i||r.inputs[i].execution.allowed_script_units!=kaspa.v1_context.budget_allowance(n)||r.inputs[i].execution.used_script_units>r.inputs[i].execution.allowed_script_units{return .Err(.Identity)}
+        budget.push(n)
+    }
+    let id=kaspa.tn10_covenant_codec.id(c)
+    let .Some(k)=kaspa.seqcommit.lane_key(tx.subnet) else{return .Err(.Hash)}
+    let .Some(leaf)=kaspa.seqcommit.activity_leaf(id,tx.version,proposed_idx) else{return .Err(.Hash)}
+    .Ok(Bound{source_root:bytes(root),ordinal:ordinal,proposed_merge_index:proposed_idx,id:id,full:kaspa.tn10_covenant_codec.full_hash(c),
+        lane:tx.subnet,lane_key:k,payload_digest:kaspa.tn10_covenant_codec.payload_digest(c),rest_digest:kaspa.tn10_covenant_codec.rest_digest(c),
+        activity_leaf:leaf,budgets:move budget,gas:tx.gas,body_totals:totals,execution:move r})
+}
+pub fn report(b:Bound)->Report{
+    Report{source_merkle_root:b.source_root.clone(),ordinal:b.ordinal,proposed_merge_index:b.proposed_merge_index,
+        id:b.id.clone(),full_hash:b.full.clone(),lane:b.lane,lane_key:b.lane_key.clone(),payload_digest:b.payload_digest.clone(),rest_digest:b.rest_digest.clone(),
+        activity_leaf:b.activity_leaf.clone(),budgets:b.budgets.clone(),gas:b.gas,body_totals:b.body_totals,
+        fee:b.execution.fee,storage_mass:b.execution.storage_mass,execution:b.execution.clone(),
+        content_only:true,accepted_roster_authenticated:false,live_admission:false}
+}
+// Merkle fold only over opaque content receipts, never a supplied txid or
+// leaf. Reject same consensus ID even when witness/budget/full hash changed.
+pub fn proposed_lane(rows:[Bound])->Result<LaneProposal,Error>{
+    if rows.len()==0||rows.len()>128{return .Err(.Order)}
+    let lane=rows[0].lane;let key=rows[0].lane_key.clone();let leaves:Vec<u8>=[]
+    for i in 0..rows.len(){
+        let r=rows[i]
+        if r.lane!=lane||r.lane_key!=key{return .Err(.Lane)}
+        if i>0&&r.proposed_merge_index<=rows[i-1].proposed_merge_index{return .Err(.Order)}
+        for j in 0..i{if rows[j].id==r.id||(rows[j].source_root==r.source_root&&rows[j].ordinal==r.ordinal){return .Err(.Identity)}}
+        leaves.push_bytes(r.activity_leaf)
+    }
+    let .Some(root)=kaspa.seqcommit.activity_digest_lane(leaves) else{return .Err(.Hash)}
+    .Ok(LaneProposal{lane:lane,key:move key,root:move root,count:rows.len(),content_only:true,accepted_roster_authenticated:false,live_admission:false})
+}
+// Genuine fetched header/body inspection: an own block's body is not its
+// accepted-past mergeset roster. No caller-supplied UTXO is accepted here.
+pub fn inspect_current(header:[u8],envelope_id:[u8],body:[Vec<u8>],ordinal:u64)->Result<CurrentReview,Error>{
+    if !kaspa.header.matches_preimage_hash(header,envelope_id){return .Err(.Header)}
+    let .Some(h)=kaspa.header.parse_preimage(header) else{return .Err(.Header)}
+    let _=body_review(body,h.hash_merkle_root)?
+    if ordinal==0||ordinal>=body.len(){return .Err(.Ordinal)}
+    let .Some(c)=kaspa.tn10_covenant_codec.decode(body[ordinal]) else{return .Err(.Malformed)}
+    let t=kaspa.tn10_covenant_codec.transaction(c)
+    .Ok(CurrentReview{id:kaspa.tn10_covenant_codec.id(c),full_hash:kaspa.tn10_covenant_codec.full_hash(c),
+        version:t.version,lane:t.subnet,canonical_body_bound:true,accepted_roster_authenticated:false,selected_state_authenticated:false,live_admission:false})
+}

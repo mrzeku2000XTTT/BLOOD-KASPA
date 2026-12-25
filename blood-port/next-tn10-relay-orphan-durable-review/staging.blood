@@ -1,0 +1,164 @@
+// Bounded DIAGNOSTIC orphan dependency retention and exact revisioned
+// journal. Not the upstream in-memory OrphanBlocksPool/eviction policy,
+// not actual consensus orphan status, no request, orphan insert or retry.
+namespace kaspa.tn10_relay_durable
+pub const MAX_ACTIVE:u64=16
+pub const MAX_SEEN:u64=64
+pub const MAX_BATCH:u64=8
+pub const MAX_STEPS:u64=16
+pub const MAX_ROOTS:u64=64
+pub const MAX_ANCESTORS:u64=64
+// Explicit local retention policy only: exact reported clock milliseconds,
+// not a Kaspa consensus timeout or authority to discard an actual block.
+pub const RETENTION_MS:u64=120000
+pub const MAX_MARKER:u64=60000
+
+@derive(Copy,Eq)
+pub enum Error{Scope,Bounds,Clock,Duplicate,NoRoots,Expired,Empty,Stale,Incomplete,Corrupt,Path,Existing,CommitUnknown,CurrentAuthority}
+priv struct Scope{priv mode:u8,priv generation:Vec<u8>,priv source:Vec<u8>,priv catalogue:Vec<u8>,priv lifecycle:Vec<u8>,priv local:Vec<u8>,priv pin:Vec<u8>}
+priv struct Review{priv scope:Vec<u8>,priv target:Vec<u8>,priv roster:Vec<u8>,priv roots:Vec<Vec<u8>>,priv ancestors:Vec<Vec<u8>>,priv pin:Vec<u8>}
+priv struct Entry{priv review:Review,priv first:u64,priv until:u64}
+priv struct Stage{priv before:kaspa.persist.Row,priv after:kaspa.persist.Row,priv image:Vec<u8>,priv wal:Vec<u8>}
+priv struct Memory{priv scope:Scope,priv active:Vec<Entry>,priv seen:Vec<Vec<u8>>,priv expired:u64,priv clock:u64,priv chain:Vec<u8>}
+pub struct Plan{priv m:Memory,priv base:Vec<u8>,priv wal:Vec<u8>,priv current:kaspa.persist.Snapshot,priv stages:Vec<Stage>}
+pub struct Receipt{pub scope:Vec<u8>,pub revision:u64,pub active_ids:Vec<Vec<u8>>,pub active_rosters:Vec<Vec<u8>>,pub expired:u64,pub seen:u64,pub clock_ms:u64,pub base_pin:Vec<u8>,pub wal_pin:Vec<u8>,pub image_pin:Vec<u8>,pub diagnostic_only:bool,pub actual_pool_written:bool,pub roots_request_allowed:bool,pub consensus_retry_allowed:bool,pub current_admission_allowed:bool,pub synced:bool}
+pub struct Paths{priv checkpoint:str,priv wal:str}
+pub struct Pending{priv paths:Paths,priv plan:Plan,priv done:u64}
+priv fn cp(x:[u8])->Vec<u8>{let out:Vec<u8>=[];out.push_bytes(x);move out}
+priv fn sha(x:[u8])->Vec<u8>{cp(std.crypto.sha256(x))}
+priv fn has(v:[Vec<u8>],x:[u8])->bool{for a in v{if a==x{return true}};false}
+priv fn valid_hash(v:[u8])->bool{if v.len()!=32{return false};for b in v{if b!=0{return true}};false}
+priv fn append_ids(mut out:Vec<u8>,v:[Vec<u8>]){out.push_u64_le(v.len());for x in v{out.push_bytes(x)}}
+priv fn distinct(v:[Vec<u8>])->bool{
+ let seen:Vec<Vec<u8>>=[];for x in v{if !valid_hash(x)||has(seen,x){return false};seen.push(x.clone())};true
+}
+priv fn make_scope(mode:u8,g:[u8],s:[u8],cat:[u8],l:[u8],local:[u8])->Result<Scope,Error>{
+ if mode!=1&&mode!=2{return .Err(.Scope)}
+ for x in [cp(g),cp(s),cp(cat),cp(l),cp(local)]{if !valid_hash(x){return .Err(.Scope)}}
+ let o=cp(b"KBRORSC1");o.push(mode);for x in [cp(g),cp(s),cp(cat),cp(l),cp(local)]{o.push_bytes(x)}
+ .Ok(Scope{mode:mode,generation:cp(g),source:cp(s),catalogue:cp(cat),lifecycle:cp(l),local:cp(local),pin:sha(o)})
+}
+priv fn make_review(s:Scope,target:[u8],roster:[u8],roots:[Vec<u8>],ancestors:[Vec<u8>])->Result<Review,Error>{
+ if !valid_hash(target)||!valid_hash(roster)||roots.len()>MAX_ROOTS||ancestors.len()>MAX_ANCESTORS{return .Err(.Bounds)}
+ if roots.len()==0{return .Err(.NoRoots)}
+ if !distinct(roots)||!distinct(ancestors)||has(roots,target)||has(ancestors,target){return .Err(.Duplicate)}
+ for x in roots{if has(ancestors,x){return .Err(.Duplicate)}}
+ let o=cp(b"KBRORRV1");o.push_bytes(s.pin);o.push_bytes(target);o.push_bytes(roster);append_ids(mut o,roots);append_ids(mut o,ancestors)
+ let rr:Vec<Vec<u8>>=[];for x in roots{rr.push(x.clone())}
+ let aa:Vec<Vec<u8>>=[];for x in ancestors{aa.push(x.clone())}
+ .Ok(Review{scope:s.pin.clone(),target:cp(target),roster:cp(roster),roots:move rr,ancestors:move aa,pin:sha(o)})
+}
+priv fn marker(m:Memory)->kaspa.persist.Row{
+ let v=cp(b"KBRORST1");v.push(m.scope.mode)
+ for x in [m.scope.generation.clone(),m.scope.source.clone(),m.scope.catalogue.clone(),m.scope.lifecycle.clone(),m.scope.local.clone(),m.scope.pin.clone(),m.chain.clone()]{v.push_bytes(x)}
+ v.push_u64_le(m.clock);v.push_u64_le(m.expired);append_ids(mut v,m.seen);v.push_u64_le(m.active.len())
+ for e in m.active{
+  v.push_bytes(e.review.target);v.push_bytes(e.review.roster);v.push_bytes(e.review.pin)
+  v.push_u64_le(e.first);v.push_u64_le(e.until);append_ids(mut v,e.review.roots);append_ids(mut v,e.review.ancestors)
+ }
+ kaspa.persist.Row{key:[28,1],value:move v}
+}
+priv fn start(s:Scope,now:u64)->Result<Plan,Error>{
+ if now>std.u64.MAX-RETENTION_MS{return .Err(.Clock)}
+ let o=cp(b"KBRORIN1");o.push_bytes(s.pin);o.push_u64_le(now)
+ let m=Memory{scope:s.clone(),active:[],seen:[],expired:0,clock:now,chain:sha(o)}
+ let .Ok(im)=kaspa.persist.initial([marker(m)]) else{return .Err(.Corrupt)}
+ .Ok(Plan{m:move m,base:kaspa.persist.encode(im),wal:kaspa.journal.wal_header(im),current:move im,stages:[]})
+}
+priv fn advance(mut p:Plan,move next:Memory)->Result<(),Error>{
+ if p.stages.len()>=MAX_STEPS{return .Err(.Bounds)}
+ let old=marker(p.m);let fresh=marker(next)
+ if fresh.value.len()>MAX_MARKER{return .Err(.Bounds)}
+ let rev=kaspa.persist.revision(p.current)
+ let .Ok(ap)=kaspa.journal.encode_frame(p.current,rev,kaspa.persist.Batch{remove:[old.clone()],add:[fresh.clone()]}) else{return .Err(.Corrupt)}
+ if ap.frame.len()>kaspa.journal.MAX_WAL-p.wal.len(){return .Err(.Bounds)}
+ let w=p.wal.clone();w.push_bytes(ap.frame)
+ let .Ok(b)=kaspa.persist.decode(p.base) else{return .Err(.Corrupt)}
+ let .Ok(r)=kaspa.journal.replay(b,w) else{return .Err(.Corrupt)}
+ let im=kaspa.persist.encode(ap.snapshot)
+ if r.incomplete_tail||r.frames!=p.stages.len()+1||r.valid_bytes!=w.len()||kaspa.persist.encode(r.snapshot)!=im{return .Err(.Corrupt)}
+ p.stages.push(Stage{before:move old,after:move fresh,image:im,wal:w.clone()})
+ p.m=move next;p.current=ap.snapshot.clone();p.wal=move w;.Ok(())
+}
+priv fn stage(mut p:Plan,s:Scope,items:[Review],now:u64)->Result<(),Error>{
+ if s.pin!=p.m.scope.pin{return .Err(.Scope)}
+ if now<p.m.clock||now>std.u64.MAX-RETENTION_MS{return .Err(.Clock)}
+ if items.len()==0{return .Err(.Empty)}
+ if items.len()>MAX_BATCH||items.len()>MAX_ACTIVE-p.m.active.len()||items.len()>MAX_SEEN-p.m.seen.len(){return .Err(.Bounds)}
+ let m=p.m.clone()
+ for e in m.active{if e.until<=now{return .Err(.Expired)}}
+ let data=cp(b"KBRORCH1");data.push_bytes(m.chain);data.push(1);data.push_u64_le(now);data.push_u64_le(items.len())
+ for x in items{
+  if x.scope!=s.pin{return .Err(.Scope)}
+  if x.roots.len()==0||has(m.seen,x.pin){return .Err(.Duplicate)}
+  for e in m.active{if e.review.target==x.target{return .Err(.Duplicate)}}
+  data.push_bytes(x.pin)
+  m.active.push(Entry{review:x.clone(),first:now,until:now+RETENTION_MS});m.seen.push(x.pin.clone())
+ }
+ m.clock=now;m.chain=sha(data);advance(mut p,move m)
+}
+priv fn expire(mut p:Plan,s:Scope,now:u64)->Result<(),Error>{
+ if s.pin!=p.m.scope.pin{return .Err(.Scope)}
+ if now<p.m.clock{return .Err(.Clock)}
+ let m=p.m.clone();let keep:Vec<Entry>=[];let expired:Vec<Vec<u8>>=[]
+ for e in m.active{if e.until<=now{expired.push(e.review.pin.clone())}else{keep.push(e.clone())}}
+ if expired.len()==0{return .Err(.Empty)}
+ let w=cp(b"KBRORCH1");w.push_bytes(m.chain);w.push(2);w.push_u64_le(now);append_ids(mut w,expired)
+ m.active=move keep;m.expired+=expired.len();m.clock=now;m.chain=sha(w)
+ advance(mut p,move m)
+}
+pub fn report(p:Plan)->Receipt{
+ let ids:Vec<Vec<u8>>=[];let rosters:Vec<Vec<u8>>=[];for e in p.m.active{ids.push(e.review.target.clone());rosters.push(e.review.roster.clone())}
+ Receipt{scope:p.m.scope.pin.clone(),revision:p.stages.len(),active_ids:move ids,active_rosters:move rosters,expired:p.m.expired,seen:p.m.seen.len(),clock_ms:p.m.clock,base_pin:sha(p.base),wal_pin:sha(p.wal),image_pin:sha(kaspa.persist.encode(p.current)),diagnostic_only:true,actual_pool_written:false,roots_request_allowed:false,consensus_retry_allowed:false,current_admission_allowed:false,synced:false}
+}
+pub fn base(p:Plan)->Vec<u8>{p.base.clone()}
+pub fn wal(p:Plan)->Vec<u8>{p.wal.clone()}
+pub fn image(p:Plan)->Vec<u8>{kaspa.persist.encode(p.current)}
+pub fn authorize_current(_p:Plan)->Result<(),Error>{.Err(.CurrentAuthority)}
+pub fn paths(root:str)->Option<Paths>{
+ let prefix="/tmp/blood-relay-orphan-"
+ if !root.starts_with(prefix)||root.len()<prefix.len()+8||root.len()>prefix.len()+64{return .None}
+ for i in prefix.len()..root.len(){let x=root.byte(i);if !((x>=48&&x<=57)||(x>=65&&x<=90)||(x>=97&&x<=122)||x==45||x==95){return .None}}
+ .Some(Paths{checkpoint:"${root}/relay-diagnostic.snap",wal:"${root}/relay-diagnostic.wal"})
+}
+priv fn absent(path:str)->bool needs{std.sys.Fs}{let q=try std.sys.Fs.lstat(path);if q is .Err(e){return e.kind is .NotFound};false}
+priv fn read(path:str,limit:u64)->Result<Vec<u8>,Error> needs{std.sys.Fs}{
+ let .Ok(x)=try std.sys.Fs.read_regular_bounded_nofollow(path,limit) else{return .Err(.Corrupt)};.Ok(cp(x.view_of()))
+}
+// Exact independently prepared plan required, never derive trusted pool
+// or accepted state by reading caller-controlled CRC-framed bytes alone.
+priv fn reopen_prefix(p:Paths,plan:Plan,n:u64)->Result<(),Error> needs{std.sys.Fs}{
+ if n>plan.stages.len(){return .Err(.Bounds)}
+ let b=read(p.checkpoint,kaspa.persist.MAX_IMAGE_BYTES)?;let w=read(p.wal,kaspa.journal.MAX_WAL)?
+ if b!=plan.base{return .Err(.Corrupt)}
+ let .Ok(anchor)=kaspa.persist.decode(b) else{return .Err(.Corrupt)}
+ let expected=if n==0{kaspa.journal.wal_header(anchor)}else{plan.stages[n-1].wal.clone()}
+ let im=if n==0{plan.base.clone()}else{plan.stages[n-1].image.clone()}
+ if w!=expected{
+  if w.len()<expected.len()&&expected[0..w.len()]==w{return .Err(.Incomplete)}
+  return .Err(.Corrupt)
+ }
+ let .Ok(r)=kaspa.journal.recover(p.checkpoint,p.wal) else{return .Err(.Corrupt)}
+ if r.incomplete_tail||r.frames!=n||r.valid_bytes!=w.len()||kaspa.persist.encode(r.snapshot)!=im{return .Err(.Corrupt)}
+ .Ok(())
+}
+// Create only in caller-created private stable /tmp diagnostic directory;
+// never accept a node-data path. One writer, no real state mutation.
+pub fn start_disk(p:Paths,plan:Plan)->Result<Pending,Error> needs{std.sys.Fs}{
+ if !absent(p.checkpoint)||!absent(p.wal){return .Err(.Existing)}
+ let .Ok(s)=kaspa.persist.decode(plan.base) else{return .Err(.Corrupt)}
+ let .Some(row)=kaspa.persist.get(s,[28,1]) else{return .Err(.Corrupt)}
+ if !(kaspa.journal.create_pair(p.checkpoint,p.wal,[kaspa.persist.Row{key:[28,1],value:row}]) is .Ok){return .Err(.CommitUnknown)}
+ reopen_prefix(p,plan,0)?;.Ok(Pending{paths:p.clone(),plan:plan.clone(),done:0})
+}
+pub fn append_next(mut p:Pending)->Result<(),Error> needs{std.sys.Fs}{
+ if p.done>=p.plan.stages.len(){return .Err(.Bounds)}
+ reopen_prefix(p.paths,p.plan,p.done)?
+ let s=p.plan.stages[p.done];let .Ok(q)=kaspa.journal.append_commit(p.paths.checkpoint,p.paths.wal,p.done,kaspa.persist.Batch{remove:[s.before.clone()],add:[s.after.clone()]}) else{return .Err(.CommitUnknown)}
+ if kaspa.persist.encode(q)!=s.image{return .Err(.CommitUnknown)}
+ reopen_prefix(p.paths,p.plan,p.done+1)?;p.done+=1;.Ok(())
+}
+pub fn recover(p:Paths,plan:Plan)->Result<Receipt,Error> needs{std.sys.Fs}{
+ if plan.stages.len()==0{return .Err(.Incomplete)}
+ reopen_prefix(p,plan,plan.stages.len())?;.Ok(report(plan))
+}

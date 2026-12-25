@@ -1,0 +1,107 @@
+// Stable v2.3.0 canonical transaction HASH preimages, not P2P wire encoding.
+// Extends previous bounded preimage codec to actual v1 covenant markers.
+namespace kaspa.tn10_covenant_codec
+@derive(Copy) struct Cursor{at:u64}
+pub struct Canonical{
+    priv tx:kaspa.validation.Tx,priv raw:Vec<u8>,priv id:Vec<u8>,priv full:Vec<u8>,
+    priv payload_digest:Vec<u8>,priv rest_digest:Vec<u8>
+}
+pub fn transaction(c:Canonical)->kaspa.validation.Tx{c.tx.clone()}
+pub fn raw(c:Canonical)->Vec<u8>{c.raw.clone()}
+pub fn id(c:Canonical)->Vec<u8>{c.id.clone()}
+pub fn full_hash(c:Canonical)->Vec<u8>{c.full.clone()}
+pub fn payload_digest(c:Canonical)->Vec<u8>{c.payload_digest.clone()}
+pub fn rest_digest(c:Canonical)->Vec<u8>{c.rest_digest.clone()}
+fn take(data:[u8],mut c:Cursor,n:u64)->Option<Vec<u8>>{
+    if c.at>data.len()||n>data.len()-c.at{return .None}
+    let result:Vec<u8>=[];result.push_bytes(data[c.at..c.at+n]);c.at+=n;.Some(move result)
+}
+fn uint(data:[u8],mut c:Cursor,n:u64)->Option<u64>{
+    if n>8||c.at>data.len()||n>data.len()-c.at{return .None}
+    let v:u64=0;for i in 0..n{v=v|(data[c.at+i].to_u64()<<(8*i))}
+    c.at+=n;.Some(v)
+}
+fn var(data:[u8],mut c:Cursor,cap:u64)->Option<Vec<u8>>{
+    let n=uint(data,mut c,8)?;if n>cap{return .None};take(data,mut c,n)
+}
+fn read32(data:[u8],mut c:Cursor)->Option<[u8;32]>{
+    let b=take(data,mut c,32)?;let v:[u8;32]=[0u8;32];for i in 0..32{v[i]=b[i]};.Some(v)
+}
+fn parsed(data:[u8])->Option<kaspa.validation.Tx>{
+    if data.len()>65536{return .None}
+    let c=Cursor{at:0};let v=uint(data,mut c,2)?;if v>1{return .None}
+    let n=uint(data,mut c,8)?;if n>128{return .None}
+    let ins:Vec<kaspa.validation.Input>=[]
+    for i in 0..n{
+        let id=read32(data,mut c)?;let ix=uint(data,mut c,4)?.to_u32()
+        let script=var(data,mut c,8192)?
+        let sigops=if v==0{uint(data,mut c,1)?.to_u8()}else{0u8}
+        let seq=uint(data,mut c,8)?
+        let commit:kaspa.validation.Commit=if v==0{.Sigops(sigops)}else{.Budget(uint(data,mut c,2)?.to_u16())}
+        ins.push(kaspa.validation.Input{transaction_id:id,index:ix,signature_script:move script,sequence:seq,commit:commit})
+    }
+    let no=uint(data,mut c,8)?;if no>128{return .None}
+    let outs:Vec<kaspa.validation.Output>=[]
+    for i in 0..no{
+        let value=uint(data,mut c,8)?;let ver=uint(data,mut c,2)?.to_u16();let spk=var(data,mut c,8192)?
+        let cov:Option<kaspa.validation.Covenant>=.None
+        if v==1{
+            let mark=uint(data,mut c,1)?
+            if mark>1{return .None}
+            if mark==1{let auth=uint(data,mut c,2)?.to_u16();let id=read32(data,mut c)?;cov=.Some(kaspa.validation.Covenant{authorizing_input:auth,id:id})}
+        }
+        outs.push(kaspa.validation.Output{value:value,script_version:ver,script:move spk,covenant:cov})
+    }
+    let lock=uint(data,mut c,8)?;let s=take(data,mut c,20)?;let lane:[u8;20]=[0u8;20];for i in 0..20{lane[i]=s[i]}
+    let gas=uint(data,mut c,8)?;let pay=var(data,mut c,65536)?
+    let m:u64=0
+    if v==1{m=uint(data,mut c,8)?}
+    else if c.at!=data.len(){m=uint(data,mut c,8)?;if m==0{return .None}}
+    if c.at!=data.len(){return .None}
+    .Some(kaspa.validation.Tx{version:v.to_u16(),inputs:move ins,outputs:move outs,lock_time:lock,subnet:lane,gas:gas,payload:move pay,storage_mass:m})
+}
+fn write_var(mut b:Vec<u8>,v:[u8]){b.push_u64_le(v.len());b.push_bytes(v)}
+// Modes exactly match upstream FULL, v0 ID, v1 rest-digest flags.
+pub fn preimage(t:kaspa.validation.Tx,mode:u8)->Option<Vec<u8>>{
+    if t.version>1||mode>2||(mode==1&&t.version!=0)||(mode==2&&t.version!=1)||t.inputs.len()>128||t.outputs.len()>128||t.payload.len()>65536{return .None}
+    let b:Vec<u8>=[];b.push_u16_le(t.version);b.push_u64_le(t.inputs.len())
+    for i in t.inputs{
+        if i.signature_script.len()>8192{return .None}
+        b.push_bytes(i.transaction_id);b.push_u32_le(i.index)
+        if mode==0{write_var(mut b,i.signature_script)}else{b.push_u64_le(0)}
+        if t.version==0{
+            let .Sigops(k)=i.commit else{return .None};if mode==0{b.push(k)}
+            b.push_u64_le(i.sequence)
+        }else{
+            let .Budget(k)=i.commit else{return .None};b.push_u64_le(i.sequence);if mode==0{b.push_u16_le(k)}
+        }
+        if b.len()>65536{return .None}
+    }
+    b.push_u64_le(t.outputs.len())
+    for o in t.outputs{
+        if o.script.len()>8192{return .None}
+        b.push_u64_le(o.value);b.push_u16_le(o.script_version);write_var(mut b,o.script)
+        if t.version==1{if o.covenant is .Some(c){b.push(1);b.push_u16_le(c.authorizing_input);b.push_bytes(c.id)}else{b.push(0)}}
+        else if o.covenant is .Some(_){return .None}
+        if b.len()>65536{return .None}
+    }
+    b.push_u64_le(t.lock_time);b.push_bytes(t.subnet);b.push_u64_le(t.gas)
+    if mode==2{b.push_u64_le(0)}else{write_var(mut b,t.payload)}
+    if mode==0&&(t.version==1||t.storage_mass!=0){b.push_u64_le(t.storage_mass)}
+    if b.len()>65536{return .None}
+    .Some(move b)
+}
+fn keyed2(key:[u8],raw:[u8])->Option<Vec<u8>>{
+    let h:[u8;32]=[0u8;32]
+    let result=try std.crypto.blake2b_keyed_into(key,raw,mut h)
+    if result is .Err{return .None}
+    let v:Vec<u8>=[];v.push_bytes(h);.Some(move v)
+}
+pub fn decode(raw:[u8])->Option<Canonical>{
+    let t=parsed(raw)?;let b=preimage(t,0)?;if b!=raw{return .None}
+    let h=keyed2(b"TransactionHash",b)?
+    let p:Vec<u8>=[];let r:Vec<u8>=[];let id:Vec<u8>=[]
+    if t.version==0{id=keyed2(b"TransactionID",preimage(t,1)?)?}
+    else{p=kaspa.txhash3.payload_digest(t.payload)?;r=kaspa.txhash3.rest_digest(preimage(t,2)?)?;id=kaspa.txhash3.v1_id_digests(p,r)?}
+    .Some(Canonical{tx:move t,raw:move b,id:move id,full:move h,payload_digest:move p,rest_digest:move r})
+}

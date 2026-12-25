@@ -1,0 +1,222 @@
+namespace kaspa.pruningcoordinator
+
+priv fn repeat(n:u64,b:u8)->Vec<u8> {
+    let out:Vec<u8>=[]
+    for _ in 0..n {out.push(b)}
+    move out
+}
+priv fn work(n:u8)->Vec<u8> {
+    let out=repeat(24,0);out[23]=n;move out
+}
+priv fn gh()->ClaimedHeader {ClaimedHeader {wire:fixture_genesis_wire(),hash:fixture_genesis_hash()}}
+priv fn ph()->ClaimedHeader {ClaimedHeader {wire:fixture_pp_wire(),hash:fixture_pp_hash()}}
+priv fn sh()->ClaimedHeader {ClaimedHeader {wire:fixture_sink_wire(),hash:fixture_sink_hash()}}
+priv fn defender()->CanonicalProof {
+    CanonicalProof {headers:[gh()],rows:[kaspa.pruningproofstructure.ProofRows {headers:[0]}]}
+}
+priv fn challenger()->CanonicalProof {
+    CanonicalProof {headers:[gh(),ph()],rows:[kaspa.pruningproofstructure.ProofRows {headers:[0,1]}]}
+}
+priv fn gate(auth:bool)->ProofGate {
+    ProofGate {independently_authenticated:auth,expected_pruning_hash:fixture_pp_hash(),relay:sh(),
+        context:kaspa.pruningproofstructure.TrustedContext {
+            genesis_hash:fixture_genesis_hash(),defender_pruning_point:fixture_genesis_hash(),
+            defender_proof_digest:fixture_base_digest(),
+            defender_daa:[kaspa.pruningproofstructure.DaaWitness {hash:fixture_genesis_hash(),expected_bits:0x1e7fffff}],
+            challenger_daa:[kaspa.pruningproofstructure.DaaWitness {hash:fixture_genesis_hash(),expected_bits:0x1e7fffff},
+                kaspa.pruningproofstructure.DaaWitness {hash:fixture_pp_hash(),expected_bits:0x2100ffff}],
+            defender_relay_work_be:work(0),challenger_claimed_relay_work_be:work(200),
+            max_level:0,m:1,max_parents:16,k:1}}
+}
+priv fn locator_message()->kaspa.ibd.Message {
+    kaspa.ibd.Message {field:54,request_id:0,response_id:0,payload:fixture_locator()}
+}
+priv fn metadata()->TrustedGate {
+    TrustedGate {history:[gh(),ph()],metadata:[
+        GhostdagWitness {header:gh(),selected_parent:repeat(32,254),blue_score:0,blue_work_be:work(0),
+            blues:[],reds:[],anticone:[]},
+        GhostdagWitness {header:ph(),selected_parent:fixture_genesis_hash(),blue_score:1,blue_work_be:work(100),
+            blues:[fixture_genesis_hash()],reds:[],anticone:[Anticone {hash:fixture_genesis_hash(),size:0}]}
+    ],bodies:[TrustedBlock {wire:fixture_pp_block(),expected_hash:fixture_pp_hash()}],
+        externally_validated:true,finality_checked:true,applied_in_staging:true}
+}
+priv fn ready()->kaspa.pruningstream.Ready {
+    kaspa.pruningstream.Ready {proof_validated:true,trusted_blocks_ready:true,smt_ready:true,
+        local_pruning_point:fixture_pp_hash()}
+}
+priv fn header_gate()->HeaderStageGate {
+    HeaderStageGate {all_headers_consensus_checked:true,staging_timestamps_checked:true,staged_pruning_point:fixture_pp_hash()}
+}
+priv fn pin()->kaspa.pruningimport.Pin {
+    kaspa.pruningimport.Pin {header_wire:fixture_pp_wire(),expected_hash:fixture_pp_hash(),
+        expected_commitment:fixture_root(),externally_authenticated:true}
+}
+priv fn no_shared()->Result<Coordinator,Error> {
+    let .Ok(b)=start(11,42,0) else {return .Err(.Locator)}
+    let c=b.coordinator.clone()
+    let r=receive_locator(mut c,locator_message(),[0,0],1)
+    if r is .Err(e) {return .Err(e)}
+    let .Ok(.Some(req))=r else {return .Err(.Locator)}
+    if req.field!=48 {return .Err(.Locator)}
+    .Ok(move c)
+}
+priv fn proof_ready()->Result<Coordinator,Error> {
+    let r=no_shared()
+    if r is .Err(e) {return .Err(e)}
+    let .Ok(c)=r else {return .Err(.Proof)}
+    let out=accept_proof(mut c,defender(),challenger(),gate(true),2)
+    if out is .Err(e) {return .Err(e)}
+    let .Ok(m)=out else {return .Err(.Proof)}
+    if m.field!=40 {return .Err(.Proof)}
+    .Ok(move c)
+}
+priv fn metadata_ready()->Result<Coordinator,Error> {
+    let r=proof_ready()
+    if r is .Err(e) {return .Err(e)}
+    let .Ok(c)=r else {return .Err(.TrustedMetadata)}
+    let out=accept_trusted(mut c,metadata(),3)
+    if out is .Err(e) {return .Err(e)}
+    let .Ok(m)=out else {return .Err(.TrustedMetadata)}
+    if m.field!=53 {return .Err(.TrustedMetadata)}
+    .Ok(move c)
+}
+priv fn headers_ready()->Result<Coordinator,Error> {
+    let r=metadata_ready()
+    if r is .Err(e) {return .Err(e)}
+    let .Ok(c)=r else {return .Err(.HeaderGate)}
+    if !(receive_locator(mut c,locator_message(),[0,1],4) is .Ok(.Some)) {return .Err(.Locator)}
+    if !(receive_locator(mut c,locator_message(),[0,1],5) is .Ok(.None)) {return .Err(.Locator)}
+    if !(begin_headers(mut c,true,6) is .Ok) {return .Err(.HeaderGate)}
+    let msg=kaspa.ibd.Message {field:41,request_id:0,response_id:0,payload:fixture_headers_chunk()}
+    if !(receive_headers(mut c,msg,7) is .Ok) {return .Err(.HeaderGate)}
+    let .Ok(ack)=acknowledge_headers(mut c,8) else {return .Err(.HeaderGate)}
+    if ack.field!=42 {return .Err(.HeaderGate)}
+    if !(receive_headers(mut c,kaspa.ibd.Message {field:43,request_id:0,response_id:0,payload:[]},9) is .Ok) {return .Err(.HeaderGate)}
+    if !(after_headers(mut c,kaspa.ibd.HeaderGate {validated:true,relay_known:true},10) is .Ok(.None)) {return .Err(.HeaderGate)}
+    if !(confirm_header_stage(mut c,header_gate(),11) is .Ok) {return .Err(.HeaderGate)}
+    .Ok(move c)
+}
+priv fn envelope(field:u32,bytes:Vec<u8>)->kaspa.peerstream.Envelope {
+    kaspa.peerstream.Envelope {payload_field:field,request_id:0,response_id:0,payload:bytes.clone()}
+}
+priv fn utxo_ready()->Result<Coordinator,Error> {
+    let h=headers_ready()
+    if h is .Err(e) {return .Err(e)}
+    let .Ok(c)=h else {return .Err(.Incomplete)}
+    let .Ok(request)=begin_utxo(mut c,ready(),12) else {return .Err(.SmtGate)}
+    if request.payload_field!=44 || kaspa.pruningstream.decode_request(request.payload)!=.Some(fixture_pp_hash()) {return .Err(.WrongPoint)}
+    if !(receive_utxo(mut c,envelope(25,fixture_chunk_a()),fixture_pp_hash(),13) is .Ok(.ChunkAccepted)) {return .Err(.Incomplete)}
+    if !(receive_utxo(mut c,envelope(25,fixture_chunk_bc()),fixture_pp_hash(),14) is .Ok(.ChunkAccepted)) {return .Err(.Incomplete)}
+    if !(receive_utxo(mut c,envelope(34,[]),fixture_pp_hash(),15) is .Ok(.DoneEvidence)) {return .Err(.Incomplete)}
+    .Ok(move c)
+}
+
+test "pure actual prior NoShared locator proof request and unauthenticated proof refusal" {
+    assert start(10,42,0) is .Err(.WrongPhase)
+    let .Ok(c)=no_shared() else {assert false;return}
+    assert phase(c)==.Proof
+    assert accept_proof(mut c,defender(),challenger(),gate(false),2) is .Err(.Unauthenticated)
+    assert phase(c)==.Failed && verified_artifact(c).is_none()
+}
+
+test "pure actual checked canonical proof conditional comparison derives exact pin" {
+    let .Ok(c)=proof_ready() else {assert false;return}
+    assert phase(c)==.Trusted
+    assert selected_pruning_hash(c)==.Some(fixture_pp_hash())
+    assert imported_root(c).is_none() && verified_artifact(c).is_none()
+}
+test "pure independent defender binding and authenticated pruning-point mismatch fail" {
+    let .Ok(c)=no_shared() else {assert false;return}
+    let g=gate(true)
+    g.context.defender_proof_digest[0]=g.context.defender_proof_digest[0]^1
+    assert accept_proof(mut c,defender(),challenger(),g,2) is .Err(.Proof)
+    let .Ok(d)=no_shared() else {assert false;return}
+    let wrong=gate(true)
+    wrong.expected_pruning_hash[0]=wrong.expected_pruning_hash[0]^1
+    assert accept_proof(mut d,defender(),challenger(),wrong,2) is .Err(.WrongPoint)
+}
+test "pure actual trusted body/header and GHOSTDAG references required" {
+    let .Ok(c)=proof_ready() else {assert false;return}
+    let missing=metadata()
+    missing.metadata[1].selected_parent=fixture_sink_hash()
+    assert accept_trusted(mut c,missing,3) is .Err(.TrustedMetadata)
+    assert phase(c)==.Failed && verified_artifact(c).is_none()
+}
+test "pure trusted metadata gate requires independent finality attestation" {
+    let .Ok(c)=proof_ready() else {assert false;return}
+    let untrusted=metadata()
+    untrusted.finality_checked=false
+    assert accept_trusted(mut c,untrusted,3) is .Err(.TrustedMetadata)
+}
+test "pure actual validated metadata transitions to fresh staging locator only" {
+    let .Ok(c)=metadata_ready() else {assert false;return}
+    assert phase(c)==.StagingLocator
+    assert selected_pruning_hash(c)==.Some(fixture_pp_hash())
+    assert begin_utxo(mut c,ready(),4) is .Err(.SmtGate)
+    assert phase(c)==.Failed
+}
+
+test "pure proof wait exact 10 minute cutoff and interrupt fail closed" {
+    let .Ok(c)=no_shared() else {assert false;return}
+    assert !poll_timeout(mut c,600000)
+    assert poll_timeout(mut c,600001)
+    assert failed_reason(c) is .Some(.Timeout)
+    assert verified_artifact(c).is_none()
+    let .Ok(other)=no_shared() else {assert false;return}
+    interrupt(mut other)
+    assert phase(other)==.Failed && selected_pruning_hash(other).is_none()
+}
+
+test "pure wrong relay proof identity cannot reach trusted metadata" {
+    let .Ok(c)=no_shared() else {assert false;return}
+    let g=gate(true)
+    g.relay.hash[0]=g.relay.hash[0]^1
+    assert accept_proof(mut c,defender(),challenger(),g,2) is .Err(.Identity)
+}
+
+test "pure actual stage header locator chunk mandatory ack and consensus gate" {
+    let .Ok(c)=headers_ready() else {assert false;return}
+    assert phase(c)==.SmtGate
+    let rejected=ready()
+    rejected.smt_ready=false
+    assert begin_utxo(mut c,rejected,12) is .Err(.StateStream(.Prerequisites))
+    assert phase(c)==.Failed
+}
+
+priv fn bodies_complete(mut c:Coordinator)->Result<(),Error> {
+    let .Ok(m)=begin_bodies(mut c,[fixture_sink_wire()],true,16) else {return .Err(.BodyGate)}
+    if m.field!=58 || m.request_id!=42 || m.response_id!=0 {return .Err(.BodyGate)}
+    let .Ok(hash)=receive_body(mut c,kaspa.ibd.Message {field:57,request_id:0,response_id:42,payload:fixture_sink_body()},17) else {return .Err(.BodyGate)}
+    if hash!=fixture_sink_hash() {return .Err(.BodyGate)}
+    if !(complete_batch(mut c,true,18) is .Ok) {return .Err(.BodyGate)}
+    finish(mut c,true,fixture_pp_hash(),19)
+}
+
+test "pure complete synthetic proof trusted header UTXO and body stage progression" {
+    let .Ok(c)=utxo_ready() else {assert false;return}
+    assert phase(c)==.BodiesReady
+    assert imported_root(c)==.Some(fixture_root())
+    assert verified_artifact(c).is_none()
+    assert bodies_complete(mut c) is .Ok
+    assert phase(c)==.CompleteEvidence
+    let .Some(bytes)=verified_artifact(c) else {assert false;return}
+    let .Ok(v)=kaspa.pruningimport.inspect_artifact(bytes,pin()) else {assert false;return}
+    assert kaspa.pruningimport.root(v)==fixture_root()
+    assert kaspa.pruningimport.verified_count(v)==3
+}
+
+test "native wrong body route after correct UTXO still terminally refuses evidence" {
+    let .Ok(c)=utxo_ready() else {assert false;return}
+    assert begin_bodies(mut c,[fixture_sink_wire()],true,16) is .Ok
+    assert receive_body(mut c,kaspa.ibd.Message {field:57,request_id:0,response_id:41,payload:fixture_sink_body()},17) is .Err(.BodyGate)
+    assert phase(c)==.Failed
+    assert imported_root(c).is_none() && verified_artifact(c).is_none()
+}
+
+test "native unexpected pruning point aborts whole verified-proof session" {
+    let .Ok(c)=headers_ready() else {assert false;return}
+    assert begin_utxo(mut c,ready(),12) is .Ok
+    assert receive_utxo(mut c,envelope(25,fixture_chunk_a()),fixture_pp_hash(),13) is .Ok
+    assert receive_utxo(mut c,envelope(27,[]),fixture_pp_hash(),14) is .Err(.StateStream(.UnexpectedPruningPoint))
+    assert phase(c)==.Failed && verified_artifact(c).is_none()
+}

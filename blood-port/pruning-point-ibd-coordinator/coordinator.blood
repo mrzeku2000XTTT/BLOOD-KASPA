@@ -1,0 +1,490 @@
+// Deterministic offline header-proof IBD composition. External proof,
+// trusted data, staging consensus, SMT and body validation are mandatory
+// attestations, not facts established by this bounded coordinator.
+namespace kaspa.pruningcoordinator
+
+pub const PROOF_MS:u64=600000
+pub const WAIT_MS:u64=120000
+pub const MAX_TRUSTED:u64=128
+pub const MAX_METADATA_BYTES:u64=2097152
+
+@derive(Copy,Eq)
+pub enum Phase {
+    Locator,Proof,Trusted,StagingLocator,HeaderReady,Headers,HeaderAck,
+    HeaderGate,ConsensusGate,SmtGate,Utxo,BodiesReady,Bodies,BatchGate,
+    CompleteEvidence,Failed
+}
+@derive(Copy)
+pub enum Error {
+    WrongPhase,Clock,Timeout,Locator,Unauthenticated,Proof,Identity,WrongPoint,
+    TrustedMetadata,HeaderGate,SmtGate,StateStream(kaspa.pruningstream.Error),
+    BodyGate,Incomplete,Interrupted,Terminal
+}
+pub struct ClaimedHeader {pub wire:Vec<u8>,pub hash:Vec<u8>}
+pub struct CanonicalProof {
+    pub headers:Vec<ClaimedHeader>,
+    pub rows:Vec<kaspa.pruningproofstructure.ProofRows>
+}
+pub struct ProofGate {
+    pub independently_authenticated:bool,
+    pub expected_pruning_hash:Vec<u8>,
+    pub relay:ClaimedHeader,
+    pub context:kaspa.pruningproofstructure.TrustedContext
+}
+pub struct Anticone {pub hash:Vec<u8>,pub size:u16}
+pub struct GhostdagWitness {
+    pub header:ClaimedHeader,
+    pub selected_parent:Vec<u8>,
+    pub blue_score:u64,
+    pub blue_work_be:Vec<u8>,
+    pub blues:Vec<Vec<u8>>,
+    pub reds:Vec<Vec<u8>>,
+    pub anticone:Vec<Anticone>
+}
+pub struct TrustedBlock {pub wire:Vec<u8>,pub expected_hash:Vec<u8>}
+pub struct TrustedGate {
+    pub history:Vec<ClaimedHeader>,
+    pub metadata:Vec<GhostdagWitness>,
+    pub bodies:Vec<TrustedBlock>,
+    pub externally_validated:bool,
+    pub finality_checked:bool,
+    pub applied_in_staging:bool
+}
+pub struct HeaderStageGate {
+    pub all_headers_consensus_checked:bool,
+    pub staging_timestamps_checked:bool,
+    pub staged_pruning_point:Vec<u8>
+}
+pub struct Coordinator {
+    priv phase:Phase,
+    priv last_ms:u64,
+    priv deadline:u64,
+    priv original:Option<kaspa.ibd.Session>,
+    priv ordinary:Option<kaspa.ibd.Session>,
+    priv pin:Option<kaspa.pruningimport.Pin>,
+    priv utxo:Option<kaspa.pruningstream.Session>,
+    priv genesis:Vec<u8>,
+    priv relay:Vec<u8>,
+    priv root_points:Vec<Vec<u8>>,
+    priv k:u64,
+    priv trusted_blocks:u64,
+    priv failure:Option<Error>
+}
+pub struct Start {pub coordinator:Coordinator,pub request:kaspa.ibd.Message}
+
+pub fn phase(c:Coordinator)->Phase {c.phase}
+pub fn failed_reason(c:Coordinator)->Option<Error> {c.failure}
+pub fn selected_pruning_hash(c:Coordinator)->Option<Vec<u8>> {
+    if c.phase is .Failed {return .None}
+    if c.pin is .Some(p) {.Some(p.expected_hash.clone())} else {.None}
+}
+pub fn imported_root(c:Coordinator)->Option<Vec<u8>> {
+    if c.phase is .Failed {return .None}
+    if c.utxo is .Some(s) {kaspa.pruningstream.verified_root(s)} else {.None}
+}
+pub fn verified_artifact(c:Coordinator)->Option<Vec<u8>> {
+    if !(c.phase is .CompleteEvidence) {return .None}
+    if c.utxo is .Some(s) {kaspa.pruningstream.verified_artifact(s)} else {.None}
+}
+priv fn poison(mut c:Coordinator,e:Error) {
+    c.phase=.Failed;c.original=.None;c.ordinary=.None;c.pin=.None;c.utxo=.None;c.failure=.Some(e)
+}
+priv fn timed(c:Coordinator,now:u64,deadline:bool)->Option<Error> {
+    if now<c.last_ms || now>std.u64.MAX-PROOF_MS {return .Some(.Clock)}
+    if deadline && now>=c.deadline {return .Some(.Timeout)}
+    .None
+}
+priv fn arm(mut c:Coordinator,now:u64,wait:u64) {
+    c.last_ms=now;c.deadline=now+wait
+}
+priv fn request(field:u32)->kaspa.ibd.Message {
+    kaspa.ibd.Message {field:field,request_id:0,response_id:0,payload:[]}
+}
+
+pub fn start(protocol:u32,route:u32,now:u64)->Result<Start,Error> {
+    // Actual current DownloadHeadersProof path requires v11 chunk support.
+    if protocol!=11 || now>std.u64.MAX-PROOF_MS {return .Err(.WrongPhase)}
+    let .Some(s)=kaspa.ibd.start(protocol,route,now) else {return .Err(.Locator)}
+    let c=Coordinator {phase:.Locator,last_ms:now,deadline:now+WAIT_MS,
+        original:.Some(s.session.clone()),ordinary:.None,pin:.None,utxo:.None,
+        genesis:[],relay:[],root_points:[],k:0,trusted_blocks:0,failure:.None}
+    .Ok(Start {coordinator:move c,request:s.request.clone()})
+}
+
+// Two actual previous ordinary locator sessions. First must reach NoShared.
+// After authenticated proof/trusted staging, a separate fresh locator is a
+// conservative local bridge into the old ordinary header/body session.
+pub fn receive_locator(mut c:Coordinator,msg:kaspa.ibd.Message,statuses:[u8],now:u64)
+    ->Result<Option<kaspa.ibd.Message>,Error> {
+    if c.phase is .Failed {return .Err(.Terminal)}
+    if !(c.phase is .Locator) && !(c.phase is .StagingLocator) {poison(mut c,.WrongPhase);return .Err(.WrongPhase)}
+    if timed(c,now,false) is .Some(e) {poison(mut c,e);return .Err(e)}
+    let initial=c.phase is .Locator
+    let selected=if initial {c.original.clone()} else {c.ordinary.clone()}
+    let .Some(s)=selected else {poison(mut c,.Locator);return .Err(.Locator)}
+    let .Some(r)=kaspa.ibd.receive_locator(mut s,msg,statuses,now) else {poison(mut c,.Locator);return .Err(.Locator)}
+    c.last_ms=now
+    if initial {
+        c.original=.Some(s.clone())
+        if s.phase is .NoShared {
+            c.phase=.Proof;arm(mut c,now,PROOF_MS)
+            return .Ok(.Some(request(48)))
+        }
+        if s.phase is .LocatorFull || s.phase is .LocatorZoom {return .Ok(r.next.clone())}
+    } else {
+        c.ordinary=.Some(s.clone())
+        if s.phase is .Negotiated {
+            let .Some(p)=c.pin else {poison(mut c,.Identity);return .Err(.Identity)}
+            let .Some(o)=c.original else {poison(mut c,.Identity);return .Err(.Identity)}
+            if s.known!=p.expected_hash || s.prune!=p.expected_hash || s.sink!=o.sink {
+                poison(mut c,.WrongPoint);return .Err(.WrongPoint)
+            }
+            c.phase=.HeaderReady
+            return .Ok(.None)
+        }
+        if s.phase is .LocatorFull || s.phase is .LocatorZoom {return .Ok(r.next.clone())}
+    }
+    poison(mut c,.Locator);.Err(.Locator)
+}
+
+priv fn decode_claim(h:ClaimedHeader)->Option<kaspa.peerheader.HeaderWitness> {
+    if h.hash.len()!=32 || h.wire.len()>kaspa.pruningimport.MAX_HEADER_WIRE {return .None}
+    let .Some(w)=kaspa.peerheader.decode_header(h.wire) else {return .None}
+    if w.hash!=h.hash {return .None}
+    .Some(move w)
+}
+priv fn canonical(proof:CanonicalProof,ctx:kaspa.pruningproofstructure.TrustedContext)
+    ->Option<kaspa.pruningproofstructure.ProofInput> {
+    if proof.headers.len()>kaspa.pruningproofstructure.MAX_CANONICAL_HEADERS {return .None}
+    let claimed:Vec<kaspa.pruningproofstructure.ClaimedHeader>=[]
+    for raw in proof.headers {
+        let .Some(w)=decode_claim(raw) else {return .None}
+        claimed.push(kaspa.pruningproofstructure.ClaimedHeader {header:w.header.clone(),claimed_hash:w.hash.clone()})
+    }
+    let .Ok(valid)=kaspa.pruningproofstructure.check_canonical_headers(claimed,ctx.genesis_hash,ctx.max_level,ctx.max_parents) else {return .None}
+    .Some(kaspa.pruningproofstructure.ProofInput {pool:valid.pool.clone(),headers:valid.headers.clone(),
+        bits:valid.bits.clone(),proof:proof.rows.clone(),genesis_id:valid.genesis_id})
+}
+
+pub fn accept_proof(mut c:Coordinator,defender:CanonicalProof,challenger:CanonicalProof,
+    g:ProofGate,now:u64)->Result<kaspa.ibd.Message,Error> {
+    if !(c.phase is .Proof) {poison(mut c,.WrongPhase);return .Err(.WrongPhase)}
+    if timed(c,now,true) is .Some(e) {poison(mut c,e);return .Err(e)}
+    if !g.independently_authenticated {poison(mut c,.Unauthenticated);return .Err(.Unauthenticated)}
+    let .Some(original)=c.original else {poison(mut c,.Locator);return .Err(.Locator)}
+    let ctx=g.context.clone()
+    if g.expected_pruning_hash!=original.prune || g.expected_pruning_hash==ctx.genesis_hash ||
+       g.expected_pruning_hash==ctx.defender_pruning_point {poison(mut c,.WrongPoint);return .Err(.WrongPoint)}
+    let .Some(relay)=decode_claim(g.relay) else {poison(mut c,.Identity);return .Err(.Identity)}
+    if relay.hash!=original.sink || relay.header.version!=2 || relay.header.blue_work_be!=ctx.challenger_claimed_relay_work_be {
+        poison(mut c,.Identity);return .Err(.Identity)
+    }
+    if !(kaspa.pruningproofstructure.check_canonical_headers(
+        [kaspa.pruningproofstructure.ClaimedHeader {header:relay.header.clone(),claimed_hash:relay.hash.clone()}],
+        ctx.genesis_hash,ctx.max_level,ctx.max_parents) is .Ok) {
+        poison(mut c,.Proof);return .Err(.Proof)
+    }
+    // The actual proof implementation checks supplied canonical header PoW,
+    // structure/local GHOSTDAG and conditional proof comparison. Full proof
+    // authentication and DAA/defender context are caller prerequisites.
+    let .Some(a)=canonical(defender,ctx) else {poison(mut c,.Proof);return .Err(.Proof)}
+    let .Some(b)=canonical(challenger,ctx) else {poison(mut c,.Proof);return .Err(.Proof)}
+    let .Ok(compared)=kaspa.pruningproofstructure.compare_trusted(.Some(a),b,.Some(ctx.clone())) else {
+        poison(mut c,.Proof);return .Err(.Proof)
+    }
+    if !compared.superior {poison(mut c,.Proof);return .Err(.Proof)}
+    if challenger.rows.len()==0 || challenger.rows[0].headers.len()==0 {
+        poison(mut c,.Proof);return .Err(.Proof)
+    }
+    let rs=challenger.rows[0].headers
+    let i=rs[rs.len()-1]
+    if i>=challenger.headers.len() {poison(mut c,.Proof);return .Err(.Proof)}
+    let .Some(pp)=decode_claim(challenger.headers[i]) else {poison(mut c,.Proof);return .Err(.Proof)}
+    if pp.hash!=g.expected_pruning_hash {poison(mut c,.WrongPoint);return .Err(.WrongPoint)}
+    let points:Vec<Vec<u8>>=[]
+    for level in challenger.rows {
+        if level.headers.len()==0 || level.headers[0]>=challenger.headers.len() {
+            poison(mut c,.Proof);return .Err(.Proof)
+        }
+        let .Some(root)=decode_claim(challenger.headers[level.headers[0]]) else {poison(mut c,.Proof);return .Err(.Proof)}
+        if root.hash!=ctx.genesis_hash {points.push(root.header.pruning_point.clone())}
+    }
+    c.pin=.Some(kaspa.pruningimport.Pin {header_wire:challenger.headers[i].wire.clone(),
+        expected_hash:pp.hash.clone(),expected_commitment:pp.header.utxo_commitment.clone(),
+        externally_authenticated:true})
+    c.root_points=move points;c.genesis=ctx.genesis_hash.clone();c.k=ctx.k;c.relay=relay.hash.clone()
+    c.phase=.Trusted;arm(mut c,now,WAIT_MS)
+    .Ok(request(40))
+}
+
+priv fn contains(hashes:[Vec<u8>],hash:[u8])->bool {
+    for x in hashes {if x==hash {return true}}
+    false
+}
+priv fn origin(hash:[u8])->bool {
+    if hash.len()!=32 {return false}
+    for i in 0..32 {if hash[i]!=254 {return false}}
+    true
+}
+priv fn less(a:[u8],b:[u8])->bool {
+    if a.len()!=b.len() {return false}
+    for i in 0..a.len() {
+        if a[i]<b[i] {return true}
+        if a[i]>b[i] {return false}
+    }
+    false
+}
+
+// Typed *externally decoded* DaaBlockV4/GhostdagData evidence. Independent
+// checks bind actual header hash/metadata and supplied references. The v11
+// trusted sub-DAG reconstruction/consensus verification stays external.
+priv fn trusted_checks(c:Coordinator,g:TrustedGate,p:kaspa.pruningimport.Pin)->bool {
+    if !g.externally_validated || !g.finality_checked || !g.applied_in_staging ||
+       g.history.len()==0 || g.history.len()>MAX_TRUSTED || g.metadata.len()==0 ||
+       g.metadata.len()>MAX_TRUSTED || g.bodies.len()==0 || g.bodies.len()>MAX_TRUSTED {return false}
+    let bytes:u64=0
+    let history:Vec<Vec<u8>>=[]
+    for claim in g.history {
+        if claim.wire.len()>MAX_METADATA_BYTES-bytes {return false}
+        bytes+=claim.wire.len()
+        let .Some(w)=decode_claim(claim) else {return false}
+        if contains(history,w.hash) {return false}
+        history.push(w.hash.clone())
+    }
+    if history[0]!=c.genesis || history[history.len()-1]!=p.expected_hash {return false}
+    for root in c.root_points {if !contains(history,root) {return false}}
+    let hashes:Vec<Vec<u8>>=[]
+    let witnesses:Vec<kaspa.peerheader.HeaderWitness>=[]
+    for v in g.metadata {
+        if v.header.wire.len()>MAX_METADATA_BYTES-bytes || v.blues.len()>MAX_TRUSTED ||
+           v.reds.len()>MAX_TRUSTED || v.anticone.len()>MAX_TRUSTED {return false}
+        bytes+=v.header.wire.len()
+        let .Some(w)=decode_claim(v.header) else {return false}
+        if contains(hashes,w.hash) || v.blue_score!=w.header.blue_score || v.blue_work_be!=w.header.blue_work_be ||
+           v.selected_parent.len()!=32 {return false}
+        hashes.push(w.hash.clone())
+        witnesses.push(move w)
+    }
+    if !contains(hashes,p.expected_hash) {return false}
+    for i in 0..g.metadata.len() {
+        let m=g.metadata[i]
+        let h=witnesses[i].header
+        if h.level_counts.len()==0 {
+            if witnesses[i].hash!=c.genesis || !origin(m.selected_parent) {return false}
+        } else {
+            // Narrow supported trusted selected-parent chain: every parent
+            // and named GHOSTDAG reference must be present in supplied data,
+            // unlike upstream pruning of missing entries.
+            if h.level_counts[0]==0 || h.parents[0..32]!=m.selected_parent {return false}
+            let found=false
+            for j in 0..hashes.len() {
+                if hashes[j]==m.selected_parent {
+                    if !less(g.metadata[j].blue_work_be,m.blue_work_be) {return false}
+                    found=true
+                }
+            }
+            if !found {return false}
+        }
+        let seen:Vec<Vec<u8>>=[]
+        for v in m.blues {
+            if v.len()!=32 || v==hashes[i] || !contains(hashes,v) || contains(seen,v) {return false}
+            seen.push(v.clone())
+        }
+        for v in m.reds {
+            if v.len()!=32 || v==hashes[i] || !contains(hashes,v) || contains(seen,v) {return false}
+            seen.push(v.clone())
+        }
+        let sized:Vec<Vec<u8>>=[]
+        for x in m.anticone {
+            if x.hash.len()!=32 || !contains(hashes,x.hash) || contains(sized,x.hash) || x.size.to_u64()>c.k {return false}
+            sized.push(x.hash.clone())
+        }
+    }
+    let bodies:Vec<Vec<u8>>=[]
+    for t in g.bodies {
+        if t.wire.len()>MAX_METADATA_BYTES-bytes || contains(bodies,t.expected_hash) {return false}
+        bytes+=t.wire.len()
+        let .Some(w)=kaspa.peerblockbody.decode_block(t.wire) else {return false}
+        if w.header.hash!=t.expected_hash || !contains(hashes,w.header.hash) {return false}
+        let matched=for header in witnesses {
+            if header.hash==w.header.hash && header.canonical==w.header.canonical {break true}
+        } else {false}
+        if !matched {return false}
+        if bodies.len()==0 && w.header.hash!=p.expected_hash {return false}
+        bodies.push(w.header.hash.clone())
+    }
+    true
+}
+
+pub fn accept_trusted(mut c:Coordinator,g:TrustedGate,now:u64)->Result<kaspa.ibd.Message,Error> {
+    if !(c.phase is .Trusted) {poison(mut c,.WrongPhase);return .Err(.WrongPhase)}
+    if timed(c,now,true) is .Some(e) {poison(mut c,e);return .Err(e)}
+    let .Some(p)=c.pin else {poison(mut c,.Identity);return .Err(.Identity)}
+    if !trusted_checks(c,g,p) {poison(mut c,.TrustedMetadata);return .Err(.TrustedMetadata)}
+    let .Some(orig)=c.original else {poison(mut c,.Locator);return .Err(.Locator)}
+    let .Some(next)=kaspa.ibd.start(orig.protocol,orig.route,now) else {poison(mut c,.Locator);return .Err(.Locator)}
+    c.ordinary=.Some(next.session.clone());c.trusted_blocks=g.bodies.len()
+    c.phase=.StagingLocator;arm(mut c,now,WAIT_MS)
+    .Ok(next.request.clone())
+}
+
+pub fn begin_headers(mut c:Coordinator,ordinary_context_ready:bool,now:u64)->Result<kaspa.ibd.Message,Error> {
+    if !(c.phase is .HeaderReady) || !ordinary_context_ready {poison(mut c,.HeaderGate);return .Err(.HeaderGate)}
+    if timed(c,now,false) is .Some(e) {poison(mut c,e);return .Err(e)}
+    let .Some(s)=c.ordinary.clone() else {poison(mut c,.HeaderGate);return .Err(.HeaderGate)}
+    let .Some(msg)=kaspa.ibd.begin_headers(mut s,true,c.relay,now) else {poison(mut c,.HeaderGate);return .Err(.HeaderGate)}
+    c.ordinary=.Some(move s);c.phase=.Headers;c.last_ms=now
+    .Ok(move msg)
+}
+pub fn receive_headers(mut c:Coordinator,msg:kaspa.ibd.Message,now:u64)->Result<(),Error> {
+    if !(c.phase is .Headers) {poison(mut c,.WrongPhase);return .Err(.WrongPhase)}
+    if timed(c,now,false) is .Some(e) {poison(mut c,e);return .Err(e)}
+    let .Some(s)=c.ordinary.clone() else {poison(mut c,.HeaderGate);return .Err(.HeaderGate)}
+    if kaspa.ibd.receive_headers(mut s,msg,now).is_none() {poison(mut c,.HeaderGate);return .Err(.HeaderGate)}
+    c.phase=if s.phase is .HeadersAck {.HeaderAck} else if s.phase is .HeaderGate {.HeaderGate}
+        else if s.phase is .ConsensusGate {.ConsensusGate} else {.Headers}
+    c.ordinary=.Some(move s);c.last_ms=now
+    .Ok(())
+}
+pub fn acknowledge_headers(mut c:Coordinator,now:u64)->Result<kaspa.ibd.Message,Error> {
+    if !(c.phase is .HeaderAck) {poison(mut c,.WrongPhase);return .Err(.WrongPhase)}
+    if timed(c,now,false) is .Some(e) {poison(mut c,e);return .Err(e)}
+    let .Some(s)=c.ordinary.clone() else {poison(mut c,.HeaderGate);return .Err(.HeaderGate)}
+    let .Some(msg)=kaspa.ibd.acknowledge_headers(mut s,now) else {poison(mut c,.HeaderGate);return .Err(.HeaderGate)}
+    c.ordinary=.Some(move s);c.phase=.Headers;c.last_ms=now
+    .Ok(move msg)
+}
+pub fn after_headers(mut c:Coordinator,g:kaspa.ibd.HeaderGate,now:u64)->Result<Option<kaspa.ibd.Message>,Error> {
+    if !(c.phase is .HeaderGate) {poison(mut c,.WrongPhase);return .Err(.WrongPhase)}
+    if timed(c,now,false) is .Some(e) {poison(mut c,e);return .Err(e)}
+    let .Some(s)=c.ordinary.clone() else {poison(mut c,.HeaderGate);return .Err(.HeaderGate)}
+    let .Some(r)=kaspa.ibd.after_headers(mut s,g,now) else {poison(mut c,.HeaderGate);return .Err(.HeaderGate)}
+    c.phase=if s.phase is .ConsensusGate {.ConsensusGate} else {.Headers}
+    c.ordinary=.Some(move s);c.last_ms=now
+    .Ok(r.next.clone())
+}
+pub fn confirm_header_stage(mut c:Coordinator,g:HeaderStageGate,now:u64)->Result<(),Error> {
+    if !(c.phase is .ConsensusGate) || !g.all_headers_consensus_checked || !g.staging_timestamps_checked {
+        poison(mut c,.HeaderGate);return .Err(.HeaderGate)
+    }
+    if timed(c,now,false) is .Some(e) {poison(mut c,e);return .Err(e)}
+    let .Some(p)=c.pin else {poison(mut c,.Identity);return .Err(.Identity)}
+    if g.staged_pruning_point!=p.expected_hash {poison(mut c,.WrongPoint);return .Err(.WrongPoint)}
+    let .Some(s)=c.ordinary.clone() else {poison(mut c,.HeaderGate);return .Err(.HeaderGate)}
+    if !kaspa.ibd.allow_body_fetch(mut s,true) {poison(mut c,.HeaderGate);return .Err(.HeaderGate)}
+    c.ordinary=.Some(move s);c.phase=.SmtGate;c.last_ms=now
+    .Ok(())
+}
+pub fn begin_utxo(mut c:Coordinator,ready:kaspa.pruningstream.Ready,now:u64)
+    ->Result<kaspa.peerstream.Envelope,Error> {
+    if !(c.phase is .SmtGate) || c.trusted_blocks==0 {poison(mut c,.SmtGate);return .Err(.SmtGate)}
+    if timed(c,now,false) is .Some(e) {poison(mut c,e);return .Err(e)}
+    let .Some(p)=c.pin else {poison(mut c,.Identity);return .Err(.Identity)}
+    let .Some(s)=c.original else {poison(mut c,.Locator);return .Err(.Locator)}
+    let opened=kaspa.pruningstream.start_from_ibd(s,p,ready,now)
+    if opened is .Err(e) {poison(mut c,.StateStream(e));return .Err(.StateStream(e))}
+    let .Ok(x)=opened else {poison(mut c,.SmtGate);return .Err(.SmtGate)}
+    c.utxo=.Some(x.session.clone());c.phase=.Utxo;c.last_ms=now
+    .Ok(x.request.clone())
+}
+pub fn receive_utxo(mut c:Coordinator,msg:kaspa.peerstream.Envelope,current_point:[u8],now:u64)
+    ->Result<kaspa.pruningstream.Event,Error> {
+    if !(c.phase is .Utxo) {poison(mut c,.WrongPhase);return .Err(.WrongPhase)}
+    if timed(c,now,false) is .Some(e) {poison(mut c,e);return .Err(e)}
+    let .Some(s)=c.utxo.clone() else {poison(mut c,.Incomplete);return .Err(.Incomplete)}
+    let result=kaspa.pruningstream.receive(mut s,msg,current_point,now)
+    if result is .Err(e) {poison(mut c,.StateStream(e));return .Err(.StateStream(e))}
+    let .Ok(ev)=result else {poison(mut c,.Incomplete);return .Err(.Incomplete)}
+    c.utxo=.Some(move s);c.last_ms=now
+    if ev is .DoneEvidence {c.phase=.BodiesReady}
+    .Ok(ev)
+}
+pub fn next_utxo(mut c:Coordinator,current_point:[u8],now:u64)->Result<kaspa.peerstream.Envelope,Error> {
+    if !(c.phase is .Utxo) {poison(mut c,.WrongPhase);return .Err(.WrongPhase)}
+    if timed(c,now,false) is .Some(e) {poison(mut c,e);return .Err(e)}
+    let .Some(s)=c.utxo.clone() else {poison(mut c,.Incomplete);return .Err(.Incomplete)}
+    let result=kaspa.pruningstream.request_next(mut s,current_point,now)
+    if result is .Err(e) {poison(mut c,.StateStream(e));return .Err(.StateStream(e))}
+    let .Ok(m)=result else {poison(mut c,.Incomplete);return .Err(.Incomplete)}
+    c.utxo=.Some(move s);c.last_ms=now
+    .Ok(move m)
+}
+
+pub fn begin_bodies(mut c:Coordinator,headers:[Vec<u8>],independently_vetted:bool,now:u64)
+    ->Result<kaspa.ibd.Message,Error> {
+    if !(c.phase is .BodiesReady) || !independently_vetted {poison(mut c,.BodyGate);return .Err(.BodyGate)}
+    if timed(c,now,false) is .Some(e) {poison(mut c,e);return .Err(e)}
+    let .Some(s)=c.ordinary.clone() else {poison(mut c,.BodyGate);return .Err(.BodyGate)}
+    let .Some(m)=kaspa.ibd.begin_body_batch(mut s,headers,now) else {poison(mut c,.BodyGate);return .Err(.BodyGate)}
+    c.ordinary=.Some(move s);c.phase=.Bodies;c.last_ms=now
+    .Ok(move m)
+}
+pub fn receive_body(mut c:Coordinator,msg:kaspa.ibd.Message,now:u64)->Result<Vec<u8>,Error> {
+    if !(c.phase is .Bodies) {poison(mut c,.WrongPhase);return .Err(.WrongPhase)}
+    if timed(c,now,false) is .Some(e) {poison(mut c,e);return .Err(e)}
+    let .Some(s)=c.ordinary.clone() else {poison(mut c,.BodyGate);return .Err(.BodyGate)}
+    let .Some(r)=kaspa.ibd.receive_body(mut s,msg,now) else {poison(mut c,.BodyGate);return .Err(.BodyGate)}
+    c.phase=if s.phase is .BatchEvidence {.BatchGate} else {.Bodies}
+    c.ordinary=.Some(move s);c.last_ms=now
+    .Ok(r.matched_block_hash.clone())
+}
+pub fn complete_batch(mut c:Coordinator,independently_validated:bool,now:u64)->Result<(),Error> {
+    if !(c.phase is .BatchGate) || !independently_validated {poison(mut c,.BodyGate);return .Err(.BodyGate)}
+    if timed(c,now,false) is .Some(e) {poison(mut c,e);return .Err(e)}
+    let .Some(s)=c.ordinary.clone() else {poison(mut c,.BodyGate);return .Err(.BodyGate)}
+    if !kaspa.ibd.complete_batch(mut s,true) {poison(mut c,.BodyGate);return .Err(.BodyGate)}
+    c.ordinary=.Some(move s);c.phase=.BodiesReady;c.last_ms=now
+    .Ok(())
+}
+pub fn finish(mut c:Coordinator,local_missing_lists_exhausted:bool,current_point:[u8],now:u64)->Result<(),Error> {
+    if !(c.phase is .BodiesReady) || !local_missing_lists_exhausted {poison(mut c,.Incomplete);return .Err(.Incomplete)}
+    if timed(c,now,false) is .Some(e) {poison(mut c,e);return .Err(e)}
+    let .Some(p)=c.pin else {poison(mut c,.Identity);return .Err(.Identity)}
+    if current_point!=p.expected_hash {poison(mut c,.WrongPoint);return .Err(.WrongPoint)}
+    let .Some(u)=c.utxo else {poison(mut c,.Incomplete);return .Err(.Incomplete)}
+    if !(kaspa.pruningstream.phase(u) is .CompleteEvidence) ||
+       kaspa.pruningstream.verified_root(u)!=.Some(p.expected_commitment.clone()) {
+        poison(mut c,.Incomplete);return .Err(.Incomplete)
+    }
+    let .Some(s)=c.ordinary.clone() else {poison(mut c,.BodyGate);return .Err(.BodyGate)}
+    if !kaspa.ibd.finish(mut s,true) {poison(mut c,.BodyGate);return .Err(.BodyGate)}
+    c.ordinary=.Some(move s);c.phase=.CompleteEvidence;c.last_ms=now
+    .Ok(())
+}
+// Deterministic polling of waiting phases. Underlying prior sessions
+// own ordinary/UTXO receive deadlines; local validation gates do not model
+// network wait. Proof typed bundle gets 10 minutes, trusted bundle 120s.
+pub fn poll_timeout(mut c:Coordinator,now:u64)->bool {
+    if c.phase is .Failed || c.phase is .CompleteEvidence {return false}
+    if timed(c,now,c.phase is .Proof || c.phase is .Trusted) is .Some(e) {
+        poison(mut c,e);return true
+    }
+    if c.phase is .Locator {
+        let .Some(s)=c.original.clone() else {poison(mut c,.Locator);return true}
+        if kaspa.ibd.timeout(mut s,now) {poison(mut c,.Timeout);return true}
+        c.original=.Some(move s)
+    } else if c.phase is .StagingLocator || c.phase is .Headers || c.phase is .Bodies {
+        let .Some(s)=c.ordinary.clone() else {poison(mut c,.Incomplete);return true}
+        if kaspa.ibd.timeout(mut s,now) {poison(mut c,.Timeout);return true}
+        c.ordinary=.Some(move s)
+    } else if c.phase is .Utxo {
+        let .Some(s)=c.utxo.clone() else {poison(mut c,.Incomplete);return true}
+        if kaspa.pruningstream.timeout(mut s,now) {
+            if kaspa.pruningstream.failed_reason(s) is .Some(e) {poison(mut c,.StateStream(e))}
+            else {poison(mut c,.Timeout)}
+            return true
+        }
+        c.utxo=.Some(move s)
+    }
+    c.last_ms=now
+    false
+}
+pub fn interrupt(mut c:Coordinator) {poison(mut c,.Interrupted)}
+pub fn publish(path:str,c:Coordinator,current_point:[u8])->Result<kaspa.pruningimport.Verified,Error> needs {std.sys.Fs} {
+    if !(c.phase is .CompleteEvidence) {return .Err(.Incomplete)}
+    let .Some(s)=c.utxo.clone() else {return .Err(.Incomplete)}
+    let result=kaspa.pruningstream.publish(path,s,current_point)
+    if result is .Err(e) {return .Err(.StateStream(e))}
+    let .Ok(v)=result else {return .Err(.Incomplete)}
+    .Ok(move v)
+}

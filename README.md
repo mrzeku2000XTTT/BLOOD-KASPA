@@ -15,7 +15,7 @@ blood test --engine native
 blood lint
 ```
 
-Use `python3 blood-port/cli-replay/fetch_public_corpus.py` from the repository root to retrieve checksum-pinned public reference fixtures and test-oracle inputs. The Rust opcode source and protobuf files are reference inputs only, never execution dependencies. See [CLI replay instructions](blood-port/cli-replay/README-v0.9.md). For corpus replay, obtain the public `testing/integration/testdata` fixtures from the [pinned upstream repository](https://github.com/kaspanet/rusty-kaspa/tree/2607c4629fe3eddad4e957247c6955358fc96e04). The source-only snapshot omits personal test receipts, compiler caches and compiled artifacts; the unrelated historical test receipt case is excluded. The verified private v0.9 checkpoint passed 494 tests in each of VM and native Linux, including coverage reused across packages. The updated public core passed 331/331 VM and native Linux cases, with zero lint findings. The separately published v0.10 development modules have their own verification and explicit limitations.
+Use `python3 blood-port/cli-replay/fetch_public_corpus.py` from the repository root to retrieve checksum-pinned public reference fixtures and test-oracle inputs. The Rust opcode source and protobuf files are reference inputs only, never execution dependencies. See [CLI replay instructions](blood-port/cli-replay/README-v0.9.md). For corpus replay, obtain the public `testing/integration/testdata` fixtures from the [pinned upstream repository](https://github.com/kaspanet/rusty-kaspa/tree/2607c4629fe3eddad4e957247c6955358fc96e04). The source-only snapshot omits personal test receipts, compiler caches and compiled artifacts; the unrelated historical test receipt case is excluded. The verified private v0.9 checkpoint passed 494 tests in each of VM and native Linux, including coverage reused across packages. The updated public core passed 332/332 VM and native Linux cases, with zero lint findings. The separately published v0.10 development modules have their own verification and explicit limitations.
 
 ## Current v0.10 development modules
 
@@ -28,6 +28,17 @@ Use `python3 blood-port/cli-replay/fetch_public_corpus.py` from the repository r
 - [Unsigned wallet CLI](blood-port/core-workspace/node-cli/WALLET-CLI.md): public-address inspection and draft construction only.
 
 Further v0.10 work includes [body isolation](blood-port/block-body-validation/README.md), [DAA score/window](blood-port/daa-score-window/README.md), [virtual-chain updates](blood-port/virtual-chain-state/README.md), [UTXO revision replay](blood-port/storage-revision-replay/README.md), [header/body CLI integration](blood-port/core-workspace/node-cli/ISOLATION-CLI.md), [composed DAA validation](blood-port/daa-consensus-check/README.md), [script hash/sighash primitives](blood-port/script-crypto/README.md), and [peer sync payloads](blood-port/peer-sync-messages/README.md).
+
+Latest integration: the native CLI now checks the header and body **of the same block**; 237 complete public Testnet-10 blocks and 576 transactions passed, with 14 incomplete API projections excluded before replay. [Reproducible 10-block fixture](blood-port/cli-replay/public-tn10-same-block/vectors.json), [batch report](blood-port/cli-replay/public-tn10-same-block/batch-replay-report.json), and [CLI smoke harness](blood-port/cli-replay/smoke_same_block.py).
+
+Further tested modules:
+- [Contextual header checks](blood-port/contextual-header-validation/README.md)
+- [Pruning-point chain](blood-port/pruning-point-chain/README.md)
+- [DAA cache reconstruction](blood-port/daa-cache-reconstruction/README.md)
+- [Past median time window](blood-port/past-median-time-window/README.md)
+- [P2P header transport](blood-port/peer-header-transport/README.md)
+- [Pure Blood Schnorr/ECDSA verification](blood-port/signature-verification/README.md)
+- [Write-ahead journal](blood-port/storage-journal/README.md) (1,072 simulated recovery checks)
 
 These are separately bounded implementations, not an integrated live node. See [full migration roadmap](blood-port/KIP1-BLOOD-ROADMAP.md) and [upstream 70-crate inventory](blood-port/upstream-crates-v2.3.0.json).
 

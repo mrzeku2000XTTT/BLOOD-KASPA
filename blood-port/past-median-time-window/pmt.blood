@@ -1,0 +1,219 @@
+// Offline PMT window calculation over explicitly trusted linked summaries.
+namespace kaspa.pmt_window
+
+pub struct Record {
+    pub block_id: Vec<u8>,
+    pub blue_work_be: Vec<u8>,
+    pub blue_score: u64,
+    pub daa_score: u64,
+    pub timestamp_ms: u64
+}
+pub struct Snapshot {
+    pub block: Record,
+    pub selected_parent: Record,
+    pub mergeset_without_parent: Vec<Record>
+}
+@derive(Copy)
+pub enum StopReason { Cache, Genesis, FullAtOrigin, WorkCutoff }
+pub struct PmtResult {
+    pub timestamp_ms: u64,
+    pub selected_parent_fallback: bool,
+    pub window: Vec<Record>,
+    pub centered_frame: Vec<u64>,
+    pub visited_snapshots: u64,
+    pub processed_rows: u64,
+    pub reason: StopReason
+}
+fn bytes_copy(v:Vec<u8>)->Vec<u8> {
+    let out:Vec<u8>=[]
+    for b in v {out.push(b)}
+    out
+}
+fn copy_record(r:Record)->Record {
+    Record {block_id:bytes_copy(r.block_id),blue_work_be:bytes_copy(r.blue_work_be),
+            blue_score:r.blue_score,daa_score:r.daa_score,timestamp_ms:r.timestamp_ms}
+}
+fn valid(r:Record)->bool {
+    if r.block_id.len()!=32 || r.blue_work_be.len()!=24 { return false }
+    let zero=true
+    let origin=true
+    for b in r.block_id {if b!=0 {zero=false}; if b!=254 {origin=false}}
+    !zero && !origin
+}
+fn is_origin(r:Record)->bool {r.block_id==Vec.filled(32,254u8)}
+fn main_genesis()->Vec<u8> {
+    [0x58,0xc2,0xd4,0x19,0x9e,0x21,0xf9,0x10,0xd1,0x57,0x1d,0x11,0x49,0x69,0xce,0xce,0xf4,0x8f,0x09,0xf9,0x34,0xd4,0x2c,0xcb,0x6a,0x28,0x1a,0x15,0x86,0x8f,0x29,0x99]
+}
+fn tn_genesis()->Vec<u8> {
+    [0xf8,0x96,0xa3,0x03,0x48,0x73,0xbe,0x17,0x39,0xfc,0x43,0x59,0x23,0x68,0x99,0xfd,0x3d,0x65,0xd2,0xbc,0x94,0xf9,0x78,0x0d,0xf0,0xd0,0xda,0x3e,0xb1,0xcc,0x43,0x70]
+}
+fn compare_be(a:Vec<u8>,b:Vec<u8>)->std.Ordering {
+    for i in 0..a.len() {
+        if a[i]>b[i] { return .Greater }
+        if a[i]<b[i] { return .Less }
+    }
+    .Equal
+}
+fn descending(a:Record,b:Record)->std.Ordering {
+    let work=compare_be(b.blue_work_be,a.blue_work_be)
+    if work is .Equal {return compare_be(b.block_id,a.block_id)}
+    work
+}
+fn better(a:Record,b:Record)->bool {descending(a,b) is .Less}
+fn retainable(window:Vec<Record>,r:Record)->bool {
+    window.len()<27 || !(descending(r,window[window.len()-1]) is .Greater)
+}
+fn equal_record(a:Record,b:Record)->bool {
+    a.block_id==b.block_id && a.blue_work_be==b.blue_work_be && a.blue_score==b.blue_score &&
+    a.daa_score==b.daa_score && a.timestamp_ms==b.timestamp_ms
+}
+fn ordinary(s:Snapshot,genesis:Vec<u8>)->bool {
+    let p=s.selected_parent
+    if !valid(s.block) || !valid(p) || s.block.block_id==genesis || s.block.block_id==p.block_id ||
+       s.mergeset_without_parent.len()>247 || s.block.blue_score<=p.blue_score ||
+       !(compare_be(s.block.blue_work_be,p.blue_work_be) is .Greater) { return false }
+    for r in s.mergeset_without_parent {
+        if !valid(r) || r.block_id==genesis || descending(p,r) is .Greater {return false}
+    }
+    true
+}
+fn genesis_edge(s:Snapshot,genesis:Vec<u8>,genesis_score:u64,genesis_timestamp:u64)->bool {
+    let p=s.selected_parent
+    valid(s.block) && s.block.block_id!=genesis && p.block_id==genesis &&
+    p.blue_work_be==Vec.filled(24,0u8) && p.blue_score==0 && p.daa_score==genesis_score &&
+    p.timestamp_ms==genesis_timestamp && s.block.daa_score==genesis_score && s.block.blue_score==1 &&
+    s.mergeset_without_parent.len()==0
+}
+fn mark_rows(mut seen:Set<Vec<u8>>,s:Snapshot)->bool {
+    if !seen.insert(bytes_copy(s.selected_parent.block_id)) {return false}
+    for r in s.mergeset_without_parent {
+        if !seen.insert(bytes_copy(r.block_id)) {return false}
+    }
+    true
+}
+// PMT uses DAA eligibility threshold based on the DIFFICULTY full window,
+// not the 27x100 PMT interval. PMT sample rate is 100 blocks.
+fn samples(s:Snapshot)->Option<Vec<Record>> {
+    let p=s.selected_parent
+    let threshold=if s.block.blue_score<26440 {0} else {s.block.blue_score-26440}
+    let rest:Vec<Record>=[]
+    for r in s.mergeset_without_parent {rest.push(copy_record(r))}
+    rest.sort_by(descending)
+    let all:Vec<Record>=[copy_record(p)]
+    for r in rest {all.push(copy_record(r))}
+    let out:Vec<Record>=[]
+    let index:u64=0
+    for r in all {
+        if r.blue_score>=threshold {
+            index+=1
+            if index>std.u64.MAX-p.daa_score {return .None}
+            if (p.daa_score+index)%100==0 {out.push(copy_record(r))}
+        }
+    }
+    if s.block.daa_score!=p.daa_score+index {return .None}
+    .Some(move out)
+}
+fn aggregate(window:Vec<Record>,fallback:u64,visited:u64,processed:u64,reason:StopReason)->Option<PmtResult> {
+    if window.len()>27 {return .None}
+    let retained:Vec<Record>=[]
+    for r in window {retained.push(copy_record(r))}
+    if retained.len()==0 {
+        return .Some(PmtResult {timestamp_ms:fallback,selected_parent_fallback:true,
+            window:move retained,centered_frame:[],visited_snapshots:visited,processed_rows:processed,reason:reason})
+    }
+    let times:Vec<u64>=[]
+    for r in retained {times.push(r.timestamp_ms)}
+    times.sort()
+    let width=if times.len()<11 {times.len()} else {11}
+    // Upper of the two possible centered slices, ties rounded half-up.
+    let end=(times.len()+width+1)/2
+    let center:Vec<u64>=[]
+    let sum:u64=0
+    for i in end-width..end {
+        if times[i]>std.u64.MAX-sum {return .None}
+        sum+=times[i]
+        center.push(times[i])
+    }
+    if width/2>std.u64.MAX-sum {return .None}
+    let result=(sum+width/2)/width
+    .Some(PmtResult {timestamp_ms:result,selected_parent_fallback:false,
+          window:move retained,centered_frame:move center,visited_snapshots:visited,
+          processed_rows:processed,reason:reason})
+}
+
+fn from_cache(s:Snapshot,cache:Vec<Record>,complete:bool,genesis:Vec<u8>,genesis_score:u64,genesis_timestamp:u64)->Option<PmtResult> {
+    if cache.len()>27 {return .None}
+    if s.selected_parent.block_id==genesis {
+        if !genesis_edge(s,genesis,genesis_score,genesis_timestamp) || cache.len()!=0 {return .None}
+        return aggregate([],genesis_timestamp,1,1,.Genesis)
+    }
+    if !complete || !ordinary(s,genesis) {return .None}
+    let seen:Set<Vec<u8>>=Set.new<Vec<u8>>()
+    if !seen.insert(bytes_copy(s.block.block_id)) || !mark_rows(mut seen,s) {return .None}
+    let window:Vec<Record>=[]
+    for r in cache {
+        if !valid(r) || r.block_id==genesis || !seen.insert(bytes_copy(r.block_id)) {return .None}
+        window.push(copy_record(r))
+    }
+    window.sort_by(descending)
+    let .Some(local)=samples(s) else {return .None}
+    for r in local { window.insert_top_k(copy_record(r),27,better) }
+    aggregate(window,s.selected_parent.timestamp_ms,1,s.mergeset_without_parent.len()+1,.Cache)
+}
+fn reconstruct(steps:Vec<Snapshot>,genesis:Vec<u8>,genesis_score:u64,genesis_timestamp:u64)->Option<PmtResult> {
+    if steps.len()==0 || steps.len()>8192 {return .None}
+    let s=steps[0]
+    let fallback=s.selected_parent.timestamp_ms
+    if s.selected_parent.block_id==genesis {
+        if !genesis_edge(s,genesis,genesis_score,genesis_timestamp) {return .None}
+        return aggregate([],fallback,1,1,.Genesis)
+    }
+    if !ordinary(s,genesis) {return .None}
+    let seen:Set<Vec<u8>>=Set.new<Vec<u8>>()
+    if !seen.insert(bytes_copy(s.block.block_id)) || !mark_rows(mut seen,s) {return .None}
+    let .Some(first)=samples(s) else {return .None}
+    let window:Vec<Record>=[]
+    for r in first {window.insert_top_k(copy_record(r),27,better)}
+    let rows=s.mergeset_without_parent.len()+1
+    for i in 1..steps.len() {
+        let prev=steps[i-1]
+        let cur=steps[i]
+        if !valid(cur.block) || !equal_record(prev.selected_parent,cur.block) {return .None}
+        if is_origin(cur.selected_parent) {
+            if cur.selected_parent.blue_work_be.len()!=24 || cur.mergeset_without_parent.len()!=0 || window.len()!=27 {return .None}
+            return aggregate(window,fallback,i+1,rows,.FullAtOrigin)
+        }
+        if cur.selected_parent.block_id==genesis {
+            if !genesis_edge(cur,genesis,genesis_score,genesis_timestamp) {return .None}
+            return aggregate(window,fallback,i+1,rows,.Genesis)
+        }
+        if !ordinary(cur,genesis) || seen.contains(cur.selected_parent.block_id) {return .None}
+        if !retainable(window,cur.selected_parent) {return aggregate(window,fallback,i+1,rows,.WorkCutoff)}
+        let add=cur.mergeset_without_parent.len()+1
+        if add>32768-rows || !mark_rows(mut seen,cur) {return .None}
+        rows+=add
+        let .Some(local)=samples(cur) else {return .None}
+        for r in local {
+            if !retainable(window,r) {break}
+            window.insert_top_k(copy_record(r),27,better)
+        }
+    }
+    .None
+}
+
+pub fn mainnet_from_cache(s:Snapshot,cache:Vec<Record>,complete:bool)->Option<PmtResult> {
+    from_cache(s,cache,complete,main_genesis(),1312860,1637609671037)
+}
+pub fn testnet10_from_cache(s:Snapshot,cache:Vec<Record>,complete:bool)->Option<PmtResult> {
+    from_cache(s,cache,complete,tn_genesis(),0,0x17c5f62fbb6)
+}
+pub fn mainnet_reconstruct(steps:Vec<Snapshot>)->Option<PmtResult> {
+    reconstruct(steps,main_genesis(),1312860,1637609671037)
+}
+pub fn testnet10_reconstruct(steps:Vec<Snapshot>)->Option<PmtResult> {
+    reconstruct(steps,tn_genesis(),0,0x17c5f62fbb6)
+}
+// Exact lower-bound comparison is strict. No other timestamp policy checked.
+pub fn passes_lower_bound(r:PmtResult,declared_timestamp_ms:u64)->bool {
+    declared_timestamp_ms>r.timestamp_ms
+}

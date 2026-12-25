@@ -1,0 +1,265 @@
+// Conditional MLS comparison. Only consume privately recomputed level
+// records, after requiring caller-trusted base binding and DAA evidence.
+// A positive receipt is never a network/import authorization.
+namespace kaspa.pruningproofstructure
+
+pub struct ProofInput {
+    pool:Vec<u8>,headers:Vec<HeaderMeta>,bits:Vec<u32>,proof:Vec<ProofRows>,genesis_id:u64
+}
+pub struct DaaWitness {hash:Vec<u8>,expected_bits:u32}
+pub struct TrustedContext {
+    genesis_hash:Vec<u8>,
+    defender_pruning_point:Vec<u8>,
+    defender_proof_digest:Vec<u8>,
+    defender_daa:Vec<DaaWitness>,
+    challenger_daa:Vec<DaaWitness>,
+    defender_relay_work_be:Vec<u8>,
+    challenger_claimed_relay_work_be:Vec<u8>,
+    max_level:u64,m:u64,max_parents:u64,k:u64
+}
+@derive(Copy)
+pub enum CompareError {
+    MissingBaseProof,
+    MissingTrustedContext,
+    InvalidTrustedContext,
+    InvalidBaseBinding,
+    MissingDefenderDaa,
+    MissingChallengerDaa,
+    DefenderDaaMismatch,
+    ChallengerDaaMismatch,
+    ConflictingSharedHeader,
+    DefenderInvalid(DeriveError),
+    ChallengerInvalid(DeriveError),
+    InvalidWork,
+    InvalidChain
+}
+@derive(Copy)
+pub enum ComparisonReason {
+    SuperiorCommonWork,
+    InsufficientBlueWork,
+    DefenderGenesis,
+    SuperiorHigherThreshold,
+    NotEnoughHeaders
+}
+pub struct ComparisonReceipt {
+    superior:bool,
+    reason:ComparisonReason,
+    level:u64, // ORIGIN_PARENT if not a level-specific result
+    common_hash:Vec<u8>, // empty if no common level case
+    defender_period_work:Vec<u8>,challenger_period_work:Vec<u8>,
+    defender_level_diff:Vec<u8>,challenger_level_diff:Vec<u8>,
+    defender_total:Vec<u8>,challenger_total:Vec<u8>
+}
+fn append64(mut out:Vec<u8>,v:u64) {
+    for j in 0..8{out.push(((v>>(8*j))&255).to_u8())}
+}
+fn append64s(mut out:Vec<u8>,v:[u64]) {
+    append64(mut out,v.len())
+    for x in v{append64(mut out,x)}
+}
+fn bytes_append(mut out:Vec<u8>,v:[u8]) {
+    append64(mut out,v.len())
+    for b in v{out.push(b)}
+}
+fn valid_side_bounds(s:ProofInput,max:u64,max_parents:u64)->bool {
+    if s.bits.len()!=s.headers.len()||max>=MAX_LEVELS||s.proof.len()!=max+1{return false}
+    if validate_meta(s.pool,s.headers,s.genesis_id,max,max_parents) is .Err(_){return false}
+    let total:u64=0
+    for l in s.proof {
+        if l.headers.len()==0||l.headers.len()>MAX_HEADERS||l.headers.len()>MAX_LEVEL_OCCURRENCES-total{return false}
+        total+=l.headers.len()
+        for r in l.headers{if r>=s.headers.len(){return false}}
+    }
+    true
+}
+// Local binding of exact representation of the defender supplied by a
+// trusted local store. Unkeyed digest is a reference, NOT authentication.
+pub fn proof_digest(s:ProofInput,max:u64,max_parents:u64)->Option<Vec<u8>> {
+    if !valid_side_bounds(s,max,max_parents){return .None}
+    let out:Vec<u8>=[75,66,80,82,70,48,48,49] // KBPRF001
+    append64(mut out,s.genesis_id)
+    bytes_append(mut out,s.pool)
+    append64(mut out,s.headers.len())
+    for i in 0..s.headers.len() {
+        let h=s.headers[i]
+        for v in [h.hash_id,h.level,h.blue_score,h.daa_score,s.bits[i].to_u64()]{append64(mut out,v)}
+        bytes_append(mut out,h.work_be)
+        append64s(mut out,h.offsets)
+        append64s(mut out,h.parents)
+    }
+    append64(mut out,s.proof.len())
+    for p in s.proof{append64s(mut out,p.headers)}
+    .Some(copy_bytes(std.crypto.sha256(out)))
+}
+fn hash_at(s:ProofInput,header:u64)->Vec<u8> {row_hash(s.pool,s.headers[header])}
+fn genesis_at(s:ProofInput)->Vec<u8> {proof_hash(s.pool,s.genesis_id)}
+fn valid_daa(s:ProofInput,w:[DaaWitness])->bool {
+    if w.len()!=s.headers.len(){return false}
+    for row in 0..s.headers.len() {
+        let want=hash_at(s,row)
+        let seen:u64=0
+        for cert in w {
+            if cert.hash.len()!=32{return false}
+            if cert.hash==want {
+                if cert.expected_bits!=s.bits[row]{return false}
+                seen+=1
+            }
+        }
+        if seen!=1{return false}
+    }
+    true
+}
+fn same_header(a:ProofInput,i:u64,b:ProofInput,j:u64)->bool {
+    let x=a.headers[i]
+    let y=b.headers[j]
+    if x.level!=y.level||x.blue_score!=y.blue_score||x.daa_score!=y.daa_score||x.work_be!=y.work_be
+        ||a.bits[i]!=b.bits[j]||x.offsets!=y.offsets||x.parents.len()!=y.parents.len(){return false}
+    for k in 0..x.parents.len() {
+        if proof_hash(a.pool,x.parents[k])!=proof_hash(b.pool,y.parents[k]){return false}
+    }
+    true
+}
+fn consistent_shared(a:ProofInput,b:ProofInput)->bool {
+    for i in 0..a.headers.len() {
+        let raw=hash_at(a,i)
+        for j in 0..b.headers.len() {
+            if raw==hash_at(b,j)&&!same_header(a,i,b,j){return false}
+        }
+    }
+    true
+}
+fn subtract(a:[u8],b:[u8])->Vec<u8> {
+    let out=zeros(24)
+    if cmp(a,b)<0{return move out}
+    let borrow:u64=0
+    for j in 0..24 {
+        let i=23-j
+        let x=a[i].to_u64()
+        let y=b[i].to_u64()+borrow
+        if x<y {
+            out[i]=(x+256-y).to_u8()
+            borrow=1
+        } else {
+            out[i]=(x-y).to_u8()
+            borrow=0
+        }
+    }
+    move out
+}
+fn add_sat(a:[u8],b:[u8])->Vec<u8> {
+    let out=zeros(24)
+    let carry:u64=0
+    for j in 0..24 {
+        let i=23-j
+        let sum=a[i].to_u64()+b[i].to_u64()+carry
+        out[i]=(sum&255).to_u8()
+        carry=sum>>8
+    }
+    if carry!=0 {
+        for j in 0..24{out[j]=255}
+    }
+    move out
+}
+fn level_pos(level:DerivedLevel,header:u64)->Option<u64> {
+    for j in 0..level.rows.len(){if level.rows[j].header==header{return .Some(j)}}
+    .None
+}
+@derive(Copy)
+struct Common {defender:u64,challenger:u64}
+// Source: walk challenger selected chain; defender only has to contain
+// common header anywhere at same proof level, not on defender's chain.
+fn common_ancestor(a:ProofInput,defender:DerivedLevel,b:ProofInput,challenger:DerivedLevel)->Option<Common> {
+    let current=challenger.rows.len()-1
+    for step in 0..challenger.rows.len() {
+        let row=challenger.rows[current]
+        let raw=hash_at(b,row.header)
+        for j in 0..defender.rows.len() {
+            if hash_at(a,defender.rows[j].header)==raw{return .Some(Common {defender:j,challenger:current})}
+        }
+        if row.selected_parent==ORIGIN_PARENT{return .None}
+        let .Some(next)=level_pos(challenger,row.selected_parent) else {return .None}
+        current=next
+    }
+    .None
+}
+fn simple(superior:bool,reason:ComparisonReason,level:u64,defender_period:[u8],challenger_period:[u8])->ComparisonReceipt {
+    ComparisonReceipt {superior:superior,reason:reason,level:level,common_hash:[],
+        defender_period_work:copy_bytes(defender_period),challenger_period_work:copy_bytes(challenger_period),
+        defender_level_diff:zeros(24),challenger_level_diff:zeros(24),defender_total:zeros(24),challenger_total:zeros(24)}
+}
+// Only internal function accepts derived proofs. Source decision order is
+// important: first qualifying common ancestor in ASCENDING level order
+// decides immediately, including failure; no second chance at later level.
+fn compare_levels(a:ProofInput,da:DerivedProof,b:ProofInput,db:DerivedProof,c:TrustedContext)->ComparisonReceipt {
+    let defender_period=subtract(c.defender_relay_work_be,a.headers[da.structure.pruning_point].work_be)
+    let challenger_period=subtract(c.challenger_claimed_relay_work_be,b.headers[db.structure.pruning_point].work_be)
+    let levels=da.levels.len()
+    for level in 0..levels {
+        let defender=da.levels[level]
+        let challenger=db.levels[level]
+        let ct=challenger.rows[challenger.rows.len()-1]
+        if ct.blue_score<2*c.m{continue}
+        if common_ancestor(a,defender,b,challenger) is .Some(shared) {
+            let dt=defender.rows[defender.rows.len()-1]
+            let dc=defender.rows[shared.defender]
+            let cc=challenger.rows[shared.challenger]
+            let dd=subtract(dt.blue_work_be,dc.blue_work_be)
+            let cd=subtract(ct.blue_work_be,cc.blue_work_be)
+            let dtotal=add_sat(dd,defender_period)
+            let ctotal=add_sat(cd,challenger_period)
+            let superior=cmp(ctotal,dtotal)>0
+            let reason=ComparisonReason.InsufficientBlueWork
+            if superior{reason=.SuperiorCommonWork}
+            return ComparisonReceipt {superior:superior,reason:reason,level:level,common_hash:hash_at(b,cc.header),
+                defender_period_work:move defender_period,challenger_period_work:move challenger_period,
+                defender_level_diff:move dd,challenger_level_diff:move cd,defender_total:move dtotal,challenger_total:move ctotal}
+        }
+    }
+    // Exact upstream genesis fallback, only after no qualifying common
+    // level decided. This can return positive even for short genesis
+    // proofs, and is NOT a proof-adoption authority.
+    if hash_at(a,da.structure.pruning_point)==c.genesis_hash {
+        return simple(true,.DefenderGenesis,ORIGIN_PARENT,defender_period,challenger_period)
+    }
+    // No common block on challenger selected paths of any qualifying level.
+    for j in 0..levels {
+        let level=levels-1-j
+        let dl=da.levels[level]
+        let cl=db.levels[level]
+        if cl.rows[cl.rows.len()-1].blue_score>=2*c.m&&dl.rows[dl.rows.len()-1].blue_score<2*c.m {
+            return simple(true,.SuperiorHigherThreshold,level,defender_period,challenger_period)
+        }
+    }
+    simple(false,.NotEnoughHeaders,ORIGIN_PARENT,defender_period,challenger_period)
+}
+// Conditional offline comparator. Trust boundary deliberately explicit:
+// caller already authenticated local base proof and per-header DAA bits;
+// these records are required and bound to hash identity, not inferred from
+// the peer's self-declared compact target. Challenger relay work remains the
+// source's *claimed* metadata conditional until later acceptance verifies it.
+pub fn compare_trusted(defender:Option<ProofInput>,challenger:ProofInput,context:Option<TrustedContext>)
+    ->Result<ComparisonReceipt,CompareError> {
+    let .Some(base)=defender else {return .Err(.MissingBaseProof)}
+    let .Some(c)=context else {return .Err(.MissingTrustedContext)}
+    if c.genesis_hash.len()!=32||c.defender_pruning_point.len()!=32||c.defender_proof_digest.len()!=32
+        ||c.max_level>=MAX_LEVELS||c.m==0||c.m>SCORE_LIMIT||c.k>kaspa.ghostdag.MAX_LAB_K{return .Err(.InvalidTrustedContext)}
+    if c.defender_relay_work_be.len()!=24||c.challenger_claimed_relay_work_be.len()!=24{return .Err(.InvalidWork)}
+    if !valid_side_bounds(base,c.max_level,c.max_parents){return .Err(.DefenderInvalid(.InvalidMetadata))}
+    if !valid_side_bounds(challenger,c.max_level,c.max_parents){return .Err(.ChallengerInvalid(.InvalidMetadata))}
+    if genesis_at(base)!=c.genesis_hash||genesis_at(challenger)!=c.genesis_hash{return .Err(.InvalidTrustedContext)}
+    let .Some(binding)=proof_digest(base,c.max_level,c.max_parents) else {return .Err(.InvalidBaseBinding)}
+    let bl=base.proof[0].headers
+    if binding!=c.defender_proof_digest||hash_at(base,bl[bl.len()-1])!=c.defender_pruning_point{return .Err(.InvalidBaseBinding)}
+    if c.defender_daa.len()==0{return .Err(.MissingDefenderDaa)}
+    if c.challenger_daa.len()==0{return .Err(.MissingChallengerDaa)}
+    if !valid_daa(base,c.defender_daa){return .Err(.DefenderDaaMismatch)}
+    if !valid_daa(challenger,c.challenger_daa){return .Err(.ChallengerDaaMismatch)}
+    if !consistent_shared(base,challenger){return .Err(.ConflictingSharedHeader)}
+    let a=derive_trusted(base.pool,base.headers,base.bits,base.proof,base.genesis_id,c.max_level,c.m,c.max_parents,c.k)
+    if a is .Err(e){return .Err(.DefenderInvalid(e))}
+    let .Ok(da)=move a else {return .Err(.InvalidChain)}
+    let b=derive_trusted(challenger.pool,challenger.headers,challenger.bits,challenger.proof,challenger.genesis_id,c.max_level,c.m,c.max_parents,c.k)
+    if b is .Err(e){return .Err(.ChallengerInvalid(e))}
+    let .Ok(db)=move b else {return .Err(.InvalidChain)}
+    .Ok(compare_levels(base,da,challenger,db,c))
+}

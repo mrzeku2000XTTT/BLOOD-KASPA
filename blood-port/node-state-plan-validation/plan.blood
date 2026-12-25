@@ -1,0 +1,263 @@
+// General bounded offline review/approval boundary around the real replay
+// service and durable private journal plan. No fixture IDs or pinned roots
+// are embedded. External trust is explicitly asserted, never established
+// by local digests, and evidence never claims consensus admission.
+namespace kaspa.node_state_plan
+
+@derive(Copy,Eq)
+pub enum Direction {Forward,Inverse}
+@derive(Copy,Eq)
+pub enum Scope {OfflineClaimOnly}
+@derive(Copy)
+pub enum Error {
+    NotOffline,MissingAnchorAuthority,MissingTargetAuthority,MissingApproval,
+    IntentDigestMismatch,BeforeClaimMismatch,BeforeImageMismatch,TargetMismatch,
+    InvalidIntent,InvalidImage,ReviewMismatch,CommitUnknown,
+    Service(kaspa.node_replay_service.Error),Persistence(kaspa.replay_persistence.Error)
+}
+// Separate external claims are not extracted from the raw intent. Exact
+// physical predecessor digest (local identity) and authenticated root/
+// checkpoint/revision/receipt digest are both required.
+pub struct Anchor {
+    claim:kaspa.node_replay_service.Claim,
+    snapshot_digest:[u8;32]
+}
+pub struct Target {
+    revision:u64,
+    checkpoint:[u8;32],
+    root:[u8;32]
+}
+pub struct Policy {
+    offline_only:bool,
+    predecessor_authenticated:bool,
+    successor_authenticated:bool,
+    before:Anchor,
+    target:Target,
+    intent_digest:[u8;32],
+    authority:kaspa.node_replay_service.Authorization
+}
+@derive(Copy)
+pub struct Approval {
+    offline_only:bool,
+    explicitly_approved:bool,
+    direction:Direction,
+    review_digest:[u8;32]
+}
+pub struct Review {
+    priv operation:Direction,
+    priv plan:kaspa.replay_persistence.Plan,
+    priv intent_digest:[u8;32],
+    priv frame_digest:[u8;32],
+    priv before:kaspa.node_replay_service.Status,
+    priv after:kaspa.node_replay_service.Status,
+    priv digest:[u8;32]
+}
+// Review summaries are prospective, not committed state. Callers must
+// execute with explicit direction/digest approval and verify resulting
+// persisted status before describing state as durable.
+pub fn scope_of(_r:Review)->Scope {.OfflineClaimOnly}
+pub fn direction(r:Review)->Direction{r.operation}
+pub fn digest(r:Review)->[u8;32]{r.digest}
+pub fn journal_frame_digest(r:Review)->[u8;32]{r.frame_digest}
+pub fn before_status(r:Review)->kaspa.node_replay_service.Status{r.before.clone()}
+pub fn planned_status(r:Review)->kaspa.node_replay_service.Status{r.after.clone()}
+pub fn bound_intent(r:Review)->[u8;32]{r.intent_digest}
+fn copy_bytes(x:[u8])->Vec<u8>{let a:Vec<u8>=[];for b in x{a.push(b)};move a}
+fn push(mut out:Vec<u8>,v:[u8]){for b in v{out.push(b)}}
+fn le(mut out:Vec<u8>,n:u64){for i in 0..8{out.push(((n>>(8*i))&255).to_u8())}}
+fn hash(domain:[u8],data:[u8])->Option<[u8;32]>{
+    let out:[u8;32]=[0u8;32]
+    if (try std.crypto.blake2b_keyed_into(domain,data,mut out)) is .Err{return .None}
+    .Some(out)
+}
+fn same_claim(a:kaspa.node_replay_service.Claim,b:kaspa.node_replay_service.Claim)->bool{
+    a.revision==b.revision && a.checkpoint==b.checkpoint && a.root==b.root && a.marker_digest==b.marker_digest
+}
+fn same_target(a:kaspa.node_replay_service.Claim,b:Target)->bool{
+    a.revision==b.revision && a.checkpoint==b.checkpoint && a.root==b.root
+}
+fn same_status(a:kaspa.node_replay_service.Status,b:kaspa.node_replay_service.Status)->bool{
+    kaspa.node_replay_service.status_bytes(a)==kaspa.node_replay_service.status_bytes(b)
+}
+fn trusted()->kaspa.node_replay_service.OfflineAuthority{
+    // Only after the separate external claims have explicitly been checked.
+    kaspa.node_replay_service.OfflineAuthority{offline_only:true,checkpoint_authenticated:true}
+}
+pub fn status_anchor(s:kaspa.node_replay_service.Status)->Anchor{
+    // Convenience for preserving/checking the exact observed local state;
+    // this does not authenticate a new predecessor or grant authority.
+    Anchor{claim:kaspa.node_replay_service.claim(s),snapshot_digest:kaspa.node_replay_service.snapshot_digest(s)}
+}
+pub fn review_bytes(r:Review)->Vec<u8>{
+    let out=copy_bytes(b"BRPLAN01")
+    out.push(1) // OfflineClaimOnly; no other mode exists.
+    out.push(if r.operation is .Forward {0} else {1})
+    push(mut out,r.intent_digest);push(mut out,r.frame_digest)
+    let a=kaspa.node_replay_service.status_bytes(r.before)
+    let b=kaspa.node_replay_service.status_bytes(r.after)
+    le(mut out,a.len());push(mut out,a);le(mut out,b.len());push(mut out,b)
+    move out
+}
+fn checked_anchor(s:kaspa.node_replay_service.Status,a:Anchor)->Option<Error>{
+    if !same_claim(kaspa.node_replay_service.claim(s),a.claim){return .Some(.BeforeClaimMismatch)}
+    if kaspa.node_replay_service.snapshot_digest(s)!=a.snapshot_digest{return .Some(.BeforeImageMismatch)}
+    .None
+}
+fn verify_target(a:kaspa.node_replay_service.Claim,t:Target)->bool{same_target(a,t)}
+fn build_review(p:kaspa.replay_persistence.Plan,intent:[u8;32],op:Direction,anchor:Anchor,
+    goal:Target)->Result<Review,Error>{
+    let .Ok(pre)=kaspa.persist.decode(kaspa.replay_persistence.before_image(p)) else{return .Err(.InvalidImage)}
+    let .Ok(post)=kaspa.persist.decode(kaspa.replay_persistence.after_image(p)) else{return .Err(.InvalidImage)}
+    let old=kaspa.replay_persistence.previous_marker(p)
+    let new=kaspa.replay_persistence.next_marker(p)
+    let c0=kaspa.node_replay_service.Claim{revision:kaspa.persist.revision(pre),checkpoint:old.checkpoint,root:old.root,marker_digest:old.digest}
+    let c1=kaspa.node_replay_service.Claim{revision:kaspa.persist.revision(post),checkpoint:new.checkpoint,root:new.root,marker_digest:new.digest}
+    if c0.revision==std.u64.MAX || c1.revision!=c0.revision+1 || !verify_target(c1,goal){return .Err(.TargetMismatch)}
+    let a=kaspa.node_replay_service.inspect_snapshot(pre,c0,trusted())
+    if a is .Err(e){return .Err(.Service(e))}
+    let .Ok(before)=a else{return .Err(.InvalidImage)}
+    if checked_anchor(before,anchor) is .Some(e){return .Err(e)}
+    let b=kaspa.node_replay_service.inspect_snapshot(post,c1,trusted())
+    if b is .Err(e){return .Err(.Service(e))}
+    let .Ok(after)=b else{return .Err(.InvalidImage)}
+    let .Some(f)=hash(b"BloodReplayPlanFrameV1",kaspa.replay_persistence.frame(p)) else{return .Err(.ReviewMismatch)}
+    let r=Review{operation:op,plan:p.clone(),intent_digest:intent,frame_digest:f,
+        before:move before,after:move after,digest:[0u8;32]}
+    let .Some(h)=hash(b"BloodReplayPlanReviewV1",review_bytes(r)) else{return .Err(.ReviewMismatch)}
+    r.digest=h
+    .Ok(move r)
+}
+// General no-I/O preview. Separate external predecessor/successor claims
+// are compared independently with the authenticated exact portable request,
+// then actual source/transaction context/chain persistence validation.
+pub fn review(raw:[u8],p:Policy)->Result<Review,Error>{
+    if !p.offline_only{return .Err(.NotOffline)}
+    if !p.predecessor_authenticated{return .Err(.MissingAnchorAuthority)}
+    if !p.successor_authenticated{return .Err(.MissingTargetAuthority)}
+    if p.intent_digest!=p.authority.expected_intent_digest ||
+        kaspa.node_replay_service.intent_digest(raw)!=.Some(p.intent_digest){return .Err(.IntentDigestMismatch)}
+    let decoded=kaspa.node_replay_service.decode_intent(raw)
+    if decoded is .Err(e){return .Err(.Service(e))}
+    let .Ok(x)=decoded else{return .Err(.InvalidIntent)}
+    if !same_claim(p.before.claim,x.claim){return .Err(.BeforeClaimMismatch)}
+    if hash(b"BloodReplaySnapshotV1",x.preimage)!=.Some(p.before.snapshot_digest){return .Err(.BeforeImageMismatch)}
+    if x.claim.revision==std.u64.MAX || p.target.revision!=x.claim.revision+1{return .Err(.TargetMismatch)}
+    let last=x.steps[x.steps.len()-1]
+    if last.checkpoint!=p.target.checkpoint || last.expected_after!=p.target.root{return .Err(.TargetMismatch)}
+    let validated=kaspa.node_replay_service.prepare_intent(raw,p.authority)
+    if validated is .Err(e){return .Err(.Service(e))}
+    let .Ok(plan)=validated else{return .Err(.InvalidIntent)}
+    build_review(plan,p.intent_digest,.Forward,p.before,p.target)
+}
+// Recompute the exact original plan for restart by calling review() on
+// retained original intent and separately authenticated policy. An inverse
+// review then requires an independently supplied expected restoration
+// target, not a caller-supplied diff or replacement state.
+pub fn review_inverse(forward:Review,restore:Target,restore_authenticated:bool)->Result<Review,Error>{
+    if !restore_authenticated{return .Err(.MissingTargetAuthority)}
+    if !(forward.operation is .Forward){return .Err(.ReviewMismatch)}
+    let before=kaspa.node_replay_service.claim(forward.before)
+    let after=kaspa.node_replay_service.claim(forward.after)
+    if after.revision==std.u64.MAX || restore.revision!=after.revision+1 ||
+        restore.checkpoint!=before.checkpoint || restore.root!=before.root {return .Err(.TargetMismatch)}
+    let .Ok(snapshot)=kaspa.persist.decode(kaspa.replay_persistence.after_image(forward.plan)) else{return .Err(.InvalidImage)}
+    let r=kaspa.replay_persistence.prepare_inverse(snapshot,forward.plan)
+    if r is .Err(e){return .Err(.Persistence(e))}
+    let .Ok(p)=r else{return .Err(.InvalidImage)}
+    build_review(p,forward.intent_digest,.Inverse,status_anchor(forward.after),restore)
+}
+// The exact review digest is the specific proposal the external operator
+// approved. It is not a signature or authorization credential; the
+// explicit independent approval must accompany it on every durable retry.
+pub fn approved(r:Review,a:Approval)->Result<(),Error>{
+    if !a.offline_only{return .Err(.NotOffline)}
+    if !a.explicitly_approved{return .Err(.MissingApproval)}
+    if a.direction!=r.operation || a.review_digest!=r.digest{return .Err(.ReviewMismatch)}
+    if hash(b"BloodReplayPlanReviewV1",review_bytes(r))!=.Some(r.digest) ||
+        hash(b"BloodReplayPlanFrameV1",kaspa.replay_persistence.frame(r.plan))!=.Some(r.frame_digest){
+        return .Err(.ReviewMismatch)
+    }
+    .Ok(())
+}
+// General pure initial local state review. Require independent expected
+// physical image identity BEFORE any durable initialization.
+pub fn preview_initial(rows:[kaspa.utxostate.Record],anchor:Anchor,
+    authority:kaspa.node_replay_service.OfflineAuthority)->Result<kaspa.node_replay_service.Status,Error>{
+    if !authority.offline_only{return .Err(.NotOffline)}
+    if !authority.checkpoint_authenticated{return .Err(.MissingAnchorAuthority)}
+    let c=anchor.claim
+    if c.revision!=0 || c.marker_digest!=[0u8;32]{return .Err(.BeforeClaimMismatch)}
+    let r=kaspa.replay_persistence.initial_witness(rows,c.checkpoint,c.root,authority.checkpoint_authenticated)
+    if r is .Err(e){return .Err(.Persistence(e))}
+    let .Ok(w)=r else{return .Err(.InvalidImage)}
+    let .Ok(s)=kaspa.replay.open_initial(w.records,w.metadata) else{return .Err(.InvalidImage)}
+    let status=kaspa.node_replay_service.inspect_snapshot(s,c,authority)
+    if status is .Err(e){return .Err(.Service(e))}
+    let .Ok(actual)=status else{return .Err(.InvalidImage)}
+    if checked_anchor(actual,anchor) is .Some(e){return .Err(e)}
+    .Ok(move actual)
+}
+pub fn initialize(cp:str,wal:str,rows:[kaspa.utxostate.Record],anchor:Anchor,
+    authority:kaspa.node_replay_service.OfflineAuthority,approved_initial_image:bool)
+    ->Result<kaspa.node_replay_service.Status,Error> needs {std.sys.Fs}{
+    if !approved_initial_image{return .Err(.MissingApproval)}
+    let checked=preview_initial(rows,anchor,authority)
+    if checked is .Err(e){return .Err(e)}
+    let .Ok(expected)=checked else{return .Err(.InvalidImage)}
+    let r=kaspa.node_replay_service.initialize(cp,wal,rows,anchor.claim,authority)
+    if r is .Err(e){return .Err(.Service(e))}
+    let .Ok(actual)=r else{return .Err(.CommitUnknown)}
+    if !same_status(expected,actual){return .Err(.CommitUnknown)}
+    .Ok(move actual)
+}
+pub fn reopen(cp:str,wal:str,anchor:Anchor,a:kaspa.node_replay_service.OfflineAuthority)
+    ->Result<kaspa.node_replay_service.Status,Error> needs {std.sys.Fs}{
+    if !a.offline_only{return .Err(.NotOffline)}
+    if !a.checkpoint_authenticated{return .Err(.MissingAnchorAuthority)}
+    let result=kaspa.node_replay_service.reopen(cp,wal,anchor.claim,a)
+    if result is .Err(e){return .Err(.Service(e))}
+    let .Ok(s)=result else{return .Err(.InvalidImage)}
+    if checked_anchor(s,anchor) is .Some(e){return .Err(e)}
+    .Ok(move s)
+}
+// Existing actual journal compares complete before/after bytes and handles
+// exact retry; this boundary additionally binds prior prospective review
+// to the independently approved immutable digest, and checks actual on-disk
+// clean observed status against the complete reviewed after-status.
+pub fn commit(cp:str,wal:str,r:Review,a:Approval)->Result<kaspa.node_replay_service.Status,Error> needs {std.sys.Fs}{
+    let verified=approved(r,a)
+    if verified is .Err(e){return .Err(e)}
+    let result=kaspa.replay_persistence.commit(cp,wal,r.plan)
+    if result is .Err(e){return .Err(.Persistence(e))}
+    let .Ok(saved)=result else{return .Err(.CommitUnknown)}
+    if !(saved.status is .AfterClean){return .Err(.CommitUnknown)}
+    if kaspa.persist.encode(saved.snapshot)!=kaspa.replay_persistence.after_image(r.plan){return .Err(.CommitUnknown)}
+    let .Ok(actual)=reopen(cp,wal,status_anchor(r.after),trusted()) else{return .Err(.CommitUnknown)}
+    if !same_status(actual,r.after){return .Err(.CommitUnknown)}
+    .Ok(move actual)
+}
+pub fn execute(cp:str,wal:str,raw:[u8],p:Policy,a:Approval)->Result<kaspa.node_replay_service.Status,Error> needs {std.sys.Fs}{
+    // Denied approvals fail before expensive replay; raw request is retained
+    // by caller and validated anew to rebuild private plan on each restart.
+    if !a.offline_only{return .Err(.NotOffline)}
+    if !a.explicitly_approved{return .Err(.MissingApproval)}
+    if !(a.direction is .Forward){return .Err(.ReviewMismatch)}
+    let reviewed=review(raw,p)
+    if reviewed is .Err(e){return .Err(e)}
+    let .Ok(r)=reviewed else{return .Err(.InvalidIntent)}
+    commit(cp,wal,r,a)
+}
+pub fn execute_inverse(cp:str,wal:str,raw:[u8],p:Policy,restore:Target,
+    restore_authenticated:bool,a:Approval)->Result<kaspa.node_replay_service.Status,Error> needs {std.sys.Fs}{
+    if !a.offline_only{return .Err(.NotOffline)}
+    if !a.explicitly_approved{return .Err(.MissingApproval)}
+    if !(a.direction is .Inverse){return .Err(.ReviewMismatch)}
+    if !restore_authenticated{return .Err(.MissingTargetAuthority)}
+    let f=review(raw,p)
+    if f is .Err(e){return .Err(e)}
+    let .Ok(forward)=f else{return .Err(.InvalidIntent)}
+    let inv=review_inverse(forward,restore,restore_authenticated)
+    if inv is .Err(e){return .Err(e)}
+    let .Ok(r)=inv else{return .Err(.ReviewMismatch)}
+    commit(cp,wal,r,a)
+}

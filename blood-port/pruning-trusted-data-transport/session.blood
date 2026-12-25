@@ -1,0 +1,284 @@
+// Bounded offline replay of trusted-data message flow. Authority assertions
+// are explicitly external, not established by this session or decoder.
+namespace kaspa.trustedwire
+
+pub const READ_MS:u64=120000
+pub const METADATA_MS:u64=240000
+pub const BATCH:u64=99
+@derive(Copy,Eq)
+pub enum Phase {History,Metadata,Entries,NextBatch,Review,Authorized,Failed}
+@derive(Copy,Eq)
+pub enum Error {
+    Protocol,Authority,WrongPoint,Clock,Timeout,Order,Malformed,Bounds,
+    History,Metadata,Body,MissingMetadata,Work,Incomplete,Interrupted,Terminal
+}
+pub struct ProofPin {
+    pub genesis:Vec<u8>,pub point:Vec<u8>,pub commitment:Vec<u8>,
+    pub proof_roots:Vec<Vec<u8>>,pub independently_authenticated:bool
+}
+pub struct Authority {
+    pub point:Vec<u8>,pub independent_finality_checked:bool,
+    pub independent_metadata_context_checked:bool,
+    pub independent_consensus_apply_ready:bool
+}
+pub struct Linked {
+    pub header:HeaderValue,pub ghost:Ghostdag,
+    pub full:bool,pub block_wire:Vec<u8>
+}
+pub struct Review {
+    priv history:Vec<HeaderValue>,priv blocks:Vec<Linked>,
+    priv tail:Vec<Entry>,priv pruned_refs:u64,priv parent_fallbacks:u64
+}
+pub struct AuthorizedEvidence {
+    priv pin:ProofPin,priv review:Review
+}
+pub struct Session {
+    priv phase:Phase,priv protocol:u32,priv pin:ProofPin,priv last:u64,priv metadata_start:u64,
+    priv total_bytes:u64,priv points:Vec<HeaderValue>,priv meta:Metadata,priv entries:Vec<Entry>,
+    priv review:Option<Review>,priv evidence:Option<AuthorizedEvidence>,priv failure:Option<Error>
+}
+pub struct Started {pub session:Session,pub request:kaspa.peerstream.Envelope}
+@derive(Copy,Eq)
+pub enum Event {History,MetadataChunk,MetadataDone,Entry,NeedNext,Done}
+
+pub fn phase(s:Session)->Phase {s.phase}
+pub fn error(s:Session)->Option<Error> {s.failure}
+pub fn entry_count(s:Session)->u64 {s.entries.len()}
+pub fn metadata_count(s:Session)->u64 {s.meta.daa.len()+s.meta.ghostdag.len()}
+pub fn review(s:Session)->Option<Review> {s.review.clone()}
+pub fn evidence(s:Session)->Option<AuthorizedEvidence> {s.evidence.clone()}
+pub fn review_history(r:Review)->Vec<HeaderValue> {r.history.clone()}
+pub fn review_blocks(r:Review)->Vec<Linked> {r.blocks.clone()}
+pub fn review_tail(r:Review)->Vec<Entry> {r.tail.clone()}
+pub fn pruned_refs(r:Review)->u64 {r.pruned_refs}
+pub fn parent_fallbacks(r:Review)->u64 {r.parent_fallbacks}
+pub fn evidence_pin(e:AuthorizedEvidence)->ProofPin {e.pin.clone()}
+pub fn evidence_review(e:AuthorizedEvidence)->Review {e.review.clone()}
+
+priv fn poison(mut s:Session,e:Error) {
+    s.phase=.Failed;s.points=[];s.meta=Metadata {daa:[],ghostdag:[]};s.entries=[]
+    s.review=.None;s.evidence=.None;s.failure=.Some(e)
+}
+priv fn msg(field:u32)->kaspa.peerstream.Envelope {
+    kaspa.peerstream.Envelope {payload_field:field,request_id:0,response_id:0,payload:[]}
+}
+pub fn start(protocol:u32,pin:ProofPin,now:u64)->Result<Started,Error> {
+    if protocol!=10 && protocol!=11 {return .Err(.Protocol)}
+    if !pin.independently_authenticated {return .Err(.Authority)}
+    if pin.genesis.len()!=32 || pin.point.len()!=32 || pin.commitment.len()!=32 ||
+       pin.genesis==pin.point || pin.proof_roots.len()>MAX_ITEMS {return .Err(.WrongPoint)}
+    for h in pin.proof_roots {if h.len()!=32 {return .Err(.WrongPoint)}}
+    if now>std.u64.MAX-METADATA_MS {return .Err(.Clock)}
+    let s=Session {phase:.History,protocol:protocol,pin:pin.clone(),last:now,metadata_start:now,
+        total_bytes:0,points:[],meta:Metadata {daa:[],ghostdag:[]},entries:[],review:.None,evidence:.None,failure:.None}
+    .Ok(Started {session:move s,request:msg(40)})
+}
+priv fn point_good(pin:ProofPin,pts:[HeaderValue])->bool {
+    if pts.len()==0 || pts[0].witness.hash!=pin.genesis ||
+        pts[pts.len()-1].witness.hash!=pin.point ||
+        pts[pts.len()-1].witness.header.utxo_commitment!=pin.commitment {return false}
+    for root in pin.proof_roots {
+        let found=for h in pts {if h.witness.hash==root {break true}} else {false}
+        if !found {return false}
+    }
+    true
+}
+priv fn timed(s:Session,now:u64)->Option<Error> {
+    if now<s.last || now>std.u64.MAX-METADATA_MS {return .Some(.Clock)}
+    if now-s.last>=READ_MS {return .Some(.Timeout)}
+    if s.phase is .Metadata && s.protocol==11 && now-s.metadata_start>METADATA_MS {return .Some(.Timeout)}
+    .None
+}
+pub fn poll_timeout(mut s:Session,now:u64)->bool {
+    if s.phase is .Failed || s.phase is .Authorized {return false}
+    if timed(s,now) is .Some(e) {poison(mut s,e);return true}
+    false
+}
+pub fn interrupt(mut s:Session) {poison(mut s,.Interrupted)}
+priv fn append_meta(mut s:Session,m:Metadata)->bool {
+    if m.daa.len()+m.ghostdag.len()>MAX_ITEMS-metadata_count(s) {return false}
+    for d in m.daa {
+        for x in s.meta.daa {if x.header.witness.hash==d.header.witness.hash {return false}}
+        s.meta.daa.push(d.clone())
+    }
+    for p in m.ghostdag {
+        for x in s.meta.ghostdag {if x.hash==p.hash {return false}}
+        s.meta.ghostdag.push(p.clone())
+    }
+    true
+}
+
+priv fn less(a:[u8],b:[u8])->bool {
+    if a.len()!=b.len() {return false}
+    for i in 0..a.len() {
+        if a[i]<b[i] {return true}
+        if a[i]>b[i] {return false}
+    }
+    false
+}
+priv fn origin()->Vec<u8> {
+    let h:Vec<u8>=[]
+    for i in 0..32 {h.push(254)}
+    move h
+}
+priv fn meta_for(m:Metadata,h:HeaderValue)->Option<Ghostdag> {
+    // Upstream DAA entries override legacy standalone pair. Require
+    // consistency of work/score on the actual header and refuse an unequal
+    // ambiguous same-key pair rather than accidentally choose it.
+    let out:Option<Ghostdag>=.None
+    for x in m.ghostdag {if x.hash==h.witness.hash {out=.Some(x.ghost.clone())}}
+    for x in m.daa {
+        if x.header.witness.hash==h.witness.hash {
+            if x.header.witness.canonical!=h.witness.canonical {return .None}
+            if out is .Some(a) {
+                if a.score!=x.ghost.score || a.work!=x.ghost.work || a.selected!=x.ghost.selected ||
+                    a.blues!=x.ghost.blues || a.reds!=x.ghost.reds || a.sizes.len()!=x.ghost.sizes.len() {return .None}
+                for i in 0..a.sizes.len() {
+                    if a.sizes[i].hash!=x.ghost.sizes[i].hash || a.sizes[i].size!=x.ghost.sizes[i].size {return .None}
+                }
+            }
+            out=.Some(x.ghost.clone())
+        }
+    }
+    let .Some(g)=out else {return .None}
+    if g.score!=h.witness.header.blue_score || g.work!=h.witness.header.blue_work_be {return .None}
+    .Some(move g)
+}
+priv fn build(s:Session)->Result<Review,Error> {
+    if s.entries.len()==0 || !s.entries[0].full || s.entries[0].header.witness.hash!=s.pin.point {
+        return .Err(.Body)
+    }
+    let blocks:Vec<Linked>=[]
+    let hashes:Vec<Vec<u8>>=[]
+    let tail:Vec<Entry>=[]
+    for e in s.entries {
+        if !e.full {
+            tail.push(e.clone())
+        } else {
+            let .Some(g)=meta_for(s.meta,e.header) else {return .Err(.MissingMetadata)}
+            hashes.push(e.header.witness.hash.clone())
+            blocks.push(Linked {header:e.header.clone(),ghost:move g,full:true,block_wire:e.block_wire.clone()})
+        }
+    }
+    for d in s.meta.daa {
+        if !repeated_hash(hashes,d.header.witness.hash) {
+            if hashes.len()>=MAX_ITEMS {return .Err(.Bounds)}
+            let .Some(g)=meta_for(s.meta,d.header) else {return .Err(.Metadata)}
+            hashes.push(d.header.witness.hash.clone())
+            blocks.push(Linked {header:d.header.clone(),ghost:move g,full:false,block_wire:[]})
+        }
+    }
+    let pruned:u64=0
+    let fallback:u64=0
+    // Original source prunes missing refs; unknown selected parent
+    // becomes ORIGIN, known selected-parent work strictly decreases.
+    for i in 0..blocks.len() {
+        let g=blocks[i].ghost.clone()
+        let blues:Vec<Vec<u8>>=[]
+        let reds:Vec<Vec<u8>>=[]
+        let sizes:Vec<Anticone>=[]
+        for x in g.blues {
+            if repeated_hash(hashes,x) {blues.push(x.clone())} else {pruned+=1}
+        }
+        for x in g.reds {
+            if repeated_hash(hashes,x) {reds.push(x.clone())} else {pruned+=1}
+        }
+        for x in g.sizes {
+            if repeated_hash(hashes,x.hash) {sizes.push(x.clone())} else {pruned+=1}
+        }
+        if repeated_hash(hashes,g.selected) {
+            for j in 0..hashes.len() {
+                if hashes[j]==g.selected && !less(blocks[j].ghost.work,g.work) {return .Err(.Work)}
+            }
+        } else if g.selected!=origin() {g.selected=origin();fallback+=1}
+        g.blues=move blues;g.reds=move reds;g.sizes=move sizes
+        blocks[i].ghost=move g
+    }
+    // Upstream stable sort by header blue_work. Equal-work entries retain
+    // original arrival tier order; no tie-break not specified by Rust.
+    for i in 1..blocks.len() {
+        let j=i
+        while j>0 && less(blocks[j].header.witness.header.blue_work_be,blocks[j-1].header.witness.header.blue_work_be) {
+            let x=blocks[j].clone()
+            blocks[j]=blocks[j-1].clone()
+            blocks[j-1]=move x
+            j-=1
+        }
+    }
+    .Ok(Review {history:s.points.clone(),blocks:move blocks,tail:move tail,pruned_refs:pruned,parent_fallbacks:fallback})
+}
+pub fn receive(mut s:Session,m:kaspa.peerstream.Envelope,current_point:[u8],now:u64)->Result<Event,Error> {
+    if s.phase is .Failed {return .Err(.Terminal)}
+    if timed(s,now) is .Some(e) {poison(mut s,e);return .Err(e)}
+    if current_point!=s.pin.point {poison(mut s,.WrongPoint);return .Err(.WrongPoint)}
+    if m.request_id!=0 || m.response_id!=0 {poison(mut s,.Protocol);return .Err(.Protocol)}
+    if m.payload.len()>=MAX_WIRE-s.total_bytes {poison(mut s,.Bounds);return .Err(.Bounds)}
+    s.total_bytes+=m.payload.len()
+    s.last=now
+    if s.phase is .History && m.payload_field==47 {
+        let .Some(pts)=decode_points(m.payload) else {poison(mut s,.Malformed);return .Err(.Malformed)}
+        if !point_good(s.pin,pts) {poison(mut s,.History);return .Err(.History)}
+        s.points=move pts;s.phase=.Metadata;s.metadata_start=now
+        return .Ok(.History)
+    }
+    if s.phase is .Metadata {
+        if s.protocol==10 && m.payload_field==52 {
+            let .Some(meta)=decode_metadata(m.payload,false) else {poison(mut s,.Malformed);return .Err(.Malformed)}
+            if !append_meta(mut s,meta) {poison(mut s,.Metadata);return .Err(.Metadata)}
+            s.phase=.Entries;return .Ok(.MetadataDone)
+        }
+        if s.protocol==11 && m.payload_field==66 {
+            let .Some(meta)=decode_metadata(m.payload,true) else {poison(mut s,.Malformed);return .Err(.Malformed)}
+            if !append_meta(mut s,meta) {poison(mut s,.Metadata);return .Err(.Metadata)}
+            return .Ok(.MetadataChunk)
+        }
+        if s.protocol==11 && m.payload_field==67 && m.payload.len()==0 {
+            s.phase=.Entries;return .Ok(.MetadataDone)
+        }
+    }
+    if s.phase is .Entries && m.payload_field==51 {
+        if s.entries.len()>=MAX_ITEMS {poison(mut s,.Bounds);return .Err(.Bounds)}
+        let .Some(e)=decode_entry(m.payload) else {poison(mut s,.Malformed);return .Err(.Malformed)}
+        if s.entries.len()==0 && (!e.full || e.header.witness.hash!=s.pin.point) {
+            poison(mut s,.Body);return .Err(.Body)
+        }
+        for x in s.entries {
+            if e.header.witness.hash==x.header.witness.hash || (e.full && !x.full) {
+                poison(mut s,.Body);return .Err(.Body)
+            }
+        }
+        s.entries.push(move e)
+        if s.entries.len()%BATCH==0 {s.phase=.NextBatch;return .Ok(.NeedNext)}
+        return .Ok(.Entry)
+    }
+    if s.phase is .Entries && m.payload_field==37 && m.payload.len()==0 {
+        let r=build(s)
+        if r is .Err(e) {poison(mut s,e);return .Err(e)}
+        let .Ok(v)=r else {poison(mut s,.Incomplete);return .Err(.Incomplete)}
+        s.review=.Some(move v);s.phase=.Review
+        return .Ok(.Done)
+    }
+    poison(mut s,.Order);.Err(.Order)
+}
+pub fn next_batch(mut s:Session,current_point:[u8],now:u64)->Result<kaspa.peerstream.Envelope,Error> {
+    if s.phase is .Failed {return .Err(.Terminal)}
+    if !(s.phase is .NextBatch) {poison(mut s,.Order);return .Err(.Order)}
+    if current_point!=s.pin.point {poison(mut s,.WrongPoint);return .Err(.WrongPoint)}
+    if timed(s,now) is .Some(e) {poison(mut s,e);return .Err(e)}
+    s.last=now;s.phase=.Entries
+    .Ok(msg(56))
+}
+pub fn authorize(mut s:Session,authority:Authority,now:u64)->Result<AuthorizedEvidence,Error> {
+    if s.phase is .Failed {return .Err(.Terminal)}
+    if !(s.phase is .Review) {poison(mut s,.Order);return .Err(.Order)}
+    if timed(s,now) is .Some(e) {poison(mut s,e);return .Err(e)}
+    if authority.point!=s.pin.point {poison(mut s,.WrongPoint);return .Err(.WrongPoint)}
+    if !authority.independent_finality_checked || !authority.independent_metadata_context_checked ||
+       !authority.independent_consensus_apply_ready {
+        poison(mut s,.Authority);return .Err(.Authority)
+    }
+    let .Some(r)=s.review.clone() else {poison(mut s,.Incomplete);return .Err(.Incomplete)}
+    let e=AuthorizedEvidence {pin:s.pin.clone(),review:move r}
+    s.evidence=.Some(e.clone());s.phase=.Authorized;s.last=now
+    .Ok(move e)
+}

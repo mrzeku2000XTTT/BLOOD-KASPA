@@ -1,0 +1,116 @@
+// Offline composition of the two checked arithmetic/candidate modules.
+namespace kaspa.daa_consensus
+
+pub struct TrustedRecord {
+    pub block_id: Vec<u8>,
+    pub blue_work_be: Vec<u8>,
+    pub blue_score: u64,
+    pub daa_score: u64,
+    pub timestamp_ms: u64,
+    pub bits: u32
+}
+pub struct CheckResult {
+    // Neither mismatch can succeed. No other header validation is implied.
+    pub passed: bool,
+    pub score_matches: bool,
+    pub bits_match: bool,
+    pub expected_daa_score: u64,
+    pub expected_bits: u32,
+    pub used_fallback: bool,
+    pub genesis_parent: bool,
+    pub sampled_ids: Vec<Vec<u8>>,
+    pub non_daa_ids: Vec<Vec<u8>>,
+    pub window_ids: Vec<Vec<u8>>,
+    pub excluded_min_id: Vec<u8>
+}
+@derive(Copy)
+struct Meta { timestamp_ms: u64, bits: u32 }
+
+fn bytes_copy(v: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8>=[]
+    for b in v { out.push(b) }
+    out
+}
+fn ids_copy(v: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>>=[]
+    for d in v { out.push(bytes_copy(d)) }
+    out
+}
+fn candidate(r: TrustedRecord) -> kaspa.daa_candidates.Candidate {
+    kaspa.daa_candidates.Candidate {block_id:bytes_copy(r.block_id),blue_work_be:bytes_copy(r.blue_work_be),blue_score:r.blue_score}
+}
+fn genesis_id() -> Vec<u8> {
+    [0xf8,0x96,0xa3,0x03,0x48,0x73,0xbe,0x17,0x39,0xfc,0x43,0x59,0x23,0x68,0x99,0xfd,0x3d,0x65,0xd2,0xbc,0x94,0xf9,0x78,0x0d,0xf0,0xd0,0xda,0x3e,0xb1,0xcc,0x43,0x70]
+}
+fn valid_bits(bits: u32) -> bool {
+    let .Some(t)=kaspa.difficulty.decode_compact_be(bits) else { return false }
+    // Current maximum target 2^255-1; also guard zero.
+    if t[0]>=128 { return false }
+    for byte in t { if byte!=0 { return true } }
+    false
+}
+fn current_record(r: TrustedRecord) -> bool {
+    // This release's explicit scope is post-Crescendo TN10 windows only.
+    // The activation guard intentionally refuses mixed-history transitions.
+    r.daa_score>=88657000 && r.block_id.len()==32 && r.blue_work_be.len()==24
+        && r.block_id!=genesis_id() && valid_bits(r.bits)
+}
+fn exact_genesis(r: TrustedRecord) -> bool {
+    r.block_id==genesis_id() && r.blue_work_be==Vec.filled(24,0u8) &&
+    r.daa_score==0 && r.blue_score==0 && r.timestamp_ms==0x17c5f62fbb6 &&
+    r.bits==0x1e7fffff
+}
+
+// Require authenticated records and a complete parent difficulty cache. This
+// function cannot prove trust/membership from metadata; caller controls that.
+// None => unsupported or malformed context; Some => numerical comparison.
+pub fn check_tn10(ghostdag_blue_score: u64, declared_daa_score: u64, declared_bits: u32,
+                  parent: TrustedRecord, mergeset: Vec<TrustedRecord>, cached: Vec<TrustedRecord>,
+                  cache_complete: bool) -> Option<CheckResult> {
+    if mergeset.len()>247 || cached.len()>661 { return .None }
+    let is_genesis=parent.block_id==genesis_id()
+    if is_genesis {
+        // Pinned distinct genesis-parent branch returns empty cache; ordinary
+        // parent-cache completeness is irrelevant. Valid direct-child-only
+        // shape is restricted to genesis as sole mergeset block.
+        if !exact_genesis(parent) || mergeset.len()!=0 || cached.len()!=0 || ghostdag_blue_score!=1 { return .None }
+    } else {
+        if !cache_complete || !current_record(parent) { return .None }
+    }
+
+    let meta: Map<Vec<u8>,Meta> = Map.new<Vec<u8>,Meta>()
+    meta.insert(bytes_copy(parent.block_id),Meta {timestamp_ms:parent.timestamp_ms,bits:parent.bits})
+    let others: Vec<kaspa.daa_candidates.Candidate>=[]
+    let inherited: Vec<kaspa.daa_candidates.Candidate>=[]
+    for r in mergeset {
+        if !current_record(r) || meta.contains(r.block_id) { return .None }
+        meta.insert(bytes_copy(r.block_id),Meta {timestamp_ms:r.timestamp_ms,bits:r.bits})
+        others.push(candidate(r))
+    }
+    for r in cached {
+        if !current_record(r) || meta.contains(r.block_id) { return .None }
+        meta.insert(bytes_copy(r.block_id),Meta {timestamp_ms:r.timestamp_ms,bits:r.bits})
+        inherited.push(candidate(r))
+    }
+    let .Some(s)=kaspa.daa_candidates.testnet10_from_cache(ghostdag_blue_score,parent.daa_score,candidate(parent),others,inherited) else { return .None }
+    if !is_genesis && s.daa_score<88657000 { return .None }
+
+    let rows: Vec<kaspa.daa_window.WindowRow>=[]
+    let ids: Vec<Vec<u8>>=[]
+    for c in s.window {
+        let .Some(info)=meta.get_view(c.block_id) else { return .None }
+        rows.push(kaspa.daa_window.WindowRow {timestamp_ms:info.timestamp_ms,bits:info.bits,
+                  blue_work_be:bytes_copy(c.blue_work_be),block_id:bytes_copy(c.block_id)})
+        ids.push(bytes_copy(c.block_id))
+    }
+    // Mainnet and TN10 use the same 10BPS arithmetic limits. For genesis
+    // fallback, exact TN10 parent's bits are already checked, so call the
+    // common selected-parent fallback path (false, not mainnet genesis).
+    let .Some(d)=kaspa.daa_window.mainnet_sampled_bits(rows,parent.bits,false) else { return .None }
+    if !valid_bits(d.bits) { return .None }
+    let score_ok=s.daa_score==declared_daa_score
+    let bits_ok=d.bits==declared_bits
+    .Some(CheckResult {passed:score_ok && bits_ok,score_matches:score_ok,bits_match:bits_ok,
+        expected_daa_score:s.daa_score,expected_bits:d.bits,used_fallback:d.used_fallback,genesis_parent:is_genesis,
+        sampled_ids:ids_copy(s.sampled_ids),non_daa_ids:ids_copy(s.non_daa_ids),window_ids:move ids,excluded_min_id:bytes_copy(d.removed_id)})
+}

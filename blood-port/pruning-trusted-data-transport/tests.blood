@@ -1,0 +1,268 @@
+namespace kaspa.trustedwire
+
+priv fn pin(trusted:bool)->ProofPin {
+    ProofPin {genesis:f_genesis_hash(),point:f_pp_hash(),commitment:f_commitment(),
+        proof_roots:[f_genesis_hash()],independently_authenticated:trusted}
+}
+priv fn gate(ready:bool)->Authority {
+    Authority {point:f_pp_hash(),independent_finality_checked:ready,
+        independent_metadata_context_checked:true,independent_consensus_apply_ready:true}
+}
+priv fn env(field:u32,data:Vec<u8>)->kaspa.peerstream.Envelope {
+    kaspa.peerstream.Envelope {payload_field:field,request_id:0,response_id:0,payload:data.clone()}
+}
+priv fn open(protocol:u32)->Result<Session,Error> {
+    let .Ok(started)=start(protocol,pin(true),0) else {return .Err(.Protocol)}
+    if started.request.payload_field!=40 || started.request.payload.len()!=0 {return .Err(.Protocol)}
+    let s=started.session.clone()
+    if !(receive(mut s,env(47,f_points()),f_pp_hash(),1) is .Ok(.History)) {return .Err(.History)}
+    .Ok(move s)
+}
+priv fn prepared(protocol:u32)->Result<Session,Error> {
+    let .Ok(s)=open(protocol) else {return .Err(.History)}
+    if protocol==11 {
+        if !(receive(mut s,env(66,f_chunk_a()),f_pp_hash(),2) is .Ok(.MetadataChunk)) {return .Err(.Metadata)}
+        if !(receive(mut s,env(66,f_chunk_b()),f_pp_hash(),3) is .Ok(.MetadataChunk)) {return .Err(.Metadata)}
+        if !(receive(mut s,env(67,[]),f_pp_hash(),4) is .Ok(.MetadataDone)) {return .Err(.Metadata)}
+    } else {
+        if !(receive(mut s,env(52,f_legacy()),f_pp_hash(),4) is .Ok(.MetadataDone)) {return .Err(.Metadata)}
+    }
+    .Ok(move s)
+}
+priv fn finished(protocol:u32)->Result<Session,Error> {
+    let .Ok(s)=prepared(protocol) else {return .Err(.Metadata)}
+    if !(receive(mut s,env(51,f_entry_pp()),f_pp_hash(),5) is .Ok(.Entry)) {return .Err(.Body)}
+    if !(receive(mut s,env(51,f_entry_tail()),f_pp_hash(),6) is .Ok(.Entry)) {return .Err(.Body)}
+    let r=receive(mut s,env(37,[]),f_pp_hash(),7)
+    if r is .Err(e) {return .Err(e)}
+    .Ok(move s)
+}
+
+test "pure exact pinned DAA Ghostdag and legacy pair default padded and range checks" {
+    let .Some(g)=decode_ghostdag(f_ghost()) else {assert false;return}
+    assert g.score==1 && g.work.len()==24 && g.work[23]==100 && g.selected==f_genesis_hash()
+    assert g.blues==[f_genesis_hash(),f_missing_hash()] && g.reds.len()==0
+    assert g.sizes.len()==2 && g.sizes[0].size==0 && g.sizes[1].size==3
+    let .Some(padded)=decode_ghostdag(f_ghost_padding()) else {assert false;return}
+    assert padded.work==g.work
+    assert decode_ghostdag(f_ghost_bad_size()).is_none() && decode_ghostdag(f_ghost_overwork()).is_none()
+    assert decode_ghostdag(f_ghost_duplicate()).is_none() && decode_ghostdag(f_ghost_dup_size()).is_none()
+    assert decode_ghostdag([]).is_none() && decode_ghostdag([8,128]).is_none()
+    let .Some(a)=decode_daa(f_daa()) else {assert false;return}
+    assert a.header.witness.hash==f_pp_hash() && a.ghost.work==g.work
+    let .Some(b)=decode_pair(f_pair()) else {assert false;return}
+    assert b.hash==f_pp_hash() && b.ghost.score==1
+    assert decode_daa(f_daa_missing_ghost()).is_none() && decode_metadata(f_chunk_bad_work(),true).is_none()
+}
+test "pure canonical pruning history exact public genesis and duplicate rejection" {
+    let .Some(v)=decode_points(f_points()) else {assert false;return}
+    assert v.len()==2 && v[0].witness.hash==f_genesis_hash() && v[1].witness.hash==f_pp_hash()
+    assert v[1].witness.header.utxo_commitment==f_commitment()
+    assert decode_points(f_dup_points()).is_none()
+}
+test "pure canonical full block Merkle identity and packed/unpacked deprecated indices" {
+    let .Some(a)=decode_entry(f_entry_pp()) else {assert false;return}
+    let .Some(b)=decode_entry(f_entry_pp_unpacked()) else {assert false;return}
+    assert a.header.witness.hash==f_pp_hash() && a.full
+    assert a.daa_indices==[0,128,std.u64.MAX] && a.ghost_indices==[1,127]
+    assert a.daa_indices==b.daa_indices && a.ghost_indices==b.ghost_indices && a.block_wire==b.block_wire
+    let .Some(t)=decode_entry(f_entry_tail()) else {assert false;return}
+    assert !t.full && t.header.witness.hash==f_sink_hash()
+    assert decode_entry(f_entry_bad_root()).is_none() && decode_entry(f_entry_missing()).is_none()
+    assert decode_entry(f_entry_bad_packed()).is_none()
+}
+test "pure V11 complete metadata stream canonical linked sorted set and separate header tail" {
+    let .Ok(s)=finished(11) else {assert false;return}
+    assert phase(s)==.Review && evidence(s).is_none()
+    let .Some(r)=review(s) else {assert false;return}
+    let b=review_blocks(r)
+    let t=review_tail(r)
+    assert b.len()==3 && b[0].header.witness.hash==f_genesis_hash()
+    assert b[1].header.witness.hash==f_pp_hash() && b[1].full
+    assert b[2].header.witness.hash==f_sink_hash() && !b[2].full
+    assert t.len()==1 && !t[0].full && t[0].header.witness.hash==f_sink_hash()
+    assert b[1].ghost.blues==[f_genesis_hash()] && b[1].ghost.sizes.len()==1
+    assert pruned_refs(r)==2 && parent_fallbacks(r)==0
+    let .Ok(e)=authorize(mut s,gate(true),8) else {assert false;return}
+    assert phase(s)==.Authorized && evidence(s).is_some()
+    assert evidence_pin(e).point==f_pp_hash() && review_blocks(evidence_review(e)).len()==3
+}
+test "pure V10 standalone Ghostdag linkage and V11 unsupported legacy message" {
+    let .Ok(s)=finished(10) else {assert false;return}
+    let .Some(r)=review(s) else {assert false;return}
+    assert review_blocks(r)[1].header.witness.hash==f_pp_hash() && review_blocks(r)[1].full
+    let .Ok(v)=open(11) else {assert false;return}
+    assert receive(mut v,env(52,f_legacy()),f_pp_hash(),2) is .Err(.Order)
+    let .Ok(w)=open(10) else {assert false;return}
+    assert receive(mut w,env(66,f_chunk_a()),f_pp_hash(),2) is .Err(.Order)
+}
+test "pure proof authority and history roots independently pinned" {
+    assert start(9,pin(true),0) is .Err(.Protocol)
+    assert start(11,pin(false),0) is .Err(.Authority)
+    let .Ok(st)=start(11,pin(true),0) else {assert false;return}
+    let s=st.session.clone()
+    assert receive(mut s,env(47,f_bad_points()),f_pp_hash(),1) is .Err(.History)
+    assert phase(s)==.Failed && review(s).is_none()
+    let p=pin(true)
+    p.proof_roots=[f_missing_hash()]
+    let .Ok(w)=start(11,p,0) else {assert false;return}
+    let y=w.session.clone()
+    assert receive(mut y,env(47,f_points()),f_pp_hash(),1) is .Err(.History)
+    let p2=pin(true)
+    p2.commitment[0]=p2.commitment[0]^1
+    let .Ok(w2)=start(11,p2,0) else {assert false;return}
+    let y2=w2.session.clone()
+    assert receive(mut y2,env(47,f_points()),f_pp_hash(),1) is .Err(.History)
+}
+test "pure missing end malformed chunks and duplicate DAA fail closed" {
+    let .Ok(s)=open(11) else {assert false;return}
+    assert receive(mut s,env(66,[]),f_pp_hash(),2) is .Err(.Malformed)
+    let .Ok(v)=open(11) else {assert false;return}
+    assert receive(mut v,env(66,f_chunk_a()),f_pp_hash(),2) is .Ok(.MetadataChunk)
+    assert receive(mut v,env(66,f_chunk_a()),f_pp_hash(),3) is .Err(.Metadata)
+    let .Ok(w)=open(11) else {assert false;return}
+    assert receive(mut w,env(66,f_chunk_a()),f_pp_hash(),2) is .Ok(.MetadataChunk)
+    assert receive(mut w,env(51,f_entry_pp()),f_pp_hash(),3) is .Err(.Order)
+    assert evidence(w).is_none()
+}
+test "pure first must be exact full pruning block and no bodies after tail" {
+    let .Ok(s)=prepared(11) else {assert false;return}
+    assert receive(mut s,env(51,f_entry_only_header_pp()),f_pp_hash(),5) is .Err(.Body)
+    let .Ok(v)=prepared(11) else {assert false;return}
+    assert receive(mut v,env(51,f_entry_sink()),f_pp_hash(),5) is .Err(.Body)
+    let .Ok(w)=prepared(11) else {assert false;return}
+    assert receive(mut w,env(51,f_entry_pp()),f_pp_hash(),5) is .Ok(.Entry)
+    assert receive(mut w,env(51,f_entry_tail()),f_pp_hash(),6) is .Ok(.Entry)
+    assert receive(mut w,env(51,f_entry_sink()),f_pp_hash(),7) is .Err(.Body)
+}
+test "pure missing metadata refuses Done even though full pruning root was checked" {
+    let .Ok(s)=open(11) else {assert false;return}
+    assert receive(mut s,env(66,f_chunk_only_genesis()),f_pp_hash(),2) is .Ok(.MetadataChunk)
+    assert receive(mut s,env(67,[]),f_pp_hash(),3) is .Ok(.MetadataDone)
+    assert receive(mut s,env(51,f_entry_pp()),f_pp_hash(),4) is .Ok(.Entry)
+    assert receive(mut s,env(37,[]),f_pp_hash(),5) is .Err(.MissingMetadata)
+    assert evidence(s).is_none() && review(s).is_none()
+}
+test "pure selected parent known work must strictly decrease; unknown becomes origin" {
+    let .Ok(s)=open(11) else {assert false;return}
+    assert receive(mut s,env(66,f_chunk_bad_parent()),f_pp_hash(),2) is .Ok(.MetadataChunk)
+    assert receive(mut s,env(67,[]),f_pp_hash(),3) is .Ok(.MetadataDone)
+    assert receive(mut s,env(51,f_entry_pp()),f_pp_hash(),4) is .Ok(.Entry)
+    assert receive(mut s,env(37,[]),f_pp_hash(),5) is .Err(.Work)
+    let .Ok(v)=open(11) else {assert false;return}
+    assert receive(mut v,env(66,f_chunk_parent_missing()),f_pp_hash(),2) is .Ok(.MetadataChunk)
+    assert receive(mut v,env(67,[]),f_pp_hash(),3) is .Ok(.MetadataDone)
+    assert receive(mut v,env(51,f_entry_pp()),f_pp_hash(),4) is .Ok(.Entry)
+    assert receive(mut v,env(37,[]),f_pp_hash(),5) is .Ok(.Done)
+    let .Some(r)=review(v) else {assert false;return}
+    assert review_blocks(r)[1].ghost.selected==f_origin() && parent_fallbacks(r)==1
+}
+test "pure external staging/finality gate refusal erases review" {
+    let .Ok(s)=finished(11) else {assert false;return}
+    assert authorize(mut s,gate(false),8) is .Err(.Authority)
+    assert phase(s)==.Failed && review(s).is_none() && evidence(s).is_none()
+}
+test "pure stream route time point and interruption refusal" {
+    let .Ok(s)=open(11) else {assert false;return}
+    let wrong=env(66,f_chunk_a());wrong.response_id=42
+    assert receive(mut s,wrong,f_pp_hash(),2) is .Err(.Protocol)
+    let .Ok(t)=open(11) else {assert false;return}
+    assert receive(mut t,env(66,f_chunk_a()),f_sink_hash(),2) is .Err(.WrongPoint)
+    let .Ok(v)=open(11) else {assert false;return}
+    assert !poll_timeout(mut v,120000)
+    assert poll_timeout(mut v,120001) && error(v)==.Some(.Timeout)
+    let .Ok(w)=open(11) else {assert false;return}
+    interrupt(mut w)
+    assert phase(w)==.Failed && evidence(w).is_none()
+}
+test "pure contradictory legacy pair and DAA same hash fail linkage" {
+    let .Ok(s)=open(10) else {assert false;return}
+    assert receive(mut s,env(52,f_legacy_override_bad()),f_pp_hash(),2) is .Ok(.MetadataDone)
+    assert receive(mut s,env(51,f_entry_pp()),f_pp_hash(),3) is .Ok(.Entry)
+    assert receive(mut s,env(37,[]),f_pp_hash(),4) is .Err(.MissingMetadata)
+}
+
+priv fn put_var(mut out:Vec<u8>,x:u64) {
+    let t=x
+    while t>=128 {out.push(((t&127)|128).to_u8());t=t>>7}
+    out.push(t.to_u8())
+}
+priv fn blob(data:[u8])->Vec<u8> {
+    let out:Vec<u8>=[10]
+    put_var(mut out,data.len())
+    for b in data {out.push(b)}
+    move out
+}
+priv fn boundary(n:u64)->Vec<u8> {
+    let header=f_sink_wire()
+    header.push(64)
+    put_var(mut header,n)
+    blob(blob(header))
+}
+test "pure independent protoc nonce boundary header identities" {
+    for n in [1u64,98,99] {
+        let a=if n==1 {f_boundary_1()} else if n==98 {f_boundary_98()} else {f_boundary_99()}
+        let hash=if n==1 {f_boundary_hash_1()} else if n==98 {f_boundary_hash_98()} else {f_boundary_hash_99()}
+        let .Some(x)=decode_entry(a) else {assert false;return}
+        let .Some(y)=decode_entry(boundary(n)) else {assert false;return}
+        assert x.header.witness.hash==hash && y.header.witness.hash==hash
+        assert x.header.witness.canonical==y.header.witness.canonical && !x.full && !y.full
+    }
+}
+test "native actual 99-entry backpressure request and 100 entries Done" {
+    let .Ok(s)=prepared(11) else {assert false;return}
+    assert receive(mut s,env(51,f_entry_pp_emptyindex()),f_pp_hash(),5) is .Ok(.Entry)
+    for n in 1..99 {
+        let r=receive(mut s,env(51,boundary(n)),f_pp_hash(),5+n)
+        if n==98 {assert r is .Ok(.NeedNext)} else {assert r is .Ok(.Entry)}
+    }
+    assert entry_count(s)==99 && phase(s)==.NextBatch
+    let .Ok(req)=next_batch(mut s,f_pp_hash(),104) else {assert false;return}
+    assert req.payload_field==56 && req.payload.len()==0 && req.request_id==0 && req.response_id==0
+    assert receive(mut s,env(51,boundary(99)),f_pp_hash(),105) is .Ok(.Entry)
+    assert receive(mut s,env(37,[]),f_pp_hash(),106) is .Ok(.Done)
+    let .Some(r)=review(s) else {assert false;return}
+    let t=review_tail(r)
+    assert t.len()==99 && t[0].header.witness.hash==f_boundary_hash_1() && t[98].header.witness.hash==f_boundary_hash_99()
+}
+test "native reject Done before mandatory 99th entry continuation" {
+    let .Ok(s)=prepared(11) else {assert false;return}
+    assert receive(mut s,env(51,f_entry_pp_emptyindex()),f_pp_hash(),5) is .Ok(.Entry)
+    for n in 1..99 {
+        let r=receive(mut s,env(51,boundary(n)),f_pp_hash(),5+n)
+        if n==98 {assert r is .Ok(.NeedNext)} else {assert r is .Ok(.Entry)}
+    }
+    assert receive(mut s,env(37,[]),f_pp_hash(),104) is .Err(.Order)
+    assert phase(s)==.Failed && evidence(s).is_none()
+}
+
+test "pure actual pinned outer envelopes routing and blank continuation encoding" {
+    let .Some(h)=kaspa.peerstream.decode_envelope(f_outer_points(),MAX_WIRE) else {assert false;return}
+    let .Some(d)=kaspa.peerstream.decode_envelope(f_outer_chunk(),MAX_WIRE) else {assert false;return}
+    let .Some(bad)=kaspa.peerstream.decode_envelope(f_outer_wrong_route(),MAX_WIRE) else {assert false;return}
+    assert h.payload_field==47 && h.payload==f_points() && d.payload_field==66 && d.payload==f_chunk_a()
+    assert bad.response_id==42
+    assert kaspa.peerstream.encode_envelope(msg(56),MAX_WIRE)==.Some(f_outer_next())
+    let .Ok(st)=start(11,pin(true),0) else {assert false;return}
+    let s=st.session.clone()
+    assert receive(mut s,h,f_pp_hash(),1) is .Ok(.History)
+    assert receive(mut s,d,f_pp_hash(),2) is .Ok(.MetadataChunk)
+    assert receive(mut s,bad,f_pp_hash(),3) is .Err(.Protocol)
+}
+test "pure cumulative metadata time bound independent of per-message deadline" {
+    let .Ok(s)=open(11) else {assert false;return}
+    assert receive(mut s,env(66,f_chunk_a()),f_pp_hash(),119000) is .Ok(.MetadataChunk)
+    assert receive(mut s,env(66,f_chunk_b()),f_pp_hash(),238000) is .Ok(.MetadataChunk)
+    assert receive(mut s,env(67,[]),f_pp_hash(),240002) is .Err(.Timeout)
+    assert phase(s)==.Failed && evidence(s).is_none()
+}
+test "pure full distinct bodies before tail are preserved in linked set" {
+    let .Ok(s)=prepared(11) else {assert false;return}
+    assert receive(mut s,env(51,f_entry_pp()),f_pp_hash(),5) is .Ok(.Entry)
+    assert receive(mut s,env(51,f_entry_sink()),f_pp_hash(),6) is .Ok(.Entry)
+    assert receive(mut s,env(37,[]),f_pp_hash(),7) is .Ok(.Done)
+    let .Some(r)=review(s) else {assert false;return}
+    let b=review_blocks(r)
+    assert b.len()==3 && b[1].full && b[2].full && review_tail(r).len()==0
+    assert b[2].header.witness.hash==f_sink_hash() && b[2].block_wire.len()>0
+}

@@ -1,0 +1,344 @@
+// Exact bounded public custom Devnet archive. Offline proof/commitment
+// reproduction only; no network admission or nonce change/search.
+namespace kaspa.genesis_archive
+
+pub struct SourceBlock {pub id:Vec<u8>,pub header_preimage:Vec<u8>,pub body_wire:Vec<u8>}
+pub struct Sequence {
+    pub context:Vec<u8>,pub activity_leaf:Vec<u8>,pub lane_key:Vec<u8>,
+    pub previous_tip:Vec<u8>,pub lane_tip:Vec<u8>,pub active_leaf:Vec<u8>,pub lanes_root:Vec<u8>,
+    pub miner_payload_leaves:Vec<Vec<u8>>,pub miner_payload_root:Vec<u8>,
+    pub activity_root:Vec<u8>,pub payload_context:Vec<u8>,pub state_root:Vec<u8>,pub sequence_commit:Vec<u8>
+}
+pub struct TargetStep {
+    pub bits:u32,pub fallback:bool,pub removed:u64,pub measured_ms:u64,pub expected_ms:u64,
+    pub average_be:Vec<u8>,pub target_be:Vec<u8>
+}
+pub struct Frame {
+    pub row:u64,pub id:Vec<u8>,pub selected_parent:u64,pub blues:Vec<u64>,pub reds:Vec<u64>,pub non_daa:Vec<u64>,
+    pub blue_score:u64,pub blue_work:Vec<u8>,pub daa_score:u64,pub bits:u32,pub past_median_time:u64,
+    pub daa_samples:Vec<u64>,pub pmt_samples:Vec<u64>,pub target_step:TargetStep,
+    pub evaluated_pow_le:Vec<u8>,pub pow_meets_target:bool,pub block_level:u64,
+    pub coinbase_id:Vec<u8>,pub accepted_coinbase_id:Vec<u8>,pub accepted_index:u64,
+    pub subsidy:u64,pub reward_rows:Vec<u64>,pub payout_count:u64,pub accepted_output_count:u64,pub utxo_root:Vec<u8>,pub utxo_count:u64,
+    pub sequence:Sequence
+}
+pub struct Prefix {priv frames:Vec<Frame>,priv states:Vec<kaspa.utxocommitment.Committed>}
+pub fn frames(p:Prefix)->Vec<Frame> {p.frames.clone()}
+pub fn committed_at(p:Prefix,row:u64)->Option<kaspa.utxocommitment.Committed> {
+    if row>=p.states.len() {return .None}
+    .Some(p.states[row].clone())
+}
+@derive(Copy)
+pub enum Error { WrongNetwork,UnsupportedPrefix,WrongArchiveIdentity,BadHeader,BadBody,WrongTopology,WrongLevel,
+    WrongScore,WrongBits,WrongTime,WrongPruning,WrongCoinbase,WrongReward,WrongState,WrongSequence,Arithmetic }
+fn zero()->Vec<u8> {Vec.filled(32,0u8)}
+fn append(mut v:Vec<u8>,a:Vec<u8>) {for b in a {v.push(b)}}
+fn le(mut v:Vec<u8>,x:u64) {for i in 0..8 {v.push(((x>>(8*i))&255).to_u8())}}
+fn d3(v:Vec<u8>,tag:Vec<u8>)->Vec<u8> {
+    let k:[u8;32]=[0u8;32]
+    for i in 0..tag.len() {k[i]=tag[i]}
+    let o=std.hash.blake3_keyed(k,v)
+    let out:Vec<u8>=[]
+    for b in o {out.push(b)}
+    out
+}
+fn reverse24(v:Vec<u8>)->Vec<u8> {
+    let o:Vec<u8>=[]
+    for i in 0..24 {o.push(v[23-i])}
+    o
+}
+fn get_index(ids:Vec<Vec<u8>>,id:[u8])->Option<u64> {
+    for i in 0..ids.len() {if ids[i]==id {return .Some(i)}}
+    .None
+}
+fn cmp_block(headers:Vec<kaspa.header.Header>,ids:Vec<Vec<u8>>,a:u64,b:u64)->std.Ordering {
+    for j in 0..24 {
+        if headers[a].blue_work_be[j]<headers[b].blue_work_be[j] {return .Less}
+        if headers[a].blue_work_be[j]>headers[b].blue_work_be[j] {return .Greater}
+    }
+    for j in 0..32 {
+        if ids[a][j]<ids[b][j] {return .Less}
+        if ids[a][j]>ids[b][j] {return .Greater}
+    }
+    .Equal
+}
+fn proof_level(v:Vec<u8>)->Option<u64> {
+    if v.len()!=32 {return .None}
+    for i in 0..32 {
+        let x=v[31-i].to_u64()
+        if x!=0 {
+            let n:u64=0
+            while x>0 {x=x>>1;n+=1}
+            let bits=8*(31-i)+n
+            return .Some(if bits>254 {0} else {254-bits})
+        }
+    }
+    .Some(254)
+}
+// Complete unpruned graph. At every level derive candidates by direct
+// parents' measured level or previously checked compressed higher parents;
+// remove strict ancestors. Multiple retained incomparable indirect parents are also checked.
+fn check_levels(row:u64,headers:Vec<kaspa.header.Header>,ids:Vec<Vec<u8>>,offsets:Vec<u64>,edges:Vec<u64>,
+                levels:Vec<u64>,past:Vec<u8>,n:u64)->bool {
+    let h=headers[row]
+    for lev in 1..255 {
+        let cand:Vec<u64>=[]
+        for pos in offsets[row]..offsets[row+1] {
+            let p=edges[pos]
+            if p==0 || levels[p]>=lev {if !cand.contains(p) {cand.push(p)}}
+            else {
+                let ph=headers[p]
+                if lev>=ph.level_counts.len() {if !cand.contains(0) {cand.push(0)}}
+                else {
+                    let start:u64=0
+                    for k in 0..lev {start+=ph.level_counts[k]}
+                    for k in start..start+ph.level_counts[lev] {
+                        let .Some(v)=get_index(ids,ph.parents[k*32..k*32+32]) else {return false}
+                        if !cand.contains(v) {cand.push(v)}
+                    }
+                }
+            }
+        }
+        let retained:Vec<u64>=[]
+        for a in cand {
+            let ancestral=false
+            for b in cand {if a!=b && past[b*n+a]!=0 {ancestral=true}}
+            if !ancestral {retained.push(a)}
+        }
+        if retained==[0u64] {return h.level_counts.len()==lev}
+        // Upstream accepts either identical order or identical sets at
+        // each indirect level, with exact equal cardinality.
+        if retained.len()==0 || lev>=h.level_counts.len() || h.level_counts[lev]!=retained.len() {return false}
+        let start:u64=0
+        for k in 0..lev {start+=h.level_counts[k]}
+        let seen:Vec<u64>=[]
+        for k in start..start+retained.len() {
+            let .Some(q)=get_index(ids,h.parents[k*32..k*32+32]) else {return false}
+            if !retained.contains(q) || seen.contains(q) {return false}
+            seen.push(q)
+        }
+    }
+    false
+}
+fn big_be(bytes:Vec<u8>)->std.bigint.BigInt {
+    let v=std.bigint.BigInt.zero()
+    for b in bytes {v=std.bigint.BigInt.add(v.shl(8),std.bigint.BigInt.from_u64(b.to_u64()))}
+    v
+}
+fn bytes_be(v:std.bigint.BigInt)->Vec<u8> {
+    let out:Vec<u8>=[]
+    for i in 0..32 {out.push((v.shr(8*(31-i)).to_u64_wrapping()&255).to_u8())}
+    out
+}
+// Exact custom archive parameters: 1 BPS, minimum16, interval2*1000ms,
+// max32. Upstream uint320 arithmetic; here bounded exact bigint.
+fn target_step(headers:Vec<kaspa.header.Header>,ids:Vec<Vec<u8>>,samples:Vec<u64>,sp:u64)->Option<TargetStep> {
+    if samples.len()>32 {return .None}
+    if samples.len()<16 {
+        return .Some(TargetStep{bits:headers[sp].bits,fallback:true,removed:65535,measured_ms:0,expected_ms:0,average_be:[],target_be:[]})
+    }
+    let sum=std.bigint.BigInt.zero()
+    let min_row=samples[0];let max_ts:u64=0
+    let bound=std.bigint.BigInt.sub(std.bigint.BigInt.one().shl(255),std.bigint.BigInt.one())
+    for i in samples {
+        let h=headers[i]
+        let .Some(t)=kaspa.difficulty.decode_compact_be(h.bits) else {return .None}
+        let v=big_be(t)
+        if v.is_zero() || v>bound {return .None}
+        sum=std.bigint.BigInt.add(sum,v)
+        let min_h=headers[min_row]
+        if h.timestamp<min_h.timestamp || (h.timestamp==min_h.timestamp && cmp_block(headers,ids,i,min_row) is .Less) {min_row=i}
+        if h.timestamp>max_ts {max_ts=h.timestamp}
+    }
+    let .Some(t)=kaspa.difficulty.decode_compact_be(headers[min_row].bits) else {return .None}
+    let count=samples.len()-1
+    let avg=try {std.bigint.BigInt.div(std.bigint.BigInt.sub(sum,big_be(t)),std.bigint.BigInt.from_u64(count))?} catch {std.DivByZero {}=>std.bigint.BigInt.zero()}
+    let delta=max_ts-headers[min_row].timestamp
+    let measured=if delta==0 {1} else {delta}
+    let expected=count*2000
+    let weighted=try {std.bigint.BigInt.div(std.bigint.BigInt.mul(avg,std.bigint.BigInt.from_u64(measured)),std.bigint.BigInt.from_u64(expected))?} catch {std.DivByZero {}=>std.bigint.BigInt.zero()}
+    if weighted>bound {weighted=bound}
+    let be=bytes_be(weighted)
+    let .Some(bits)=kaspa.difficulty.encode_compact_be(be) else {return .None}
+    .Some(TargetStep{bits:bits,fallback:false,removed:min_row,measured_ms:measured,expected_ms:expected,average_be:bytes_be(avg),target_be:move be})
+}
+fn median_time(headers:Vec<kaspa.header.Header>,samples:Vec<u64>,sp:u64)->Option<u64> {
+    if samples.len()>27 {return .None}
+    if samples.len()==0 {return .Some(headers[sp].timestamp)}
+    let ts:Vec<u64>=[]
+    for i in samples {ts.push(headers[i].timestamp)}
+    ts.sort()
+    let count=if ts.len()<11 {ts.len()} else {11}
+    let end=(ts.len()+count+1)/2
+    let sum:u64=0
+    for i in end-count..end {
+        if ts[i]>18446744073709551615u64-sum {return .None}
+        sum+=ts[i]
+    }
+    if sum>18446744073709551615u64-count/2 {return .None}
+    .Some((sum+count/2)/count)
+}
+fn sequence(g:kaspa.genesis_bootstrap.Metadata,headers:Vec<kaspa.header.Header>,ids:Vec<Vec<u8>>,
+            cbs:Vec<kaspa.peerblockbody.TxWitness>,selected:u64,ordered:Vec<u64>,daa:u64,blue:u64,parent_tip:Vec<u8>)->Option<Sequence> {
+    let sh=headers[selected];let cb=cbs[selected]
+    let .Some(ctx)=kaspa.seqcommit.mergeset_context_hash(sh.timestamp,daa,blue) else {return .None}
+    let .Some(al)=kaspa.seqcommit.activity_leaf(cb.id,cb.tx.version,0) else {return .None}
+    let .Some(lane)=kaspa.seqcommit.lane_key(cb.tx.subnet) else {return .None}
+    if lane!=g.sequence.lane_key {return .None}
+    let .Some(tip)=kaspa.seqcommit.lane_tip_next(parent_tip,lane,al,ctx) else {return .None}
+    let act_pre=tip.clone();le(mut act_pre,blue)
+    let active=d3(act_pre,[83,101,113,67,111,109,109,105,116,65,99,116,105,118,101,76,101,97,102])
+    if active==zero() {return .None}
+    let node=lane.clone();append(mut node,active)
+    let root=d3(node,[83,101,113,67,111,109,109,105,116,65,99,116,105,118,101,67,111,108,108,97,112,115,101,100,78,111,100,101])
+    let leaves:Vec<Vec<u8>>=[];let flat:Vec<u8>=[]
+    for member in ordered {
+        let mh=headers[member];let m=cbs[member]
+        let .Some(ph)=kaspa.txhash3.payload_digest(m.tx.payload) else {return .None}
+        let pre=ids[member].clone()
+        let start:u64=0
+        while start<24 && mh.blue_work_be[start]==0 {start+=1}
+        le(mut pre,24-start)
+        for j in start..24 {pre.push(mh.blue_work_be[j])}
+        append(mut pre,ph)
+        let ml=d3(pre,[83,101,113,67,111,109,109,105,116,77,105,110,101,114,80,97,121,108,111,97,100,76,101,97,102])
+        leaves.push(ml.clone());append(mut flat,ml)
+    }
+    let .Some(pr)=kaspa.seqcommit.activity_digest_lane(flat) else {return .None}
+    let .Some(ar)=kaspa.seqcommit.activity_root_hash(g.genesis_header_accepted_root,root) else {return .None}
+    let .Some(pd)=kaspa.seqcommit.payload_and_context_digest(ctx,pr) else {return .None}
+    let .Some(sr)=kaspa.seqcommit.seq_state_root(ar,pd) else {return .None}
+    let .Some(sc)=kaspa.seqcommit.seq_commit(sh.accepted_id_merkle_root,sr) else {return .None}
+    .Some(Sequence{context:move ctx,activity_leaf:move al,lane_key:move lane,previous_tip:parent_tip.clone(),
+        lane_tip:move tip,active_leaf:move active,lanes_root:move root,miner_payload_leaves:move leaves,
+        miner_payload_root:move pr,activity_root:move ar,payload_context:move pd,state_root:move sr,sequence_commit:move sc})
+}
+// Source identity guard means only original, full chronological prefix
+// rows 1..40 can enter. Each predecessor header/body is parsed/hash-linked.
+struct ProofFixture {digest:Vec<u8>,target_pass:bool}
+// The public path ALWAYS computes fixed source-header proofs itself.
+// This separate private helper permits independent oracle-driven testing of
+// the entire state machine within Blood VM's cumulative allocation cap.
+pub fn replay(seed:kaspa.genesis_bootstrap.Bootstrap,source:Vec<SourceBlock>)->Result<Prefix,Error> {
+    replay_internal(seed,source,[])
+}
+fn replay_internal(seed:kaspa.genesis_bootstrap.Bootstrap,source:Vec<SourceBlock>,oracle_proofs:Vec<ProofFixture>)->Result<Prefix,Error> {
+    let g=kaspa.genesis_bootstrap.metadata(seed)
+    if !(g.network is .Devnet) {return .Err(.WrongNetwork)}
+    if source.len()==0 || source.len()>40 || (oracle_proofs.len()!=0 && oracle_proofs.len()!=source.len()) {return .Err(.UnsupportedPrefix)}
+    let known=archive_hashes()
+    let ids:Vec<Vec<u8>>=[g.genesis_hash.clone()]
+    let .Some(gh)=kaspa.header.parse_preimage(kaspa.genesis_bootstrap.header_preimage(seed)) else {return .Err(.BadHeader)}
+    let .Some(gb)=kaspa.peerblockbody.decode_body(kaspa.genesis_bootstrap.body_fixture(seed)) else {return .Err(.BadBody)}
+    if gb.transactions.len()!=1 {return .Err(.BadBody)}
+    let headers:Vec<kaspa.header.Header>=[gh]
+    let cbs:Vec<kaspa.peerblockbody.TxWitness>=[gb.transactions[0].clone()]
+    let .Some(initial)=kaspa.genesis_bootstrap.verified_initial_utxo(seed) else {return .Err(.WrongNetwork)}
+    let states:Vec<kaspa.utxocommitment.Committed>=[initial]
+    let .Some(gwork)=kaspa.blockwork.calc_work_be(g.genesis_bits) else {return .Err(.Arithmetic)}
+    let keys:Vec<kaspa.ghostdag.BlockKey>=[kaspa.ghostdag.BlockKey{hash:g.genesis_hash.clone(),own_work_le:reverse24(gwork)}]
+    let offsets:Vec<u64>=[0,0];let edges:Vec<u64>=[]
+    let n=source.len()+1;let past=Vec.filled(n*n,0u8);past[0]=1
+    for i in 0..source.len() {
+        let s=source[i];let row=i+1
+        if s.id!=known[i] {return .Err(.WrongArchiveIdentity)}
+        if s.header_preimage.len()>65536 || s.body_wire.len()>65536 {return .Err(.UnsupportedPrefix)}
+        if !kaspa.header.matches_preimage_hash(s.header_preimage,s.id) {return .Err(.BadHeader)}
+        let .Some(h)=kaspa.header.parse_preimage(s.header_preimage) else {return .Err(.BadHeader)}
+        if h.level_counts.len()==0 || h.level_counts[0]==0 || h.level_counts[0]>40 {return .Err(.WrongTopology)}
+        if h.version!=kaspa.consensus_params.core_constants().block_version {return .Err(.BadHeader)}
+        let .Some(b)=kaspa.peerblockbody.decode_body(s.body_wire) else {return .Err(.BadBody)}
+        if b.transactions.len()!=1 || b.hash_merkle_root!=h.hash_merkle_root {return .Err(.BadBody)}
+        let .Some(w)=kaspa.blockwork.calc_work_be(h.bits) else {return .Err(.Arithmetic)}
+        past[row*n+row]=1
+        for p in 0..h.level_counts[0] {
+            let .Some(ix)=get_index(ids,h.parents[32*p..32*p+32]) else {return .Err(.WrongTopology)}
+            edges.push(ix)
+            for j in 0..row {if past[ix*n+j]!=0 {past[row*n+j]=1}}
+        }
+        offsets.push(edges.len());keys.push(kaspa.ghostdag.BlockKey{hash:s.id.clone(),own_work_le:reverse24(w)})
+        ids.push(s.id.clone());headers.push(h);cbs.push(b.transactions[0].clone())
+    }
+    let .Some(colors)=kaspa.ghostdag.color_dag(keys,offsets,edges,20) else {return .Err(.WrongTopology)}
+    let levels:Vec<u64>=[254]
+    let tips:Vec<Vec<u8>>=[zero()]
+    let out:Vec<Frame>=[]
+    let dawins:Vec<Vec<u64>>=[[]]
+    let pmtwins:Vec<Vec<u64>>=[[]]
+    let subnet=Vec.filled(20,0u8);subnet[0]=1
+    for row in 1..n {
+        let h=headers[row];let c=colors[row];let cb=cbs[row]
+        let sp=c.selected_parent
+        if c.reds.len()!=0 || c.blues.len()==0 || c.blues.len()>40 || c.blues[0]!=sp {return .Err(.UnsupportedPrefix)}
+        if h.blue_score!=c.blue_score || h.blue_work_be!=reverse24(c.blue_work_le) {return .Err(.WrongScore)}
+        // Complete shallow prefix lies below 64 eligible-score threshold.
+        if h.blue_score>=64 {return .Err(.UnsupportedPrefix)}
+        let non:Vec<u64>=if sp==0 {[0u64]} else {[]}
+        let eligible:Vec<u64>=if sp==0 {[]} else {c.blues.clone()}
+        if sp==0 && c.blues!=[0u64] {return .Err(.UnsupportedPrefix)}
+        let daa=headers[sp].daa_score+eligible.len()
+        if h.daa_score!=daa {return .Err(.WrongScore)}
+        let dw=dawins[sp].clone();let pw=pmtwins[sp].clone()
+        for j in 0..eligible.len() {
+            // Sampling: selected parent FIRST, then descending work/hash.
+            let ix=if j==0 {eligible[0]} else {eligible[eligible.len()-j]}
+            let index=headers[sp].daa_score+j+1
+            if index%2==0 {dw.push(ix)}
+            if index%10==0 {pw.push(ix)}
+        }
+        dw.sort_by {a,b=>cmp_block(headers,ids,a,b)}
+        pw.sort_by {a,b=>cmp_block(headers,ids,a,b)}
+        if dw.len()>32 || pw.len()>27 {return .Err(.UnsupportedPrefix)}
+        for j in 1..dw.len() {if dw[j]==dw[j-1] {return .Err(.WrongTopology)}}
+        for j in 1..pw.len() {if pw[j]==pw[j-1] {return .Err(.WrongTopology)}}
+        let .Some(target)=target_step(headers,ids,dw,sp) else {return .Err(.Arithmetic)}
+        if h.bits!=target.bits {return .Err(.WrongBits)}
+        let .Some(pmt)=median_time(headers,pw,sp) else {return .Err(.WrongTime)}
+        if h.timestamp<=pmt {return .Err(.WrongTime)}
+        if h.pruning_point!=g.genesis_hash {return .Err(.WrongPruning)}
+        if cb.tx.version!=kaspa.consensus_params.core_constants().tx_version_toccata || cb.tx.inputs.len()!=0 ||
+            cb.tx.outputs.len()!=eligible.len() || cb.tx.lock_time!=0 || cb.tx.gas!=0 || cb.tx.storage_mass!=0 || cb.tx.subnet!=subnet {return .Err(.WrongCoinbase)}
+        let .Valid(payload)=kaspa.coinbase_reward.deserialize_payload(.Devnet,cb.tx.payload) else {return .Err(.WrongCoinbase)}
+        // Exact archive 1 BPS with deflation from DAA0, first subsidy month.
+        if daa>=2629800 || payload.blue_score!=h.blue_score || payload.subsidy!=44000000000 {return .Err(.WrongCoinbase)}
+        for j in 0..eligible.len() {
+            let .Valid(reward)=kaspa.coinbase_reward.deserialize_payload(.Devnet,cbs[eligible[j]].tx.payload) else {return .Err(.WrongReward)}
+            let o=cb.tx.outputs[j]
+            if o.value!=reward.subsidy || o.script_version!=reward.script_version || o.script!=reward.script_public_key ||
+                o.has_covenant {return .Err(.WrongReward)}
+        }
+        // Immutable verified parent state. Only selected parent's coinbase
+        // is accepted, merged siblings' payloads reward them but do not enter UTXO.
+        let accepted=cbs[sp]
+        let added:Vec<kaspa.utxostate.Record>=[]
+        for j in 0..accepted.tx.outputs.len() {
+            let o=accepted.tx.outputs[j]
+            if o.has_covenant {return .Err(.UnsupportedPrefix)}
+            added.push(kaspa.utxostate.Record{tx_id:accepted.id.clone(),index:j.to_u32(),amount:o.value,
+                script_version:o.script_version,script:o.script.clone(),daa_score:daa,coinbase:true,covenant_id:.None})
+        }
+        let .Ok(state)=kaspa.utxocommitment.apply(states[sp],kaspa.utxostate.Diff{add:move added,remove:[]}) else {return .Err(.WrongState)}
+        let .Some(root)=kaspa.utxocommitment.root(state) else {return .Err(.Arithmetic)}
+        if root!=h.utxo_commitment {return .Err(.WrongState)}
+        let .Some(sq)=sequence(g,headers,ids,cbs,sp,c.blues,daa,c.blue_score,tips[sp]) else {return .Err(.WrongSequence)}
+        if sq.sequence_commit!=h.accepted_id_merkle_root {return .Err(.WrongSequence)}
+        // Exact archived proof bytes, no nonce alteration or search.
+        let proof=if oracle_proofs.len()==0 {
+            let .Some(p)=kaspa.pow_validation.check_claimed_header(h,ids[row]) else {return .Err(.BadHeader)}
+            ProofFixture{digest:p.pow_le.clone(),target_pass:p.passed}
+        } else {oracle_proofs[row-1].clone()}
+        // The original immutable supplied proofs in this named archive all
+        // fail their claimed target; pass is expected only in real admission.
+        if proof.target_pass {return .Err(.BadHeader)}
+        let .Some(lv)=proof_level(proof.digest) else {return .Err(.WrongLevel)}
+        if !check_levels(row,headers,ids,offsets,edges,levels,past,n) {return .Err(.WrongLevel)}
+        out.push(Frame{row:row,id:ids[row].clone(),selected_parent:sp,blues:c.blues.clone(),reds:[],non_daa:move non,
+            blue_score:c.blue_score,blue_work:h.blue_work_be.clone(),daa_score:daa,bits:h.bits,past_median_time:pmt,
+            daa_samples:dw.clone(),pmt_samples:pw.clone(),target_step:target,evaluated_pow_le:move proof.digest,pow_meets_target:proof.target_pass,
+            block_level:lv,coinbase_id:cb.id.clone(),accepted_coinbase_id:accepted.id.clone(),accepted_index:0,
+            subsidy:payload.subsidy,reward_rows:move eligible,payout_count:cb.tx.outputs.len(),accepted_output_count:accepted.tx.outputs.len(),utxo_root:move root,
+            utxo_count:kaspa.utxostate.count(kaspa.utxocommitment.current(state)),sequence:sq.clone()})
+        states.push(state);tips.push(sq.lane_tip.clone());levels.push(lv);dawins.push(dw);pmtwins.push(pw)
+    }
+    .Ok(Prefix{frames:move out,states:move states})
+}

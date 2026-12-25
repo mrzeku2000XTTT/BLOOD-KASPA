@@ -1,0 +1,182 @@
+// Native file-driven TN10 evidence acquisition. No injected authority,
+// live socket, state promotion, or compiled-in candidate replay recipe.
+namespace kaspa.tn10_native_acquisition
+@derive(Copy,Eq)
+pub enum Error{Format,Bounds,Pin,Source,Io,Config,Binding,NotClean,NotUnclean,Existing,Missing,Action,Stale,Uncertain,Startup(kaspa.tn10_node_startup.Error),Progress(kaspa.tn10_sync_progress.Error),Context(kaspa.dependency_context.Error)}
+pub const MAX_SOURCE_FILE:u64=8388608
+pub const MAX_BUNDLE_COUNT:u64=16
+pub struct Roster{priv clock:u64,priv pin:Vec<u8>,priv source_pins:Vec<Vec<u8>>,priv sources:Vec<kaspa.tn10_sync_progress.Source>}
+pub enum Action{Seed(Vec<u8>,Vec<u8>,u64,u32),Body(Vec<u8>,Vec<Vec<u8>>),Receive(Vec<u8>),Expand(Vec<u8>,u32),Retire(u32)}
+pub struct Receipt{pub snapshot:kaspa.tn10_native_node.Snapshot,pub roster_pin:Vec<u8>,pub roster_sources:u64,pub dependency:Option<kaspa.dependency_context.View>}
+priv fn cp(a:[u8])->Vec<u8>{let v:Vec<u8>=[];v.push_bytes(a);move v}
+priv fn get(a:[u8],p:u64,w:u64)->u64{let n:u64=0;for i in 0..w{n=n|(a[p+i].to_u64()<<(8*i))};n}
+priv fn sha(a:[u8])->Vec<u8>{cp(std.crypto.sha256(a))}
+pub fn read_pinned(path:str,max:u64,expected:[u8])->Result<Vec<u8>,Error> needs {std.sys.Fs}{
+ if path.len()==0||path.len()>2048||max==0||max>MAX_SOURCE_FILE||expected.len()!=32{return .Err(.Bounds)}
+ let .Ok(x)=try std.sys.Fs.read_regular_bounded_nofollow(path,max) else{return .Err(.Io)}
+ let v=cp(x.view_of());if sha(v)!=expected{return .Err(.Pin)};.Ok(move v)
+}
+// Source roster commits only observed header bytes, not accepted context.
+// Outer expected SHA is supplied separately; each listed pin is also
+// recomputed by open_bundle and source. No arbitrary receipts accepted.
+pub fn decode_roster(raw:[u8],expected:[u8])->Result<Roster,Error>{
+ if raw.len()<10||raw.len()>MAX_SOURCE_FILE||expected.len()!=32{return .Err(.Bounds)}
+ if sha(raw)!=expected{return .Err(.Pin)}
+ if raw[0..8]!=b"KBNACQ01"{return .Err(.Format)}
+ let n=get(raw,8,2);if n==0||n>MAX_BUNDLE_COUNT{return .Err(.Bounds)}
+ let replay_clock:u64=0;let pos:u64=10;let ids:Vec<Vec<u8>>=[];let sources:Vec<kaspa.tn10_sync_progress.Source>=[]
+ for _ in 0..n{
+  if raw.len()-pos<42{return .Err(.Format)}
+  let p=cp(raw[pos..pos+32]);let clock=get(raw,pos+32,8);let count=get(raw,pos+40,2);pos+=42
+  if replay_clock==0{replay_clock=clock};if clock==0||clock!=replay_clock{return .Err(.Bounds)}
+  if ids.contains(p)||count==0||count>kaspa.tn10_sync_progress.MAX_SOURCE_ROWS{return .Err(.Bounds)}
+  let rows:Vec<kaspa.tn10_bundle.Input>=[]
+  for _ in 0..count{
+   if raw.len()-pos<36{return .Err(.Format)}
+   let id=cp(raw[pos..pos+32]);let size=get(raw,pos+32,4);pos+=36
+   if size<182||size>16384||size>raw.len()-pos{return .Err(.Bounds)}
+   rows.push(kaspa.tn10_bundle.Input{id:move id,preimage:cp(raw[pos..pos+size])});pos+=size
+  }
+  let .Ok(b)=kaspa.tn10_bundle.open_bundle(rows,p,clock) else{return .Err(.Source)}
+  let .Ok(s)=kaspa.tn10_sync_progress.source(b,rows,p) else{return .Err(.Source)}
+  ids.push(move p);sources.push(move s)
+ }
+ if pos!=raw.len(){return .Err(.Format)}
+ .Ok(Roster{clock:replay_clock,pin:cp(expected),source_pins:move ids,sources:move sources})
+}
+pub fn roster_pins(r:Roster)->Vec<Vec<u8>>{r.source_pins.clone()}
+priv fn source(r:Roster,id:[u8])->Result<kaspa.tn10_sync_progress.Source,Error>{
+ for i in 0..r.source_pins.len(){if r.source_pins[i]==id{return .Ok(r.sources[i].clone())}};.Err(.Source)
+}
+pub fn decode_body(raw:[u8])->Result<Vec<Vec<u8>>,Error>{
+ if raw.len()<10||raw.len()>4194304||raw[0..8]!=b"KBNBODY1"{return .Err(.Format)}
+ let n=get(raw,8,2);if n==0||n>128{return .Err(.Bounds)}
+ let pos:u64=10;let out:Vec<Vec<u8>>=[]
+ for _ in 0..n{
+  if raw.len()-pos<4{return .Err(.Format)}
+  let len=get(raw,pos,4);pos+=4
+  if len==0||len>65536||len>raw.len()-pos{return .Err(.Bounds)}
+  out.push(cp(raw[pos..pos+len]));pos+=len
+ }
+ if pos!=raw.len(){return .Err(.Format)};.Ok(move out)
+}
+priv fn root(r:Roster)->Result<kaspa.dependency_context.Root,Error>{
+ let .Some(g)=kaspa.genesis_bootstrap.bootstrap(.Testnet10) else{return .Err(.Config)}
+ let .Ok(p)=kaspa.full_window_authority.seal_genesis(g) else{return .Err(.Config)}
+ let x=kaspa.dependency_context.open_root(g,p,full_window_pin(),r.clock)
+ if x is .Err(e){return .Err(.Context(e))};let .Ok(a)=x else{return .Err(.Binding)};.Ok(move a)
+}
+priv fn join(r:Roster,p:kaspa.tn10_sync_progress.Progress)->Result<kaspa.dependency_context.Session,Error>{
+ let .Ok(s)=kaspa.tn10_sync_progress.inspect(p) else{return .Err(.Binding)}
+ let x=kaspa.dependency_context.bind_progress(root(r)?,p,s.source_pin,s.checkpoint_pin)
+ if x is .Err(e){return .Err(.Context(e))};let .Ok(a)=x else{return .Err(.Binding)};.Ok(move a)
+}
+priv fn bind_disk(r:Roster,old:kaspa.tn10_sync_progress.Recovered)->Result<kaspa.dependency_context.Session,Error>{
+ let .Ok(s)=kaspa.tn10_sync_progress.inspect(kaspa.tn10_sync_progress.progress(old)) else{return .Err(.Binding)}
+ let x=kaspa.dependency_context.bind_recovered(root(r)?,old,kaspa.tn10_sync_progress.generation_digest(old),kaspa.tn10_sync_progress.catalog_digest(old),s.source_pin,s.checkpoint_pin)
+ if x is .Err(e){return .Err(.Context(e))};let .Ok(a)=x else{return .Err(.Binding)};.Ok(move a)
+}
+priv fn bind_view(v:kaspa.tn10_node_startup.View,r:Roster)->Result<Receipt,Error>{
+ let .Ok(n)=kaspa.tn10_native_node.bind(v) else{return .Err(.Binding)}
+ let s=kaspa.tn10_native_node.summary(n)
+ if s.lifecycle.synced||s.lifecycle.current_admission_allowed||s.lifecycle.current_active_utxo||
+    s.lifecycle.public_network_started||s.lifecycle.local_known_status_rows!=1{return .Err(.Binding)}
+ let d:Option<kaspa.dependency_context.View>=.None
+ if s.recovered is .Some(q){
+  if !roster_pins(r).contains(q.progress.source_pin)||q.progress.current_admission_allowed||!q.progress.historical_routes_replay_only{return .Err(.Binding)}
+  let .Some(disk)=kaspa.tn10_node_startup.query(v) else{return .Err(.Binding)}
+  let a=kaspa.dependency_context.view(bind_disk(r,disk)?)
+  if a.report.target!=q.progress.target||a.report.source_pin!=q.progress.source_pin||a.checkpoint_pin!=q.progress.checkpoint_pin||
+     a.report.predecessor_body_status_authenticated||a.report.accepted_past_utxo_authenticated||a.report.live_admission||
+     a.actual_route_action.transmission_allowed||!a.exact_source_context_joined{return .Err(.Binding)}
+  d=.Some(move a)
+ }
+ .Ok(Receipt{snapshot:move n,roster_pin:r.pin.clone(),roster_sources:r.sources.len(),dependency:move d})
+}
+pub fn status(p:kaspa.tn10_node_startup.Paths,c:kaspa.tn10_node_startup.Config,r:Roster)->Result<Receipt,Error> needs {std.sys.Fs}{
+ let v=kaspa.tn10_node_startup.read_only(p,c,r.sources)
+ if v is .Err(e){return .Err(.Startup(e))};let .Ok(x)=v else{return .Err(.Binding)}
+ bind_view(x,r)
+}
+priv fn close(h:kaspa.tn10_node_startup.Running,r:Roster)->Result<Receipt,Error> needs {std.sys.Fs}{
+ let a=kaspa.tn10_node_startup.shutdown(h,r.sources)
+ if a is .Err(e){return .Err(.Startup(e))};let .Ok(v)=a else{return .Err(.Binding)}
+ bind_view(v,r)
+}
+priv fn ensure_absent(path:str)->Result<(),Error> needs {std.sys.Fs}{
+ let a=try std.sys.Fs.lstat(path);if a is .Ok{return .Err(.Existing)};if a is .Err(e){if e.kind is .NotFound{return .Ok(())}};.Err(.Io)
+}
+pub fn initialize(p:kaspa.tn10_node_startup.Paths,c:kaspa.tn10_node_startup.Config,r:Roster)->Result<Receipt,Error> needs {std.sys.Fs}{
+ ensure_absent(p.lifecycle)?;ensure_absent("${p.sync}-active")?;ensure_absent("${p.sync}-intent")?;ensure_absent("${p.catalog}-active.manifest")?
+ let a=kaspa.tn10_node_startup.initialize(p,c,r.sources)
+ if a is .Err(e){return .Err(.Startup(e))};let .Ok(h)=a else{return .Err(.Binding)}
+ let x=bind_view(kaspa.tn10_node_startup.running_view(h),r)?
+ if kaspa.tn10_native_node.summary(x.snapshot).recovered.is_some(){return .Err(.Existing)}
+ close(h,r)
+}
+priv fn next_plan(old:kaspa.tn10_sync_progress.Recovered,r:Roster,a:Action)->Result<kaspa.tn10_sync_progress.Plan,Error>{
+ let session=bind_disk(r,old)?
+ if a is .Body(id,body){
+  // Body isolation belongs to actual coordinator; rebind resulting event
+  // to nonlinear dependency authority before its existing atomic plan.
+  let p=kaspa.tn10_sync_progress.progress(old)
+  let .Some(row)=kaspa.tn10_node_evidence.row_for_id(kaspa.tn10_sync_progress.coordinator(p),id) else{return .Err(.Missing)}
+  let x=kaspa.tn10_sync_progress.offer(mut p,row,body)
+  if x is .Err(e){return .Err(.Progress(e))}
+  session=join(r,p)?
+ }else{
+  let result=match a{
+   .Receive(wire)=>kaspa.dependency_context.receive(mut session,wire),
+   .Expand(pin,next)=>kaspa.dependency_context.expand(mut session,source(r,pin)?,pin,next),
+   .Retire(next)=>kaspa.dependency_context.retire(mut session,next),
+   _=>return .Err(.Action)
+  }
+  if result is .Err(e){return .Err(.Context(e))}
+ }
+ let z=kaspa.dependency_context.prepare_persistence(session,old,kaspa.tn10_sync_progress.generation_digest(old),kaspa.tn10_sync_progress.catalog_digest(old))
+ if z is .Err(e){return .Err(.Context(e))};let .Ok(y)=z else{return .Err(.Binding)};.Ok(move y)
+}
+// Prepare and validate the entire event before any lifecycle/catalog write.
+// Only the existing exact replay-derived atomic commit may mutate evidence.
+pub fn apply(p:kaspa.tn10_node_startup.Paths,c:kaspa.tn10_node_startup.Config,r:Roster,a:Action)->Result<Receipt,Error> needs {std.sys.Fs}{
+ let old=kaspa.tn10_node_startup.read_only(p,c,r.sources)
+ if old is .Err(e){return .Err(.Startup(e))};let .Ok(v)=old else{return .Err(.Binding)}
+ let prev=bind_view(v,r)?;let s=kaspa.tn10_native_node.summary(prev.snapshot)
+ if !s.lifecycle.clean_shutdown{return .Err(.NotClean)}
+ let plan:kaspa.tn10_sync_progress.Plan=if a is .Seed(pin,target,batch,route){
+  if s.recovered.is_some(){return .Err(.Existing)}
+  let q=kaspa.tn10_sync_progress.start(source(r,pin)?,target,batch,route)
+  if q is .Err(e){return .Err(.Progress(e))};let .Ok(x)=q else{return .Err(.Binding)}
+  let _=join(r,x)?
+  let z=kaspa.tn10_sync_progress.initial(x)
+  if z is .Err(e){return .Err(.Progress(e))};let .Ok(y)=z else{return .Err(.Binding)};y
+ }else{
+  let .Some(old)=kaspa.tn10_node_startup.query(v) else{return .Err(.Missing)}
+  next_plan(old,r,a)?
+ }
+ let started=kaspa.tn10_node_startup.startup(p,c,r.sources)
+ if started is .Err(e){return .Err(.Startup(e))};let .Ok(h)=started else{return .Err(.Binding)}
+ let opened=bind_view(kaspa.tn10_node_startup.running_view(h),r)?
+ let live=kaspa.tn10_native_node.summary(opened.snapshot)
+ if live.lifecycle.origin!=.CleanRestart||live.lifecycle.epoch!=s.lifecycle.epoch+1||live.lifecycle.progress_generation!=s.lifecycle.progress_generation||live.lifecycle.catalogue!=s.lifecycle.catalogue{return .Err(.Stale)}
+ let seal=kaspa.tn10_sync_progress.plan_digest(plan)
+ let .Ok(saved)=kaspa.tn10_sync_progress.commit(p.sync,p.catalog,plan) else{return .Err(.Uncertain)}
+ if kaspa.tn10_sync_progress.generation_digest(saved)!=seal{return .Err(.Uncertain)}
+ let next=close(h,r)?;let st=kaspa.tn10_native_node.summary(next.snapshot)
+ if st.lifecycle.progress_generation!=.Some(seal)||!st.lifecycle.clean_shutdown{return .Err(.Uncertain)}
+ .Ok(move next)
+}
+// Caller explicitly asserts prior process stopped (single-writer contract).
+// Exact source-replayed recovery via startup, never a live route resume.
+pub fn recover_stopped(p:kaspa.tn10_node_startup.Paths,c:kaspa.tn10_node_startup.Config,r:Roster)->Result<Receipt,Error> needs {std.sys.Fs}{
+ match status(p,c,r){
+  .Ok(x)=>{if kaspa.tn10_native_node.summary(x.snapshot).lifecycle.clean_shutdown{return .Err(.NotUnclean)}},
+  .Err(.Startup(.RecoveryRequired))=>{},
+  .Err(e)=>return .Err(e)
+ }
+ let a=kaspa.tn10_node_startup.startup(p,c,r.sources)
+ if a is .Err(e){return .Err(.Startup(e))};let .Ok(h)=a else{return .Err(.Binding)}
+ let v=bind_view(kaspa.tn10_node_startup.running_view(h),r)?
+ if kaspa.tn10_native_node.summary(v.snapshot).lifecycle.origin!=.UncleanRestart{return .Err(.Binding)}
+ close(h,r)
+}

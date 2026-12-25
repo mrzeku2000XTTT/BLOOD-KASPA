@@ -1,0 +1,144 @@
+// Official h2c Channel against a separately launched isolated reference daemon.
+// Only a fixed 127.0.0.1 port from the namespace harness. No real chain activity.
+namespace kaspa.reference
+
+const PATH:str="/protowire.P2P/MessageStream"
+priv fn port_arg(s:str)->Option<u16> {
+    if s.len()==0 || s.len()>5 { return .None }
+    let n:u64=0
+    for i in 0..s.len() {
+        let c=s.byte(i)
+        if c<48 || c>57 { return .None }
+        n=n*10+(c-48).to_u64()
+    }
+    if n<1024 || n>65535 { return .None }
+    .Some(n.to_u16())
+}
+priv fn peer_id(n:u8)->Vec<u8> {
+    let id:Vec<u8>=[]
+    for i in 0..16 { id.push(n) }
+    move id
+}
+priv fn version(protocol:u32)->Option<Vec<u8>> {
+    if protocol!=10 && protocol!=11 { return .None }
+    kaspa.peerhandshake.encode_version(kaspa.peerhandshake.VersionInfo {
+        protocol_version:protocol,services:0,timestamp_bits:123,address:.None,
+        peer_id:peer_id(protocol.to_u8()),user_agent:[47,66,108,111,111,100,76,97,98,58,48,46,48,46,50,50,47],
+        disable_relay_tx:true,subnetwork_id:.None,network:kaspa.peerhandshake.tn10_name()
+    })
+}
+// Pinned reference kaspad_env name + version, followed by optional duplicate agent suffix.
+priv fn ref_agent(data:[u8])->bool {
+    let prefix:Vec<u8>=[47,107,97,115,112,97,100,58,50,46,51,46,48,47]
+    if data.len()<prefix.len() {return false}
+    for i in 0..prefix.len() { if data[i]!=prefix[i] {return false} }
+    true
+}
+priv fn check(ok:bool,message:str) fails {grpc.Status} {
+    if !ok {fail grpc.Status.internal(message)}
+}
+priv fn receive(mut ch:grpc.Channel,rx:grpc.CallReceiver)->Vec<u8> needs {std.sys.Net,std.sys.Poll,std.sys.Clock} fails {grpc.Status} {
+    let .Some(m)=grpc.Channel.recv(mut ch,rx)? else { fail grpc.Status.internal("reference stream ended early") }
+    move m
+}
+priv fn get_channel(port:u16)->grpc.Channel needs {std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Random,http.HostLookup} fails {grpc.Status} {
+    let cfg=grpc.ChannelConfig.cleartext("127.0.0.1",port)?.with_private_ips()
+      .with_connect_timeout_ms(2000).with_default_timeout_ms(8000)
+      .with_envelope_limits(grpc.EnvelopeLimits {max_send_message_bytes:512,max_recv_message_bytes:512})
+      .with_queue_limits(8,4096)
+    grpc.Channel.open(move cfg)?
+}
+priv fn ping(pong:bool,nonce:u64)->Vec<u8> {
+    kaspa.p2pcodec.encode_keepalive(kaspa.p2pcodec.Keepalive {pong:pong,nonce:nonce})
+}
+priv fn want_pong(mut ch:grpc.Channel,tx:grpc.CallSender,rx:grpc.CallReceiver,nonce:u64)->bool needs {std.sys.Net,std.sys.Poll,std.sys.Clock} fails {grpc.Status} {
+    for i in 0..8 {
+        let message=receive(mut ch,rx)?
+        if message==[50,0] {
+            // Reference ReceiveAddressesFlow sends empty RequestAddresses.
+            // Send an empty Addresses list, no advertised address, no discovery.
+            grpc.Channel.send(mut ch,tx,[10,0])?
+            continue
+        }
+        let .Some(k)=kaspa.p2pcodec.decode_keepalive(message) else {
+            fail grpc.Status.internal("unexpected non-keepalive P2P frame")
+        }
+        if k.pong {return k.nonce==nonce}
+        grpc.Channel.send(mut ch,tx,ping(true,k.nonce))?
+    }
+    false
+}
+priv fn exchange(mut ch:grpc.Channel,protocol:u32)->bool needs {std.sys.Net,std.sys.Poll,std.sys.Clock} fails {grpc.Status} {
+    let .Some(v)=version(protocol) else {return false}
+    let call=grpc.Channel.bidi_stream(mut ch,PATH,grpc.CallOptions.default().with_timeout_ms(8000))?
+    let tx=call.0
+    let rx=call.1
+    grpc.Channel.send(mut ch,tx,v)?
+    let got_version=false
+    let got_verack=false
+    // The actual Rust protocol sends Version and Verack concurrently.
+    for i in 0..2 {
+        let m=receive(mut ch,rx)?
+        let .Some(h)=kaspa.peerhandshake.decode_message(m) else {fail grpc.Status.internal("malformed reference handshake")}
+        if h is .Version(refver) {
+            check(!got_version,"duplicate Version")?
+            check(refver.protocol_version==11,"reference did not advertise v11")?
+            check(ref_agent(refver.user_agent),"reference Agent/version prefix mismatch")?
+            check(kaspa.peerhandshake.gate(refver,peer_id(protocol.to_u8()),[127,0,0,1],[]) is .Accepted(11),"reference gate mismatch")?
+            got_version=true
+            grpc.Channel.send(mut ch,tx,kaspa.peerhandshake.encode_verack())?
+        } else if h is .Verack {
+            check(!got_verack,"duplicate Verack")?
+            got_verack=true
+        } else {fail grpc.Status.internal("unexpected pre-ready frame")}
+    }
+    check(got_version && got_verack,"handshake incomplete")?
+    grpc.Channel.send(mut ch,tx,kaspa.peerhandshake.encode_ready())?
+    check(kaspa.peerhandshake.decode_message(receive(mut ch,rx)?) is .Some(.Ready),"missing reference Ready")?
+    grpc.Channel.send(mut ch,tx,ping(false,150))?
+    check(want_pong(mut ch,tx,rx,150)?,"reference Pong nonce 150 mismatch")?
+    grpc.Channel.send(mut ch,tx,ping(false,18446744073709551615))?
+    check(want_pong(mut ch,tx,rx,18446744073709551615)?,"reference max nonce Pong mismatch")?
+    // Kaspa MessageStream is long-lived. Close locally after bounded proof;
+    // do not claim that the remote service ends with explicit OK trailers.
+    grpc.Channel.half_close(mut ch,tx)?
+    grpc.Channel.release(mut ch,rx)
+    true
+}
+priv fn run(port:u16,protocol:u32)->bool needs {std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Random,http.HostLookup,std.sys.Stdio} {
+    let ch:grpc.Channel=try {get_channel(port)?} catch { e=>{std.sys.Stdio.eprintln("local channel: ${e.message}");return false} }
+    let ok:bool=try {exchange(mut ch,protocol)?} catch { e=>{std.sys.Stdio.eprintln("reference exchange: ${e.message}");false} }
+    grpc.Channel.close(move ch)
+    ok
+}
+priv fn cli()->u8 needs {std.sys.Env,std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Random,http.HostLookup,std.sys.Stdio} fails {std.sys.IoError} {
+    let .Some(porttxt)=std.sys.Env.arg(0) else {return 3}
+    let .Some(versiontxt)=std.sys.Env.arg(1) else {return 3}
+    if std.sys.Env.arg(2).is_some() {return 3}
+    let .Some(port)=port_arg(porttxt) else {return 3}
+    let version:u32=if versiontxt=="10" {10} else if versiontxt=="11" {11} else {return 3}
+    if !run(port,version) {return 1}
+    std.sys.Stdio.write_out("MIXED PASS local_protocol=${version} remote_version=11 useragent=kaspad:2.3.0 network=kaspa-testnet-10 ready=true pong=150,18446744073709551615\n")?
+    0
+}
+pub fn main()->u8 needs {std.sys.Env} {
+    provide {http.LiteralLookup,std.sys.SystemStdio,std.sys.Net.Live,std.sys.Poll.Live,std.sys.Clock.Live,std.sys.Random.Live} {
+        try { cli()? } catch { e=>{std.sys.Stdio.eprintln("local diagnostic: $e");1} }
+    }
+}
+test "bounded reference CLI and version payloads" {
+    assert port_arg("127.0.0.1").is_none()
+    assert port_arg("65536").is_none()
+    assert port_arg("80").is_none()
+    assert port_arg("1024")==.Some(1024)
+    assert version(9).is_none()
+    let .Some(v10)=version(10) else {assert false;return}
+    let .Some(v11)=version(11) else {assert false;return}
+    let .Some(.Version(a))=kaspa.peerhandshake.decode_message(v10) else {assert false;return}
+    let .Some(.Version(b))=kaspa.peerhandshake.decode_message(v11) else {assert false;return}
+    assert a.protocol_version==10 && b.protocol_version==11
+    assert a.peer_id!=b.peer_id && a.disable_relay_tx && b.disable_relay_tx
+    assert a.network==kaspa.peerhandshake.tn10_name()
+    assert ref_agent([47,107,97,115,112,97,100,58,50,46,51,46,48,47])
+    assert !ref_agent([47,107])
+}

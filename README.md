@@ -52,12 +52,16 @@ The following checks are real Blood execution, with Rusty Kaspa v2.3.0 retained 
 | --- | --- |
 | Combined block isolation | 237 complete public Testnet-10 blocks and 576 transactions, zero failures on complete records; 14 incomplete API projections excluded before replay. |
 | Actual native gRPC | 6/6 native tests and 2/2 pure VM tests using pinned official Blood HTTP/2 h2c runtime; clean clone reproduced every selected upstream Git blob and test. |
-| Independent processes | Separate local native Blood client/server processes: 5/5 scenarios, distinct OS PIDs, real MessageStream handshakes and terminal statuses. Mixed Rusty Kaspa peer is a separate, unverified gate. |
+| Independent processes | Separate local native Blood client/server processes: 5/5 scenarios, distinct OS PIDs, real MessageStream handshakes and terminal statuses. Real independently implemented Rusty Kaspa v2.3.0 local peer also verified on protocol versions 10 and 11; public sync remains unverified. |
 | Genesis and initial state | 29/29 VM/native; TN10/devnet/simnet empty commitment verified; mainnet historical checkpoint explicitly requires authenticated import. First-child archival checks 46/46 VM/native under pinned custom historical parameters, not live-network admission. |
 | UTXO commitments and persistence | Exact MuHash3072 roots, typed consensus serialization, durable journal, imported snapshot review, root-mismatch refusal, crash recovery and reversible state checkpoints. |
 | Linked state replay | 11/11 native and 10/10 default-VM selected tests; two genuine upstream historical signatures, second spends first output, 3 independently predicted MuHash commitments and exact reversible net diff. Combined two-signature VM test is explicitly resource-limited. |
 | Cryptographic scripts | Pure public Schnorr/ECDSA verification, genuine signed single-input context, genuine upstream 2-of-4 P2SH Schnorr native verification, bounded v1 and covenant context. Genuine signed v1 and fully signed multi-input standard positives remain outstanding. |
 | DAG/pruning | Integrated moving-root intervals with future-covering set, historical/synthetic independent ancestry checks, canonical local snapshot restore and safe pruning, proof structure and actual per-level derived GHOSTDAG with archived PoW checks. MLS comparison/full proof authentication and real pruning imports remain unverified. |
+
+### Actual local Rust reference interoperability
+
+The [mixed-reference test](blood-port/peer-rust-reference-loopback/README.md) verifies an official checksum-pinned Rusty Kaspa v2.3.0 executable and native Blood client in a new network namespace with only loopback. Both v11 and v10 negotiated the expected TN10 flow and returned exact nonces; both independently launched processes closed successfully. This is **2/2 actual mixed implementation handshake/keepalive tests**, not public network synchronization, consensus admission, or a Rust runtime dependency. The Rust binary is only a local verification reference and is not shipped. All implementation code remains Blood.
 
 Detailed source-specific scopes and reproducible checks live in each relevant module README. Local-only peer tests do not open public peer connections. All examples use public or synthetic fixtures; no production keys or wallet custody.
 

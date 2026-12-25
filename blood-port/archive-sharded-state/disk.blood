@@ -1,0 +1,118 @@
+namespace kaspa.archive_shards
+fn path(dir:str,prefix:str,digest:[u8])->Option<str>{
+    let s=std.bytes.Bytes.new()
+    for i in 0..dir.len(){s.push_byte(dir.byte(i))}
+    s.push_byte(45)
+    for i in 0..prefix.len(){s.push_byte(prefix.byte(i))}
+    let digits="0123456789abcdef"
+    for b in digest{s.push_byte(digits.byte((b>>4).to_u64()));s.push_byte(digits.byte((b&15).to_u64()))}
+    try {.Some(s.to_str()?)} catch {std.Malformed{..}=>.None}
+}
+fn pointer(dir:str)->Option<str>{path(dir,"active.manifest",[])}
+fn read(p:str,bound:u64)->Result<Vec<u8>,Error> needs {std.sys.Fs}{
+    let .Ok(v)=try std.sys.Fs.read_regular_bounded_nofollow(p,bound) else{return .Err(.Missing)}
+    .Ok(cp(v.view_of()))
+}
+fn immutable(p:str,bytes:[u8])->Result<(),Error> needs {std.sys.Fs}{
+    let st=try std.sys.Fs.lstat(p)
+    if st is .Ok{
+        let .Ok(v)=read(p,bytes.len()) else{return .Err(.Existing)}
+        if v!=bytes{return .Err(.Existing)}
+        // Repeat the stable write if a previous uncertain flush left the
+        // correct bytes visible; immutable content never changes.
+    }
+    if st is .Err(e){if !(e.kind is .NotFound){return .Err(.Missing)}}
+    if (try std.sys.Fs.write_durable(p,cp(bytes),std.os.SyncMode.Stable)) is .Err{return .Err(.CommitUnknown)}
+    let .Ok(v)=read(p,bytes.len()) else{return .Err(.CommitUnknown)}
+    if v!=bytes{return .Err(.CommitUnknown)}
+    .Ok(())
+}
+fn stage(dir:str,p:Plan,n:u64)->Result<(),Error> needs {std.sys.Fs}{
+    if n>SHARDS{return .Err(.Bounds)}
+    for i in 0..n{
+        let .Some(f)=path(dir,"shard-",p.mark.entries[i].digest) else{return .Err(.Path)}
+        immutable(f,p.objects[i])?
+    }
+    if n==SHARDS{
+        let .Some(f)=path(dir,"manifest-",sha(p.manifest)) else{return .Err(.Path)}
+        immutable(f,p.manifest)?
+    }
+    .Ok(())
+}
+fn load(dir:str,bytes:[u8],w:Witness)->Result<Active,Error> needs {std.sys.Fs}{
+    let .Some(m)=parse(bytes) else{return .Err(.Corrupt)}
+    if !bind(m,w){return .Err(.Identity)}
+    let .Some(mpath)=path(dir,"manifest-",sha(bytes)) else{return .Err(.Path)}
+    let .Ok(saved)=read(mpath,MANIFEST_LEN) else{return .Err(.Missing)}
+    if saved!=bytes{return .Err(.Corrupt)}
+    // Predecessor immutable manifest is retained; its identity and revision
+    // are bound. This is one-generation verification, not a full ancestry scan.
+    let prior:Option<Marker>=.None
+    if m.revision>0{
+        let .Some(prev)=path(dir,"manifest-",m.previous) else{return .Err(.Path)}
+        let .Ok(b)=read(prev,MANIFEST_LEN) else{return .Err(.Missing)}
+        let .Some(p)=parse(b) else{return .Err(.Corrupt)}
+        if sha(b)!=m.previous||p.revision!=m.revision-1||p.scope!=m.scope{return .Err(.Corrupt)}
+        prior=.Some(p)
+    }
+    let states:Vec<kaspa.persist.Snapshot>=[]
+    for i in 0..SHARDS{
+        let e=m.entries[i]
+        let .Some(f)=path(dir,"shard-",e.digest) else{return .Err(.Path)}
+        let .Ok(a)=read(f,MAX_OBJECT) else{return .Err(.Missing)}
+        if a.len()!=e.length||sha(a)!=e.digest{return .Err(.Corrupt)}
+        let .Some(s)=recover(a,m.revision) else{return .Err(.Journal)}
+        if prior is .Some(p){
+            let z=p.entries[i]
+            let .Some(q)=path(dir,"shard-",z.digest) else{return .Err(.Path)}
+            let .Ok(old)=read(q,MAX_OBJECT) else{return .Err(.Missing)}
+            if old.len()!=z.length||sha(old)!=z.digest{return .Err(.Corrupt)}
+            let .Some(base)=recover(old,p.revision) else{return .Err(.Journal)}
+            let n=get(a,8,4)
+            if kaspa.persist.encode(base)!=a[16..16+n]{return .Err(.Corrupt)}
+        }
+        let .Some(exact)=image(w.groups[i],m.revision) else{return .Err(.Row)}
+        if kaspa.persist.encode(s)!=kaspa.persist.encode(exact){return .Err(.Identity)}
+        states.push(move s)
+    }
+    .Ok(Active{marker:move m,bytes:cp(bytes),states:move states})
+}
+pub fn reopen(dir:str,w:Witness)->Result<Active,Error> needs {std.sys.Fs}{
+    let .Some(f)=pointer(dir) else{return .Err(.Path)}
+    let .Ok(bytes)=read(f,MANIFEST_LEN) else{return .Err(.Missing)}
+    load(dir,bytes,w)
+}
+fn activate(dir:str,p:Plan,w:Witness)->Result<Active,Error> needs {std.sys.Fs}{
+    stage(dir,p,SHARDS)?
+    let .Ok(_)=load(dir,p.manifest,w) else{return .Err(.Corrupt)}
+    let .Some(f)=pointer(dir) else{return .Err(.Path)}
+    if (try std.sys.Fs.write_durable(f,p.manifest.clone(),std.os.SyncMode.Stable)) is .Err{return .Err(.CommitUnknown)}
+    let .Ok(a)=reopen(dir,w) else{return .Err(.CommitUnknown)}
+    if a.bytes!=p.manifest{return .Err(.CommitUnknown)}
+    .Ok(move a)
+}
+// Existing committed same exact bytes are idempotent; divergent/stale pointers
+// never overwrite, and staged orphan objects do not affect the active view.
+pub fn initialize(dir:str,p:Plan,w:Witness)->Result<Active,Error> needs {std.sys.Fs}{
+    if p.before.is_some()||!bind(p.mark,w){return .Err(.Authority)}
+    let .Some(f)=pointer(dir) else{return .Err(.Path)}
+    let st=try std.sys.Fs.lstat(f)
+    if st is .Ok{
+        let .Ok(a)=reopen(dir,w) else{return .Err(.Existing)}
+        if a.bytes!=p.manifest{return .Err(.Existing)}
+        return .Ok(move a)
+    }
+    if st is .Err(e){if !(e.kind is .NotFound){return .Err(.Missing)}}
+    activate(dir,p,w)
+}
+pub fn commit(dir:str,p:Plan,old:Witness,next:Witness)->Result<Active,Error> needs {std.sys.Fs}{
+    let .Some(expected)=p.before else{return .Err(.Authority)}
+    let .Some(m)=parse(expected) else{return .Err(.Corrupt)}
+    if !bind(m,old)||!bind(p.mark,next){return .Err(.Authority)}
+    let .Some(f)=pointer(dir) else{return .Err(.Path)}
+    let .Ok(bytes)=read(f,MANIFEST_LEN) else{return .Err(.Missing)}
+    if bytes==p.manifest{return reopen(dir,next)}
+    if bytes!=expected{return .Err(.Stale)}
+    let .Ok(_)=load(dir,bytes,old) else{return .Err(.Corrupt)}
+    activate(dir,p,next)
+}

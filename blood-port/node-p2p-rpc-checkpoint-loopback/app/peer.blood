@@ -1,0 +1,147 @@
+// Actual mixed reference read, fixed local host and bounded genesis-only P2P.
+// Raw received envelopes become the input to the local RPC checkpoint.
+namespace kaspa.combined
+const P2P_PATH:str="/protowire.P2P/MessageStream"
+const P2P_LIMIT:u64=512
+priv fn cp(d:[u8])->Vec<u8> {
+    let r:Vec<u8>=[]
+    for b in d{r.push(b)}
+    move r
+}
+priv fn local_port(s:str)->Option<u16> {
+    if s.len()==0 || s.len()>5{return .None}
+    let n:u64=0
+    for i in 0..s.len() {
+        let c=s.byte(i)
+        if c<48 || c>57{return .None}
+        n=n*10+(c-48).to_u64()
+    }
+    if n<1024 || n>65535{return .None}
+    .Some(n.to_u16())
+}
+priv fn peer_id(p:u32)->Vec<u8> {
+    let out:Vec<u8>=[]
+    for i in 0..16{out.push(p.to_u8())}
+    move out
+}
+priv fn version(p:u32)->Option<Vec<u8>> {
+    if p!=10 && p!=11{return .None}
+    kaspa.peerhandshake.encode_version(kaspa.peerhandshake.VersionInfo {
+        protocol_version:p,services:0,timestamp_bits:123,address:.None,
+        peer_id:peer_id(p),user_agent:[47,66,108,111,111,100,76,97,98,58,48,46,48,46,50,50,47],
+        disable_relay_tx:true,subnetwork_id:.None,network:kaspa.peerhandshake.tn10_name()
+    })
+}
+priv fn ref_agent(a:[u8])->bool {
+    let want:Vec<u8>=[47,107,97,115,112,97,100,58,50,46,51,46,48,47]
+    if a.len()<want.len(){return false}
+    for i in 0..want.len(){if a[i]!=want[i]{return false}}
+    true
+}
+priv fn check(ok:bool,msg:str) fails {grpc.Status} {if !ok{fail grpc.Status.internal(msg)}}
+priv fn recv(mut ch:grpc.Channel,rx:grpc.CallReceiver)->Vec<u8> needs {std.sys.Net,std.sys.Poll,std.sys.Clock} fails {grpc.Status} {
+    let .Some(m)=grpc.Channel.recv(mut ch,rx)? else {fail grpc.Status.internal("reference stream ended")}
+    move m
+}
+priv fn peer_channel(port:u16)->grpc.Channel needs {std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Random,http.HostLookup} fails {grpc.Status} {
+    let cfg=grpc.ChannelConfig.cleartext("127.0.0.1",port)?.with_private_ips()
+        .with_connect_timeout_ms(2000).with_default_timeout_ms(8000)
+        .with_envelope_limits(grpc.EnvelopeLimits {max_recv_message_bytes:P2P_LIMIT,max_send_message_bytes:P2P_LIMIT})
+        .with_queue_limits(8,4096)
+    grpc.Channel.open(move cfg)?
+}
+priv fn request(field:u32,route:u32,payload:Vec<u8>)->Vec<u8> fails {grpc.Status} {
+    let .Some(w)=kaspa.peerstream.encode_envelope(kaspa.peerstream.Envelope {
+        payload_field:field,request_id:route,response_id:0,payload:cp(payload)},P2P_LIMIT) else {fail grpc.Status.internal("request encoding")}
+    move w
+}
+priv fn hash_obj(tag:u8,id:[u8])->Vec<u8> {
+    let p:Vec<u8>=[tag,34,10,32]
+    for b in id{p.push(b)}
+    move p
+}
+priv fn incoming(data:[u8],kind:u32,route:u32)->Option<kaspa.peerstream.Envelope> {
+    let .Some(w)=kaspa.peerstream.decode_envelope(data,P2P_LIMIT) else {return .None}
+    if w.payload_field!=kind || w.request_id!=0 || w.response_id!=route{return .None}
+    .Some(move w)
+}
+// Return original raw envelope instead of re-encoding a decoded payload.
+priv fn read_raw(mut ch:grpc.Channel,tx:grpc.CallSender,rx:grpc.CallReceiver,kind:u32,route:u32)->Vec<u8> needs {std.sys.Net,std.sys.Poll,std.sys.Clock} fails {grpc.Status} {
+    for i in 0..8 {
+        let r=recv(mut ch,rx)?
+        if r==[50,0] {
+            grpc.Channel.send(mut ch,tx,[10,0])?
+            continue
+        }
+        if kaspa.p2pcodec.decode_keepalive(r) is .Some(k) {
+            if !k.pong{
+                grpc.Channel.send(mut ch,tx,kaspa.p2pcodec.encode_keepalive(kaspa.p2pcodec.Keepalive {pong:true,nonce:k.nonce}))?
+                continue
+            }
+        }
+        if incoming(r,kind,route).is_none(){fail grpc.Status.internal("unexpected or malformed reference response")}
+        return move r
+    }
+    fail grpc.Status.internal("too many interleaved peer messages")
+}
+priv fn get_capture(mut ch:grpc.Channel,tx:grpc.CallSender,rx:grpc.CallReceiver)->kaspa.checkpoint.Capture needs {std.sys.Net,std.sys.Poll,std.sys.Clock} fails {grpc.Status} {
+    // Fixed public genesis only. No requests for later chain or transaction.
+    let gh=genesis_hash()
+    grpc.Channel.send(mut ch,tx,request(53,0,[])?)?
+    let loc=read_raw(mut ch,tx,rx,54,0)?
+    let .Some(l)=incoming(loc,54,0) else {fail grpc.Status.internal("bad locator")}
+    let .Some(hashes)=kaspa.ibd.decode_locator(l.payload) else {fail grpc.Status.internal("bad locator payload")}
+    check(hashes.len()==1 && hashes[0]==gh,"reference must be isolated genesis-only")?
+    let range=hash_obj(10,gh)
+    for b in hash_obj(18,gh){range.push(b)}
+    grpc.Channel.send(mut ch,tx,request(45,0,range)?)?
+    let done=read_raw(mut ch,tx,rx,43,0)?
+    let .Some(d)=incoming(done,43,0) else {fail grpc.Status.internal("bad DoneHeaders")}
+    check(d.payload.len()==0,"nonempty range completion")?
+    grpc.Channel.send(mut ch,tx,request(26,23,hash_obj(10,gh))?)?
+    let full=read_raw(mut ch,tx,rx,13,23)?
+    let .Some(f)=incoming(full,13,23) else {fail grpc.Status.internal("bad IbdBlock")}
+    let .Some(block)=kaspa.peerblockbody.decode_block(f.payload) else {fail grpc.Status.internal("bad genesis block")}
+    check(block.header.hash==gh,"unexpected genesis header identity")?
+    grpc.Channel.send(mut ch,tx,request(58,24,hash_obj(10,gh))?)?
+    let body=read_raw(mut ch,tx,rx,57,24)?
+    // No placeholder or oracle bytes used as capture input.
+    kaspa.checkpoint.Capture {locator:move loc,done:move done,block:move full,body:move body}
+}
+priv fn exchange(mut ch:grpc.Channel,p:u32)->kaspa.checkpoint.Capture needs {std.sys.Net,std.sys.Poll,std.sys.Clock} fails {grpc.Status} {
+    let .Some(v)=version(p) else {fail grpc.Status.invalid_argument("protocol")}
+    let pair=grpc.Channel.bidi_stream(mut ch,P2P_PATH,grpc.CallOptions.default().with_timeout_ms(8000))?
+    let tx=pair.0;let rx=pair.1
+    grpc.Channel.send(mut ch,tx,v)?
+    let got_version=false;let got_ack=false
+    for i in 0..2 {
+        let .Some(h)=kaspa.peerhandshake.decode_message(recv(mut ch,rx)?) else {fail grpc.Status.internal("bad reference handshake")}
+        if h is .Version(vr) {
+            check(!got_version && vr.protocol_version==11 && ref_agent(vr.user_agent),"incorrect reference version")?
+            check(kaspa.peerhandshake.gate(vr,peer_id(p),[127,0,0,1],[]) is .Accepted(11),"incorrect reference network/identity")?
+            got_version=true
+            grpc.Channel.send(mut ch,tx,kaspa.peerhandshake.encode_verack())?
+        } else if h is .Verack {
+            check(!got_ack,"duplicate Verack")?
+            got_ack=true
+        } else {fail grpc.Status.internal("unexpected handshake payload")}
+    }
+    check(got_version && got_ack,"incomplete handshake")?
+    grpc.Channel.send(mut ch,tx,kaspa.peerhandshake.encode_ready())?
+    check(kaspa.peerhandshake.decode_message(recv(mut ch,rx)?) is .Some(.Ready),"missing Ready")?
+    let c=get_capture(mut ch,tx,rx)?
+    grpc.Channel.half_close(mut ch,tx)?
+    grpc.Channel.release(mut ch,rx)
+    move c
+}
+priv fn receive_capture(port:u16,p:u32)->Option<kaspa.checkpoint.Capture> needs {std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Random,http.HostLookup,std.sys.Stdio} {
+    let ch:grpc.Channel=try {peer_channel(port)?} catch {e=>{std.sys.Stdio.eprintln("reference channel: ${e.message}");return .None}}
+    let result:Option<kaspa.checkpoint.Capture>=try {.Some(exchange(mut ch,p)?)} catch {e=>{std.sys.Stdio.eprintln("reference retrieval: ${e.message}");.None}}
+    grpc.Channel.close(move ch)
+    move result
+}
+pub fn seal(c:kaspa.checkpoint.Capture)->Option<kaspa.rpc_parity.Adapter> {
+    // Same actual P2P raw data directly enters existing authenticated RPC
+    // state. This API has no static fallback or alternate authority.
+    kaspa.rpc_parity.initialize(c)
+}

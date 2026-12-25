@@ -1,0 +1,144 @@
+namespace kaspa.archive_shards
+fn sample(n:u8,idx:u32,daa:u64)->kaspa.utxostate.Record{
+    kaspa.utxostate.Record{tx_id:Vec.filled(32,n),index:idx,amount:100,script_version:0,script:[81u8],daa_score:daa,coinbase:true,covenant_id:.None}
+}
+fn sample_witness(row:u64,r:[kaspa.utxostate.Record])->Option<Witness>{
+    let .Ok(m)=kaspa.utxocommitment.from_rows(r) else{return .None}
+    let root=kaspa.utxocommitment.root(m)?
+    let .Ok(w)=seal(1,row,Vec.filled(32,row.to_u8()),root,zero(),r) else{return .None}
+    .Some(move w)
+}
+test "vm bounded exact shard manifest and replay including same-outpoint metadata update" {
+    let a=sample(0,0,2);let b=sample(255,3,2);let c=sample(0,0,3)
+    let .Some(old)=sample_witness(1,[a.clone(),b.clone()]) else{assert false;return}
+    let .Some(new)=sample_witness(2,[c,b.clone()]) else{assert false;return}
+    let .Ok(p)=initial(old) else{assert false;return}
+    assert p.manifest.len()==MANIFEST_LEN
+    let .Some(m)=parse(p.manifest) else{assert false;return}
+    assert m.revision==0&&m.entries[0].count==1&&m.entries[15].count==1
+    for i in 0..SHARDS{assert recover(p.objects[i],0).is_some()}
+    let .Some(same)=sample_witness(2,[a.clone(),b.clone()]) else{assert false;return}
+    let .Ok(q)=make(.Some(old.clone()),.Some(p.manifest.clone()),same) else{assert false;return}
+    let .Some(base)=image(old.groups[0],0) else{assert false;return}
+    let diff=batch(old.groups[0],new.groups[0]);assert diff.add.len()==1&&diff.remove.len()==1
+    let .Ok(f)=kaspa.journal.encode_frame(base,0,diff) else{assert false;return}
+    let log=kaspa.journal.wal_header(base);put(mut log,f.frame)
+    let .Some(updated)=recover(bundle(base,log),1) else{assert false;return}
+    let .Some(exact)=image(new.groups[0],1) else{assert false;return}
+    assert kaspa.persist.encode(updated)==kaspa.persist.encode(exact)
+    assert q.mark.previous==sha(p.manifest)&&q.mark.revision==1
+    for i in 0..SHARDS{assert recover(q.objects[i],1).is_some()}
+    let broken=q.manifest.clone();broken[25]^=1
+    assert parse(broken).is_none()
+    for i in 0..16{
+        let n=q.objects[0].len()*i/16
+        assert recover(q.objects[0][0..n],1).is_none()
+    }
+    assert seal(1,1,zero(),zero(),zero(),[a.clone(),b.clone()]) is .Err(.Root)
+    assert sample_witness(1,[a.clone(),a.clone()]).is_none()
+}
+test "vm sharding refuses a single over-capacity partition" {
+    let a:Vec<kaspa.utxostate.Record>=[]
+    for i in 0..257{a.push(sample(16,i.to_u32(),1))}
+    assert seal(1,1,zero(),zero(),zero(),a) is .Err(.Bounds)
+}
+fn verify_plan(p:Plan,j:u64,scope:u8)->bool{
+    let expected=if scope==1{history_manifests()}else{large_manifests()}
+    let images=if scope==1{history_images()}else{large_images()}
+    sha(p.manifest)==expected[j]&&plan_image_digests(p)==images[j]
+}
+fn verify_active(a:Active,j:u64,scope:u8)->bool{
+    let roots=if scope==1{history_roots()}else{large_roots()}
+    let size=if scope==1{history_counts()}else{large_counts()}
+    let dist=if scope==1{history_distributions()}else{large_distributions()}
+    let expected=if scope==1{history_manifests()}else{large_manifests()}
+    if a.marker.revision!=j||a.marker.root!=roots[j]||a.marker.count!=size[j]||active_digest(a)!=expected[j]{return false}
+    for i in 0..SHARDS{if a.marker.entries[i].count!=dist[j][i]||kaspa.persist.count(a.states[i])!=dist[j][i]{return false}}
+    true
+}
+test "native actual 422-row archive branch reorg and global durable shard atomic activation"{
+    provide {std.sys.Host}{
+        let dir=std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let dst=dir.join("archive")?
+        let .Some(seed)=kaspa.genesis_bootstrap.bootstrap(.Devnet) else{assert false;return}
+        let .Ok(h)=kaspa.archive_history.open(seed,fixture()) else{assert false;return}
+        let tips=history_tips();let ws:Vec<Witness>=[]
+        for r in tips{let .Ok(w)=history(h,r) else{assert false;return};ws.push(move w)}
+        let .Ok(p)=initial(ws[0]) else{assert false;return}
+        // Actual stage only: none of partial immutable files counts as active.
+        assert stage(dst,p,7) is .Ok
+        assert reopen(dst,ws[0]) is .Err(.Missing)
+        let .Ok(a)=initialize(dst,p,ws[0]) else{assert false;return}
+        assert verify_plan(p,0,1)&&verify_active(a,0,1)
+        for j in 1..tips.len(){
+            let .Ok(q)=prepare(a,ws[j-1],ws[j]) else{assert false;return}
+            assert verify_plan(q,j,1)
+            assert stage(dst,q,8) is .Ok
+            let .Ok(old)=reopen(dst,ws[j-1]) else{assert false;return}
+            assert verify_active(old,j-1,1)&&reopen(dst,ws[j]) is .Err(.Identity)
+            assert stage(dst,q,SHARDS) is .Ok // even full stage not activated
+            let .Ok(still)=reopen(dst,ws[j-1]) else{assert false;return}
+            assert active_digest(still)==active_digest(a)
+            let .Ok(done)=commit(dst,q,ws[j-1],ws[j]) else{assert false;return}
+            assert verify_active(done,j,1)
+            let .Ok(idem)=commit(dst,q,ws[j-1],ws[j]) else{assert false;return}
+            assert active_digest(idem)==active_digest(done)
+            if j==3{assert marker(done).count==422}
+            a=move done
+        }
+        // Re-open the actual final witness and query a real archived UTXO.
+        let .Ok(final)=reopen(dst,ws[5]) else{assert false;return}
+        let .Some(rows)=kaspa.archive_history.state_rows(h,320) else{assert false;return}
+        let r=rows[0]
+        let .Some(value)=lookup(final,r.tx_id,r.index) else{assert false;return}
+        assert value.amount==r.amount&&value.block_daa_score==r.daa_score&&value.script==r.script
+        // Corrupted *unactivated* object cannot be committed, old active intact.
+        let .Ok(q)=prepare(final,ws[5],ws[4]) else{assert false;return}
+        let .Some(f)=path(dst,"shard-",q.mark.entries[0].digest) else{assert false;return}
+        std.sys.Fs.write(f,cp(q.objects[0][0..q.objects[0].len()-1]))?
+        assert commit(dst,q,ws[5],ws[4]) is .Err(.Existing)
+        let .Ok(clean)=reopen(dst,ws[5]) else{assert false;return}
+        assert active_digest(clean)==active_digest(final)
+        // Corrupt active shard: fail closed, never fall back to old generation.
+        let .Some(active_path)=path(dst,"shard-",final.marker.entries[2].digest) else{assert false;return}
+        let bytes=cp((std.sys.Fs.read(active_path)?).view_of());bytes[20]^=1
+        std.sys.Fs.write(active_path,bytes)?
+        assert reopen(dst,ws[5]) is .Err(.Corrupt)
+        assert reopen(dst,ws[4]) is .Err(.Identity)
+    }
+}
+test "native actual 1073-row nonzero-mass accepted witness persists and reverses global manifest" {
+    provide {std.sys.Host}{
+        let dir=std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let dst=dir.join("archive")?
+        let arc=archived_644();let child=archived_645()
+        let .Ok(s)=kaspa.historical_large.bind_source(.Custom450,arc,seed_644()) else{assert false;return}
+        let .Ok(proof)=kaspa.historical_large.accept_child(s,[archived_641(),archived_643(),archived_642()],child) else{assert false;return}
+        assert kaspa.historical_large.accepted_count(proof)==4&&kaspa.historical_large.masses(proof)==[8,8144,5056]
+        let b=kaspa.historical_large.child_bound(proof)
+        let .Ok(w0)=large(s,arc.header) else{assert false;return}
+        let .Ok(w1)=large(b,child.header) else{assert false;return}
+        assert witness_count(w0)==1067&&witness_count(w1)==1073
+        assert large(s,child.header) is .Err(.Authority)
+        let ws=[w0.clone(),w1.clone(),w0.clone(),w1.clone()];let .Ok(p)=initial(w0) else{assert false;return}
+        let .Ok(a)=initialize(dst,p,w0) else{assert false;return}
+        assert verify_plan(p,0,2)&&verify_active(a,0,2)
+        for j in 1..large_tips().len(){
+            let .Ok(q)=prepare(a,ws[j-1],ws[j]) else{assert false;return}
+            assert verify_plan(q,j,2)
+            assert stage(dst,q,SHARDS-1) is .Ok
+            let .Ok(still)=reopen(dst,ws[j-1]) else{assert false;return}
+            assert verify_active(still,j-1,2)
+            let .Ok(next)=commit(dst,q,ws[j-1],ws[j]) else{assert false;return}
+            assert verify_active(next,j,2)
+            a=move next
+        }
+        // Fresh original header and exact full rows bind a new sealed witness.
+        let .Ok(new_bound)=kaspa.historical_large.bind_source(.Custom450,child,kaspa.historical_large.rows(b)) else{assert false;return}
+        let .Ok(fresh)=large(new_bound,child.header) else{assert false;return}
+        let .Ok(restarted)=reopen(dst,fresh) else{assert false;return}
+        assert verify_active(restarted,3,2)&&marker(restarted).count==1073
+    }
+}

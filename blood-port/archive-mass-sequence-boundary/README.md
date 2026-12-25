@@ -56,3 +56,16 @@ run the historical-transaction-replay-later/materialize.py and
 historical-large-state-replay/materialize.py scripts first.
 test.sh stages unchanged sibling sources offline. Blood 0.0.22, Clang 19.1.7,
 filesystem-backed TMPDIR.
+
+## Fresh public checkout
+
+Restore the independently verified compressed reference fixtures before
+regenerating or staging these tests:
+
+```sh
+python3 blood-port/historical-transaction-replay-later/materialize.py
+python3 blood-port/historical-large-state-replay/materialize.py
+```
+
+These source-only checkpoints contain public archival data; existing
+matching materialized files are preserved.

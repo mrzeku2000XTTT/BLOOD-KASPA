@@ -1,0 +1,72 @@
+// Standalone local-only native proof of measured read-only RPC parity.
+namespace kaspa.rpc_parity
+const PATH:str="/protowire.RPC/MessageStream"
+priv fn lab()->Option<Adapter> {
+    let .Some(a)=initialize(actual_capture()) else {return .None}
+    if !attach_evidence(mut a,archive_header(),archive_id(),archive_response(),archive_time()){return .None}
+    .Some(move a)
+}
+struct Handler {adapter:Adapter,started:bool=false,calls:u64=0}
+impl grpc.ServerHandler for Handler {
+    fn start(mut h:Self,mut call:grpc.ServerCall) fails {grpc.Status} {
+        if !call.path_eq(PATH){fail grpc.Status.unimplemented("RPC diagnostic path only")}
+        if h.started{fail grpc.Status.failed_precondition("one stream only")}
+        if !(call.encoding() is .Identity){fail grpc.Status.invalid_argument("identity encoding only")}
+        call.negotiate_response_encoding(.IdentityOnly)
+        h.started=true
+    }
+    fn message(mut h:Self,mut call:grpc.ServerCall,payload:Vec<u8>) fails {grpc.Status} {
+        if h.calls>=MAX_CALLS{fail grpc.Status.resource_exhausted("local call budget")}
+        h.calls+=1
+        let r=dispatch(h.adapter,payload)
+        match r {
+            .Message(b)=>{call.send_message(b)?},
+            .Malformed=>{fail grpc.Status.invalid_argument("malformed bounded RPC request")},
+            .Unsupported=>{fail grpc.Status.unimplemented("read-only genesis lab method unavailable")}
+        }
+    }
+    fn half_close(mut h:Self,mut call:grpc.ServerCall) fails {grpc.Status} {
+        if h.calls==0{fail grpc.Status.invalid_argument("empty request stream")}
+        call.finish(grpc.Status.ok())
+    }
+    fn cancel(mut h:Self,mut call:grpc.ServerCall,cause:grpc.CancelCause){h.started=true}
+}
+priv fn marker(s:str) needs {std.sys.Stdio} fails {std.sys.IoError} {std.sys.Stdio.write_out(s)?}
+priv fn wait_for_connection(listener:std.os.Fd)->bool needs {std.sys.Poll} fails {std.sys.IoError} {
+    let p=std.sys.Poll.open()?
+    let result=try {
+        std.sys.Poll.register_fd(mut p,listener.borrow(),std.sys.Token {raw:1},std.sys.Interest.of(.Readable))?
+        let events:Vec<std.sys.PollEvent>=[]
+        let n=std.sys.Poll.wait(mut p,mut events,.Some(4000000000))?
+        n>0 && events.len()>0 && events[0].readable
+    }
+    std.sys.Poll.close(mut p)?
+    match result {.Ok(ready)=>ready,.Err(err)=>fail err}
+}
+priv fn run()->u8 needs {std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Process,std.sys.Stdio} fails {std.sys.IoError} {
+    let .Some(a)=lab() else {std.sys.Stdio.eprintln("checkpoint/evidence gate failed");return 1}
+    if evidence_count(a)!=1 || estimates(a).block_count!=0 {return 1}
+    let listener=std.sys.Net.listen(std.sys.SocketAddr.localhost(0),std.sys.ListenOptions {backlog:1,reuse_addr:false})?
+    defer std.sys.Net.close_quiet(move listener)
+    let port=std.sys.Net.local_port(listener)?
+    let pid=std.sys.Process.pid()
+    if port<1024{return 1}
+    marker("READY 127.0.0.1 ${port} PID ${pid}\n")?
+    if !wait_for_connection(listener)?{marker("SERVER ACCEPT_TIMEOUT PID ${pid}\n")?;return 2}
+    let peer=std.sys.Net.accept_nonblocking(listener)?
+    let cfg=http.H2Config {mode:.Streaming,max_streams:1,max_body:32768,max_send_body:32768,max_buffered:65536,max_send_buffered:65536}
+    let sock:http.H2Socket=try {http.H2Socket.accept(move peer,cfg)?} catch {e=>{std.sys.Stdio.eprintln("h2 accept: $e");return 1}}
+    let conn=grpc.ServerConnection.new_with_limits(move sock,Handler {adapter:move a},grpc.EnvelopeLimits {max_recv_message_bytes:MAX_MESSAGE,max_send_message_bytes:MAX_MESSAGE})
+    let started=std.sys.Clock.now()
+    while !conn.is_closed() && std.sys.Clock.now()-started<8000000000 {conn.poll(std.sys.Clock.now()+2000000)}
+    let closed=conn.is_closed();conn.close()
+    if !closed{marker("SERVER STREAM_TIMEOUT PID ${pid}\n")?;return 2}
+    marker("SERVER CLOSED PID ${pid}\n")?
+    0
+}
+pub fn main()->u8 needs {std.sys.Env} {
+    if std.sys.Env.arg(0)!=.Some("server") || std.sys.Env.arg(1).is_some(){return 3}
+    provide {std.sys.SystemStdio,std.sys.SystemProcess,std.sys.Net.Live,std.sys.Poll.Live,std.sys.Clock.Live} {
+        try {run()?} catch {e=>{std.sys.Stdio.eprintln("local RPC: $e");1}}
+    }
+}

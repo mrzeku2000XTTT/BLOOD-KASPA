@@ -1,0 +1,264 @@
+// Consensus-to-node bridge for an already sealed original archival replay.
+// Read-only bounded block/query index, exact checkpoints, diff validation.
+// Owns no journal, database, peer or network admission.
+namespace kaspa.archive_history
+
+@derive(Copy,Eq)
+pub enum Scope{CustomArchiveSkipPowOnly}
+@derive(Copy)
+pub enum Error{Scope,Replay(kaspa.archive_ordinary_later.Error),Binding(u64),Header(u64),Body(u64),
+    Missing(u64),StateUnavailable(u64),State(u64),Diff,Bounds,Malformed}
+pub struct Block {
+    row:u64,id:Vec<u8>,selected_row:Option<u64>,selected_id:Option<Vec<u8>>,
+    direct_parents:Vec<Vec<u8>>,merge_rows:Option<Vec<u64>>,
+    timestamp:u64,bits:u32,daa:u64,blue:u64,blue_work_be:Vec<u8>,
+    utxo_root:Vec<u8>,sequence:Vec<u8>,body_merkle_root:Vec<u8>,
+    header_preimage:Vec<u8>,body_wire:Vec<u8>,canonical_transactions:Vec<Vec<u8>>,
+    transaction_ids:Vec<Vec<u8>>,full_hashes:Vec<Vec<u8>>,complete_state_available:bool
+}
+struct Snapshot {row:u64,rows:Vec<kaspa.utxostate.Record>}
+pub struct History {priv blocks:Vec<Block>,priv snapshots:Vec<Snapshot>}
+pub struct Checkpoint {
+    priv block:Block,priv rows:Vec<kaspa.utxostate.Record>,priv state:kaspa.utxocommitment.Committed,
+    priv digest:Vec<u8>
+}
+pub struct DiffReceipt {priv before:Checkpoint,priv after:Checkpoint,
+    priv diff:kaspa.utxostate.Diff,priv digest:Vec<u8>}
+pub fn proof_scope(_h:History)->Scope{.CustomArchiveSkipPowOnly}
+pub fn count(h:History)->u64{h.blocks.len()}
+pub fn block(h:History,row:u64)->Option<Block>{
+    if row>=h.blocks.len(){return .None};.Some(h.blocks[row].clone())
+}
+pub fn by_id(h:History,id:[u8])->Option<Block>{
+    if id.len()!=32{return .None}
+    for b in h.blocks{if b.id==id{return .Some(b.clone())}}
+    .None
+}
+pub fn selected_children(h:History,row:u64)->Option<Vec<u64>>{
+    if row>=h.blocks.len(){return .None}
+    let out:Vec<u64>=[]
+    for b in h.blocks{if b.selected_row==.Some(row){out.push(b.row)}}
+    .Some(move out)
+}
+pub fn selected_chain(h:History,row:u64)->Option<Vec<u64>>{
+    if row>=h.blocks.len(){return .None}
+    let backwards:Vec<u64>=[row];let p=row
+    while p!=0{
+        let .Some(sp)=h.blocks[p].selected_row else{return .None}
+        if sp>=p{return .None}
+        backwards.push(sp);p=sp
+    }
+    let out:Vec<u64>=[]
+    for i in 0..backwards.len(){out.push(backwards[backwards.len()-1-i])}
+    .Some(move out)
+}
+pub fn state_rows(h:History,row:u64)->Option<Vec<kaspa.utxostate.Record>>{
+    for s in h.snapshots{if s.row==row{return .Some(s.rows.clone())}}
+    .None
+}
+pub fn outpoint(h:History,row:u64,tx_id:[u8],index:u32)->Result<Option<kaspa.utxostate.Record>,Error>{
+    if tx_id.len()!=32{return .Err(.Malformed)}
+    if row>=h.blocks.len(){return .Err(.Missing(row))}
+    let .Some(rows)=state_rows(h,row) else{return .Err(.StateUnavailable(row))}
+    for r in rows{if r.tx_id==tx_id&&r.index==index{return .Ok(.Some(r.clone()))}}
+    .Ok(.None)
+}
+fn id_index(blocks:[Block],id:[u8])->Option<u64>{
+    for i in 0..blocks.len(){if blocks[i].id==id{return .Some(i)}}
+    .None
+}
+fn decode(s:kaspa.archive_context.SourceBlock,row:u64,selected_row:Option<u64>,
+    selected_id:Option<Vec<u8>>,merge_rows:Option<Vec<u64>>,available:bool)->Option<Block>{
+    if !kaspa.header.matches_preimage_hash(s.header_preimage,s.id){return .None}
+    let h=kaspa.header.parse_preimage(s.header_preimage)?
+    let b=kaspa.peerblockbody.decode_body(s.body_wire)?
+    if h.hash_merkle_root!=b.hash_merkle_root{return .None}
+    let parents:Vec<Vec<u8>>=[]
+    let d=if h.level_counts.len()==0{0}else{h.level_counts[0]}
+    for i in 0..d{
+        let id:Vec<u8>=[];for j in 0..32{id.push(h.parents[i*32+j])};parents.push(id)
+    }
+    if row==0{
+        if selected_row.is_some()||selected_id.is_some()||parents.len()!=0{return .None}
+    }else{
+        let sp=selected_id?
+        if selected_row.is_none()||parents.len()==0||parents[0]!=sp{return .None}
+    }
+    let txs:Vec<Vec<u8>>=[];let ids:Vec<Vec<u8>>=[];let hashes:Vec<Vec<u8>>=[]
+    for t in b.transactions{txs.push(t.canonical.clone());ids.push(t.id.clone());hashes.push(t.full_hash.clone())}
+    .Some(Block{row:row,id:s.id.clone(),selected_row:selected_row,selected_id:selected_id.clone(),
+        direct_parents:move parents,merge_rows:merge_rows.clone(),timestamp:h.timestamp,bits:h.bits,
+        daa:h.daa_score,blue:h.blue_score,blue_work_be:h.blue_work_be.clone(),
+        utxo_root:h.utxo_commitment.clone(),sequence:h.accepted_id_merkle_root.clone(),
+        body_merkle_root:b.hash_merkle_root.clone(),header_preimage:s.header_preimage.clone(),
+        body_wire:s.body_wire.clone(),canonical_transactions:move txs,transaction_ids:move ids,full_hashes:move hashes,
+        complete_state_available:available})
+}
+// Open from one sealed complete original replay. No second context
+// reconstruction: every header identity, accepted sequence and full
+// state snapshot is bound to that proof's immutable original branch.
+// Re-decode original public header/body solely for node query material.
+pub fn bind_verified(seed:kaspa.genesis_bootstrap.Bootstrap,source:Vec<kaspa.archive_context.SourceBlock>,
+    replay:kaspa.archive_ordinary_later.Proof)->Result<History,Error>{
+    if !(kaspa.genesis_bootstrap.metadata(seed).network is .Devnet){return .Err(.Scope)}
+    if source.len()<222||source.len()>320||kaspa.archive_ordinary_later.frames(replay).len()!=source.len()-221{return .Err(.Bounds)}
+    if !(kaspa.archive_ordinary_later.proof_scope(replay)==.CustomArchiveSkipPowOnly){return .Err(.Scope)}
+    let previous=kaspa.archive_ordinary_later.earlier(replay)
+    let g=kaspa.genesis_bootstrap.metadata(seed)
+    let .Some(empty)=kaspa.genesis_bootstrap.verified_initial_utxo(seed) else{return .Err(.State(0))}
+    if kaspa.utxostate.count(kaspa.utxocommitment.current(empty))!=0||
+        kaspa.utxocommitment.root(empty)!=.Some(g.header_utxo_commitment.clone()){return .Err(.State(0))}
+    let gs=kaspa.archive_context.SourceBlock{id:g.genesis_hash.clone(),header_preimage:kaspa.genesis_bootstrap.header_preimage(seed),
+        body_wire:kaspa.genesis_bootstrap.body_fixture(seed)}
+    let .Some(ge)=decode(gs,0,.None,.None,.Some([]),true) else{return .Err(.Header(0))}
+    let .Some(gb)=kaspa.archive_ordinary_later.sequence_branch(replay,0) else{return .Err(.Binding(0))}
+    let gm=kaspa.active_sequence.tip(gb)
+    if gm.id!=ge.id||gm.blue!=ge.blue||gm.sequence!=ge.sequence{return .Err(.Binding(0))}
+    let blocks:Vec<Block>=[ge]
+    let snapshots:Vec<Snapshot>=[Snapshot{row:0,rows:[]}]
+    for row in 1..source.len()+1{
+        let .Some(branch)=kaspa.archive_ordinary_later.sequence_branch(replay,row) else{return .Err(.Binding(row))}
+        let markers=kaspa.active_sequence.history(branch)
+        if markers.len()<2{return .Err(.Binding(row))}
+        let tip=markers[markers.len()-1];let pm=markers[markers.len()-2]
+        let .Some(sp)=id_index(blocks,pm.id) else{return .Err(.Binding(row))}
+        if blocks[sp].sequence!=pm.sequence||blocks[sp].blue!=pm.blue||source[row-1].id!=tip.id{return .Err(.Binding(row))}
+        let merges:Option<Vec<u64>>=.None
+        if row>=222{
+            let .Some(f)=kaspa.archive_ordinary_later.at(replay,row) else{return .Err(.Binding(row))}
+            if f.id!=tip.id||f.selected!=sp||f.sequence.sequence!=tip.sequence{return .Err(.Binding(row))}
+            merges=.Some(f.sources.clone())
+        }else if row>=213{
+            let .Some(f)=kaspa.archive_ordinary_extended.at(previous,row) else{return .Err(.Binding(row))}
+            if f.id!=tip.id||f.selected!=sp||f.sequence.state.commit!=tip.sequence{return .Err(.Binding(row))}
+            merges=.Some(f.sources.clone())
+        }else if row==212{
+            let f=kaspa.archive_ordinary_extended.boundary(previous)
+            if f.id!=tip.id||f.selected_parent!=sp||f.sequence.sequence_commit!=tip.sequence{return .Err(.Binding(row))}
+            merges=.Some(f.blues.clone())
+        }
+        let avail=row>=211
+        let .Some(b)=decode(source[row-1],row,.Some(sp),.Some(pm.id.clone()),merges,avail) else{return .Err(.Body(row))}
+        if b.id!=tip.id||b.blue!=tip.blue||b.sequence!=tip.sequence{return .Err(.Binding(row))}
+        for par in b.direct_parents{if id_index(blocks,par).is_none(){return .Err(.Binding(row))}}
+        if avail{
+            let rr=if row>=220{kaspa.archive_ordinary_later.state_rows(replay,row)}else{kaspa.archive_ordinary_extended.state_rows(previous,row)}
+            let .Some(rows)=rr else{return .Err(.State(row))}
+            if row>=222{
+                let .Some(f)=kaspa.archive_ordinary_later.at(replay,row) else{return .Err(.Binding(row))}
+                if f.after_root!=b.utxo_root||f.utxo_count!=rows.len(){return .Err(.State(row))}
+            }else if row>=213{
+                let .Some(f)=kaspa.archive_ordinary_extended.at(previous,row) else{return .Err(.Binding(row))}
+                if f.after_root!=b.utxo_root||f.utxo_count!=rows.len(){return .Err(.State(row))}
+            }
+            snapshots.push(Snapshot{row:row,rows:move rows})
+        }
+        blocks.push(move b)
+    }
+    .Ok(History{blocks:move blocks,snapshots:move snapshots})
+}
+pub fn open(seed:kaspa.genesis_bootstrap.Bootstrap,source:Vec<kaspa.archive_context.SourceBlock>)->Result<History,Error>{
+    let r=kaspa.archive_ordinary_later.replay(seed,source)
+    if r is .Err(e){return .Err(.Replay(e))}
+    let .Ok(p)=r else{return .Err(.Bounds)}
+    bind_verified(seed,source,p)
+}
+fn vec(a:[u8])->Vec<u8>{let v:Vec<u8>=[];for b in a{v.push(b)};move v}
+fn add(mut v:Vec<u8>,a:[u8]){for b in a{v.push(b)}}
+fn le(mut v:Vec<u8>,n:u64){for i in 0..8{v.push(((n>>(8*i))&255).to_u8())}}
+fn digest(tag:[u8],v:[u8])->Option<Vec<u8>>{
+    if tag.len()>32{return .None}
+    let bytes=vec(tag);bytes.push(0);add(mut bytes,v)
+    .Some(vec(std.crypto.sha256(bytes)))
+}
+fn ordered(a:kaspa.utxostate.Record,b:kaspa.utxostate.Record)->std.Ordering{
+    for i in 0..32{if a.tx_id[i]<b.tx_id[i]{return .Less};if a.tx_id[i]>b.tx_id[i]{return .Greater}}
+    if a.index<b.index{.Less}else if a.index>b.index{.Greater}else{.Equal}
+}
+fn sorted(rows:[kaspa.utxostate.Record])->Option<Vec<kaspa.utxostate.Record>>{
+    if rows.len()>kaspa.utxostate.MAX_STATE_ROWS{return .None}
+    let v:Vec<kaspa.utxostate.Record>=[]
+    for r in rows{if r.tx_id.len()!=32{return .None};v.push(r.clone())}
+    v.sort_by(ordered)
+    for i in 1..v.len(){if ordered(v[i-1],v[i]) is .Equal{return .None}}
+    .Some(move v)
+}
+fn emit_rows(mut bytes:Vec<u8>,rows:[kaspa.utxostate.Record])->bool{
+    le(mut bytes,rows.len())
+    for row in rows{
+        let .Some(raw)=kaspa.utxocommitment.utxo_bytes(row) else{return false}
+        if bytes.len()+raw.len()+8>16777216{return false}
+        le(mut bytes,raw.len());add(mut bytes,raw)
+    }
+    true
+}
+// Local deterministic archival checkpoint receipt, NOT a consensus hash.
+// Includes exact identity and commitments, body Merkle and every sorted
+// original protocol UTXO preimage with explicit lengths.
+fn checkpoint_digest(b:Block,rows:[kaspa.utxostate.Record])->Option<Vec<u8>>{
+    let bytes=vec(b"BHARCHCP1")
+    le(mut bytes,b.row);add(mut bytes,b.id)
+    let s=if b.selected_row is .Some(v){v}else{18446744073709551615u64}
+    le(mut bytes,s)
+    if b.selected_id is .Some(v){add(mut bytes,v)}else{add(mut bytes,Vec.filled(32,0u8))}
+    le(mut bytes,b.daa);le(mut bytes,b.blue);le(mut bytes,b.timestamp)
+    add(mut bytes,b.utxo_root);add(mut bytes,b.sequence);add(mut bytes,b.body_merkle_root)
+    if !emit_rows(mut bytes,rows){return .None}
+    digest(b"BloodArchiveCheckpointV1",bytes)
+}
+pub fn checkpoint(h:History,row:u64)->Result<Checkpoint,Error>{
+    let .Some(b)=block(h,row) else{return .Err(.Missing(row))}
+    let .Some(rr)=state_rows(h,row) else{return .Err(.StateUnavailable(row))}
+    let .Some(rows)=sorted(rr) else{return .Err(.State(row))}
+    let .Ok(st)=kaspa.utxocommitment.from_rows(rows) else{return .Err(.State(row))}
+    if kaspa.utxocommitment.root(st)!=.Some(b.utxo_root.clone()){return .Err(.State(row))}
+    let .Some(d)=checkpoint_digest(b,rows) else{return .Err(.State(row))}
+    .Ok(Checkpoint{block:move b,rows:move rows,state:move st,digest:move d})
+}
+pub fn checkpoint_block(c:Checkpoint)->Block{c.block.clone()}
+pub fn checkpoint_rows(c:Checkpoint)->Vec<kaspa.utxostate.Record>{c.rows.clone()}
+pub fn checkpoint_state(c:Checkpoint)->kaspa.utxocommitment.Committed{c.state.clone()}
+pub fn checkpoint_id(c:Checkpoint)->Vec<u8>{c.digest.clone()}
+fn same(a:kaspa.utxostate.Record,b:kaspa.utxostate.Record)->bool{
+    a.tx_id==b.tx_id&&a.index==b.index&&a.amount==b.amount&&a.script_version==b.script_version&&
+    a.script==b.script&&a.daa_score==b.daa_score&&a.coinbase==b.coinbase&&a.covenant_id==b.covenant_id
+}
+// Exact keyed diff across any two available complete original states.
+// Same key but changed record metadata is explicit remove+add. This is
+// a local reversible state transition, not authority to admit or publish.
+fn diff_rows(a:[kaspa.utxostate.Record],b:[kaspa.utxostate.Record])->kaspa.utxostate.Diff{
+    let rem:Vec<kaspa.utxostate.Record>=[];let ins:Vec<kaspa.utxostate.Record>=[]
+    let i:u64=0;let j:u64=0
+    while i<a.len()&&j<b.len(){
+        let av=a[i];let bv=b[j];let o=ordered(av,bv)
+        if o is .Less{rem.push(av.clone());i+=1}
+        else if o is .Greater{ins.push(bv.clone());j+=1}
+        else{
+            if !same(av,bv){rem.push(av.clone());ins.push(bv.clone())}
+            i+=1;j+=1
+        }
+    }
+    while i<a.len(){rem.push(a[i].clone());i+=1}
+    while j<b.len(){ins.push(b[j].clone());j+=1}
+    kaspa.utxostate.Diff{add:move ins,remove:move rem}
+}
+pub fn state_diff(h:History,from:u64,to:u64)->Result<DiffReceipt,Error>{
+    let a=checkpoint(h,from)?
+    let b=checkpoint(h,to)?
+    let d=diff_rows(a.rows,b.rows)
+    if d.add.len()>kaspa.utxostate.MAX_SIDE_ROWS||d.remove.len()>kaspa.utxostate.MAX_SIDE_ROWS{return .Err(.Bounds)}
+    let .Ok(next)=kaspa.utxocommitment.apply(a.state,d) else{return .Err(.Diff)}
+    let .Ok(old)=kaspa.utxocommitment.revert(next,d) else{return .Err(.Diff)}
+    if kaspa.utxocommitment.root(next)!=.Some(b.block.utxo_root.clone())||
+        kaspa.utxocommitment.root(old)!=.Some(a.block.utxo_root.clone())||
+        !kaspa.utxostate.equal(kaspa.utxocommitment.current(next),kaspa.utxocommitment.current(b.state))||
+        !kaspa.utxostate.equal(kaspa.utxocommitment.current(old),kaspa.utxocommitment.current(a.state)){return .Err(.Diff)}
+    let data=vec(b"BHARCHDIFF1");add(mut data,a.digest);add(mut data,b.digest)
+    if !emit_rows(mut data,d.remove)||!emit_rows(mut data,d.add){return .Err(.Diff)}
+    let .Some(id)=digest(b"BloodArchiveDiffV1",data) else{return .Err(.Diff)}
+    .Ok(DiffReceipt{before:move a,after:move b,diff:move d,digest:move id})
+}
+pub fn diff(d:DiffReceipt)->kaspa.utxostate.Diff{d.diff.clone()}
+pub fn before(d:DiffReceipt)->Checkpoint{d.before.clone()}
+pub fn after(d:DiffReceipt)->Checkpoint{d.after.clone()}
+pub fn diff_id(d:DiffReceipt)->Vec<u8>{d.digest.clone()}

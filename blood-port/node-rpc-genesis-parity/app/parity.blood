@@ -1,0 +1,174 @@
+// Genesis-only RPC parity adapter correcting observable differences measured
+// against the actual official v2.3.0 reference. Original server unchanged.
+namespace kaspa.rpc_parity
+const MAX_MESSAGE:u64=4096
+const MAX_CALLS:u64=16
+// Pinned consensus/core/src/config/constants.rs, not a network estimate.
+const MAX_TARGET:f64=5.78960446186581e76
+pub struct Adapter {
+    priv lab:kaspa.rpc_lab.State,
+    priv seed:kaspa.genesis_bootstrap.Bootstrap
+}
+@derive(Copy)
+pub struct Estimates {stored_trusted_blocks:u64,block_count:u64,header_count:u64}
+@derive(Copy)
+struct Var {value:u64,next:u64}
+struct Req {id:u64,field:u32,data:Vec<u8>}
+priv fn cp(a:[u8])->Vec<u8> {
+    let out:Vec<u8>=[]
+    for x in a {out.push(x)}
+    move out
+}
+priv fn strbytes(s:str)->Vec<u8> {
+    let out:Vec<u8>=[]
+    for i in 0..s.len(){out.push(s.byte(i))}
+    move out
+}
+priv fn hx(a:[u8])->Vec<u8> {
+    let out:Vec<u8>=[];let alphabet="0123456789abcdef"
+    for b in a {out.push(alphabet.byte((b>>4).to_u64()));out.push(alphabet.byte((b&15).to_u64()))}
+    move out
+}
+priv fn vr(a:[u8],at:u64)->Option<Var> {
+    let p=at;let n:u64=0
+    for i in 0..10 {
+        if p>=a.len(){return .None}
+        let b=a[p].to_u64();p+=1
+        if i==9 && b>1{return .None}
+        n=n|((b&127)<<(7*i))
+        if b<128 {
+            if i!=0 && b==0{return .None}
+            return .Some(Var {value:n,next:p})
+        }
+    }
+    .None
+}
+priv fn request(a:[u8])->Option<Req> {
+    if a.len()==0 || a.len()>MAX_MESSAGE{return .None}
+    let p:u64=0;let id:u64=0;let seen=false;let field:u32=0;let data:Vec<u8>=[]
+    while p<a.len() {
+        let .Some(k)=vr(a,p) else {return .None}
+        p=k.next
+        if k.value==808 {
+            if seen{return .None}
+            seen=true
+            let .Some(n)=vr(a,p) else {return .None}
+            id=n.value;p=n.next
+        } else {
+            let f=k.value>>3
+            if field!=0 || f<1001 || f>1124 || k.value&7!=2{return .None}
+            let .Some(n)=vr(a,p) else {return .None}
+            if n.value>a.len()-n.next{return .None}
+            field=f.to_u32();p=n.next+n.value;data=cp(a[n.next..p])
+        }
+    }
+    if field==0{return .None}
+    .Some(Req {id:id,field:field,data:move data})
+}
+priv fn var(mut dst:Vec<u8>,v:u64) {
+    let n=v
+    while n>=128{dst.push(((n&127)|128).to_u8());n=n>>7}
+    dst.push(n.to_u8())
+}
+priv fn scalar(mut dst:Vec<u8>,f:u32,v:u64) {
+    if v==0{return}
+    var(mut dst,8*f.to_u64());var(mut dst,v)
+}
+priv fn bytes(mut dst:Vec<u8>,f:u32,raw:[u8]) {
+    var(mut dst,8*f.to_u64()+2);var(mut dst,raw.len())
+    for b in raw{dst.push(b)}
+}
+priv fn f64field(mut dst:Vec<u8>,f:u32,v:f64) {
+    var(mut dst,8*f.to_u64()+1)
+    let raw=std.f64.to_bits(v)
+    for i in 0..8{dst.push(((raw>>(8*i))&255).to_u8())}
+}
+priv fn wrap(id:u64,f:u32,p:[u8])->kaspa.rpc_lab.Reply {
+    let out:Vec<u8>=[]
+    scalar(mut out,101,id);bytes(mut out,f,p)
+    if out.len()>MAX_MESSAGE{return .Malformed}
+    .Message(move out)
+}
+pub fn initialize(c:kaspa.checkpoint.Capture)->Option<Adapter> {
+    // Actual prior driver authenticates every captured genesis response, then
+    // separately hold a sealed genesis seed for exact estimator/DAG derivation.
+    let .Some(lab)=kaspa.rpc_lab.initialize(c) else {return .None}
+    let .Some(w)=kaspa.peerstream.decode_envelope(c.block,MAX_MESSAGE) else {return .None}
+    let .Some(y)=kaspa.peerstream.decode_envelope(c.body,MAX_MESSAGE) else {return .None}
+    let .Some(block)=kaspa.peerblockbody.decode_block(w.payload) else {return .None}
+    let .Some(seed)=kaspa.genesis_bootstrap.verify_fixture(.Testnet10,block.header.canonical,y.payload) else {return .None}
+    let m=kaspa.genesis_bootstrap.metadata(seed)
+    if !(m.trust is .VerifiedEmptyGenesis) || m.genesis_hash.len()!=32 || m.local_utxo_count!=0 ||
+        m.local_retention_period_root!=m.genesis_hash || m.local_pruning_point!=m.genesis_hash ||
+        m.selected_chain_hash!=m.genesis_hash || m.virtual_selected_parent!=m.genesis_hash ||
+        m.virtual_parents!=[m.genesis_hash.clone()] || m.selected_chain_index!=0 {return .None}
+    .Some(Adapter {lab:move lab,seed:move seed})
+}
+pub fn attach_evidence(mut a:Adapter,h:[u8],id:[u8;32],response:[u8],tm:u64)->bool {
+    kaspa.rpc_lab.attach_blocked_evidence(mut a.lab,h,id,response,tm)
+}
+pub fn evidence_count(a:Adapter)->u64 {kaspa.rpc_lab.evidence_count(a.lab)}
+pub fn estimates(a:Adapter)->Estimates {
+    let m=kaspa.genesis_bootstrap.metadata(a.seed)
+    // This adapter holds only authenticated genesis. Its retention-root and
+    // header-tip IDs were checked equal to genesis. Do not count unadmitted
+    // queue records, and distinguish actual stored one from DAA estimates.
+    let root=m.genesis_daa_score
+    let header_tip=m.genesis_daa_score
+    let virtual_score=m.virtual_daa_score
+    let hi=if header_tip>virtual_score {header_tip}else{virtual_score}
+    let count=if virtual_score>=root {virtual_score-root}else{0}
+    let headers=if hi>=root {hi-root}else{0}
+    Estimates {stored_trusted_blocks:1,block_count:count,header_count:headers}
+}
+priv fn difficulty(bits:u32)->Option<f64> {
+    let .Some(raw)=kaspa.difficulty.decode_compact_be(bits) else {return .None}
+    let target:f64=0.0
+    for b in raw{target=target*256.0+b.to_u64().to_f64()}
+    if target<=0.0{return .None}
+    .Some(MAX_TARGET/target)
+}
+priv fn subnetwork_request(a:[u8])->bool {
+    // Strict bounded textual 20-byte subnet hash, no actual lookup/action.
+    // Original reference returns "Not implemented" for this read method.
+    let .Some(k)=vr(a,0) else {return false}
+    if k.value!=10{return false}
+    let .Some(n)=vr(a,k.next) else {return false}
+    if n.value!=40 || n.next+40!=a.len(){return false}
+    for i in n.next..a.len() {
+        let b=a[i]
+        if !((b>=48 && b<=57)||(b>=97 && b<=102)){return false}
+    }
+    true
+}
+pub fn dispatch(a:Adapter,wire:[u8])->kaspa.rpc_lab.Reply {
+    let .Some(r)=request(wire) else {return .Malformed}
+    if r.field!=1033 && r.field!=1035 && r.field!=1027 {
+        return kaspa.rpc_lab.dispatch(a.lab,wire)
+    }
+    let out:Vec<u8>=[]
+    if r.field==1027 {
+        if !subnetwork_request(r.data){return .Malformed}
+        let er:Vec<u8>=[];bytes(mut er,1,strbytes("Not implemented"))
+        bytes(mut out,1000,er)
+        return wrap(r.id,1028,out)
+    }
+    if r.data.len()!=0{return .Malformed}
+    let e=estimates(a)
+    if r.field==1033 {
+        scalar(mut out,1,e.block_count);scalar(mut out,2,e.header_count)
+        return wrap(r.id,1034,out)
+    }
+    let m=kaspa.genesis_bootstrap.metadata(a.seed)
+    let .Some(d)=difficulty(m.virtual_bits) else {return .Malformed}
+    bytes(mut out,1,strbytes("kaspa-testnet-10"))
+    scalar(mut out,2,e.block_count);scalar(mut out,3,e.header_count)
+    // Authentic local genesis is sole tip; no post-genesis status promoted.
+    bytes(mut out,4,hx(m.genesis_hash));f64field(mut out,5,d)
+    scalar(mut out,6,m.virtual_past_median_time)
+    for parent in m.virtual_parents{bytes(mut out,7,hx(parent))}
+    bytes(mut out,8,hx(m.local_pruning_point))
+    scalar(mut out,9,m.virtual_daa_score)
+    bytes(mut out,10,hx(m.virtual_selected_parent))
+    wrap(r.id,1036,out)
+}

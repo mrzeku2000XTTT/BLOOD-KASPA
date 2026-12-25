@@ -1,0 +1,69 @@
+namespace kaspa.tn10_window_history
+
+fn u64le(mut buf:Vec<u8>,v:u64){for i in 0..8{buf.push(((v>>(i*8))&255).to_u8())}}
+fn history_digest(h:History)->Vec<u8>{
+    let b:Vec<u8>=[75,66,87,72,48,48,48,49]
+    u64le(mut b,h.rows.len())
+    for r in h.rows{
+        let sp=if r.selected_parent is .Some(i){i}else{18446744073709551615u64}
+        for v in [r.row,r.anchor,r.links,sp,r.newer_daa,r.newer_median,r.daa_capacity_deficit,r.median_capacity_deficit,r.daa_minimum_deficit]{u64le(mut b,v)}
+        for v in [r.exact_members_if_valid.clone(),r.local_daa.clone(),r.local_median.clone(),r.observed_daa.clone(),r.observed_median.clone()]{
+            u64le(mut b,v.len());for j in v{u64le(mut b,j)}
+        }
+        u64le(mut b,r.frontier.len());for f in r.frontier{for v in f{b.push(v)}}
+    }
+    let out:Vec<u8>=[];for b in std.crypto.sha256(b){out.push(b)};out
+}
+fn checked_flags(h:History)->bool{
+    if h.live_admission_allowed||h.predecessor_status_authenticated||h.current_processing_pruning_known{return false}
+    for r in h.rows{if r.bits_verified||r.pmt_verified||r.history_authenticated{return false}}
+    true
+}
+fn synth(id:u8,work:u8,daa:u64,bs:u64,parents:Vec<Vec<u8>>)->Observed{
+    let w=Vec.filled(24,0u8);w[23]=work
+    Observed{id:Vec.filled(32,id),work_be:move w,blue_score:bs,daa_score:daa,
+        timestamp:1798150211853,bits:503787339,direct:parents.clone(),pruning_point:Vec.filled(32,9u8)}
+}
+fn ident(x:u8)->Vec<u8>{Vec.filled(32,x)}
+test "sampling and two incomparable observed branches"{
+    // A single arbitrary external anchor shared by two observed children.
+    // At DAA 90000000 both DAA/PMT rates sample the selected parent.
+    let rows:Vec<Observed>=[synth(1,1,89999999,100,[ident(88)]),
+        synth(2,2,90000000,101,[ident(1)]),synth(3,3,90000000,101,[ident(1)]),
+        synth(4,4,90000002,103,[ident(2),ident(3)])]
+    let .Ok(h)=diagnose(rows) else{assert false;return}
+    let r=h.rows[3]
+    assert r.anchor==0&&r.links==2&&r.selected_parent==.Some(2)&&r.exact_members_if_valid==[2,1]
+    assert r.observed_daa==[0]&&r.observed_median==[0]&&r.daa_capacity_deficit==660&&r.median_capacity_deficit==26&&r.daa_minimum_deficit==149
+    assert checked_flags(h)
+}
+test "incomparable unknown frontiers force new anchor"{
+    let rows:Vec<Observed>=[synth(1,1,89999999,100,[ident(88)]),synth(2,2,89999999,100,[ident(89)]),
+      synth(3,3,90000000,101,[ident(1),ident(2)])]
+    let .Ok(h)=diagnose(rows) else{assert false;return}
+    assert h.rows[2].anchor==2&&h.rows[2].links==0&&h.rows[2].selected_parent==.None
+    assert h.rows[2].observed_daa.len()==0&&h.rows[2].observed_median.len()==0&&h.missing_direct_ids.len()==2
+}
+test "mismatching DAA and untrusted metadata remain refused"{
+    let r:Vec<Observed>=[synth(1,1,89999999,100,[ident(88)]),synth(2,2,90000001,101,[ident(1)])]
+    assert diagnose(r) is .Err(.DaaMismatch(1))
+    let q=r.clone();q[1].daa_score=90000000
+    let .Ok(h)=diagnose(q) else{assert false;return};assert !h.fixed_proof_bundle_checked&&checked_flags(h)
+}
+test "bad topological forward duplicate and redundant parents fail closed"{
+    assert diagnose([synth(1,1,89999999,100,[ident(2)]),synth(2,2,90000000,101,[ident(1)])]) is .Err(.Topology(0))
+    assert diagnose([synth(1,1,89999999,100,[ident(88),ident(88)])]) is .Err(.Topology(0))
+    let r:Vec<Observed>=[synth(1,1,89999999,100,[ident(88)]),synth(2,2,90000000,101,[ident(1)]),
+        synth(3,3,90000001,102,[ident(1),ident(2)])]
+    assert diagnose(r) is .Err(.Topology(2))
+}
+test "configured TN10 genesis is exact but cannot seed distant capture"{
+    let .Some(seed)=kaspa.genesis_bootstrap.bootstrap(.Testnet10) else{assert false;return}
+    let .Ok(g)=genesis_witness(seed) else{assert false;return}
+    assert g.id==genesis_id()&&g.daa_score==0&&g.daa_cache.len()==0&&g.median_cache.len()==0&&!g.can_seed_current_bundle
+    assert g.bits==511705087&&g.timestamp==1633687894966
+    let .Some(main)=kaspa.genesis_bootstrap.bootstrap(.Mainnet) else{assert false;return}
+    assert genesis_witness(main) is .Err(.UnsupportedNetwork)
+    let a:Vec<Observed>=[synth(1,1,89999999,100,[g.id.clone()])]
+    assert diagnose(a) is .Err(.Malformed(0))
+}

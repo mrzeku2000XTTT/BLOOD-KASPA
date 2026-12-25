@@ -1,0 +1,194 @@
+// Received wire identities are separate from historical validation authority.
+// The archive is the pinned original Custom450 fixture, NOT current TN10.
+namespace kaspa.tn10_relay_context_review
+@derive(Copy,Eq)
+pub enum Error{Scope,Archive,Body,Receipt,Unsupported,Outpoint,Range,Immature,Sequence,Amount,Mass,Digest,Signature,Relay}
+@derive(Copy,Eq)
+pub enum Status{ReportedNotFound,Unresolved,ArchiveIdentityMismatch,ArchiveAcceptedPast,ArchiveOwnValidated}
+pub struct Need{pub id:Vec<u8>,pub index:u32}
+priv struct RuleCheck{
+    fee:u64,storage:u64,compute:u64,transient:u64,digest:Vec<u8>,prepared:kaspa.script_crypto.DigestTx
+}
+priv struct Entry{
+    source_id:Vec<u8>,source_daa:u64,pov:u64,accepted_past:bool,
+    canonical:Vec<u8>,spend:kaspa.historical_indexed.Spend
+}
+pub struct ArchiveContext{
+    priv parent_id:Vec<u8>,priv root_before:Vec<u8>,priv child_id:Vec<u8>,priv root_after:Vec<u8>,
+    priv entries:Vec<Entry>
+}
+pub struct ArchiveSummary{
+    pub parent_id:Vec<u8>,pub root_before:Vec<u8>,pub child_id:Vec<u8>,pub root_after:Vec<u8>,
+    pub spend_count:u64,pub fixture_only:bool,pub current_authority:bool
+}
+pub struct Evidence{
+    pub row:u64,pub ordinal:u64,pub source_id:Vec<u8>,pub source_daa:u64,pub pov_daa:u64,
+    pub root_before:Vec<u8>,pub root_after:Vec<u8>,pub spent:kaspa.utxostate.Record,pub spent_canonical:Vec<u8>,
+    pub digest:Vec<u8>,pub fee:u64,pub storage:u64,pub compute:u64,pub transient:u64,pub script_used:u64,pub script_allowed:u64,
+    pub archive_accepted_past:bool,pub archive_own_validated:bool,pub signature_reverified:bool,
+    pub current_accepted_past_authenticated:bool,pub live_admission:bool
+}
+pub struct RowReview{
+    pub response_index:u64,pub envelope_sha256:Vec<u8>,pub id:Vec<u8>,pub full_hash:Option<Vec<u8>>,pub canonical:Option<Vec<u8>>,
+    pub needs:Vec<Need>,pub ignored_v0_covenants:u64,pub status:Status,pub evidence:Option<Evidence>,
+    pub current_utxo_authenticated:bool,pub live_admission:bool
+}
+pub struct Review{
+    pub source_scope:kaspa.tn10_v1_txrelaycapture.Scope,pub local_fixture:kaspa.tn10_local_authority.LocalSummary,pub owner_token:u64,
+    pub rows:Vec<RowReview>,pub historical_verified:u64,pub not_found:u64,pub unresolved:u64,pub identity_mismatch:u64,
+    pub current_accepted_past_authenticated:bool,pub live_admission:bool,pub broadcast_allowed:bool
+}
+priv fn bytes(x:[u8])->Vec<u8>{let v:Vec<u8>=[];v.push_bytes(x);move v}
+pub fn archive_summary(a:ArchiveContext)->ArchiveSummary{
+    ArchiveSummary{parent_id:a.parent_id.clone(),root_before:a.root_before.clone(),child_id:a.child_id.clone(),root_after:a.root_after.clone(),
+        spend_count:a.entries.len(),fixture_only:true,current_authority:false}
+}
+// Narrow archive-profile rule/digest check. It cannot establish UTXO
+// existence from its arguments. Only the opaque fixture seal supplies such
+// records in the public review path; no caller can use this private helper.
+priv fn rules(t:kaspa.validation.Tx,old:kaspa.utxostate.Record,pov:u64)->Result<RuleCheck,Error>{
+    if t.version!=0||t.inputs.len()!=1||t.outputs.len()==0||t.outputs.len()>128||t.subnet!=[0u8;20]||t.gas!=0||t.payload.len()!=0||t.lock_time!=0{return .Err(.Unsupported)}
+    let i=t.inputs[0]
+    if !(i.commit is .Sigops(1))||old.covenant_id.is_some()||old.script_version!=0||old.script.len()!=34||old.script[0]!=32||old.script[33]!=0xac{return .Err(.Unsupported)}
+    if old.tx_id!=i.transaction_id||old.index!=i.index{return .Err(.Outpoint)}
+    if pov>std.i64.MAX.to_u64()||old.daa_score>pov{return .Err(.Range)}
+    if old.coinbase&&pov-old.daa_score<200{return .Err(.Immature)}
+    let .Ok(seq)=kaspa.context_validation.relative_finalized(i.sequence,old.daa_score,pov) else{return .Err(.Range)}
+    if !seq{return .Err(.Sequence)}
+    if old.amount==0||old.amount>kaspa.mass.max_sompi(){return .Err(.Amount)}
+    let cells:Vec<kaspa.mass.Cell>=[];let outs:Vec<kaspa.script_crypto.Output>=[]
+    let sum:u64=0
+    for o in t.outputs{
+        if o.covenant.is_some()||o.script_version!=0{return .Err(.Unsupported)}
+        if o.value==0||o.value>old.amount-sum{return .Err(.Amount)}
+        sum+=o.value
+        let .Some(p)=kaspa.mass.plurality(o.script.len(),false) else{return .Err(.Mass)}
+        cells.push(kaspa.mass.Cell{amount:o.value,plurality:p})
+        outs.push(kaspa.script_crypto.Output{value:o.value,script_version:o.script_version,script:o.script.clone(),covenant:.None})
+    }
+    let .Some(p)=kaspa.mass.plurality(old.script.len(),false) else{return .Err(.Mass)}
+    let .Some(m)=kaspa.mass.calculate(false,[kaspa.mass.Cell{amount:old.amount,plurality:p}],cells,10000) else{return .Err(.Mass)}
+    if m!=t.storage_mass{return .Err(.Mass)}
+    let l=kaspa.validation.default_limits();l.ghostdag_k=20
+    let .Ok(_)=kaspa.validation.validate(t,l) else{return .Err(.Unsupported)}
+    let .Ok(n)=kaspa.validation.noncontextual_masses(t,l,1,10) else{return .Err(.Mass)}
+    let dt=kaspa.script_crypto.DigestTx{version:0,inputs:[kaspa.script_crypto.PopulatedInput{
+        txid:i.transaction_id,index:i.index,sequence:i.sequence,commit:.Sigops(1),utxo_value:old.amount,utxo_script_version:old.script_version,utxo_script:old.script.clone()}],
+        outputs:move outs,lock_time:t.lock_time,subnet:t.subnet,gas:t.gas,payload:t.payload.clone()}
+    let .Ok(s)=kaspa.script_signature_context.prepare_standard_spend(dt,i.signature_script) else{return .Err(.Digest)}
+    if s.algorithm!=.Schnorr{return .Err(.Unsupported)}
+    .Ok(RuleCheck{fee:old.amount-sum,storage:m,compute:n.compute_mass,transient:n.transient_mass,digest:s.digest.clone(),prepared:move dt})
+}
+priv fn archive_entry(b:kaspa.historical_indexed.ArchiveBlock,s:kaspa.historical_indexed.Spend,pov:u64,accepted:bool)->Result<Entry,Error>{
+    if s.row!=b.row||s.ordinal==0||s.ordinal>=b.body.len()||s.inputs.len()!=1||s.diff.remove.len()!=1{return .Err(.Receipt)}
+    let .Some(h)=kaspa.header.parse_preimage(b.header) else{return .Err(.Body)}
+    let .Some(id)=kaspa.hash.header_hash(h) else{return .Err(.Body)}
+    let raw=b.body[s.ordinal]
+    let .Some(c)=kaspa.tn10_covenant_codec.decode(raw) else{return .Err(.Body)}
+    if kaspa.tn10_covenant_codec.id(c)!=s.id||kaspa.tn10_covenant_codec.full_hash(c)!=s.full_hash||kaspa.tn10_covenant_codec.raw(c)!=raw{return .Err(.Receipt)}
+    if pov<h.daa_score||(!accepted&&pov!=h.daa_score)||s.inputs[0].index!=0||s.inputs[0].used_script_units!=100001||s.inputs[0].allowed_script_units!=109999{return .Err(.Receipt)}
+    let .Some(a)=kaspa.utxocommitment.utxo_bytes(s.inputs[0].spent) else{return .Err(.Receipt)}
+    let .Some(braw)=kaspa.utxocommitment.utxo_bytes(s.diff.remove[0]) else{return .Err(.Receipt)}
+    if a!=braw{return .Err(.Receipt)}
+    .Ok(Entry{source_id:move id,source_daa:h.daa_score,pov:pov,accepted_past:accepted,canonical:raw.clone(),spend:s.clone()})
+}
+// Exact selected predecessor root and exact child root are independently
+// reconstructed by the actual verified native historical replay. Nothing
+// about current TN10 accepted state is inferred from those archival roots.
+pub fn seal_custom691(parent:kaspa.historical_indexed.ArchiveBlock,rows:[kaspa.utxostate.Record],
+ merged:[kaspa.historical_indexed.ArchiveBlock],child:kaspa.historical_indexed.ArchiveBlock)->Result<ArchiveContext,Error>{
+    if parent.row!=688||child.row!=691||merged.len()!=3||merged[0].row!=690||merged[1].row!=687||merged[2].row!=689{return .Err(.Scope)}
+    let .Ok(base)=kaspa.historical_indexed.bind_source(.Custom450,parent,rows) else{return .Err(.Archive)}
+    let .Ok(p)=kaspa.historical_indexed.accept_child(base,merged,child) else{return .Err(.Archive)}
+    let h=kaspa.historical_indexed.child_bound(p)
+    if kaspa.historical_indexed.at(h)!=691||kaspa.historical_indexed.count(base)!=1158||kaspa.historical_indexed.count(h)!=1164||
+       kaspa.historical_indexed.source_count(p)!=4||kaspa.historical_indexed.accepted_count(p)!=4||kaspa.historical_indexed.declined_count(p)!=0{return .Err(.Receipt)}
+    let .Some(ch)=kaspa.header.parse_preimage(child.header) else{return .Err(.Body)}
+    if kaspa.historical_indexed.root(h)!=ch.utxo_commitment{return .Err(.Receipt)}
+    let blocks=[parent.clone(),merged[0].clone(),merged[1].clone(),merged[2].clone()]
+    let e:Vec<Entry>=[]
+    for i in 0..blocks.len(){
+        let .Some(s)=kaspa.historical_indexed.source_receipt(p,i) else{return .Err(.Receipt)}
+        if s.row!=blocks[i].row||s.accepted.len()!=1||s.declined.len()!=0{return .Err(.Receipt)}
+        let x=archive_entry(blocks[i],s.accepted[0],ch.daa_score,true)?
+        if x.source_id!=s.id{return .Err(.Receipt)}
+        e.push(move x)
+    }
+    let own=kaspa.historical_indexed.own_spends(p)
+    if own.len()!=1{return .Err(.Receipt)}
+    e.push(archive_entry(child,own[0],ch.daa_score,false)?)
+    for i in 0..e.len(){for j in 0..i{if e[i].spend.id==e[j].spend.id{return .Err(.Receipt)}}}
+    .Ok(ArchiveContext{parent_id:bytes(kaspa.historical_indexed.block_id(base)),root_before:kaspa.historical_indexed.root(base),
+       child_id:bytes(kaspa.historical_indexed.block_id(h)),root_after:kaspa.historical_indexed.root(h),entries:move e})
+}
+priv fn match_archive(ctx:ArchiveContext,r:kaspa.tn10_covenant_wire.TxReport)->Result<(Status,Option<Evidence>),Error>{
+    for x in ctx.entries{
+        if r.id!=x.spend.id{continue}
+        if r.full_hash!=x.spend.full_hash||r.canonical!=x.canonical{return .Ok((.ArchiveIdentityMismatch,.None))}
+        let sp=x.spend
+        let old=sp.inputs[0].spent
+        // Recheck exact received witness and typed context against the
+        // already sealed public archive spend. No signature is created.
+        let q=rules(r.transaction,old,x.pov)?
+        if q.fee!=sp.fee||q.storage!=sp.storage||q.compute!=sp.compute||q.transient!=sp.transient||q.digest!=sp.inputs[0].digest{return .Err(.Receipt)}
+        let .Ok(signature)=kaspa.script_signature_context.verify_standard_spend(q.prepared,r.transaction.inputs[0].signature_script) else{return .Err(.Signature)}
+        if signature.algorithm!=.Schnorr||signature.used_sigops!=1||signature.digest!=q.digest{return .Err(.Signature)}
+        let .Some(canonical)=kaspa.utxocommitment.utxo_bytes(old) else{return .Err(.Receipt)}
+        let status:Status=if x.accepted_past{.ArchiveAcceptedPast}else{.ArchiveOwnValidated}
+        let e=Evidence{row:sp.row,ordinal:sp.ordinal,source_id:x.source_id.clone(),source_daa:x.source_daa,pov_daa:x.pov,
+            root_before:ctx.root_before.clone(),root_after:ctx.root_after.clone(),spent:old.clone(),spent_canonical:move canonical,
+            digest:q.digest.clone(),fee:q.fee,storage:q.storage,compute:q.compute,transient:q.transient,
+            script_used:sp.inputs[0].used_script_units,script_allowed:sp.inputs[0].allowed_script_units,
+            archive_accepted_past:x.accepted_past,archive_own_validated:!x.accepted_past,signature_reverified:true,
+            current_accepted_past_authenticated:false,live_admission:false}
+        return .Ok((status,.Some(move e)))
+    }
+    .Ok((.Unresolved,.None))
+}
+// Caller may elect to examine only wire identities. Without the opaque
+// archive seal no row is positively validated; NotFound never proves absence.
+pub fn review_received(c:kaspa.tn10_v1_txrequestlife.Completed,archive:Option<ArchiveContext>)->Result<Review,Error>{
+    let s=kaspa.tn10_v1_txrequestlife.completed_summary(c)
+    if s.phase!=.Finished||s.request_scope_authenticated||s.actual_requests_allowed||s.local_mempool_authenticated||s.admission_allowed||s.synced{return .Err(.Relay)}
+    let r=kaspa.tn10_v1_txrequestlife.completed_review(c)
+    let sc=kaspa.tn10_v1_txrelaycapture.reviewed_scope(r)
+    let local=kaspa.tn10_v1_txrelaycapture.reviewed_local(r)
+    if sc.owner!=s.owner||s.token==0||local.current_history_authenticated||local.proof_adoption_allowed{return .Err(.Relay)}
+    let summary=kaspa.tn10_v1_txrelaycapture.summary(r)
+    if !summary.transcript_structurally_complete||summary.local_tx_status_authenticated||summary.mempool_admission_allowed||summary.broadcast_allowed{return .Err(.Relay)}
+    let responses=kaspa.tn10_v1_txrelaycapture.reviewed_responses(r)
+    let records=kaspa.tn10_v1_txrelaycapture.reviewed_records(r)
+    if records.len()!=responses.len()+2||responses.len()!=s.responses||records[1].incoming{return .Err(.Relay)}
+    let out:Vec<RowReview>=[];let valid:u64=0;let absent:u64=0;let unknown:u64=0;let mismatch:u64=0
+    for i in 0..responses.len(){
+        let q=responses[i];let rec=records[i+2]
+        if !rec.incoming{return .Err(.Relay)}
+        let hash=bytes(std.crypto.sha256(rec.bytes))
+        if q.kind==.NotFound{
+            if q.transaction.is_some(){return .Err(.Relay)}
+            absent+=1
+            out.push(RowReview{response_index:i,envelope_sha256:hash,id:q.id.clone(),full_hash:.None,canonical:.None,needs:[],ignored_v0_covenants:0,
+                status:.ReportedNotFound,evidence:.None,current_utxo_authenticated:false,live_admission:false})
+        }else{
+            let .Some(w)=q.transaction else{return .Err(.Relay)}
+            let t=kaspa.tn10_covenant_wire.report(w)
+            if t.id!=q.id||t.live_admission{return .Err(.Relay)}
+            let needs:Vec<Need>=[];for k in t.transaction.inputs{needs.push(Need{id:bytes(k.transaction_id),index:k.index})}
+            let status:Status=.Unresolved;let evidence:Option<Evidence>=.None
+            if archive is .Some(a){
+                let .Ok((st,e))=match_archive(a,t) else{return .Err(.Receipt)}
+                status=st;evidence=e
+            }
+            match status{
+                .ArchiveAcceptedPast|.ArchiveOwnValidated=>{if evidence.is_none(){return .Err(.Receipt)};valid+=1},
+                .Unresolved=>{unknown+=1},
+                .ArchiveIdentityMismatch=>{mismatch+=1},
+                _=>return .Err(.Receipt)
+            }
+            out.push(RowReview{response_index:i,envelope_sha256:hash,id:t.id.clone(),full_hash:.Some(t.full_hash.clone()),canonical:.Some(t.canonical.clone()),
+                needs:move needs,ignored_v0_covenants:t.ignored_v0_covenants,status:status,evidence:move evidence,current_utxo_authenticated:false,live_admission:false})
+        }
+    }
+    .Ok(Review{source_scope:sc,local_fixture:local,owner_token:s.token,rows:move out,historical_verified:valid,not_found:absent,unresolved:unknown,identity_mismatch:mismatch,
+        current_accepted_past_authenticated:false,live_admission:false,broadcast_allowed:false})
+}

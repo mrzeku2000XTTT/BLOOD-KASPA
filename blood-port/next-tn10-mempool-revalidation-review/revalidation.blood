@@ -1,0 +1,243 @@
+// Diagnostic revalidation batch plan and reported-only RBF boundary.
+// Exact original orphan order, noncontextual mass chunks and no
+// actual consensus/mempool fee/owner/accepted/live authority.
+namespace kaspa.mempoolrevalidation
+pub const MAX_ROWS:u64=128
+pub const MAX_CONTENT_BYTES:u64=2097152
+pub const TN10_COMPUTE:u64=500000
+pub const TN10_TRANSIENT:u64=1000000
+@derive(Copy,Eq)
+pub enum Error{Authority,Scope,Clock,Bounds,Content,Incomplete,Order,Conflict,Unsupported,Mass}
+@derive(Copy,Eq)
+pub enum Verdict{ReportedValidationFailed,ReportedAlreadyAccepted,ReportedDuplicate,ReportedDisallowedOrphan,ReportedContextFailed,ReportedForbiddenConflict,ReportedMissingRate,ReportedRateInsufficient,ReportedBoundaryPassed}
+@derive(Copy,Eq)
+pub struct Rate{pub fee:u64,pub mass:u64}
+pub struct ConflictRate{pub owner:Vec<u8>,pub rate:Option<Rate>}
+pub struct ReportedOutcome{pub id:Vec<u8>,pub validation_passed:bool,pub missing_outpoint:bool,pub already_accepted:bool,pub already_in_pool:bool,pub context_checks_passed:bool,pub incoming_rate:Option<Rate>,pub conflicts:Vec<ConflictRate>}
+pub struct Item{
+ pub id:Vec<u8>,pub full:Vec<u8>,pub priority:kaspa.orphantxreview.Priority,pub rbf:kaspa.orphantxreview.Rbf,
+ pub estimated_size:u64,pub compute:u64,pub transient:u64,pub normalized_noncontextual:u64,pub declared_storage:u64,
+ pub provisional_fee:Option<u64>,pub provisional_normalized_rate:Option<Rate>
+}
+@derive(Copy)
+pub struct Chunk{pub lower:u64,pub upper:u64,pub normalized_mass:u64}
+pub struct BatchPlan{
+ priv local:kaspa.tn10_local_authority.LocalSummary,priv scope:kaspa.txrelaycapture.Scope,
+ priv items:Vec<Item>,priv chunks:Vec<Chunk>
+}
+pub struct Decision{pub id:Vec<u8>,pub verdict:Verdict,pub reported_conflicts:u64,pub all_reported_rates_pass:bool,
+ pub would_pass_reported_boundary:bool,pub actual_removal_allowed:bool,pub admitted:bool}
+pub struct Review{priv plan:BatchPlan,priv decisions:Vec<Decision>}
+@derive(Copy)
+pub struct Summary{
+ pub items:u64,pub chunks:u64,pub args_feerate_thresholds:u64,pub reported_pass:u64,pub reported_fail:u64,
+ pub current_pool_authenticated:bool,pub actual_fee_authenticated:bool,pub actual_conflicts_authenticated:bool,
+ pub actual_validation_authenticated:bool,pub actual_removal_allowed:bool,pub accepted_state_authenticated:bool,
+ pub next_wave_allowed:bool,pub admission_allowed:bool,pub broadcast_allowed:bool,pub synced:bool
+}
+pub fn planned_items(p:BatchPlan)->Vec<Item>{p.items.clone()}
+pub fn planned_chunks(p:BatchPlan)->Vec<Chunk>{p.chunks.clone()}
+pub fn planned_local(p:BatchPlan)->kaspa.tn10_local_authority.LocalSummary{p.local.clone()}
+pub fn planned_scope(p:BatchPlan)->kaspa.txrelaycapture.Scope{p.scope.clone()}
+pub fn reviewed_decisions(r:Review)->Vec<Decision>{r.decisions.clone()}
+pub fn reviewed_plan(r:Review)->BatchPlan{r.plan.clone()}
+pub fn summary(r:Review)->Summary{
+ let passed:u64=0;for d in r.decisions{if d.would_pass_reported_boundary{passed+=1}}
+ Summary{items:r.plan.items.len(),chunks:r.plan.chunks.len(),args_feerate_thresholds:0,reported_pass:passed,reported_fail:r.decisions.len()-passed,
+ current_pool_authenticated:false,actual_fee_authenticated:false,actual_conflicts_authenticated:false,actual_validation_authenticated:false,
+ actual_removal_allowed:false,accepted_state_authenticated:false,next_wave_allowed:false,admission_allowed:false,broadcast_allowed:false,synced:false}
+}
+priv fn local(a:kaspa.tn10_local_authority.LocalAuthority)->Option<kaspa.tn10_local_authority.LocalSummary>{
+ let s=kaspa.tn10_local_authority.local_summary(a)
+ if s.genesis_id.len()!=32||s.capture_pin.len()!=32||s.checkpoint_image_sha256.len()!=32||s.empty_utxo_root.len()!=32||
+    s.local_pruning_point!=s.genesis_id||s.known_status_rows!=1||!s.local_genesis_body_known||
+    s.current_history_authenticated||s.proof_adoption_allowed||
+    kaspa.tn10_local_authority.local_status(a,s.genesis_id)!=.AuthenticatedLocalGenesisBody{return .None}
+ .Some(move s)
+}
+priv fn same_local(a:kaspa.tn10_local_authority.LocalSummary,b:kaspa.tn10_local_authority.LocalSummary)->bool{
+ a.genesis_id==b.genesis_id&&a.capture_pin==b.capture_pin&&a.checkpoint_image_sha256==b.checkpoint_image_sha256&&
+ a.empty_utxo_root==b.empty_utxo_root&&a.local_pruning_point==b.local_pruning_point&&a.known_status_rows==b.known_status_rows&&
+ a.genesis_pruning_comparison_verified==b.genesis_pruning_comparison_verified&&a.genesis_proof_pin==b.genesis_proof_pin
+}
+priv fn same_base(a:kaspa.txrelaycapture.Scope,b:kaspa.txrelaycapture.Scope)->bool{a.protocol==b.protocol&&a.generation==b.generation&&a.source==b.source&&a.lifecycle==b.lifecycle}
+priv fn scope_ok(s:kaspa.txrelaycapture.Scope)->bool{s.owner!=0&&(s.protocol==10||s.protocol==11)&&s.generation.len()==32&&s.source.len()==32&&s.lifecycle.len()==32}
+priv fn contains(xs:[Vec<u8>],id:[u8])->bool{for x in xs{if x==id{return true}};false}
+priv fn sat(a:u64,b:u64)->u64{if a>std.u64.MAX-b{std.u64.MAX}else{a+b}}
+// Exact pinned TN10 normalized max noncontextual mass: compute reference
+// 500k, transient limit 1M, cofactor 0.5. Exact pinned f64
+// ceiling preserves rounding at integer-to-f64 precision boundaries.
+pub fn normalized_noncontextual(compute:u64,transient:u64)->u64{
+ let t=std.f64.ceil(transient.to_f64()*0.5).to_u64()
+ if compute>t{compute}else{t}
+}
+// Pinned manager first relative index crossing >=reference; exclude
+// crossing item unless it is first (then force one). No sort of the
+// incoming orphan batch; preserve exact unzip/zip positional order.
+pub fn next_upper_bound(masses:[u64],lower:u64)->Option<u64>{
+ if lower>=masses.len(){return .None}
+ let total:u64=0
+ for i in lower..masses.len(){
+  total=sat(total,masses[i])
+  if total>=TN10_COMPUTE{return .Some(if i==lower{lower+1}else{i})}
+ }
+ .Some(masses.len())
+}
+priv fn as32(x:[u8])->Option<[u8;32]>{
+ if x.len()!=32{return .None};let out:[u8;32]=[0u8;32];for i in 0..32{out[i]=x[i]};.Some(out)
+}
+priv fn typed(t:kaspa.txlab.Tx)->Option<kaspa.validation.Tx>{
+ if t.subnet.len()!=20||t.subnet!=Vec.filled(20,0u8){return .None}
+ let subnet:[u8;20]=[0u8;20];let ins:Vec<kaspa.validation.Input>=[];let outs:Vec<kaspa.validation.Output>=[]
+ for i in t.inputs{
+  let .Some(h)=as32(i.transaction_id)else{return .None}
+  ins.push(kaspa.validation.Input{transaction_id:h,index:i.index,signature_script:i.signature_script.clone(),
+   sequence:i.sequence,commit:if t.version==0{.Sigops(i.sigops)}else{.Budget(i.budget)}})
+ }
+ for o in t.outputs{if o.has_covenant{return .None};outs.push(kaspa.validation.Output{value:o.value,script_version:o.script_version,script:o.script.clone(),covenant:.None})}
+ .Some(kaspa.validation.Tx{version:t.version,inputs:move ins,outputs:move outs,lock_time:t.lock_time,subnet:subnet,gas:t.gas,payload:t.payload.clone(),storage_mass:t.storage_mass})
+}
+priv fn same_slot(a:kaspa.orphantxreview.InputSlot,b:kaspa.orphantxreview.InputSlot)->bool{
+ a.producer_id==b.producer_id&&a.producer_full==b.producer_full&&a.output_index==b.output_index&&a.value==b.value&&
+ a.script_version==b.script_version&&a.script==b.script&&a.daa_score==b.daa_score&&a.coinbase==b.coinbase&&a.accepted_utxo_authenticated==b.accepted_utxo_authenticated
+}
+priv fn catalogue(l:kaspa.tn10_local_authority.LocalSummary,s:kaspa.txrelaycapture.Scope,receipts:[kaspa.txrequestlife.Completed],now:u64)->Result<Vec<kaspa.peerblockbody.TxWitness>,Error>{
+ if receipts.len()==0||receipts.len()>MAX_ROWS{return .Err(.Bounds)}
+ let out:Vec<kaspa.peerblockbody.TxWitness>=[];let bytes:u64=0
+ for c in receipts{
+  let d=kaspa.txrequestlife.completed_summary(c);let r=kaspa.txrequestlife.completed_review(c);let q=kaspa.txrelaycapture.summary(r)
+  if !same_local(l,kaspa.txrelaycapture.reviewed_local(r))||!same_base(s,kaspa.txrelaycapture.reviewed_scope(r)){return .Err(.Scope)}
+  let win=kaspa.txrelaycapture.reviewed_window(r)
+  if win.len()!=2||win[0]>win[1]||now<win[1]{return .Err(.Clock)}
+  if d.phase!=.Finished||d.released!=d.requested||!q.transcript_structurally_complete||q.mempool_admission_allowed||d.actual_requests_allowed{return .Err(.Content)}
+  for res in kaspa.txrelaycapture.reviewed_responses(r){
+   if res.kind==.Transaction{
+    let .Some(t)=res.transaction else{return .Err(.Content)}
+    if t.id!=res.id||t.canonical.len()>MAX_CONTENT_BYTES-bytes{return .Err(.Bounds)}
+    bytes+=t.canonical.len();out.push(t.clone())
+   }
+  }
+ }
+ .Ok(move out)
+}
+priv fn witness(c:[kaspa.peerblockbody.TxWitness],id:[u8])->Result<kaspa.peerblockbody.TxWitness,Error>{
+ let w:Option<kaspa.peerblockbody.TxWitness>=.None
+ for t in c{if t.id==id{
+  if w is .Some(p){if p.full_hash!=t.full_hash||p.canonical!=t.canonical{return .Err(.Conflict)}}
+  w=.Some(t.clone())
+ }}
+ let .Some(t)=w else{return .Err(.Content)}
+ .Ok(move t)
+}
+// Verify one scheduled row against current diagnostic roster and every
+// actual source receipt's exact producer output. Still no proof those
+// outputs are actual accepted UTXOs or available in the current tip.
+priv fn one(rows:[kaspa.orphantxreview.RowReview],s:kaspa.orphantxreview.Scheduled,c:[kaspa.peerblockbody.TxWitness])->Result<Item,Error>{
+ if s.admitted||!s.needs_contextual_and_signature_validation||!s.recheck_unacceptance||!s.recheck_rbf_policy||
+    s.rbf!=kaspa.orphantxreview.rbf_policy(s.priority){return .Err(.Incomplete)}
+ let seen:Option<kaspa.orphantxreview.RowReview>=.None
+ for r in rows{if r.id==s.candidate{if seen.is_some(){return .Err(.Conflict)};seen=.Some(r.clone())}}
+ let .Some(r)=seen else{return .Err(.Content)}
+ if r.phase!=.AwaitingRevalidation||r.priority!=s.priority||r.slots.len()!=s.slots.len(){return .Err(.Incomplete)}
+ let t=match witness(c,s.candidate){.Ok(v)=>v,.Err(e)=>return .Err(e)}
+ if t.full_hash!=s.full||t.tx.inputs.len()!=s.slots.len()||s.slots.len()==0{return .Err(.Content)}
+ let input:u64=0;let output:u64=0
+ for i in 0..s.slots.len(){
+  let .Some(p)=s.slots[i]else{return .Err(.Incomplete)}
+  let .Some(q)=r.slots[i]else{return .Err(.Incomplete)}
+  let prev=t.tx.inputs[i]
+  if !same_slot(p,q)||p.daa_score!=std.u64.MAX||p.coinbase||p.accepted_utxo_authenticated||
+      p.producer_id!=prev.transaction_id||p.output_index!=prev.index{return .Err(.Content)}
+  let parent=match witness(c,p.producer_id){.Ok(v)=>v,.Err(e)=>return .Err(e)}
+  if parent.full_hash!=p.producer_full||p.output_index.to_u64()>=parent.tx.outputs.len(){return .Err(.Content)}
+  let o=parent.tx.outputs[p.output_index.to_u64()]
+  if o.has_covenant||o.value!=p.value||o.script_version!=p.script_version||o.script!=p.script{return .Err(.Content)}
+  if p.value>std.u64.MAX-input{return .Err(.Mass)};input+=p.value
+ }
+ for o in t.tx.outputs{if o.value>std.u64.MAX-output{return .Err(.Mass)};output+=o.value}
+ let .Some(tx)=typed(t.tx)else{return .Err(.Unsupported)}
+ let .Ok(m)=kaspa.validation.noncontextual_masses(tx,kaspa.validation.default_limits(),1,10)else{return .Err(.Mass)}
+ let n=normalized_noncontextual(m.compute_mass,m.transient_mass)
+ let fee:Option<u64>=if input>=output{.Some(input-output)}else{.None}
+ let storage_float=t.tx.storage_mass.to_f64()
+ let storage=if storage_float>=18446744073709551616.0{std.u64.MAX}else{std.f64.ceil(storage_float).to_u64()}
+ let den=if n>storage{n}else{storage}
+ let rate:Option<Rate>=.None
+ if fee is .Some(f){if den!=0{rate=.Some(Rate{fee:f,mass:den})}}
+ .Ok(Item{id:t.id.clone(),full:t.full_hash.clone(),priority:s.priority,rbf:s.rbf,estimated_size:m.estimated_size,
+ compute:m.compute_mass,transient:m.transient_mass,normalized_noncontextual:n,declared_storage:t.tx.storage_mass,
+ provisional_fee:fee,provisional_normalized_rate:rate})
+}
+pub fn plan_batch(a:kaspa.tn10_local_authority.LocalAuthority,s:kaspa.txrelaycapture.Scope,r:kaspa.orphantxreview.Roster,events:[kaspa.orphantxreview.ResultEvidence],receipts:[kaspa.txrequestlife.Completed],now:u64)->Result<BatchPlan,Error>{
+ let .Some(l)=local(a)else{return .Err(.Authority)}
+ let base=kaspa.orphantxreview.reviewed_scope(r)
+ if !scope_ok(s)||!same_local(l,kaspa.orphantxreview.reviewed_local(r))||!same_base(s,base)||s.owner!=base.owner{return .Err(.Scope)}
+ if events.len()==0||events.len()>MAX_ROWS{return .Err(.Bounds)}
+ let c=match catalogue(l,s,receipts,now){.Ok(v)=>v,.Err(e)=>return .Err(e)}
+ let rows=kaspa.orphantxreview.reviewed_rows(r)
+ let items:Vec<Item>=[];let ids:Vec<Vec<u8>>=[];let masses:Vec<u64>=[]
+ for e in events{
+  let es=kaspa.orphantxreview.event_scope(e)
+  if !same_local(l,kaspa.orphantxreview.event_local(e))||!same_base(s,es)||s.owner!=es.owner{return .Err(.Scope)}
+  for j in kaspa.orphantxreview.reviewed_scheduled(e){
+   if contains(ids,j.candidate)||items.len()>=MAX_ROWS{return .Err(.Order)}
+   let x=match one(rows,j,c){.Ok(v)=>v,.Err(e)=>return .Err(e)}
+   masses.push(x.normalized_noncontextual);ids.push(x.id.clone());items.push(move x)
+  }
+ }
+ if items.len()==0||items.len()!=kaspa.orphantxreview.summary(r).awaiting_revalidation{return .Err(.Incomplete)}
+ if ids!=kaspa.orphantxreview.reviewed_ready_order(r){return .Err(.Order)}
+ let chunks:Vec<Chunk>=[];let lower:u64=0
+ while lower<masses.len(){
+  let .Some(upper)=next_upper_bound(masses,lower)else{return .Err(.Order)}
+  let m:u64=0;for k in lower..upper{m=sat(m,masses[k])}
+  chunks.push(Chunk{lower:lower,upper:upper,normalized_mass:m});lower=upper
+ }
+ .Ok(BatchPlan{local:move l,scope:s.clone(),items:move items,chunks:move chunks})
+}
+// Pinned Rust compares f64 fee/mass strictly (>), after both values
+// are populated. Zero mass is refused in this diagnostic rather
+// than attempt to interpret invalid NaN/infinite rate. No actual
+// mempool owner/rate currently authenticated.
+pub fn reported_rate_gt(a:Rate,b:Rate)->bool{
+ if a.mass==0||b.mass==0{return false}
+ a.fee.to_f64()/a.mass.to_f64()>b.fee.to_f64()/b.mass.to_f64()
+}
+pub fn review_reported_results(a:kaspa.tn10_local_authority.LocalAuthority,s:kaspa.txrelaycapture.Scope,p:BatchPlan,results:[ReportedOutcome])->Result<Review,Error>{
+ let .Some(l)=local(a)else{return .Err(.Authority)}
+ if !same_local(l,p.local)||!same_base(s,p.scope)||s.owner!=p.scope.owner{return .Err(.Scope)}
+ if results.len()!=p.items.len(){return .Err(.Incomplete)}
+ let decisions:Vec<Decision>=[]
+ for i in 0..results.len(){
+  let x=results[i];let item=p.items[i]
+  if x.id!=item.id{return .Err(.Order)}
+  if x.conflicts.len()>MAX_ROWS{return .Err(.Bounds)}
+  let ids:Vec<Vec<u8>>=[]
+  for c in x.conflicts{if c.owner.len()!=32||c.owner==x.id||contains(ids,c.owner){return .Err(.Conflict)};ids.push(c.owner.clone())}
+  let v=Verdict.ReportedBoundaryPassed;let rates_ok=false
+  if x.validation_passed&&x.missing_outpoint{return .Err(.Content)}
+  // Pinned post-validation checks accepted/duplicate before inspecting
+  // validation result; missing outpoint cannot reenter the orphan pool.
+  if x.already_accepted{v=.ReportedAlreadyAccepted}
+  else if x.already_in_pool{v=.ReportedDuplicate}
+  else if x.missing_outpoint{v=.ReportedDisallowedOrphan}
+  else if !x.validation_passed{v=.ReportedValidationFailed}
+  else if !x.context_checks_passed{v=.ReportedContextFailed}
+  else if item.rbf==.Forbidden&&x.conflicts.len()!=0{v=.ReportedForbiddenConflict}
+  else if x.conflicts.len()!=0{
+   if x.incoming_rate is .Some(r){
+    rates_ok=r.mass!=0
+    if !rates_ok{v=.ReportedMissingRate}
+    for c in x.conflicts{
+     if c.rate is .Some(q){
+      if q.mass==0{rates_ok=false;v=.ReportedMissingRate}
+      else if !reported_rate_gt(r,q){rates_ok=false;if v!=.ReportedMissingRate{v=.ReportedRateInsufficient}}
+     }else{rates_ok=false;v=.ReportedMissingRate}
+    }
+   }else{v=.ReportedMissingRate}
+  }else{rates_ok=true}
+  decisions.push(Decision{id:x.id.clone(),verdict:v,reported_conflicts:x.conflicts.len(),all_reported_rates_pass:rates_ok,
+   would_pass_reported_boundary:v==.ReportedBoundaryPassed,actual_removal_allowed:false,admitted:false})
+ }
+ .Ok(Review{plan:p.clone(),decisions:move decisions})
+}

@@ -1,0 +1,89 @@
+namespace kaspa.replay
+
+test "host actual storage revision replay and reopen" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("replay.snap")?
+        let .Ok(base) = create_file(path,records(),old_meta()) else { assert false; return }
+        let .Ok(next) = commit_file(path,0,records(),old_meta(),example(),new_meta(),false) else { assert false; return }
+        let .Ok(reopened) = kaspa.persist.reopen(path) else { assert false; return }
+        assert kaspa.persist.encode(next.snapshot) == kaspa.persist.encode(reopened)
+        assert matches(reopened,next.rows,new_meta())
+        assert commit_file(path,0,records(),old_meta(),example(),new_meta(),false) is .Err(.Stale)
+        let bad = next.rows.clone()
+        bad[0].amount = 99
+        assert commit_file(path,1,bad,new_meta(),example(),old_meta(),true) is .Err(.WitnessMismatch)
+        let .Ok(back) = commit_file(path,1,next.rows,new_meta(),example(),old_meta(),true) else { assert false; return }
+        let .Ok(restored) = kaspa.persist.reopen(path) else { assert false; return }
+        assert kaspa.persist.revision(restored) == 2
+        assert kaspa.persist.encode(back.snapshot) == kaspa.persist.encode(restored)
+        assert matches(restored,records(),old_meta())
+        assert matches(base,records(),old_meta())
+    }
+}
+
+priv layer ReplayCrash: std.sim.CutSweepTarget needs { std.sys.Fs } {
+    fn setup() fails {std.sys.IoError} {
+        if !(create_file("/replay.snap",records(),old_meta()) is .Ok) { fail std.sys.io(std.sys.IoKind.Invalid,"setup") }
+    }
+    fn run() fails {std.sys.IoError} {
+        if !(commit_file("/replay.snap",0,records(),old_meta(),example(),new_meta(),false) is .Ok) {
+            fail std.sys.io(std.sys.IoKind.Other {code:91},"simulated cut")
+        }
+    }
+    fn verify() -> bool fails {std.sys.IoError} {
+        let .Ok(base) = open_initial(records(),old_meta()) else { return false }
+        let .Ok(next) = prepare(base,0,records(),old_meta(),example(),new_meta(),false) else { return false }
+        let .Ok(recovered) = kaspa.persist.reopen("/replay.snap") else { return false }
+        let bytes = kaspa.persist.encode(recovered)
+        bytes == kaspa.persist.encode(base) || bytes == kaspa.persist.encode(next.snapshot)
+    }
+}
+
+test "host actual integrated transaction cut sweep" {
+    provide { std.sim.SimDisk, std.sys.SimFs, ReplayCrash } {
+        let result = std.sim.sim_fs_cut_sweep()?
+        dbg(result.edges())
+        dbg(result.checks())
+        assert result.baseline()
+        assert result.edges() > 0
+        assert result.checks() > 0
+        assert result.passed()
+    }
+}
+
+priv layer ReverseCrash: std.sim.CutSweepTarget needs {std.sys.Fs} {
+    fn setup() fails {std.sys.IoError} {
+        if !(create_file("/replay.snap",records(),old_meta()) is .Ok) { fail std.sys.io(std.sys.IoKind.Invalid,"setup") }
+        if !(commit_file("/replay.snap",0,records(),old_meta(),example(),new_meta(),false) is .Ok) {
+            fail std.sys.io(std.sys.IoKind.Invalid,"forward setup")
+        }
+    }
+    fn run() fails {std.sys.IoError} {
+        let .Ok(base) = open_initial(records(),old_meta()) else { fail std.sys.io(std.sys.IoKind.Invalid,"base") }
+        let .Ok(next) = prepare(base,0,records(),old_meta(),example(),new_meta(),false) else { fail std.sys.io(std.sys.IoKind.Invalid,"prepare") }
+        if !(commit_file("/replay.snap",1,next.rows,new_meta(),example(),old_meta(),true) is .Ok) {
+            fail std.sys.io(std.sys.IoKind.Other {code:91},"simulated reverse cut")
+        }
+    }
+    fn verify() -> bool fails {std.sys.IoError} {
+        let .Ok(base) = open_initial(records(),old_meta()) else { return false }
+        let .Ok(next) = prepare(base,0,records(),old_meta(),example(),new_meta(),false) else { return false }
+        let .Ok(back) = prepare(next.snapshot,1,next.rows,new_meta(),example(),old_meta(),true) else { return false }
+        let .Ok(recovered) = kaspa.persist.reopen("/replay.snap") else { return false }
+        let bytes = kaspa.persist.encode(recovered)
+        bytes == kaspa.persist.encode(next.snapshot) || bytes == kaspa.persist.encode(back.snapshot)
+    }
+}
+test "host actual integrated inverse revision cut sweep" {
+    provide { std.sim.SimDisk, std.sys.SimFs, ReverseCrash } {
+        let result = std.sim.sim_fs_cut_sweep()?
+        dbg(result.edges())
+        dbg(result.checks())
+        assert result.baseline()
+        assert result.edges() > 0
+        assert result.checks() > 0
+        assert result.passed()
+    }
+}

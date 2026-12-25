@@ -1,0 +1,189 @@
+// Cross-package bounded UTXO-state -> versioned physical persistence adapter.
+namespace kaspa.replay
+
+@derive(Copy)
+pub enum Error {
+    InvalidMetadata,
+    StateRejected,
+    ValueCodec,
+    WitnessMismatch,
+    Stale,
+    PersistenceRejected,
+    CommitUnknown
+}
+
+pub struct Prepared {
+    pub rows: Vec<kaspa.utxostate.Record>,
+    pub batch: kaspa.persist.Batch,
+    pub snapshot: kaspa.persist.Snapshot
+}
+
+priv fn row_for(r: kaspa.utxostate.Record) -> Option<kaspa.persist.Row> {
+    let .Some(key) = kaspa.utxokey.encode_key(r.tx_id,r.index) else { return .None }
+    let prefix: Vec<u8> = [27]
+    for b in key { prefix.push(b) }
+    let entry = kaspa.utxovalue.Entry {
+        amount: r.amount,
+        version: r.script_version,
+        script: r.script.clone(),
+        block_daa_score: r.daa_score,
+        is_coinbase:r.coinbase,
+        covenant_id: r.covenant_id.clone()
+    }
+    let .Some(value) = kaspa.utxovalue.encode_entry(entry,false) else { return .None }
+    .Some(kaspa.persist.Row { key: move prefix, value: move value })
+}
+
+priv fn find_meta(meta: [kaspa.persist.Row], key: [u8]) -> Option<u64> {
+    for i in 0..meta.len() { if meta[i].key == key { return .Some(i) } }
+    .None
+}
+
+priv fn prefix_key(prefix: u8, bytes: [u8]) -> Vec<u8> {
+    let key: Vec<u8> = [prefix]
+    for i in 0..bytes.len() { key.push(bytes[i]) }
+    move key
+}
+
+priv fn le_u64(data: [u8]) -> u64 {
+    let result: u64 = 0
+    for i in 0..8 { result = result | (data[i].to_u64() << (i*8)) }
+    result
+}
+
+// The selected-chain pairs are raw byte keys. Highest-index is compared
+// numerically as a little-endian u64; full chain ancestry remains outside.
+priv fn valid_metadata(meta: [kaspa.persist.Row]) -> bool {
+    if !(kaspa.persist.initial(meta) is .Ok) { return false }
+    for i in 0..meta.len() { if meta[i].key[0] == 27 { return false } }
+    let .Some(top) = find_meta(meta,[22]) else { return false }
+    if find_meta(meta,[28,1]).is_none() { return false }
+    if find_meta(meta,prefix_key(20,meta[top].value)).is_none() { return false }
+    for i in 0..meta.len() {
+        let r = meta[i]
+        if r.key[0] == 20 {
+            if le_u64(r.key[1..9]) > le_u64(meta[top].value) { return false }
+            let .Some(j) = find_meta(meta,prefix_key(21,r.value)) else { return false }
+            if meta[j].value != r.key[1..9] { return false }
+        } else if r.key[0] == 21 {
+            let .Some(j) = find_meta(meta,prefix_key(20,r.value)) else { return false }
+            if meta[j].value != r.key[1..33] { return false }
+        }
+    }
+    true
+}
+
+priv fn image_rows(records: [kaspa.utxostate.Record], meta: [kaspa.persist.Row]) -> Result<Vec<kaspa.persist.Row>,Error> {
+    if !valid_metadata(meta) { return .Err(.InvalidMetadata) }
+    if !(kaspa.utxostate.from_rows(records) is .Ok) { return .Err(.StateRejected) }
+    let rows: Vec<kaspa.persist.Row> = []
+    for i in 0..records.len() {
+        let .Some(row) = row_for(records[i]) else { return .Err(.ValueCodec) }
+        rows.push(move row)
+    }
+    for i in 0..meta.len() { rows.push(meta[i].clone()) }
+    if !(kaspa.persist.initial(rows) is .Ok) { return .Err(.PersistenceRejected) }
+    .Ok(move rows)
+}
+
+// Verify complete old/new snapshot witness, not a subset query. Row count +
+// every unique expected key/value proves equality of the entire finite map.
+pub fn matches(snapshot: kaspa.persist.Snapshot, records: [kaspa.utxostate.Record], meta: [kaspa.persist.Row]) -> bool {
+    let .Ok(rows) = image_rows(records,meta) else { return false }
+    if rows.len() != kaspa.persist.count(snapshot) { return false }
+    for i in 0..rows.len() {
+        let .Some(value) = kaspa.persist.get(snapshot,rows[i].key) else { return false }
+        if value != rows[i].value { return false }
+    }
+    true
+}
+
+pub fn open_initial(records: [kaspa.utxostate.Record], meta: [kaspa.persist.Row]) -> Result<kaspa.persist.Snapshot,Error> {
+    let rows = image_rows(records,meta)
+    if rows is .Err(e) { return .Err(e) }
+    let .Ok(r) = rows else { return .Err(.PersistenceRejected) }
+    let .Ok(image) = kaspa.persist.initial(r) else { return .Err(.PersistenceRejected) }
+    .Ok(move image)
+}
+
+priv fn has_record(rows: [kaspa.utxostate.Record], witness: kaspa.utxostate.Record) -> bool {
+    for i in 0..rows.len() {
+        if rows[i].index == witness.index && rows[i].tx_id == witness.tx_id { return true }
+    }
+    false
+}
+
+priv fn unchanged(meta: [kaspa.persist.Row], r: kaspa.persist.Row) -> bool {
+    let .Some(i) = find_meta(meta,r.key) else { return false }
+    meta[i].value == r.value
+}
+
+pub fn prepare(snapshot: kaspa.persist.Snapshot, expected: u64,
+               records: [kaspa.utxostate.Record], old_meta: [kaspa.persist.Row],
+               diff: kaspa.utxostate.Diff, new_meta: [kaspa.persist.Row],
+               reverse: bool) -> Result<Prepared,Error> {
+    if kaspa.persist.revision(snapshot) != expected { return .Err(.Stale) }
+    if !valid_metadata(old_meta) || !valid_metadata(new_meta) { return .Err(.InvalidMetadata) }
+    let .Ok(base) = kaspa.utxostate.from_rows(records) else { return .Err(.StateRejected) }
+    if !matches(snapshot,records,old_meta) { return .Err(.WitnessMismatch) }
+
+    let changed = if reverse { kaspa.utxostate.revert(base,diff) } else { kaspa.utxostate.apply(base,diff) }
+    let .Ok(new_state) = changed else { return .Err(.StateRejected) }
+
+    let removed = if reverse { diff.add.clone() } else { diff.remove.clone() }
+    let added = if reverse { diff.remove.clone() } else { diff.add.clone() }
+
+    let remove: Vec<kaspa.persist.Row> = []
+    let add: Vec<kaspa.persist.Row> = []
+    for i in 0..removed.len() {
+        let .Some(row) = row_for(removed[i]) else { return .Err(.ValueCodec) }
+        remove.push(move row)
+    }
+    for i in 0..added.len() {
+        let .Some(row) = row_for(added[i]) else { return .Err(.ValueCodec) }
+        add.push(move row)
+    }
+    for i in 0..old_meta.len() {
+        if !unchanged(new_meta,old_meta[i]) { remove.push(old_meta[i].clone()) }
+    }
+    for i in 0..new_meta.len() {
+        if !unchanged(old_meta,new_meta[i]) { add.push(new_meta[i].clone()) }
+    }
+    let batch = kaspa.persist.Batch { remove: move remove, add: move add }
+    let .Ok(next) = kaspa.persist.stage(snapshot,expected,batch) else { return .Err(.PersistenceRejected) }
+
+    // Reconstruct the complete next witness and independently compare it to
+    // BOTH the actual logical state transition and physical staged snapshot.
+    let out: Vec<kaspa.utxostate.Record> = []
+    for i in 0..records.len() {
+        if !has_record(removed,records[i]) { out.push(records[i].clone()) }
+    }
+    for i in 0..added.len() { out.push(added[i].clone()) }
+    let .Ok(witness_state) = kaspa.utxostate.from_rows(out) else { return .Err(.WitnessMismatch) }
+    if !kaspa.utxostate.equal(new_state,witness_state) || !matches(next,out,new_meta) { return .Err(.WitnessMismatch) }
+    .Ok(Prepared { rows: move out, batch: move batch, snapshot: move next })
+}
+
+pub fn create_file(path: str, records: [kaspa.utxostate.Record], meta: [kaspa.persist.Row]) -> Result<kaspa.persist.Snapshot,Error> needs { std.sys.Fs } {
+    let rows = image_rows(records,meta)
+    if rows is .Err(e) { return .Err(e) }
+    let .Ok(r) = rows else { return .Err(.PersistenceRejected) }
+    let created = kaspa.persist.create(path,r)
+    if created is .Err(.CommitUnknown) { return .Err(.CommitUnknown) }
+    let .Ok(s) = created else { return .Err(.PersistenceRejected) }
+    .Ok(move s)
+}
+
+pub fn commit_file(path: str, expected: u64, records: [kaspa.utxostate.Record],
+                   old_meta: [kaspa.persist.Row], diff: kaspa.utxostate.Diff,
+                   new_meta: [kaspa.persist.Row], reverse: bool) -> Result<Prepared,Error> needs { std.sys.Fs } {
+    let .Ok(snapshot) = kaspa.persist.reopen(path) else { return .Err(.PersistenceRejected) }
+    let p = prepare(snapshot,expected,records,old_meta,diff,new_meta,reverse)
+    if p is .Err(e) { return .Err(e) }
+    let .Ok(plan) = p else { return .Err(.PersistenceRejected) }
+    let saved = kaspa.persist.commit(path,expected,plan.batch)
+    if saved is .Err(.CommitUnknown) { return .Err(.CommitUnknown) }
+    let .Ok(actual) = saved else { return .Err(.PersistenceRejected) }
+    if kaspa.persist.encode(actual) != kaspa.persist.encode(plan.snapshot) { return .Err(.CommitUnknown) }
+    .Ok(move plan)
+}

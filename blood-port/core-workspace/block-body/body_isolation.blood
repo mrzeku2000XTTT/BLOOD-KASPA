@@ -1,0 +1,212 @@
+// Bounded body isolation over supported canonical transaction hash preimages.
+// No UTXO lookups, script execution, contextual mass, network, or admission.
+namespace kaspa.block_body_validation
+
+@derive(Copy, Eq)
+pub struct Totals {
+    pub compute: u64,
+    pub transient: u64,
+    pub storage_commitment: u64,
+}
+pub struct Limits {
+    tx_limits: kaspa.validation.Limits,
+    compute: u64,
+    transient: u64,
+    storage: u64,
+    lanes_per_block: u64,
+    gas_per_lane: u64,
+}
+@derive(Copy,Eq)
+pub enum Rule {
+    NoTransactions,
+    BadMerkleRoot([u8;32],[u8;32]),
+    FirstTxNotCoinbase,
+    MultipleCoinbases(u64),
+    TxInIsolationValidationFailed([u8;32],kaspa.validation.Rule),
+    ExceedsComputeMassLimit(u64,u64),
+    ExceedsTransientMassLimit(u64,u64),
+    ExceedsStorageMassLimit(u64,u64),
+    ExceedsLanesPerBlockLimit(u64,u64),
+    ExceedsGasPerLaneLimit([u8;20],u64,u64),
+    DuplicateTransactions([u8;32]),
+    DoubleSpendInSameBlock([u8;32],u32),
+    ChainedTransaction([u8;32],u32)
+}
+@derive(Copy,Eq)
+pub enum Outcome {
+    Accepted(Totals),
+    Rejected(Rule),
+    MalformedOrUnsupported,
+}
+struct Prepared {
+    id: [u8;32],
+    tx: kaspa.validation.Tx,
+}
+
+pub fn default_limits() -> Limits {
+    // Pinned 10 BPS TN10 parameters, no active-node lookup.
+    Limits { tx_limits:kaspa.validation.default_limits(),compute:500000,transient:1000000,storage:500000,lanes_per_block:50,gas_per_lane:1000000000 }
+}
+fn bytes32(src:[u8]) -> Option<[u8;32]> {
+    if src.len()!=32 { return .None }
+    let a:[u8;32]=[0u8;32]
+    for i in 0..32 { a[i]=src[i] }
+    .Some(a)
+}
+fn bytes20(src:[u8]) -> Option<[u8;20]> {
+    if src.len()!=20 { return .None }
+    let a:[u8;20]=[0u8;20]
+    for i in 0..20 { a[i]=src[i] }
+    .Some(a)
+}
+fn as_validation(tx:kaspa.txlab.Tx) -> Option<kaspa.validation.Tx> {
+    let .Some(subnet)=bytes20(tx.subnet) else { return .None }
+    let inputs:Vec<kaspa.validation.Input>=[]
+    let outputs:Vec<kaspa.validation.Output>=[]
+    if tx.version>1 { return .None }
+    for input in tx.inputs {
+        let .Some(id)=bytes32(input.transaction_id) else { return .None }
+        let script:Vec<u8>=[]
+        for b in input.signature_script { script.push(b) }
+        // The parser constructs the correct active v0/v1 mode. Nonzero ignored fields
+        // would not be reconstructible from canonical preimages, so fail closed.
+        if tx.version==0 && input.budget!=0 { return .None }
+        if tx.version==1 && input.sigops!=0 { return .None }
+        let commit:kaspa.validation.Commit=if tx.version==0 { .Sigops(input.sigops) } else { .Budget(input.budget) }
+        inputs.push(kaspa.validation.Input { transaction_id:id,index:input.index,
+            signature_script:move script,sequence:input.sequence,commit:commit })
+    }
+    for out in tx.outputs {
+        if out.has_covenant { return .None }
+        let script:Vec<u8>=[]
+        for b in out.script { script.push(b) }
+        outputs.push(kaspa.validation.Output {value:out.value,script_version:out.script_version,script:move script,covenant:.None})
+    }
+    let payload:Vec<u8>=[]
+    for b in tx.payload { payload.push(b) }
+    .Some(kaspa.validation.Tx { version:tx.version,inputs:move inputs,outputs:move outputs,lock_time:tx.lock_time,
+        subnet:subnet,gas:tx.gas,payload:move payload,storage_mass:tx.storage_mass })
+}
+fn coinbase(tx:kaspa.validation.Tx) -> bool {
+    if tx.subnet[0]!=1 { return false }
+    for j in 1..20 { if tx.subnet[j]!=0 { return false } }
+    true
+}
+fn sat_sum(a:u64,b:u64) -> u64 {
+    if b>std.u64.MAX-a { std.u64.MAX } else { a+b }
+}
+
+// Same mass-dimension and lane/gas ordering as upstream, using actual validated transaction masses.
+fn mass_and_lanes(txs:[Prepared], limits:Limits) -> Result<Totals,Outcome> {
+    let totals=Totals {compute:0,transient:0,storage_commitment:0}
+    let lane_ids:Vec<[u8;20]>=[]
+    let lane_gas:Vec<u64>=[]
+    for row in txs {
+        let tx=row.tx
+        let mass_result=kaspa.validation.noncontextual_masses(tx,limits.tx_limits,1,10)
+        let .Ok(mass)=mass_result else { return .Err(.MalformedOrUnsupported) }
+        totals.compute=sat_sum(totals.compute,mass.compute_mass)
+        totals.transient=sat_sum(totals.transient,mass.transient_mass)
+        totals.storage_commitment=sat_sum(totals.storage_commitment,tx.storage_mass)
+        if totals.compute>limits.compute { return .Err(.Rejected(.ExceedsComputeMassLimit(totals.compute,limits.compute))) }
+        if totals.transient>limits.transient { return .Err(.Rejected(.ExceedsTransientMassLimit(totals.transient,limits.transient))) }
+        if totals.storage_commitment>limits.storage { return .Err(.Rejected(.ExceedsStorageMassLimit(totals.storage_commitment,limits.storage))) }
+        if !coinbase(tx) {
+            let slot=lane_ids.len()
+            for i in 0..lane_ids.len() {
+                if lane_ids[i]==tx.subnet { slot=i; break }
+            }
+            if slot==lane_ids.len() {
+                if slot>=limits.lanes_per_block { return .Err(.Rejected(.ExceedsLanesPerBlockLimit(slot+1,limits.lanes_per_block))) }
+                lane_ids.push(tx.subnet)
+                lane_gas.push(tx.gas)
+            } else { lane_gas[slot]=sat_sum(lane_gas[slot],tx.gas) }
+            if lane_gas[slot]>limits.gas_per_lane {
+                return .Err(.Rejected(.ExceedsGasPerLaneLimit(tx.subnet,lane_gas[slot],limits.gas_per_lane)))
+            }
+        }
+    }
+    .Ok(totals)
+}
+fn duplicate_ids(txs:[Prepared]) -> Option<Rule> {
+    for i in 0..txs.len() {
+        for j in 0..i { if txs[i].id==txs[j].id { return .Some(.DuplicateTransactions(txs[i].id)) } }
+    }
+    .None
+}
+fn duplicate_outpoints(txs:[Prepared]) -> Option<Rule> {
+    // Individual transactions were checked for internal duplicates earlier.
+    for i in 0..txs.len() {
+        for inp in txs[i].tx.inputs {
+            for j in 0..i {
+                for prior in txs[j].tx.inputs {
+                    if inp.index==prior.index && inp.transaction_id==prior.transaction_id {
+                        return .Some(.DoubleSpendInSameBlock(inp.transaction_id,inp.index))
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+fn chained_outpoints(txs:[Prepared]) -> Option<Rule> {
+    for row in txs {
+        for inp in row.tx.inputs {
+            for created in txs {
+                if inp.transaction_id==created.id && inp.index.to_u64()<created.tx.outputs.len() {
+                    return .Some(.ChainedTransaction(inp.transaction_id,inp.index))
+                }
+            }
+        }
+    }
+    .None
+}
+
+// Parse and roundtrip canonical source bytes with the existing body parser, compute
+// actual full hashes and actual IDs, and bind every later rule to those same inputs.
+// Conservative existing-body parser bounds plus local total input-count bound.
+pub fn validate_body(preimages:[Vec<u8>], expected_root:[u8], limits:Limits) -> Outcome {
+    if preimages.len()==0 { return .Rejected(.NoTransactions) }
+    if preimages.len()>128 { return .MalformedOrUnsupported }
+    let .Some(expected)=bytes32(expected_root) else { return .MalformedOrUnsupported }
+    let txs:Vec<Prepared>=[]
+    let leaves:Vec<u8>=[]
+    let total_bytes:u64=0
+    let total_inputs:u64=0
+    for raw in preimages {
+        if raw.len()>1048576-total_bytes { return .MalformedOrUnsupported }
+        total_bytes+=raw.len()
+        let .Some(parsed)=kaspa.body.parse_full(raw) else { return .MalformedOrUnsupported }
+        let .Some(roundtrip)=kaspa.txlab.preimage(parsed,0) else { return .MalformedOrUnsupported }
+        if roundtrip!=raw { return .MalformedOrUnsupported }
+        if parsed.inputs.len()>4096-total_inputs { return .MalformedOrUnsupported }
+        total_inputs+=parsed.inputs.len()
+        let .Some(digest)=kaspa.txhash.full_hash(parsed) else { return .MalformedOrUnsupported }
+        for b in digest { leaves.push(b) }
+        let id_opt=if parsed.version==0 { kaspa.txhash.txid_v0(parsed) } else { kaspa.txhash3.txid_v1(parsed) }
+        let .Some(raw_id)=id_opt else { return .MalformedOrUnsupported }
+        let .Some(id)=bytes32(raw_id) else { return .MalformedOrUnsupported }
+        let .Some(tx)=as_validation(parsed) else { return .MalformedOrUnsupported }
+        txs.push(Prepared { id:id,tx:move tx })
+    }
+    let .Some(root)=kaspa.merkle.root(leaves) else { return .MalformedOrUnsupported }
+    let .Some(computed)=bytes32(root) else { return .MalformedOrUnsupported }
+    if computed!=expected { return .Rejected(.BadMerkleRoot(expected,computed)) }
+    if !coinbase(txs[0].tx) { return .Rejected(.FirstTxNotCoinbase) }
+    for i in 1..txs.len() {
+        // Upstream .position() is over the tail slice [1..], so returns i-1.
+        if coinbase(txs[i].tx) { return .Rejected(.MultipleCoinbases(i-1)) }
+    }
+    for row in txs {
+        if kaspa.validation.validate(row.tx,limits.tx_limits) is .Err(rule) {
+            return .Rejected(.TxInIsolationValidationFailed(row.id,rule))
+        }
+    }
+    let mass_result=mass_and_lanes(txs,limits)
+    if mass_result is .Err(err) { return err }
+    let .Ok(totals)=mass_result else { return .MalformedOrUnsupported }
+    if duplicate_ids(txs) is .Some(rule) { return .Rejected(rule) }
+    if duplicate_outpoints(txs) is .Some(rule) { return .Rejected(rule) }
+    if chained_outpoints(txs) is .Some(rule) { return .Rejected(rule) }
+    .Accepted(totals)
+}

@@ -1,0 +1,141 @@
+namespace kaspa.replay
+
+priv fn repeat(n: u64,b: u8) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for _ in 0..n { out.push(b) }
+    move out
+}
+
+priv fn record(id: u8,index: u32,amount: u64,score: u64) -> kaspa.utxostate.Record {
+    kaspa.utxostate.Record {
+        tx_id: repeat(32,id), index: index, amount: amount,
+        script_version: 0, script: [118,169,20,1,2,3],
+        daa_score: score, coinbase: false, covenant_id: .Some(repeat(32,90))
+    }
+}
+
+priv fn index_bytes(n: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..8 { out.push(((n >> (i*8)) & 255).to_u8()) }
+    move out
+}
+
+priv fn chain_hash(index: u64,id: u8) -> kaspa.persist.Row {
+    kaspa.persist.Row { key: prefix_key(20,index_bytes(index)), value: repeat(32,id) }
+}
+priv fn chain_index(index: u64,id: u8) -> kaspa.persist.Row {
+    kaspa.persist.Row { key: prefix_key(21,repeat(32,id)), value: index_bytes(index) }
+}
+priv fn top(n: u64) -> kaspa.persist.Row { kaspa.persist.Row { key: [22], value: index_bytes(n) } }
+priv fn marker(n: u8) -> kaspa.persist.Row { kaspa.persist.Row { key: [28,1], value: [n,4,9] } }
+
+priv fn old_meta() -> Vec<kaspa.persist.Row> {
+    [chain_hash(255,9),chain_index(255,9),top(255),marker(1)]
+}
+priv fn new_meta() -> Vec<kaspa.persist.Row> {
+    // Highest numeric index 256 is lexicographically smaller in the LE key.
+    // Actual pair consistency and numeric top are checked independently.
+    [chain_hash(255,9),chain_index(255,9),chain_hash(256,10),chain_index(256,10),top(256),marker(2)]
+}
+priv fn records() -> Vec<kaspa.utxostate.Record> {
+    [record(1,256,100,1),record(2,0,30,1),record(3,4294967295,5,1)]
+}
+priv fn example() -> kaspa.utxostate.Diff {
+    kaspa.utxostate.Diff {
+        remove: [record(1,256,100,1),record(2,0,30,1)],
+        add: [record(1,256,100,2),record(4,0,25,2)]
+    }
+}
+
+test "pure forward and reverse use native logical and byte codecs" {
+    let .Ok(base) = open_initial(records(),old_meta()) else { assert false; return }
+    let .Ok(next) = prepare(base,0,records(),old_meta(),example(),new_meta(),false) else { assert false; return }
+    assert kaspa.persist.revision(next.snapshot) == 1
+    assert kaspa.persist.count(next.snapshot) == 9
+    assert matches(next.snapshot,next.rows,new_meta())
+    let .Some(actual) = row_for(record(1,256,100,2)) else { assert false; return }
+    // prefix 27, 32 raw hash bytes, LE index 00 01.
+    assert actual.key.len() == 35
+    assert actual.key[0] == 27
+    assert actual.key[33] == 0
+    assert actual.key[34] == 1
+    let .Some(persisted) = kaspa.persist.get(next.snapshot,actual.key) else { assert false; return }
+    let .Some(decoded) = kaspa.utxovalue.decode_entry(persisted,false) else { assert false; return }
+    assert decoded.entry.block_daa_score == 2
+    assert decoded.entry.covenant_id == .Some(repeat(32,90))
+    let old = records()
+    let .Some(spent) = row_for(old[1]) else { assert false; return }
+    assert kaspa.persist.get(next.snapshot,spent.key).is_none()
+    let .Ok(back) = prepare(next.snapshot,1,next.rows,new_meta(),example(),old_meta(),true) else { assert false; return }
+    assert kaspa.persist.revision(back.snapshot) == 2
+    assert matches(back.snapshot,records(),old_meta())
+    let .Ok(a) = kaspa.utxostate.from_rows(records()) else { assert false; return }
+    let .Ok(b) = kaspa.utxostate.from_rows(back.rows) else { assert false; return }
+    assert kaspa.utxostate.equal(a,b)
+    assert matches(base,records(),old_meta())
+}
+
+test "pure missing extra and wrong old witness refused" {
+    let row = records()
+    let .Ok(base) = open_initial(row,old_meta()) else { assert false; return }
+    let changed = row.clone()
+    changed[2].amount = 99
+    assert prepare(base,0,changed,old_meta(),example(),new_meta(),false) is .Err(.WitnessMismatch)
+    assert prepare(base,0,row[0..2],old_meta(),example(),new_meta(),false) is .Err(.WitnessMismatch)
+    changed[2].amount = 5
+    changed.push(record(9,0,1,1))
+    assert prepare(base,0,changed,old_meta(),example(),new_meta(),false) is .Err(.WitnessMismatch)
+    let bad_meta = old_meta()
+    bad_meta[3].value[0] = 7
+    assert prepare(base,0,row,bad_meta,example(),new_meta(),false) is .Err(.WitnessMismatch)
+    assert matches(base,row,old_meta())
+}
+
+test "pure mismatched chain pair and numeric top refused" {
+    let m = new_meta()
+    m[3].value[0] = 1
+    assert open_initial(records(),m) is .Err(.InvalidMetadata)
+    let missing = [chain_hash(255,9),top(255),marker(1)]
+    assert open_initial(records(),missing) is .Err(.InvalidMetadata)
+    let low = new_meta()
+    low[4] = top(255)
+    assert open_initial(records(),low) is .Err(.InvalidMetadata)
+    let extra = old_meta()
+    let .Some(utxo) = row_for(record(8,0,1,1)) else { assert false; return }
+    extra.push(move utxo)
+    assert open_initial(records(),extra) is .Err(.InvalidMetadata)
+}
+
+test "pure invalid diff rejected before stage and stale revision refused" {
+    let .Ok(base) = open_initial(records(),old_meta()) else { assert false; return }
+    assert prepare(base,3,records(),old_meta(),example(),new_meta(),false) is .Err(.Stale)
+    let diff = example()
+    diff.remove[0].amount = 1
+    assert prepare(base,0,records(),old_meta(),diff,new_meta(),false) is .Err(.StateRejected)
+    let dup = example()
+    dup.add.push(dup.add[0].clone())
+    assert prepare(base,0,records(),old_meta(),dup,new_meta(),false) is .Err(.StateRejected)
+    assert matches(base,records(),old_meta())
+}
+
+test "pure unchanged metadata stays out of physical batch" {
+    let .Ok(base) = open_initial(records(),old_meta()) else { assert false; return }
+    let .Ok(plan) = prepare(base,0,records(),old_meta(),example(),old_meta(),false) else { assert false; return }
+    assert plan.batch.remove.len() == 2
+    assert plan.batch.add.len() == 2
+    assert matches(plan.snapshot,plan.rows,old_meta())
+}
+
+test "pure state fits but physical revision caps reject oversized bundle" {
+    let large: Vec<kaspa.utxostate.Record> = []
+    for i in 0..253 { large.push(record(7,i.to_u32(),1,1)) }
+    // 253 UTXOs + four required metadata rows exceed the physical 256-row lab limit.
+    assert open_initial(large,old_meta()) is .Err(.PersistenceRejected)
+    let .Ok(base) = open_initial(records(),old_meta()) else { assert false; return }
+    let add: Vec<kaspa.utxostate.Record> = []
+    for i in 0..129 { add.push(record(6,i.to_u32(),1,2)) }
+    let diff = kaspa.utxostate.Diff { add: move add, remove: [] }
+    // Logical UTXO state allows 129 additions, physical batch bound is 128.
+    assert prepare(base,0,records(),old_meta(),diff,old_meta(),false) is .Err(.PersistenceRejected)
+    assert matches(base,records(),old_meta())
+}

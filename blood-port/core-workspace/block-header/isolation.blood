@@ -1,0 +1,106 @@
+// Offline isolated header admission subset from Rusty Kaspa v2.3.0.
+// Canonical header parser/hash and bounded public PoW backend are workspace deps.
+namespace kaspa.block_validation
+
+@derive(Copy)
+pub struct Limits {
+    expected_version: u16,
+    now_ms: u64,
+    timestamp_deviation_tolerance_sec: u64,
+    max_direct_parents: u8,
+    max_block_level: u8
+}
+@derive(Copy, Eq)
+pub enum Rule {
+    WrongBlockVersion(u16,u16),
+    TimeTooFarIntoTheFuture(u64,u64),
+    NoParents,
+    TooManyParents(u64,u64),
+    OriginParent,
+    InvalidPoW
+}
+@derive(Copy, Eq)
+pub enum Outcome {
+    Accepted(u8),
+    Rejected(Rule),
+    MalformedHeader,
+    IdentityMismatch,
+    UnsupportedParameters,
+    UnsupportedProof
+}
+
+// Pinned TN10 values only, used on archived data. Time explicitly supplied by caller.
+pub fn tn10_limits(now_ms: u64) -> Limits {
+    Limits { expected_version:2,now_ms:now_ms,timestamp_deviation_tolerance_sec:132,max_direct_parents:16,max_block_level:250 }
+}
+
+fn origin_at(parents: [u8], offset: u64) -> bool {
+    for j in 0..32 { if parents[offset+j]!=254 { return false } }
+    true
+}
+
+// Called only on checked canonical Header shape by validate_claimed_header.
+// Keep the initial four upstream rules in exactly the pinned first-error order.
+fn metadata_rejection(header: kaspa.header.Header, limits: Limits) -> Option<Outcome> {
+    if header.version!=limits.expected_version {
+        return .Some(.Rejected(.WrongBlockVersion(header.version,limits.expected_version)))
+    }
+    // Rust's timestamp-deviation multiplication and addition assume representative clock/config.
+    // Reject unrepresentable local replay policies, not a protocol timestamp violation.
+    if limits.timestamp_deviation_tolerance_sec>(std.u64.MAX-limits.now_ms)/1000 {
+        return .Some(.UnsupportedParameters)
+    }
+    let max_block_time=limits.now_ms+limits.timestamp_deviation_tolerance_sec*1000
+    if header.timestamp>max_block_time {
+        return .Some(.Rejected(.TimeTooFarIntoTheFuture(header.timestamp,max_block_time)))
+    }
+    let direct=if header.level_counts.len()==0 { 0 } else { header.level_counts[0] }
+    if direct==0 { return .Some(.Rejected(.NoParents)) }
+    if direct>limits.max_direct_parents.to_u64() {
+        return .Some(.Rejected(.TooManyParents(direct,limits.max_direct_parents.to_u64())))
+    }
+    for i in 0..direct {
+        if origin_at(header.parents,i*32) { return .Some(.Rejected(.OriginParent)) }
+    }
+    .None
+}
+
+// Rust computes max(max_block_level - Uint256::bits(pow), 0).
+// pow_le is the actual output of the prior independent public proof check.
+fn proof_level(pow_le: [u8], max_block_level: u8) -> Option<u8> {
+    if pow_le.len()!=32 { return .None }
+    for k in 0..32 {
+        let i=31-k
+        let value=pow_le[i]
+        if value!=0 {
+            let n: u64=8
+            while (value>>(n-1).to_u8())==0 { n-=1 }
+            let bits=i*8+n
+            if bits>=max_block_level.to_u64() { return .Some(0u8) }
+            return .Some((max_block_level.to_u64()-bits).to_u8())
+        }
+    }
+    .Some(max_block_level)
+}
+
+// Extra canonical-shape and identity wrappers are outside Rust's isolation rule list.
+// No skip-PoW mode: any acceptance requires a real declared-target proof success.
+pub fn validate_claimed_header(header: kaspa.header.Header, claimed: [u8], limits: Limits) -> Outcome {
+    if claimed.len()!=32 { return .MalformedHeader }
+    let .Some(actual)=kaspa.hash.header_hash(header) else { return .MalformedHeader }
+    for i in 0..32 { if actual[i]!=claimed[i] { return .IdentityMismatch } }
+    if metadata_rejection(header,limits) is .Some(rejected) { return rejected }
+    // The existing backend validates identity again and reports None for explicit bounded
+    // proof-domain guards, including zero targets and exhausted rank-generation budget.
+    let identity: Vec<u8>=[]
+    for b in claimed { identity.push(b) }
+    let .Some(proof)=kaspa.pow_validation.check_claimed_header(header,identity) else { return .UnsupportedProof }
+    if !proof.passed { return .Rejected(.InvalidPoW) }
+    let .Some(level)=proof_level(proof.pow_le,limits.max_block_level) else { return .UnsupportedProof }
+    .Accepted(level)
+}
+
+pub fn validate_preimage(data: [u8], claimed: [u8], limits: Limits) -> Outcome {
+    let .Some(header)=kaspa.header.parse_preimage(data) else { return .MalformedHeader }
+    validate_claimed_header(header,claimed,limits)
+}

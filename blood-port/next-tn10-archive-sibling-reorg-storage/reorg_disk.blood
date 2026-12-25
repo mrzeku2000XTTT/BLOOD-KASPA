@@ -1,0 +1,274 @@
+// Separate original Custom450 sibling archive reorg. One combined durable
+// marker names exact state manifest and both selected-chain map objects.
+// It never touches the earlier archive admission scope, or a live node.
+namespace kaspa.archive_indexed_disk
+pub const REORG_MARKER_LEN:u64=800
+priv struct ReorgIndexObject{raw:Vec<u8>,base_pin:Vec<u8>,wal_pin:Vec<u8>,image:Vec<u8>,object_pin:Vec<u8>,image_pin:Vec<u8>}
+priv struct ReorgMaps{forward:Vec<kaspa.persist.Row>,reverse:Vec<kaspa.persist.Row>}
+priv struct ReorgDiskEnd{
+    info:kaspa.archivequalify.ReorgState,witness:Witness,plan:Plan,ids:Vec<kaspa.virtualreorg.IndexRow>,
+    forward:ReorgIndexObject,reverse:ReorgIndexObject,marker:Vec<u8>,revision:u64
+}
+pub struct ReorgPair{priv old:ReorgDiskEnd,priv next:ReorgDiskEnd,priv scope_pin:Vec<u8>}
+priv struct ReorgLoaded{state:Active,forward:kaspa.persist.Snapshot,reverse:kaspa.persist.Snapshot}
+pub struct ReorgDiskReadback{
+    row:u64,revision:u64,tip:Vec<u8>,common:Vec<u8>,utxo_root:Vec<u8>,sequence_root:Vec<u8>,
+    lane_root:Vec<u8>,branch_flush:Vec<u8>,lane_version_block:Vec<u8>,
+    index_pin:Vec<u8>,highest:u64,score:u64,utxo_rows:u64,index_rows:u64,forward_rows:u64,reverse_rows:u64,
+    highest_id:Vec<u8>,old_tip_index:Option<u64>,new_tip_index:Option<u64>,
+    combined_pin:Vec<u8>,previous:Vec<u8>,state_manifest:Vec<u8>,state_images:Vec<Vec<u8>>,
+    forward_object:Vec<u8>,forward_base:Vec<u8>,forward_wal:Vec<u8>,forward_image:Vec<u8>,
+    reverse_object:Vec<u8>,reverse_base:Vec<u8>,reverse_wal:Vec<u8>,reverse_image:Vec<u8>,
+    archived_state_durable:bool,physical_selected_index_durable:bool,physical_lane_tree_written:bool,
+    current_authorized:bool,state_import_allowed:bool,synced:bool
+}
+pub struct ReorgDiskSummary{
+    scope_pin:Vec<u8>,source:Vec<u8>,qualification:Vec<u8>,old_marker:Vec<u8>,new_marker:Vec<u8>,
+    old_state_manifest:Vec<u8>,new_state_manifest:Vec<u8>,state_shards_reused:u64,state_shards_changed:u64,
+    old_forward:Vec<u8>,new_forward:Vec<u8>,old_reverse:Vec<u8>,new_reverse:Vec<u8>,
+    forward_remove:u64,forward_add:u64,reverse_remove:u64,reverse_add:u64,
+    old_highest:u64,new_highest:u64,archive_only:bool,current_authorized:bool,state_import_allowed:bool
+}
+priv fn rg_forward(i:u64)->Vec<u8>{let k:Vec<u8>=[20];le(mut k,i,8);move k}
+priv fn rg_reverse(id:[u8])->Vec<u8>{let k:Vec<u8>=[21];put(mut k,id);move k}
+priv fn rg_u64(n:u64)->Vec<u8>{let v:Vec<u8>=[];le(mut v,n,8);move v}
+priv fn rg_maps(ids:[kaspa.virtualreorg.IndexRow],pin:[u8])->Result<ReorgMaps,Error>{
+    if ids.len()!=234{return .Err(.Bounds)}
+    let .Ok(s)=kaspa.virtualreorg.open_index(0,233,ids,ids) else{return .Err(.Identity)}
+    if kaspa.virtualreorg.index_pin(s)!=pin{return .Err(.Identity)}
+    let f:Vec<kaspa.persist.Row>=[];let r:Vec<kaspa.persist.Row>=[]
+    for q in ids{f.push(kaspa.persist.Row{key:rg_forward(q.index),value:q.hash.clone()});r.push(kaspa.persist.Row{key:rg_reverse(q.hash),value:rg_u64(q.index)})}
+    f.push(kaspa.persist.Row{key:[22],value:rg_u64(233)});f.sort_by(order);r.sort_by(order)
+    .Ok(ReorgMaps{forward:move f,reverse:move r})
+}
+priv fn rg_index(s:kaspa.persist.Snapshot,w:[u8],next:kaspa.persist.Snapshot)->Result<ReorgIndexObject,Error>{
+    let bytes=bundle(s,w);let im=kaspa.persist.encode(next)
+    let .Some(v)=recover(bytes,kaspa.persist.revision(next)) else{return .Err(.Journal)}
+    if kaspa.persist.encode(v)!=im{return .Err(.Corrupt)}
+    .Ok(ReorgIndexObject{raw:bytes.clone(),base_pin:sha(kaspa.persist.encode(s)),wal_pin:sha(w),image:im.clone(),object_pin:sha(bytes),image_pin:sha(im)})
+}
+priv fn rg_initial(rows:[kaspa.persist.Row])->Result<ReorgIndexObject,Error>{
+    let .Ok(s)=kaspa.persist.initial(rows) else{return .Err(.Row)}
+    rg_index(s,kaspa.journal.wal_header(s),s)
+}
+priv fn rg_transition(o:ReorgIndexObject,prior:[kaspa.persist.Row],next:[kaspa.persist.Row])->Result<ReorgIndexObject,Error>{
+    let .Ok(s)=kaspa.persist.decode(o.image) else{return .Err(.Corrupt)}
+    if kaspa.persist.revision(s)!=0{return .Err(.Journal)}
+    let d=batch(prior,next)
+    if d.remove.len()!=1||d.add.len()!=1{return .Err(.Identity)}
+    let .Ok(f)=kaspa.journal.encode_frame(s,0,d) else{return .Err(.Journal)}
+    let .Some(v)=image(next,1) else{return .Err(.Row)}
+    if kaspa.persist.encode(f.snapshot)!=kaspa.persist.encode(v){return .Err(.Corrupt)}
+    let w=kaspa.journal.wal_header(s);put(mut w,f.frame)
+    rg_index(s,w,f.snapshot)
+}
+priv fn rg_state0(p:Plan)->Result<Active,Error>{
+    if p.changed!=64||p.mark.revision!=0{return .Err(.Identity)}
+    let states:Vec<kaspa.persist.Snapshot>=[]
+    for i in 0..SHARDS{
+        let .Some(b)=p.objects[i] else{return .Err(.Missing)}
+        let .Some(s)=recover(b,0) else{return .Err(.Journal)}
+        if sha(kaspa.persist.encode(s))!=p.images[i]{return .Err(.Corrupt)}
+        states.push(move s)
+    }
+    .Ok(Active{marker:p.mark.clone(),bytes:p.manifest.clone(),states:move states})
+}
+priv fn rg_marker(rev:u64,row:u64,x:kaspa.archivequalify.ReorgState,pin:[u8],state:Plan,f:ReorgIndexObject,r:ReorgIndexObject,previous:[u8])->Result<Vec<u8>,Error>{
+    let b=cp(b"KBRGC261");le(mut b,rev,8);le(mut b,row,8)
+    for v in [x.source.clone(),x.qualification.clone(),cp(pin),x.digest.clone(),x.tip.clone(),x.common.clone(),x.utxo_root.clone(),x.sequence_root.clone(),
+      x.lane_root.clone(),x.branch_flush.clone(),x.index_pin.clone(),x.lane_version_block.clone(),plan_digest(state),f.object_pin.clone(),f.base_pin.clone(),
+      f.wal_pin.clone(),f.image_pin.clone(),r.object_pin.clone(),r.base_pin.clone(),r.wal_pin.clone(),r.image_pin.clone(),cp(previous)]{
+        if v.len()!=32{return .Err(.Identity)};put(mut b,v)
+    }
+    for n in [x.highest,x.score,x.utxo_rows,x.lane_versions,x.branch_nodes]{le(mut b,n,8)}
+    let h=sha(b);put(mut b,h)
+    if b.len()!=REORG_MARKER_LEN{return .Err(.Bounds)}
+    .Ok(move b)
+}
+priv fn rg_rows_equal(a:Witness,b:Witness)->bool{
+    if a.root!=b.root||a.count!=b.count{return false}
+    for i in 0..SHARDS{
+        let d=batch(a.groups[i],b.groups[i]);if d.remove.len()!=0||d.add.len()!=0{return false}
+    };true
+}
+priv fn rg_check_admission(a:kaspa.tn10_archive_admission.Admission,s:kaspa.archivequalify.ReorgState,header:[u8],row:u64)->Result<Witness,Error>{
+    let r=kaspa.tn10_archive_admission.report(a)
+    if !r.archive_transaction_qualified||r.chain_qualified||r.virtual_transition_applied||r.current_authorized||
+       r.row!=row||r.parent_id!=s.common||r.id!=s.tip||r.root!=s.utxo_root||r.rows!=1164||s.utxo_rows!=1164||
+       !kaspa.header.matches_preimage_hash(header,s.tip){return .Err(.Authority)}
+    let .Some(h)=kaspa.header.parse_preimage(header) else{return .Err(.Identity)}
+    if h.utxo_commitment!=s.utxo_root||h.accepted_id_merkle_root!=s.sequence_root||h.parents.len()<32||h.parents[0..32]!=s.common{return .Err(.Identity)}
+    seal(row,s.tip.clone(),s.utxo_root.clone(),s.sequence_root.clone(),kaspa.tn10_archive_admission.archive_rows(a))
+}
+// The sibling receipt supplies exact selected paths and both original
+// qualified archive identities. BOTH separate signed historical admissions
+// and their actual complete state rows must agree. No report flags alone.
+pub fn reorg_pair(old_header:[u8],new_header:[u8],old_admission:kaspa.tn10_archive_admission.Admission,
+  new_admission:kaspa.tn10_archive_admission.Admission,r:kaspa.archivequalify.ReorgReceipt)->Result<ReorgPair,Error>{
+    let s=kaspa.archivequalify.reorg_report(r);let a=s.before;let b=s.after
+    if s.digest!=custom_hx(b"ee991dc924e5096a04270360561ff0588a69fd17687bd0329983672fd0f7c531")||
+       s.base_digest!=custom_hx(b"810c077db038c529df91d357bc56bad5bff829a22f4d818586297804a7bf7acd")||
+       s.old_admission_pin!=.Some(custom_hx(b"9e25be7cda23482be62cc46d340a73cf94d84efa3786a63c5ffb0df3b35c0299"))||
+       !s.old_accepted_past_checked||!s.old_body_root_checked||!s.old_own_admission_checked||!s.new_archive_qualified||!s.archive_reorg_reviewed||
+       s.current_authorized||s.physical_write_allowed||s.notification_dispatch_allowed||s.net_remove!=0||s.net_add!=0||
+       s.forward_remove!=4||s.forward_add!=10||s.reverse_remove!=10||s.reverse_add!=4||
+       s.removed!=[a.tip.clone()]||s.added!=[b.tip.clone()]||s.source!=a.source||s.qualification!=a.qualification||s.chain_ops.len()!=5||
+       a.source!=b.source||a.qualification!=b.qualification||a.common!=b.common||
+       a.tip!=custom_hx(b"af2784b2fa5f17b3ec80a5e8950c180b637146727f9057d65adf7993737bbb15")||
+       b.tip!=custom_hx(b"b221a50c0b328911a37f0b776dcae610db3bf3340922164b74c0e3e390d617a5")||a.tip==b.tip||a.utxo_root!=b.utxo_root||a.sequence_root!=b.sequence_root||a.index_pin==b.index_pin||
+       a.lane_version_block==b.lane_version_block||a.highest!=233||b.highest!=233||a.utxo_rows!=1164||b.utxo_rows!=1164||
+       a.qualification!=custom_hx(b"0d0f1c9162ea64f62fc45c9d9370fea026ca4450a0b40b1244ea2badd9a08007")||
+       a.source!=custom_hx(b"438f78a377f459062a3cc976dc602b32660f30b6bb120ac4b1b2a17ff077574c"){return .Err(.Authority)}
+    let ops=s.chain_ops
+    if ops[0].kind!=.DeleteReverse||ops[1].kind!=.DeleteForward||ops[2].kind!=.WriteReverse||ops[3].kind!=.WriteForward||ops[4].kind!=.Highest||
+       ops[0].index!=233||ops[1].index!=233||ops[2].index!=233||ops[3].index!=233||ops[4].index!=233||
+       ops[0].hash!=a.tip||ops[1].hash!=a.tip||ops[2].hash!=b.tip||ops[3].hash!=b.tip||ops[4].hash.len()!=0{return .Err(.Identity)}
+    let old=rg_check_admission(old_admission,a,old_header,692)?;let next=rg_check_admission(new_admission,b,new_header,691)?
+    let actual=seal(691,b.tip.clone(),b.utxo_root.clone(),b.sequence_root.clone(),kaspa.archivequalify.reorg_utxo_rows(r))?
+    if !rg_rows_equal(old,next)||!rg_rows_equal(actual,next){return .Err(.Root)}
+    let oi=kaspa.archivequalify.reorg_old_index_rows(r);let ni=kaspa.archivequalify.reorg_new_index_rows(r)
+    if oi.len()!=234||ni.len()!=234||oi[233].hash!=a.tip||ni[233].hash!=b.tip||oi[232].hash!=a.common||ni[232].hash!=a.common{return .Err(.Identity)}
+    for i in 0..233{if oi[i].index!=ni[i].index||oi[i].hash!=ni[i].hash{return .Err(.Identity)}}
+    let om=rg_maps(oi,a.index_pin)?;let nm=rg_maps(ni,b.index_pin)?
+    let f0=rg_initial(om.forward)?;let r0=rg_initial(om.reverse)?
+    let f1=rg_transition(f0,om.forward,nm.forward)?;let r1=rg_transition(r0,om.reverse,nm.reverse)?
+    let p=initial(old)?;let active=rg_state0(p)?;let n=prepare(active,old,next)?
+    if p.changed!=64||n.changed!=0||n.manifest==p.manifest||n.mark.previous!=plan_digest(p)||
+       plan_image_digests(p)!=plan_image_digests(n)||p.mark.root!=n.mark.root||plan_bytes(n)!=MANIFEST_LEN||plan_bytes(p)!=126024||
+       plan_digest(p)!=custom_hx(b"d532b50dd3cb3e0af907c37df960559f5febeba9bd0b007349854cb127580982")||
+       plan_digest(n)!=custom_hx(b"2ebb13b40052977b8d0c39ce9a2c8734442bfd696a5c9326a5fd835ec7f6b8b1"){return .Err(.Journal)}
+    let x=rg_marker(0,692,a,s.digest,p,f0,r0,zero())?
+    let y=rg_marker(1,691,b,s.digest,n,f1,r1,sha(x))?
+    if sha(x)!=custom_hx(b"7005a6b5b097789f6ed1d6f68ca52e3cc9cf8b95c2e8af4925eabbdc4408ae48")||
+       sha(y)!=custom_hx(b"480095a2a705331e1734ded0984acb14e77f8d84fe3cc75503804681bc204e87"){return .Err(.Authority)}
+    let e=ReorgDiskEnd{info:a.clone(),witness:move old,plan:move p,ids:move oi,forward:move f0,reverse:move r0,marker:move x,revision:0}
+    let z=ReorgDiskEnd{info:b.clone(),witness:move next,plan:move n,ids:move ni,forward:move f1,reverse:move r1,marker:move y,revision:1}
+    .Ok(ReorgPair{old:move e,next:move z,scope_pin:s.digest.clone()})
+}
+pub fn reorg_current_authority(_p:ReorgPair)->Result<(),Error>{.Err(.Authority)}
+pub fn reorg_plan_summary(p:ReorgPair)->ReorgDiskSummary{
+    let o=p.old;let n=p.next
+    ReorgDiskSummary{scope_pin:p.scope_pin.clone(),source:o.info.source.clone(),qualification:o.info.qualification.clone(),
+      old_marker:sha(o.marker),new_marker:sha(n.marker),old_state_manifest:plan_digest(o.plan),new_state_manifest:plan_digest(n.plan),
+      state_shards_reused:64,state_shards_changed:0,old_forward:o.forward.object_pin.clone(),new_forward:n.forward.object_pin.clone(),
+      old_reverse:o.reverse.object_pin.clone(),new_reverse:n.reverse.object_pin.clone(),forward_remove:1,forward_add:1,reverse_remove:1,reverse_add:1,
+      old_highest:o.info.highest,new_highest:n.info.highest,archive_only:true,current_authorized:false,state_import_allowed:false}
+}
+priv fn rg_root(root:str)->Result<(),Error> needs{std.sys.Fs}{
+    let prefix="/tmp/blood-archive-reorg-";if !root.starts_with(prefix)||root.len()<prefix.len()+8||root.len()>prefix.len()+64{return .Err(.Path)}
+    for i in prefix.len()..root.len(){let x=root.byte(i);if !((x>=48&&x<=57)||(x>=65&&x<=90)||(x>=97&&x<=122)||x==45||x==95){return .Err(.Path)}}
+    let .Ok(st)=try std.sys.Fs.lstat(root) else{return .Err(.Path)}
+    if st.kind!=.Dir{return .Err(.Path)}
+    // This scope has exactly one combined active pointer. A separate state
+    // pointer is never created or followed, even if supplied by a caller.
+    let q=try std.sys.Fs.lstat("${root}/state-active.manifest")
+    if q is .Ok{return .Err(.Authority)}
+    if q is .Err(e){if !(e.kind is .NotFound){return .Err(.Path)}};.Ok(())
+}
+priv fn rg_obj_path(root:str,tag:str,pin:[u8])->Result<str,Error>{
+    let .Some(p)=path("${root}/reorg",tag,pin) else{return .Err(.Path)};.Ok(move p)
+}
+priv fn rg_store_index(root:str,tag:str,o:ReorgIndexObject)->Result<(),Error> needs{std.sys.Fs}{
+    immutable(rg_obj_path(root,tag,o.object_pin)?,o.raw)
+}
+priv fn rg_load_index(root:str,tag:str,o:ReorgIndexObject,revision:u64)->Result<kaspa.persist.Snapshot,Error> needs{std.sys.Fs}{
+    let raw=read(rg_obj_path(root,tag,o.object_pin)?,o.raw.len())?
+    if raw!=o.raw||sha(raw)!=o.object_pin{return .Err(.Corrupt)}
+    let .Some(s)=recover(raw,revision) else{return .Err(.Journal)}
+    if kaspa.persist.encode(s)!=o.image||sha(o.image)!=o.image_pin{return .Err(.Corrupt)}
+    .Ok(move s)
+}
+priv fn rg_generation(root:str,e:ReorgDiskEnd)->Result<ReorgLoaded,Error> needs{std.sys.Fs}{
+    let m=read(rg_obj_path(root,"generation-",sha(e.marker))?,REORG_MARKER_LEN)?
+    if m!=e.marker{return .Err(.Corrupt)}
+    let s=load("${root}/state",e.plan.manifest,e.witness)?
+    if s.bytes!=e.plan.manifest{return .Err(.Corrupt)}
+    let f=rg_load_index(root,"forward-",e.forward,e.revision)?;let r=rg_load_index(root,"reverse-",e.reverse,e.revision)?
+    if kaspa.persist.count(f)!=235||kaspa.persist.count(r)!=234||kaspa.persist.get(f,[22])!=.Some(rg_u64(233)){return .Err(.Identity)}
+    for x in e.ids{
+        if kaspa.persist.get(f,rg_forward(x.index))!=.Some(x.hash.clone())||
+           kaspa.persist.get(r,rg_reverse(x.hash))!=.Some(rg_u64(x.index)){return .Err(.Identity)}
+    }
+    .Ok(ReorgLoaded{state:move s,forward:move f,reverse:move r})
+}
+priv fn rg_active(root:str,p:ReorgPair,after:bool)->Result<ReorgLoaded,Error> needs{std.sys.Fs}{
+    let e=if after{p.next.clone()}else{p.old.clone()}
+    if read("${root}/reorg-active.marker",REORG_MARKER_LEN)?!=e.marker{return .Err(.Stale)}
+    if after{rg_generation(root,p.old)?}
+    rg_generation(root,e)
+}
+priv fn rg_stage_complete(root:str,e:ReorgDiskEnd)->Result<(),Error> needs{std.sys.Fs}{
+    stage("${root}/state",e.plan,e.plan.changed)?
+    rg_store_index(root,"forward-",e.forward)?;rg_store_index(root,"reverse-",e.reverse)?
+    immutable(rg_obj_path(root,"generation-",sha(e.marker))?,e.marker)?
+    rg_generation(root,e)?;.Ok(())
+}
+priv fn rg_publish(root:str,e:ReorgDiskEnd,before:Option<ReorgDiskEnd>)->Result<(),Error> needs{std.sys.Fs}{
+    rg_stage_complete(root,e)?;rg_root(root)?
+    if before is .Some(old){
+        rg_generation(root,old)?;if read("${root}/reorg-active.marker",REORG_MARKER_LEN)?!=old.marker{return .Err(.Stale)}
+    }else{
+        let q=try std.sys.Fs.lstat("${root}/reorg-active.marker")
+        if q is .Ok{return .Err(.Existing)};if q is .Err(e){if !(e.kind is .NotFound){return .Err(.Missing)}}
+    }
+    if (try std.sys.Fs.write_durable("${root}/reorg-active.marker",e.marker.clone(),std.os.SyncMode.Stable)) is .Err{return .Err(.CommitUnknown)}
+    .Ok(())
+}
+priv fn rg_index_at(s:kaspa.persist.Snapshot,id:[u8])->Result<Option<u64>,Error>{
+    if id.len()!=32{return .Err(.Bounds)}
+    let x=kaspa.persist.get(s,rg_reverse(id));if x is .Some(v){if v.len()!=8{return .Err(.Corrupt)};return .Ok(.Some(get(v,0,8)))};.Ok(.None)
+}
+priv fn rg_readback(p:ReorgPair,e:ReorgDiskEnd,z:ReorgLoaded)->Result<ReorgDiskReadback,Error>{
+    let index=restore_index(z.state)?
+    let m=marker(z.state)
+    if kaspa.historical_indexed.index_count(index)!=1164||m.root!=e.info.utxo_root||m.id!=e.info.tip||
+       m.sequence!=e.info.sequence_root||m.revision!=e.revision{return .Err(.Identity)}
+    let out:Vec<Vec<u8>>=[];for s in z.state.states{out.push(sha(kaspa.persist.encode(s)))}
+    if out!=plan_image_digests(e.plan){return .Err(.Corrupt)}
+    let .Some(tip)=kaspa.persist.get(z.forward,rg_forward(233)) else{return .Err(.Identity)}
+    let o=rg_index_at(z.reverse,p.old.info.tip)?;let n=rg_index_at(z.reverse,p.next.info.tip)?
+    if tip!=e.info.tip||o!=(if e.revision==0{.Some(233u64)}else{.None})||n!=(if e.revision==1{.Some(233u64)}else{.None}){return .Err(.Identity)}
+    .Ok(ReorgDiskReadback{row:m.row,revision:m.revision,tip:m.id.clone(),common:e.info.common.clone(),utxo_root:m.root.clone(),sequence_root:m.sequence.clone(),
+      lane_root:e.info.lane_root.clone(),branch_flush:e.info.branch_flush.clone(),lane_version_block:e.info.lane_version_block.clone(),
+      index_pin:e.info.index_pin.clone(),highest:233,score:e.info.score,utxo_rows:m.count,index_rows:234,forward_rows:235,reverse_rows:234,
+      highest_id:tip.clone(),old_tip_index:o,new_tip_index:n,combined_pin:sha(e.marker),previous:if e.revision==0{zero()}else{sha(p.old.marker)},
+      state_manifest:active_digest(z.state),state_images:move out,forward_object:e.forward.object_pin.clone(),forward_base:e.forward.base_pin.clone(),
+      forward_wal:e.forward.wal_pin.clone(),forward_image:e.forward.image_pin.clone(),reverse_object:e.reverse.object_pin.clone(),reverse_base:e.reverse.base_pin.clone(),
+      reverse_wal:e.reverse.wal_pin.clone(),reverse_image:e.reverse.image_pin.clone(),
+      archived_state_durable:true,physical_selected_index_durable:true,physical_lane_tree_written:false,current_authorized:false,state_import_allowed:false,synced:false})
+}
+pub fn reorg_initialize(root:str,p:ReorgPair)->Result<ReorgDiskReadback,Error> needs{std.sys.Fs}{
+    rg_root(root)?;let q=try std.sys.Fs.lstat("${root}/reorg-active.marker")
+    if q is .Ok{let z=rg_active(root,p,false)?;return rg_readback(p,p.old,z)}
+    if q is .Err(e){if !(e.kind is .NotFound){return .Err(.Missing)}}
+    rg_publish(root,p.old,.None)?;rg_readback(p,p.old,rg_active(root,p,false)?)
+}
+// Stage the new identical-root state manifest and only one candidate map
+// object. This leaves the actual combined active pointer on old sibling.
+pub fn reorg_stage(root:str,p:ReorgPair)->Result<ReorgDiskReadback,Error> needs{std.sys.Fs}{
+    rg_root(root)?;rg_active(root,p,false)?
+    stage("${root}/state",p.next.plan,0)?;rg_store_index(root,"forward-",p.next.forward)?
+    rg_readback(p,p.old,rg_active(root,p,false)?)
+}
+pub fn reorg_commit(root:str,p:ReorgPair)->Result<ReorgDiskReadback,Error> needs{std.sys.Fs}{
+    rg_root(root)?;let pointer=read("${root}/reorg-active.marker",REORG_MARKER_LEN)?
+    if pointer==p.next.marker{return rg_readback(p,p.next,rg_active(root,p,true)?)}
+    if pointer!=p.old.marker{return .Err(.Stale)}
+    rg_active(root,p,false)?;rg_publish(root,p.next,.Some(p.old.clone()))?
+    rg_readback(p,p.next,rg_active(root,p,true)?)
+}
+pub fn reorg_reopen(root:str,p:ReorgPair,after:bool)->Result<ReorgDiskReadback,Error> needs{std.sys.Fs}{
+    rg_root(root)?;let z=rg_active(root,p,after)?
+    rg_readback(p,if after{p.next.clone()}else{p.old.clone()},z)
+}
+// Historical old-sibling generation inspection never changes the active
+// combined pointer. Full original state/index and marker are rebound.
+pub fn reorg_reopen_old_generation(root:str,p:ReorgPair)->Result<ReorgDiskReadback,Error> needs{std.sys.Fs}{
+    rg_root(root)?;rg_readback(p,p.old,rg_generation(root,p.old)?)
+}
+pub fn reorg_lookup_batch(root:str,p:ReorgPair,after:bool,query:[CustomOutpoint])->Result<Vec<Option<kaspa.utxovalue.Entry>>,Error> needs{std.sys.Fs}{
+    rg_root(root)?;let a=rg_active(root,p,after)?;custom_queries(a.state,query)
+}
+pub fn reorg_lookup_old_generation_batch(root:str,p:ReorgPair,query:[CustomOutpoint])->Result<Vec<Option<kaspa.utxovalue.Entry>>,Error> needs{std.sys.Fs}{
+    rg_root(root)?;let a=rg_generation(root,p.old)?;custom_queries(a.state,query)
+}

@@ -40,6 +40,8 @@ Further tested modules:
 - [Pure Blood Schnorr/ECDSA verification](blood-port/signature-verification/README.md)
 - [Write-ahead journal](blood-port/storage-journal/README.md) (1,072 simulated recovery checks)
 
+Recent integration modules: [derived header consensus](blood-port/header-consensus-pipeline/README.md), [body wire transport](blood-port/peer-block-body-transport/README.md), [reachability intervals](blood-port/reachability-intervals/README.md), [journal-backed state replay](blood-port/journal-state-replay/README.md), [all four pinned consensus parameter profiles](blood-port/consensus-params-activation/README.md), and [transaction-context signature verification](blood-port/script-signature-context/README.md) (39/39 VM/native, including a genuine upstream signed Schnorr transaction reference). For older git-backed oracle generators, obtain a separate Rusty Kaspa reference checkout at the pinned v2.3.0 commit; the reference code is not a runtime dependency.
+
 These are separately bounded implementations, not an integrated live node. See [full migration roadmap](blood-port/KIP1-BLOOD-ROADMAP.md) and [upstream 70-crate inventory](blood-port/upstream-crates-v2.3.0.json).
 
 ## Roadmap

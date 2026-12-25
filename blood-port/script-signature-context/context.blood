@@ -1,0 +1,94 @@
+// Narrow canonical v0 native single-input P2PK / P2PK-ECDSA signature check.
+// A successful result means the signature matches this supplied digest context;
+// it does not establish UTXO existence, availability, maturity or acceptance.
+namespace kaspa.script_signature_context
+
+@derive(Copy,Eq)
+pub enum Algorithm {Schnorr,Ecdsa}
+@derive(Copy,Eq)
+pub enum Error {
+    UnsupportedTxVersion(u16), UnsupportedInputCount(u64), UnsupportedOutputCount(u64),
+    UnsupportedSubnetwork, UnsupportedGas, UnsupportedPayload, UnsupportedCommit,
+    UnsupportedInputScriptVersion(u16), UnsupportedInputScript, UnsupportedOutputScriptVersion(u16),
+    UnsupportedOutputCovenant, InvalidInputValue, InvalidOutputValue, OutputsExceedInput, OutputScriptLimit,
+    NoncanonicalWitness, InvalidHashType(u8), DigestFailure, ArithmeticFailure,
+    InvalidKey, InvalidSignatureEncoding, InvalidSignature
+}
+pub struct Prepared {
+    algorithm: Algorithm, hash_type:u8, digest:Vec<u8>, key:Vec<u8>,
+    signature:Vec<u8>
+}
+pub struct VerifiedSignature {
+    algorithm: Algorithm, hash_type:u8, digest:Vec<u8>, used_sigops:u8
+}
+const MAX_SOMPI:u64=2900000000000000000u64
+
+fn bytevec(b:[u8])->Vec<u8> {
+    let out:Vec<u8>=[]
+    for c in b {out.push(c)}
+    move out
+}
+// Read only the exact canonical one-push witness and the exact standard
+// source SPK; no script rewriting, no fallback algorithm, no supplied digest.
+pub fn prepare_standard_spend(tx:kaspa.script_crypto.DigestTx,witness:[u8])->Result<Prepared,Error> {
+    if tx.version!=0 {return .Err(.UnsupportedTxVersion(tx.version))}
+    if tx.inputs.len()!=1 {return .Err(.UnsupportedInputCount(tx.inputs.len()))}
+    if tx.outputs.len()==0 || tx.outputs.len()>128 {return .Err(.UnsupportedOutputCount(tx.outputs.len()))}
+    for b in tx.subnet {if b!=0 {return .Err(.UnsupportedSubnetwork)}}
+    if tx.gas!=0 {return .Err(.UnsupportedGas)}
+    if tx.payload.len()!=0 {return .Err(.UnsupportedPayload)}
+    let input=tx.inputs[0]
+    if !(input.commit is .Sigops(1)) {return .Err(.UnsupportedCommit)}
+    if input.utxo_script_version!=0 {return .Err(.UnsupportedInputScriptVersion(input.utxo_script_version))}
+    if input.utxo_value==0 || input.utxo_value>MAX_SOMPI {return .Err(.InvalidInputValue)}
+    let total:u64=0
+    for output in tx.outputs {
+        if output.script_version!=0 {return .Err(.UnsupportedOutputScriptVersion(output.script_version))}
+        if output.covenant is .Some(_) {return .Err(.UnsupportedOutputCovenant)}
+        if output.value==0 || output.value>MAX_SOMPI {return .Err(.InvalidOutputValue)}
+        if output.value>input.utxo_value-total {return .Err(.OutputsExceedInput)}
+        total+=output.value
+        if output.script.len()>10000 {return .Err(.OutputScriptLimit)}
+    }
+    let spk=input.utxo_script
+    let algorithm:Algorithm=if spk.len()==34 {
+        if spk[0]!=32 || spk[33]!=0xac {return .Err(.UnsupportedInputScript)}
+        .Schnorr
+    } else if spk.len()==35 {
+        if spk[0]!=33 || spk[34]!=0xab {return .Err(.UnsupportedInputScript)}
+        .Ecdsa
+    } else {return .Err(.UnsupportedInputScript)}
+    if witness.len()!=66 {return .Err(.NoncanonicalWitness)}
+    if witness[0]!=65 {return .Err(.NoncanonicalWitness)}
+    let mode=witness[65]
+    if !kaspa.script_crypto.valid_type(mode) {return .Err(.InvalidHashType(mode))}
+    let dig=if algorithm==Algorithm.Schnorr {
+        kaspa.script_crypto.schnorr_digest(tx,0,mode)
+    } else {
+        kaspa.script_crypto.ecdsa_digest(tx,0,mode)
+    }
+    let .Ok(digest)=dig else {return .Err(.DigestFailure)}
+    if digest.len()!=32 {return .Err(.DigestFailure)}
+    .Ok(Prepared{algorithm:algorithm,hash_type:mode,digest:move digest,
+      key:bytevec(spk[1..spk.len()-1]),signature:bytevec(witness[1..65])})
+}
+
+// Always recomputes the digest from the caller's transaction+UTXO fields.
+// Never accepts a caller-supplied digest or a pre-approved Prepared value.
+pub fn verify_standard_spend(tx:kaspa.script_crypto.DigestTx,witness:[u8])->Result<VerifiedSignature,Error> {
+    let prepared=prepare_standard_spend(tx,witness)?
+    let check=try {
+        if prepared.algorithm==Algorithm.Schnorr {
+            kaspa.sigverify.verify_schnorr(prepared.key,prepared.digest,prepared.signature)?
+        } else {
+            kaspa.sigverify.verify_ecdsa(prepared.key,prepared.digest,prepared.signature)?
+        }
+    } catch { std.DivByZero { .. }=>return .Err(.ArithmeticFailure) }
+    match check {
+        .Valid=>.Ok(VerifiedSignature {algorithm:prepared.algorithm,hash_type:prepared.hash_type,digest:prepared.digest.clone(),used_sigops:1}),
+        .InvalidPublicKey|.InvalidPublicKeyLength=>.Err(.InvalidKey),
+        .InvalidSignatureEncoding|.InvalidSignatureLength=>.Err(.InvalidSignatureEncoding),
+        .InvalidDigestLength=>.Err(.DigestFailure),
+        .Invalid=>.Err(.InvalidSignature)
+    }
+}

@@ -1,0 +1,283 @@
+// Offline accepted-past subrange chain replay, not chain qualification,
+// full consensus, durable storage, networking or automatic admission.
+namespace kaspa.chain_replay
+
+pub const MAX_STEPS:u64=8
+pub const MAX_TOTAL_TX:u64=32
+pub const MAX_TOTAL_SOURCES:u64=32
+pub const MAX_TOTAL_WIRE:u64=2097152
+pub const MAX_DRIVER_RECEIPTS:u64=8388608
+
+@derive(Copy)
+pub struct Authority {
+    predecessor_authenticated:bool,
+    checkpoint_path_authenticated:bool,
+    source_order_authenticated:bool
+}
+@derive(Copy,Eq)
+pub struct SourceLink {checkpoint:[u8;32],source:[u8;32]}
+pub struct Step {
+    predecessor:[u8;32],
+    checkpoint:[u8;32],
+    expected_before:[u8;32],
+    expected_after:[u8;32],
+    pov:u64,
+    sources:Vec<kaspa.replay_driver.Source>,
+    refs:Vec<kaspa.replay_driver.AcceptedRef>,
+    items:Vec<kaspa.replay_driver.Item>,
+    authority:kaspa.replay_driver.Authority
+}
+@derive(Copy)
+pub enum Error {
+    MissingInitialAuthority,MissingCheckpointAuthority,MissingSourceOrderAuthority,
+    Bounds,InitialRootWidth,InitialCheckpoint,InitialState,InitialRootMismatch,
+    PredecessorLink(u64),BeforeRootLink(u64),DuplicateCheckpoint(u64),BadCheckpoint(u64),PovRegression(u64),
+    SourceOrder(u64,u64),DuplicateSource(u64,u64),DuplicateTransaction(u64,u64),
+    DriverFailure(u64,kaspa.replay_driver.Error),ReceiptMismatch(u64),Overflow,StateMismatch,Encoding
+}
+pub struct Checkpoint {
+    predecessor:[u8;32],
+    checkpoint:[u8;32],
+    before_root:[u8;32],
+    after_root:[u8;32],
+    pov:u64,
+    sources:Vec<[u8;32]>,
+    accepted:u64,
+    fees:u64,
+    mass:[u64;3],
+    driver_digest:Vec<u8>
+}
+pub struct Receipt {
+    priv initial_checkpoint:[u8;32],
+    priv initial_root:[u8;32],
+    priv final_checkpoint:[u8;32],
+    priv final_root:[u8;32],
+    priv source_order:Vec<SourceLink>,
+    priv checkpoints:Vec<Checkpoint>,
+    priv driver_receipts:Vec<kaspa.replay_driver.Receipt>,
+    priv final_rows:Vec<kaspa.utxostate.Record>,
+    priv state:kaspa.utxostate.State,
+    priv net:kaspa.utxostate.Diff,
+    priv accepted:u64,
+    priv fees:u64,
+    priv mass:[u64;3],
+    priv digest:Vec<u8>
+}
+pub fn checkpoint_count(r:Receipt)->u64 {r.checkpoints.len()}
+pub fn checkpoint(r:Receipt,i:u64)->Option<Checkpoint> {
+    if i>=r.checkpoints.len() {return .None}
+    .Some(r.checkpoints[i].clone())
+}
+pub fn driver_receipt(r:Receipt,i:u64)->Option<kaspa.replay_driver.Receipt> {
+    if i>=r.driver_receipts.len() {return .None}
+    .Some(r.driver_receipts[i].clone())
+}
+pub fn final_checkpoint(r:Receipt)->[u8;32] {r.final_checkpoint}
+pub fn final_root(r:Receipt)->[u8;32] {r.final_root}
+pub fn final_state(r:Receipt)->kaspa.utxostate.State {r.state.clone()}
+pub fn final_records(r:Receipt)->Vec<kaspa.utxostate.Record> {r.final_rows.clone()}
+pub fn net_diff(r:Receipt)->kaspa.utxostate.Diff {r.net.clone()}
+pub fn accepted_count(r:Receipt)->u64 {r.accepted}
+pub fn fees(r:Receipt)->u64 {r.fees}
+pub fn mass_totals(r:Receipt)->[u64;3] {r.mass}
+pub fn digest(r:Receipt)->Vec<u8> {r.digest.clone()}
+
+fn bytes32(v:[u8])->[u8;32] {
+    let a:[u8;32]=[0u8;32];for i in 0..32 {a[i]=v[i]};a
+}
+fn id_valid(v:[u8;32])->bool {v!=[0u8;32] && v!=[254u8;32]}
+fn plus(a:u64,b:u64)->Option<u64> {if b>std.u64.MAX-a {.None} else {.Some(a+b)}}
+fn key(a:kaspa.utxostate.Record,b:kaspa.utxostate.Record)->bool {a.tx_id==b.tx_id && a.index==b.index}
+fn same(a:kaspa.utxostate.Record,b:kaspa.utxostate.Record)->bool {
+    key(a,b)&&a.amount==b.amount&&a.script_version==b.script_version&&a.script==b.script&&
+    a.daa_score==b.daa_score&&a.coinbase==b.coinbase&&a.covenant_id==b.covenant_id
+}
+fn find(rows:[kaspa.utxostate.Record],r:kaspa.utxostate.Record)->Option<u64> {
+    for i in 0..rows.len(){if key(rows[i],r){return .Some(i)}};.None
+}
+fn net_difference(before:[kaspa.utxostate.Record],after:[kaspa.utxostate.Record])->kaspa.utxostate.Diff {
+    let remove:Vec<kaspa.utxostate.Record>=[]
+    let add:Vec<kaspa.utxostate.Record>=[]
+    for r in before {
+        if find(after,r) is .Some(i) {if same(r,after[i]) {continue}}
+        remove.push(r.clone())
+    }
+    for r in after {
+        if find(before,r) is .Some(i) {if same(r,before[i]) {continue}}
+        add.push(r.clone())
+    }
+    kaspa.utxostate.Diff {remove:move remove,add:move add}
+}
+fn bounded_rows(rows:[kaspa.utxostate.Record])->bool {
+    if rows.len()>kaspa.replay_driver.MAX_ROWS {return false}
+    let total:u64=0
+    for r in rows {
+        let .Some(raw)=kaspa.utxocommitment.utxo_bytes(r) else {return false}
+        if raw.len()>kaspa.replay_driver.MAX_ROW_BYTES-total {return false}
+        total+=raw.len()
+    }
+    true
+}
+
+// Structurally validate global accepted source order and transaction roster
+// separately from actual driver validation. Repeated sources or transaction
+// identities across subranges deliberately fail in this bounded model.
+pub fn check_plan(steps:[Step],expected_sources:[SourceLink])->Result<(),Error> {
+    if steps.len()==0 || steps.len()>MAX_STEPS || expected_sources.len()==0 ||
+        expected_sources.len()>MAX_TOTAL_SOURCES {return .Err(.Bounds)}
+    let total:u64=0
+    let count:u64=0
+    let source_index:u64=0
+    let seen_sources:Vec<[u8;32]>=[]
+    let seen_refs:Vec<[u8;32]>=[]
+    for i in 0..steps.len() {
+        let s=steps[i]
+        if s.sources.len()==0 || s.sources.len()>kaspa.replay_driver.MAX_SOURCES ||
+           s.refs.len()==0 || s.refs.len()!=s.items.len() || s.refs.len()>MAX_TOTAL_TX-count {
+            return .Err(.Bounds)
+        }
+        count+=s.refs.len()
+        for j in 0..s.sources.len() {
+            let src=s.sources[j]
+            if source_index>=expected_sources.len() ||
+                expected_sources[source_index].checkpoint!=s.checkpoint ||
+                expected_sources[source_index].source!=src.hash {return .Err(.SourceOrder(i,j))}
+            for prior in seen_sources {if prior==src.hash {return .Err(.DuplicateSource(i,j))}}
+            seen_sources.push(src.hash)
+            source_index+=1
+        }
+        for j in 0..s.refs.len() {
+            let r=s.refs[j]
+            for prior in seen_refs {if prior==r.id {return .Err(.DuplicateTransaction(i,j))}}
+            seen_refs.push(r.id)
+            let item=s.items[j]
+            if item.wire.len()>MAX_TOTAL_WIRE-total {return .Err(.Bounds)}
+            total+=item.wire.len()
+        }
+    }
+    if source_index!=expected_sources.len() {return .Err(.Bounds)}
+    .Ok(())
+}
+fn push(mut out:Vec<u8>,v:[u8]) {for b in v {out.push(b)}}
+fn number(mut out:Vec<u8>,n:u64) {for i in 0..8 {out.push(((n>>(8*i))&255).to_u8())}}
+
+// Only an auxiliary local checkpoint receipt format, NOT an upstream
+// header hash, chain commitment, KIP21 seqcommit or authenticated DAG.
+pub fn receipt_bytes(r:Receipt)->Vec<u8> {
+    let out:Vec<u8>=[66,82,67,67,72,65,73,78,48,49] // BRCCHAIN01
+    push(mut out,r.initial_checkpoint);push(mut out,r.initial_root)
+    push(mut out,r.final_checkpoint);push(mut out,r.final_root)
+    number(mut out,r.source_order.len())
+    for l in r.source_order {push(mut out,l.checkpoint);push(mut out,l.source)}
+    number(mut out,r.checkpoints.len())
+    for c in r.checkpoints {
+        push(mut out,c.predecessor);push(mut out,c.checkpoint)
+        push(mut out,c.before_root);push(mut out,c.after_root);number(mut out,c.pov)
+        number(mut out,c.sources.len())
+        for id in c.sources {push(mut out,id)}
+        push(mut out,c.driver_digest)
+        number(mut out,c.accepted);number(mut out,c.fees)
+        for m in c.mass {number(mut out,m)}
+    }
+    number(mut out,r.accepted);number(mut out,r.fees)
+    for m in r.mass {number(mut out,m)}
+    move out
+}
+fn receipt_hash(v:[u8])->Option<Vec<u8>> {
+    let out:[u8;32]=[0u8;32]
+    let result=try std.crypto.blake2b_keyed_into(b"BloodChainReplayV1",v,mut out)
+    if result is .Err {return .None}
+    let b:Vec<u8>=[];for x in out {b.push(x)};.Some(move b)
+}
+
+// Entire sequence is one pure atomic preview. No intermediate result leaves
+// this function on error. Step's before root and previous id are checked
+// against actual previous receipt, and ONLY that receipt's after rows feed
+// the subsequent driver. There is no caller-supplied replacement prestate
+// at a later step.
+pub fn replay(rows:[kaspa.utxostate.Record],initial_checkpoint:[u8;32],initial_root:[u8],
+    steps:[Step],expected_sources:[SourceLink],a:Authority)->Result<Receipt,Error> {
+    if !a.predecessor_authenticated {return .Err(.MissingInitialAuthority)}
+    if !a.checkpoint_path_authenticated {return .Err(.MissingCheckpointAuthority)}
+    if !a.source_order_authenticated {return .Err(.MissingSourceOrderAuthority)}
+    if !id_valid(initial_checkpoint) {return .Err(.InitialCheckpoint)}
+    if initial_root.len()!=32 {return .Err(.InitialRootWidth)}
+    let plan=check_plan(steps,expected_sources)
+    if plan is .Err(e) {return .Err(e)}
+    if !bounded_rows(rows) {return .Err(.Bounds)}
+    let .Ok(pre)=kaspa.utxocommitment.from_rows(rows) else {return .Err(.InitialState)}
+    let .Some(actual)=kaspa.utxocommitment.root(pre) else {return .Err(.InitialState)}
+    if bytes32(actual)!=bytes32(initial_root) {return .Err(.InitialRootMismatch)}
+    let base=kaspa.utxocommitment.current(pre)
+    let current=base.clone()
+    let current_rows:Vec<kaspa.utxostate.Record>=[]
+    for r in rows {current_rows.push(r.clone())}
+    let previous=initial_checkpoint
+    let prior_root=bytes32(actual)
+    let seen:Vec<[u8;32]>=[initial_checkpoint]
+    let checkpoints:Vec<Checkpoint>=[]
+    let driver_receipts:Vec<kaspa.replay_driver.Receipt>=[]
+    let accepted:u64=0
+    let fees:u64=0
+    let mass:[u64;3]=[0u64;3]
+    let receipt_total:u64=0
+    for i in 0..steps.len() {
+        let s=steps[i]
+        // These comparisons use actual prior verified values, not solely
+        // two successive externally supplied expected claims.
+        if s.predecessor!=previous {return .Err(.PredecessorLink(i))}
+        if s.expected_before!=prior_root {return .Err(.BeforeRootLink(i))}
+        if !id_valid(s.checkpoint) {return .Err(.BadCheckpoint(i))}
+        // This ordered checkpoint slice models nondecreasing POV DAA.
+        // Do not infer real selected-chain qualification from this guard.
+        if i>0 && s.pov<checkpoints[i-1].pov {return .Err(.PovRegression(i))}
+        for p in seen {if p==s.checkpoint {return .Err(.DuplicateCheckpoint(i))}}
+        let result=kaspa.replay_driver.replay(current_rows,prior_root,s.expected_after,s.sources,s.refs,s.items,s.pov,s.authority)
+        if result is .Err(e) {return .Err(.DriverFailure(i,e))}
+        let .Ok(r)=result else {return .Err(.ReceiptMismatch(i))}
+        let rb=kaspa.replay_driver.before_root(r)
+        let ra=kaspa.replay_driver.after_root(r)
+        let n=kaspa.replay_driver.accepted_count(r)
+        if rb!=prior_root || ra!=s.expected_after || n!=s.refs.len() {return .Err(.ReceiptMismatch(i))}
+        let d=kaspa.replay_driver.receipt_digest(r)
+        let .Some(encoded)=kaspa.replay_driver.receipt_bytes(r) else {return .Err(.ReceiptMismatch(i))}
+        if d.len()!=32 || encoded.len()>MAX_DRIVER_RECEIPTS-receipt_total {return .Err(.Bounds)}
+        receipt_total+=encoded.len()
+        let next_rows=kaspa.replay_driver.after_records(r)
+        let next_state=kaspa.replay_driver.after_state(r)
+        let .Ok(conf)=kaspa.utxostate.from_rows(next_rows) else {return .Err(.StateMismatch)}
+        if !kaspa.utxostate.equal(conf,next_state) {return .Err(.StateMismatch)}
+        let f=kaspa.replay_driver.fees(r)
+        let m=kaspa.replay_driver.mass_totals(r)
+        let .Some(af)=plus(fees,f) else {return .Err(.Overflow)}
+        let .Some(an)=plus(accepted,n) else {return .Err(.Overflow)}
+        fees=af;accepted=an
+        for j in 0..3 {
+            let .Some(z)=plus(mass[j],m[j]) else {return .Err(.Overflow)}
+            mass[j]=z
+        }
+        let ids:Vec<[u8;32]>=[]
+        for src in s.sources {ids.push(src.hash)}
+        checkpoints.push(Checkpoint {predecessor:previous,checkpoint:s.checkpoint,before_root:rb,
+            after_root:ra,pov:s.pov,sources:move ids,accepted:n,fees:f,mass:m,driver_digest:move d})
+        driver_receipts.push(r.clone())
+        current_rows=move next_rows
+        current=move next_state
+        previous=s.checkpoint
+        prior_root=ra
+        seen.push(previous)
+    }
+    let net=net_difference(rows,current_rows)
+    let .Ok(applied)=kaspa.utxostate.apply(base,net) else {return .Err(.StateMismatch)}
+    let .Ok(reverted)=kaspa.utxostate.revert(current,net) else {return .Err(.StateMismatch)}
+    if !kaspa.utxostate.equal(applied,current) || !kaspa.utxostate.equal(reverted,base) {return .Err(.StateMismatch)}
+    let links:Vec<SourceLink>=[]
+    for l in expected_sources {links.push(l)}
+    let receipt=Receipt {initial_checkpoint:initial_checkpoint,initial_root:bytes32(actual),
+        final_checkpoint:previous,final_root:prior_root,source_order:move links,checkpoints:move checkpoints,
+        driver_receipts:move driver_receipts,final_rows:move current_rows,state:move current,net:move net,
+        accepted:accepted,fees:fees,mass:mass,digest:[]}
+    let .Some(hash)=receipt_hash(receipt_bytes(receipt)) else {return .Err(.Encoding)}
+    receipt.digest=move hash
+    .Ok(move receipt)
+}

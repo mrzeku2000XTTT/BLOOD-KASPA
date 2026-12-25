@@ -1,0 +1,126 @@
+namespace kaspa.chain_replay
+
+fn driver_authority()->kaspa.replay_driver.Authority {
+    // Explicit synthetic source/order/root trust; not genuine checkpoint proof.
+    kaspa.replay_driver.Authority {roots_authenticated:true,source_contexts_authenticated:true,
+        accepted_refs_authenticated:true,replay:kaspa.replay_orchestrator.Trust {
+          utxo_view_complete:true,source_order_authenticated:true,
+          remaining_source_rules_complete:true,coinbase_accounting_resolved:true}}
+}
+fn trust()->Authority {Authority {predecessor_authenticated:true,checkpoint_path_authenticated:true,source_order_authenticated:true}}
+fn order_first()->Vec<SourceLink> {[SourceLink{checkpoint:[2u8;32],source:[9u8;32]}]}
+fn order_second()->Vec<SourceLink> {[SourceLink{checkpoint:[3u8;32],source:[8u8;32]}]}
+fn order_both()->Vec<SourceLink> {[SourceLink{checkpoint:[2u8;32],source:[9u8;32]},SourceLink{checkpoint:[3u8;32],source:[8u8;32]}]}
+fn equivalent(r:Receipt,expected:[kaspa.utxostate.Record])->bool {
+    let .Ok(s)=kaspa.utxostate.from_rows(expected) else {return false}
+    kaspa.utxostate.equal(final_state(r),s)
+}
+
+test "vm first published historical signed spend verifies independent first checkpoint" {
+    let .Ok(r)=replay(rows_0(),[1u8;32],root_0(),[step_0()],order_first(),trust()) else {assert false;return}
+    assert final_checkpoint(r)==[2u8;32] && final_root(r)==bytes32(root_1()) && checkpoint_count(r)==1
+    assert accepted_count(r)==1 && fees(r)==1 && mass_totals(r)==[68,2036,1264]
+    assert equivalent(r,rows_1())
+    assert receipt_bytes(r)==first_bytes() && digest(r)==first_digest()
+    let .Some(c)=checkpoint(r,0) else {assert false;return}
+    assert c.before_root==bytes32(root_0()) && c.after_root==bytes32(root_1()) && c.driver_digest==digest_0()
+    let .Some(d)=driver_receipt(r,0) else {assert false;return}
+    assert kaspa.replay_driver.receipt_digest(d)==digest_0()
+}
+test "vm second published historical spend verifies independently committed predecessor output" {
+    // This VM test starts from the independent complete mid-checkpoint
+    // witness; linked multi-step composition is checked separately.
+    let .Ok(r)=replay(rows_1(),[2u8;32],root_1(),[step_1()],order_second(),trust()) else {assert false;return}
+    assert final_checkpoint(r)==[3u8;32] && final_root(r)==bytes32(root_2()) && checkpoint_count(r)==1
+    assert accepted_count(r)==1 && fees(r)==1 && mass_totals(r)==[135,2036,1264]
+    assert equivalent(r,rows_2())
+    assert receipt_bytes(r)==second_bytes() && digest(r)==second_digest()
+    let .Some(c)=checkpoint(r,0) else {assert false;return}
+    assert c.before_root==bytes32(root_1()) && c.after_root==bytes32(root_2()) && c.driver_digest==digest_1()
+}
+
+test "linked two checkpoint genuine public signatures exact chained roots and receipts" {
+    // Actual two independent published signatures are verified in the same
+    // driver-chain call. First's output feeds second via prior receipt.
+    let .Ok(r)=replay(rows_0(),[1u8;32],root_0(),[step_0(),step_1()],order_both(),trust()) else {assert false;return}
+    assert checkpoint_count(r)==2 && final_checkpoint(r)==[3u8;32] && final_root(r)==bytes32(root_2())
+    assert accepted_count(r)==2 && fees(r)==2 && mass_totals(r)==[203,4072,2528]
+    assert equivalent(r,rows_2())
+    let .Some(a)=checkpoint(r,0) else {assert false;return}
+    let .Some(b)=checkpoint(r,1) else {assert false;return}
+    assert a.after_root==b.before_root && a.checkpoint==b.predecessor
+    assert a.driver_digest==digest_0() && b.driver_digest==digest_1()
+    assert receipt_bytes(r)==both_bytes() && digest(r)==both_digest()
+    let d=net_diff(r)
+    assert d.remove.len()==1 && d.add.len()==3
+    let .Ok(base)=kaspa.utxostate.from_rows(rows_0()) else {assert false;return}
+    let .Ok(reversed)=kaspa.utxostate.revert(final_state(r),d) else {assert false;return}
+    assert kaspa.utxostate.equal(reversed,base)
+}
+test "vm later before-root mismatch cannot reuse a different prestate after genuine first checkpoint" {
+    let b=step_1();b.expected_before=[22u8;32]
+    assert replay(rows_0(),[1u8;32],root_0(),[step_0(),b],order_both(),trust()) is .Err(.BeforeRootLink(1))
+}
+test "vm later source contextual mass invalidation refuses entire chain after actual first signature" {
+    // Keep the second original signature and input/outpoint, only change
+    // its committed storage mass to 136. Authenticated-order fixture
+    // matches that changed full hash, so actual contextual mass catches it.
+    let b=step_1();b.items[0].wire=bad_second_wire();b.refs[0].full_hash=bad_second_full()
+    assert replay(rows_0(),[1u8;32],root_0(),[step_0(),b],order_both(),trust())
+        is .Err(.DriverFailure(1,.ContextFailure(0,.ContextFailure(0,.WrongMass(135,136)))))
+}
+test "vm later decreasing checkpoint POV rejects after verified first root" {
+    let b=step_1();b.pov=88657999
+    assert replay(rows_0(),[1u8;32],root_0(),[step_0(),b],order_both(),trust()) is .Err(.PovRegression(1))
+}
+test "vm later missing coinbase authority cannot release first checkpoint as partial chain" {
+    let b=step_1();b.authority.replay.coinbase_accounting_resolved=false
+    assert replay(rows_0(),[1u8;32],root_0(),[step_0(),b],order_both(),trust())
+        is .Err(.DriverFailure(1,.MissingCoinbaseContext))
+}
+test "vm missing authoritative predecessor checkpoint and source order fail before replay" {
+    let a=trust();a.predecessor_authenticated=false
+    assert replay(rows_0(),[1u8;32],root_0(),[step_0()],order_first(),a) is .Err(.MissingInitialAuthority)
+    a.predecessor_authenticated=true;a.checkpoint_path_authenticated=false
+    assert replay(rows_0(),[1u8;32],root_0(),[step_0()],order_first(),a) is .Err(.MissingCheckpointAuthority)
+    a.checkpoint_path_authenticated=true;a.source_order_authenticated=false
+    assert replay(rows_0(),[1u8;32],root_0(),[step_0()],order_first(),a) is .Err(.MissingSourceOrderAuthority)
+    assert replay(rows_0(),[1u8;32],Vec.filled(32,55u8),[step_0()],order_first(),trust()) is .Err(.InitialRootMismatch)
+    assert replay(rows_0(),[0u8;32],root_0(),[step_0()],order_first(),trust()) is .Err(.InitialCheckpoint)
+}
+test "vm source roster order, duplicate source and duplicate accepted identity fail closed" {
+    let a=step_0();let b=step_1()
+    assert check_plan([a.clone(),b.clone()],order_both()) is .Ok
+    let reversed=[SourceLink{checkpoint:[3u8;32],source:[8u8;32]},SourceLink{checkpoint:[2u8;32],source:[9u8;32]}]
+    assert check_plan([a.clone(),b.clone()],reversed) is .Err(.SourceOrder(0,0))
+    b.sources[0].hash=[9u8;32]
+    let repeated=[SourceLink{checkpoint:[2u8;32],source:[9u8;32]},SourceLink{checkpoint:[3u8;32],source:[9u8;32]}]
+    assert check_plan([a.clone(),b.clone()],repeated) is .Err(.DuplicateSource(1,0))
+    b.sources[0].hash=[8u8;32]
+    b.refs[0].id=a.refs[0].id
+    assert check_plan([a.clone(),b],order_both()) is .Err(.DuplicateTransaction(1,0))
+    assert check_plan([a],[]) is .Err(.Bounds)
+}
+test "vm checkpoint predecessor mismatch and duplicate checkpoint refuse" {
+    let s=step_0();s.predecessor=[7u8;32]
+    assert replay(rows_0(),[1u8;32],root_0(),[s.clone()],order_first(),trust()) is .Err(.PredecessorLink(0))
+    s.predecessor=[1u8;32];s.checkpoint=[1u8;32]
+    assert replay(rows_0(),[1u8;32],root_0(),[s], [SourceLink{checkpoint:[1u8;32],source:[9u8;32]}],trust()) is .Err(.DuplicateCheckpoint(0))
+}
+
+
+// Format-only counterpart to actual native two-signature chain. Independent
+// complete step receipts are checked by each single-step VM test above. This
+// test verifies chain serialization without inventing a signed chain result.
+test "vm local multi-checkpoint receipt format matches independent Python bytes" {
+    let .Ok(state)=kaspa.utxostate.from_rows(rows_2()) else {assert false;return}
+    let a=Checkpoint {predecessor:[1u8;32],checkpoint:[2u8;32],before_root:bytes32(root_0()),after_root:bytes32(root_1()),
+        pov:88658000,sources:[[9u8;32]],accepted:1,fees:1,mass:[68,2036,1264],driver_digest:digest_0()}
+    let b=Checkpoint {predecessor:[2u8;32],checkpoint:[3u8;32],before_root:bytes32(root_1()),after_root:bytes32(root_2()),
+        pov:88658002,sources:[[8u8;32]],accepted:1,fees:1,mass:[135,2036,1264],driver_digest:digest_1()}
+    let r=Receipt {initial_checkpoint:[1u8;32],initial_root:bytes32(root_0()),final_checkpoint:[3u8;32],final_root:bytes32(root_2()),
+        source_order:order_both(),checkpoints:[a,b],driver_receipts:[],final_rows:rows_2(),state:move state,
+        net:net_difference(rows_0(),rows_2()),accepted:2,fees:2,mass:[203,4072,2528],digest:[]}
+    let bytes=receipt_bytes(r)
+    assert bytes==both_bytes() && receipt_hash(bytes)==.Some(both_digest())
+}

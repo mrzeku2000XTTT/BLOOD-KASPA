@@ -1,0 +1,230 @@
+// Port of Rusty Kaspa v2.3.0 transaction isolation checks and non-contextual
+// mass with typed transaction fields. No scripts executed or UTXO lookups.
+// Reference: consensus/src/processes/transaction_validator/tx_validation_in_isolation.rs
+// and consensus/core/src/mass/mod.rs. Upstream license ISC.
+namespace kaspa.validation
+
+@derive(Copy, Eq)
+pub enum Commit { Sigops(u8), Budget(u16) }
+
+pub struct Input {
+    transaction_id: [u8;32],
+    index: u32,
+    signature_script: Vec<u8>,
+    sequence: u64,
+    commit: Commit
+}
+@derive(Copy)
+pub struct Covenant {
+    authorizing_input: u16,
+    id: [u8;32]
+}
+pub struct Output {
+    value: u64,
+    script_version: u16,
+    script: Vec<u8>,
+    covenant: Option<Covenant>
+}
+pub struct Tx {
+    version: u16,
+    inputs: Vec<Input>,
+    outputs: Vec<Output>,
+    lock_time: u64,
+    subnet: [u8;20],
+    gas: u64,
+    payload: Vec<u8>,
+    storage_mass: u64
+}
+@derive(Copy)
+pub struct Limits {
+    max_inputs: u64,
+    max_outputs: u64,
+    max_signature_script_len: u64,
+    max_script_public_key_len: u64,
+    coinbase_script_max_len: u64,
+    ghostdag_k: u16
+}
+@derive(Copy,Eq)
+pub enum Rule {
+    NoTxInputs,
+    TooManyInputs(u64,u64),
+    TooManyOutputs(u64,u64),
+    TooBigSignatureScript(u64,u64),
+    TooBigScriptPublicKey(u64,u64),
+    CoinbaseHasInputs(u64),
+    CoinbaseNonZeroMassCommitment,
+    CoinbaseTooManyOutputs(u64,u64),
+    CoinbaseScriptPublicKeyTooLong(u64),
+    TxOutZero(u64),
+    TxOutTooHigh(u64),
+    OutputsValueOverflow,
+    TotalTxOutTooHigh,
+    TxDuplicateInputs,
+    // Separate reason codes for upstream TxHasGas diagnostics.
+    GasBeforeToccata,
+    GasOnSystemSubnet,
+    SubnetworksDisabled,
+    UnknownTxVersion(u16),
+    SigopCountInV1(u64,u8),
+    ComputeBudgetInV0(u64,u16),
+    CovenantBindingInV0(u64),
+    MassOverflow
+}
+@derive(Copy,Eq)
+pub struct Masses {
+    estimated_size: u64,
+    compute_mass: u64,
+    transient_mass: u64
+}
+pub fn default_limits() -> Limits {
+    // Mainnet and TN10 share these current 10 BPS parameters in pinned v2.3.0.
+    Limits {max_inputs:1000,max_outputs:1000,max_signature_script_len:250000,max_script_public_key_len:10000,
+        coinbase_script_max_len:150,ghostdag_k:124}
+}
+fn max_sompi() -> u64 { 2900000000000000000 }
+fn zero_suffix(subnet:[u8;20], start:u64) -> bool {
+    for i in start..20 { if subnet[i] != 0 { return false } }
+    true
+}
+fn coinbase(tx:Tx) -> bool { tx.subnet[0] == 1 && zero_suffix(tx.subnet,1) }
+fn same_outpoint(a:Input,b:Input) -> bool {
+    if a.index != b.index { return false }
+    for i in 0..32 { if a.transaction_id[i] != b.transaction_id[i] { return false } }
+    true
+}
+
+// Same order of first rejection as reference isolation checker.
+pub fn validate(tx:Tx,limits:Limits) -> Result<(),Rule> {
+    let cb = coinbase(tx)
+    if !cb && tx.inputs.len() == 0 { return .Err(.NoTxInputs) }
+    if tx.inputs.len() > limits.max_inputs { return .Err(.TooManyInputs(tx.inputs.len(),limits.max_inputs)) }
+    for i in 0..tx.inputs.len() {
+        if tx.inputs[i].signature_script.len() > limits.max_signature_script_len {
+            return .Err(.TooBigSignatureScript(i,limits.max_signature_script_len))
+        }
+    }
+    if !cb && tx.outputs.len() > limits.max_outputs {
+        // Pinned Rust diagnostics pass max_tx_inputs as second field here.
+        return .Err(.TooManyOutputs(tx.outputs.len(),limits.max_inputs))
+    }
+    for i in 0..tx.outputs.len() {
+        if tx.outputs[i].script.len() > limits.max_script_public_key_len {
+            return .Err(.TooBigScriptPublicKey(i,limits.max_script_public_key_len))
+        }
+    }
+    if cb {
+        if tx.inputs.len() > 0 { return .Err(.CoinbaseHasInputs(tx.inputs.len())) }
+        if tx.storage_mass > 0 { return .Err(.CoinbaseNonZeroMassCommitment) }
+        let cap = limits.ghostdag_k.to_u64()+2
+        if tx.outputs.len() > cap { return .Err(.CoinbaseTooManyOutputs(tx.outputs.len(),cap)) }
+        for i in 0..tx.outputs.len() {
+            if tx.outputs[i].script.len() > limits.coinbase_script_max_len { return .Err(.CoinbaseScriptPublicKeyTooLong(i)) }
+        }
+    }
+    let total:u64 = 0
+    for i in 0..tx.outputs.len() {
+        let value = tx.outputs[i].value
+        if value == 0 { return .Err(.TxOutZero(i)) }
+        if value > max_sompi() { return .Err(.TxOutTooHigh(i)) }
+        if value > std.u64.MAX-total { return .Err(.OutputsValueOverflow) }
+        total += value
+        if total > max_sompi() { return .Err(.TotalTxOutTooHigh) }
+    }
+    // Pairwise check is simple and deterministic under the network count bounds.
+    // This does not attempt to duplicate Rust's hash-set algorithm/performance.
+    for i in 0..tx.inputs.len() {
+        for j in 0..i {
+            if same_outpoint(tx.inputs[i],tx.inputs[j]) { return .Err(.TxDuplicateInputs) }
+        }
+    }
+    let reserved = zero_suffix(tx.subnet,1)
+    if tx.gas != 0 {
+        if tx.version < 1 { return .Err(.GasBeforeToccata) }
+        if reserved { return .Err(.GasOnSystemSubnet) }
+    }
+    if reserved {
+        if tx.subnet[0] > 1 { return .Err(.SubnetworksDisabled) }
+    } else if tx.version < 1 || !zero_suffix(tx.subnet,4) {
+        return .Err(.SubnetworksDisabled)
+    }
+    if tx.version > 1 { return .Err(.UnknownTxVersion(tx.version)) }
+    if tx.version > 0 {
+        for i in 0..tx.inputs.len() {
+            if tx.inputs[i].commit is .Sigops(n) { return .Err(.SigopCountInV1(i,n)) }
+        }
+    } else {
+        for i in 0..tx.inputs.len() {
+            if tx.inputs[i].commit is .Budget(n) { return .Err(.ComputeBudgetInV0(i,n)) }
+        }
+        for i in 0..tx.outputs.len() {
+            if tx.outputs[i].covenant is .Some(_) { return .Err(.CovenantBindingInV0(i)) }
+        }
+    }
+    .Ok(())
+}
+
+// Rust estimated transaction size is a deterministic mass proxy, NOT wire
+// serialized bytes. Includes a legacy 32-byte payload-hash overhead even
+// though this is not the tx hash preimage encoding.
+fn estimate(tx:Tx) -> Option<u64> {
+    let size:u64 = 94
+    for input in tx.inputs {
+        let add:u64 = 52 + if tx.version >= 1 { 2 } else { 0 }
+        let .Some(a) = add_checked(add,input.signature_script.len()) else { return .None }
+        let .Some(b) = add_checked(size,a) else { return .None }
+        size = b
+    }
+    for out in tx.outputs {
+        let add:u64 = 18 + if out.covenant is .Some(_) { 34 } else { 0 }
+        let .Some(a) = add_checked(add,out.script.len()) else { return .None }
+        let .Some(b) = add_checked(size,a) else { return .None }
+        size = b
+    }
+    add_checked(size,tx.payload.len())
+}
+fn add_checked(a:u64,b:u64) -> Option<u64> {
+    if b > std.u64.MAX-a { return .None }
+    .Some(a+b)
+}
+fn mul_checked(a:u64,b:u64) -> Option<u64> {
+    if a != 0 && b > std.u64.MAX/a { return .None }
+    .Some(a*b)
+}
+
+fn calculate(tx:Tx,byte_factor:u64,script_factor:u64) -> Option<Masses> {
+    let .Some(size) = estimate(tx) else { return .None }
+    // The size estimate is still available for inspecting coinbase, but
+    // non-contextual consensus mass components are exactly zero.
+    if coinbase(tx) { return .Some(Masses {estimated_size:size,compute_mass:0,transient_mass:0}) }
+    let .Some(byte_mass) = mul_checked(size,byte_factor) else { return .None }
+    let spk_size:u64 = 0
+    for output in tx.outputs {
+        let .Some(a) = add_checked(2,output.script.len()) else { return .None }
+        let .Some(b) = add_checked(spk_size,a) else { return .None }
+        spk_size = b
+    }
+    let .Some(spk_mass) = mul_checked(spk_size,script_factor) else { return .None }
+    let commit_mass:u64 = 0
+    for input in tx.inputs {
+        let m = match input.commit {
+            .Sigops(n) => n.to_u64()*1000,
+            .Budget(n) => n.to_u64()*100
+        }
+        let .Some(sum) = add_checked(commit_mass,m) else { return .None }
+        commit_mass = sum
+    }
+    let .Some(a) = add_checked(byte_mass,spk_mass) else { return .None }
+    let .Some(compute) = add_checked(a,commit_mass) else { return .None }
+    let .Some(transient) = mul_checked(size,4) else { return .None }
+    .Some(Masses {estimated_size:size,compute_mass:compute,transient_mass:transient})
+}
+
+// The consensus formula is for the actual transaction as supplied (usually
+// signed). It cannot predict future signature bytes or establish sufficiency.
+// Validate isolation before mass so tagged fields are correct and bounded.
+pub fn noncontextual_masses(tx:Tx,limits:Limits,byte_factor:u64,script_factor:u64) -> Result<Masses,Rule> {
+    let check = validate(tx,limits)
+    if check is .Err(e) { return .Err(e) }
+    let .Some(m) = calculate(tx,byte_factor,script_factor) else { return .Err(.MassOverflow) }
+    .Ok(m)
+}

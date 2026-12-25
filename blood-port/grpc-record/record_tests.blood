@@ -1,0 +1,95 @@
+namespace kaspa.grpc_record
+
+fn fixture(payload: Vec<u8>, wire: Vec<u8>) -> bool {
+    let .Some(encoded) = frame_message(payload, MAX_P2P_PAYLOAD) else { return false }
+    if encoded != wire { return false }
+    let .Complete(n) = inspect_record(wire, 0, MAX_P2P_PAYLOAD) else { return false }
+    if n != wire.len() { return false }
+    let .Some(decoded) = deframe_exact(wire, MAX_P2P_PAYLOAD) else { return false }
+    decoded == payload
+}
+
+fn ramp(n: u64) -> Vec<u8> {
+    let data: Vec<u8> = []
+    for i in 0..n { data.push((i & 255).to_u8()) }
+    move data
+}
+
+// Independent harness supplies the header bytes; body is a deterministic ramp.
+fn ramp_fixture(n: u64, header: Vec<u8>) -> bool {
+    let payload = ramp(n)
+    let wire = header.clone()
+    for i in 0..n { wire.push(payload[i]) }
+    fixture(payload, wire)
+}
+
+test "empty record is a five byte frame, not empty input" {
+    assert fixture([], [0,0,0,0,0])
+    assert frame_message([], 0).is_some()
+    assert deframe_exact([0,0,0,0,0], 0).is_some()
+    assert deframe_exact([], 0).is_none()
+}
+test "opaque nonempty small record with binary octets" {
+    assert fixture([0,128,255], [0,0,0,0,3,0,128,255])
+}
+test "actual Kaspa Ping and Pong protobuf bodies" {
+    assert fixture([130,1,3,8,150,1], [0,0,0,0,6,130,1,3,8,150,1])
+    assert fixture([138,1,0], [0,0,0,0,3,138,1,0])
+}
+test "network byte order, two and three byte lengths" {
+    assert ramp_fixture(255, [0,0,0,0,255])
+    assert ramp_fixture(256, [0,0,0,1,0])
+    assert ramp_fixture(65535, [0,0,0,255,255])
+    assert ramp_fixture(65536, [0,0,1,0,0])
+}
+test "all truncation boundaries distinguish incomplete record" {
+    let full: Vec<u8> = [0,0,0,0,4,10,20,30,40]
+    let prefix: Vec<u8> = []
+    for i in 0..9 {
+        let .NeedMore(required) = inspect_record(prefix, 0, 4) else { assert false; return }
+        if i < 5 { assert required == 5 } else { assert required == 9 }
+        assert deframe_exact(prefix, 4).is_none()
+        prefix.push(full[i])
+    }
+    let .Complete(bytes) = inspect_record(prefix, 0, 4) else { assert false; return }
+    assert bytes == 9
+}
+test "coalesced records and a partial trailing record" {
+    let stream: Vec<u8> = [0,0,0,0,1,7, 0,0,0,0,0, 0,0,0,0,2,8]
+    let .Complete(a) = inspect_record(stream, 0, 2) else { assert false; return }
+    assert a == 6
+    let .Complete(b) = inspect_record(stream, a, 2) else { assert false; return }
+    assert b == 5
+    let .NeedMore(required) = inspect_record(stream, a+b, 2) else { assert false; return }
+    assert required == 7
+    assert deframe_exact(stream, 2).is_none()
+}
+test "limit equality accepted, one over rejected before body arrives" {
+    assert frame_message([1,2], 2).is_some()
+    assert frame_message([1,2], 1).is_none()
+    let .TooLarge(n) = inspect_record([0,0,0,0,2], 0, 1) else { assert false; return }
+    assert n == 2
+    let .NeedMore(required) = inspect_record([0,0,0,0,2], 0, 2) else { assert false; return }
+    assert required == 7
+}
+test "40 MiB ceiling and off-by-one without giant allocation" {
+    let .NeedMore(required) = inspect_record([0,2,128,0,0], 0, MAX_P2P_PAYLOAD) else { assert false; return }
+    assert required == 41943045
+    let .TooLarge(n) = inspect_record([0,2,128,0,1], 0, MAX_P2P_PAYLOAD) else { assert false; return }
+    assert n == 41943041
+    let .TooLarge(m) = inspect_record([0,255,255,255,255], 0, MAX_P2P_PAYLOAD) else { assert false; return }
+    assert m == 4294967295
+}
+test "compression flag one refused, other flag bytes malformed" {
+    assert inspect_record([1,0,0,0,0], 0, 10) is .UnsupportedCompression
+    assert inspect_record([2,0,0,0,0], 0, 10) is .InvalidFlag
+    assert inspect_record([255,0,0,0,0], 0, 10) is .InvalidFlag
+    assert deframe_exact([1,0,0,0,0], 10).is_none()
+}
+test "bad caller offset and policy rejected" {
+    assert inspect_record([0,0,0,0,0], 6, 10) is .InvalidOffset
+    assert inspect_record([0,0,0,0,0], 0, MAX_P2P_PAYLOAD+1) is .InvalidLimit
+    assert frame_message([], MAX_P2P_PAYLOAD+1).is_none()
+    let .NeedMore(required) = inspect_record([0,0,0,0,0], 5, 10) else { assert false; return }
+    assert required == 5
+}

@@ -1,0 +1,164 @@
+// Bounded, offline materialized UTXO state transition.
+namespace kaspa.utxostate
+
+pub const MAX_STATE_ROWS: u64 = 1024
+pub const MAX_SIDE_ROWS: u64 = 256
+pub const MAX_SCRIPT_BYTES: u64 = 65536
+pub const MAX_STATE_PAYLOAD: u64 = 8388608
+
+pub struct Record {
+    pub tx_id: Vec<u8>,
+    pub index: u32,
+    pub amount: u64,
+    pub script_version: u16,
+    pub script: Vec<u8>,
+    pub daa_score: u64,
+    pub coinbase: bool,
+    pub covenant_id: Option<Vec<u8>>
+}
+
+pub struct State { priv rows: Vec<Record> }
+
+pub struct Diff {
+    pub add: Vec<Record>,
+    pub remove: Vec<Record>
+}
+
+@derive(Copy)
+pub enum Error {
+    Limit,
+    MalformedRecord,
+    DuplicateState,
+    DuplicateRemoval,
+    DuplicateAddition,
+    MissingRemoval,
+    RemovalMismatch,
+    UnremovedOutput
+}
+
+priv fn valid(row: Record) -> bool {
+    if row.tx_id.len() != 32 || row.script.len() > MAX_SCRIPT_BYTES { return false }
+    if row.covenant_id is .Some(cid) { if cid.len() != 32 { return false } }
+    true
+}
+
+priv fn same_key(a: Record, b: Record) -> bool { a.index == b.index && a.tx_id == b.tx_id }
+
+priv fn same_record(a: Record, b: Record) -> bool {
+    same_key(a,b) && a.amount == b.amount && a.script_version == b.script_version &&
+    a.script == b.script && a.daa_score == b.daa_score &&
+    a.coinbase == b.coinbase && a.covenant_id == b.covenant_id
+}
+
+priv fn find(rows: [Record], tx_id: [u8], index: u32) -> Option<u64> {
+    for i in 0..rows.len() {
+        if rows[i].index == index && rows[i].tx_id == tx_id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn payload(row: Record) -> u64 {
+    // All callers invoke valid(row) first or receive a validated State.
+    let tail: u64 = 0
+    if row.covenant_id is .Some(cid) { tail = cid.len() }
+    row.tx_id.len() + row.script.len() + tail
+}
+
+priv fn duplicates(rows: [Record]) -> bool {
+    for i in 0..rows.len() {
+        for j in 0..i { if same_key(rows[i], rows[j]) { return true } }
+    }
+    false
+}
+
+pub fn from_rows(rows: [Record]) -> Result<State, Error> {
+    if rows.len() > MAX_STATE_ROWS { return .Err(.Limit) }
+    let total: u64 = 0
+    for i in 0..rows.len() {
+        if !valid(rows[i]) { return .Err(.MalformedRecord) }
+        total = total + payload(rows[i])
+        if total > MAX_STATE_PAYLOAD { return .Err(.Limit) }
+    }
+    if duplicates(rows) { return .Err(.DuplicateState) }
+    let owned: Vec<Record> = []
+    for i in 0..rows.len() { owned.push(rows[i].clone()) }
+    .Ok(State { rows: move owned })
+}
+
+pub fn count(state: State) -> u64 { state.rows.len() }
+
+pub fn get(state: State, tx_id: [u8], index: u32) -> Option<Record> {
+    if tx_id.len() != 32 { return .None }
+    let .Some(i) = find(state.rows, tx_id, index) else { return .None }
+    .Some(state.rows[i].clone())
+}
+
+// Extensional equality; order of rows is not a consensus property.
+pub fn equal(a: State, b: State) -> bool {
+    if count(a) != count(b) { return false }
+    for i in 0..a.rows.len() {
+        let .Some(j) = find(b.rows, a.rows[i].tx_id, a.rows[i].index) else { return false }
+        if !same_record(a.rows[i],b.rows[j]) { return false }
+    }
+    true
+}
+
+// Validate every remove/add against the immutable base, then build the new
+// snapshot. Explicit remove+add of the same outpoint is permitted for DAA
+// contextual changes. The base is never mutated, including on any refusal.
+priv fn transition(base: State, remove: [Record], add: [Record]) -> Result<State, Error> {
+    if remove.len() > MAX_SIDE_ROWS || add.len() > MAX_SIDE_ROWS { return .Err(.Limit) }
+
+    let diff_bytes: u64 = 0
+    for i in 0..remove.len() {
+        if !valid(remove[i]) { return .Err(.MalformedRecord) }
+        diff_bytes = diff_bytes + payload(remove[i])
+        if diff_bytes > MAX_STATE_PAYLOAD { return .Err(.Limit) }
+    }
+    for i in 0..add.len() {
+        if !valid(add[i]) { return .Err(.MalformedRecord) }
+        diff_bytes = diff_bytes + payload(add[i])
+        if diff_bytes > MAX_STATE_PAYLOAD { return .Err(.Limit) }
+    }
+
+    if duplicates(remove) { return .Err(.DuplicateRemoval) }
+    if duplicates(add) { return .Err(.DuplicateAddition) }
+
+    let total: u64 = 0
+    for i in 0..base.rows.len() { total = total + payload(base.rows[i]) }
+
+    for i in 0..remove.len() {
+        let row = remove[i]
+        let .Some(old) = find(base.rows,row.tx_id,row.index) else { return .Err(.MissingRemoval) }
+        if !same_record(row,base.rows[old]) { return .Err(.RemovalMismatch) }
+        // Unique removes and exact equality make this subtraction safe.
+        total = total - payload(row)
+    }
+
+    for i in 0..add.len() {
+        let row = add[i]
+        if find(base.rows,row.tx_id,row.index).is_some() &&
+           find(remove,row.tx_id,row.index).is_none() { return .Err(.UnremovedOutput) }
+        total = total + payload(row)
+        if total > MAX_STATE_PAYLOAD { return .Err(.Limit) }
+    }
+    if base.rows.len()-remove.len()+add.len() > MAX_STATE_ROWS { return .Err(.Limit) }
+
+    // Only now allocate the new snapshot; dropped rows cannot reappear
+    // unless add explicitly contains the same key with a correctly supplied old value.
+    let out: Vec<Record> = []
+    for i in 0..base.rows.len() {
+        if find(remove,base.rows[i].tx_id,base.rows[i].index).is_none() {
+            out.push(base.rows[i].clone())
+        }
+    }
+    for i in 0..add.len() { out.push(add[i].clone()) }
+    .Ok(State { rows: move out })
+}
+
+pub fn apply(base: State, diff: Diff) -> Result<State,Error> {
+    transition(base,diff.remove,diff.add)
+}
+pub fn revert(current: State, diff: Diff) -> Result<State,Error> {
+    transition(current,diff.add,diff.remove)
+}

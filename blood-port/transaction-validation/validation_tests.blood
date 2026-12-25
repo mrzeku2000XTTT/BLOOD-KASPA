@@ -1,0 +1,273 @@
+namespace kaspa.validation
+
+fn input_at(index:u32) -> Input {
+    Input {transaction_id:[0u8;32],index,signature_script:[],sequence:0,commit:.Sigops(1)}
+}
+fn base_output() -> Output {
+    Output {value:100000000,script_version:0,script:[1,2,3],covenant:.None}
+}
+fn base() -> Tx {
+    Tx {version:0,inputs:[input_at(0)],outputs:[base_output()],lock_time:0,subnet:[0u8;20],gas:0,payload:[],storage_mass:0}
+}
+fn cb() -> Tx {
+    let tx = base()
+    tx.subnet[0]=1
+    tx.inputs.clear()
+    tx
+}
+fn zeros(n:u64) -> Vec<u8> {
+    let b:Vec<u8>=[]
+    for i in 0..n { b.push(0) }
+    b
+}
+fn small_limits() -> Limits {
+    // Intentional custom test settings, not defaults.
+    Limits {max_inputs:2,max_outputs:3,max_signature_script_len:5,max_script_public_key_len:5,coinbase_script_max_len:3,ghostdag_k:1}
+}
+
+test "pinned 10 BPS default parameters" {
+    let l=default_limits()
+    assert l.max_inputs==1000 && l.max_outputs==1000 && l.max_signature_script_len==250000
+    assert l.max_script_public_key_len==10000 && l.coinbase_script_max_len==150 && l.ghostdag_k==124
+}
+test "ordinary transaction in isolation only" {
+    let t=base()
+    assert validate(t,default_limits()) is .Ok(_)
+    // A zero output count is not rejected by isolation alone; not asserting
+    // spend validity. Likewise a non-zero script version isn't checked here.
+    t.outputs.clear()
+    assert validate(t,default_limits()) is .Ok(_)
+    let o=base_output()
+    o.script_version=65535
+    t.outputs.push(move o)
+    assert validate(t,default_limits()) is .Ok(_)
+}
+test "normal requires an input" {
+    let t=base()
+    t.inputs.clear()
+    assert validate(t,default_limits()) is .Err(.NoTxInputs)
+}
+test "input and output count boundary and precedence" {
+    let t=base()
+    t.inputs.push(input_at(1))
+    t.outputs.push(base_output())
+    t.outputs.push(base_output())
+    assert validate(t,small_limits()) is .Ok(_)
+    t.outputs.push(base_output())
+    assert validate(t,small_limits()) is .Err(.TooManyOutputs(4,2))
+    t.inputs.push(input_at(2))
+    assert validate(t,small_limits()) is .Err(.TooManyInputs(3,2))
+}
+test "input and output scripts exact bound and first failing index" {
+    let t=base()
+    t.inputs.push(input_at(1))
+    t.inputs[0].signature_script=zeros(5)
+    t.outputs.push(base_output())
+    t.outputs[1].script=zeros(5)
+    assert validate(t,small_limits()) is .Ok(_)
+    t.outputs[1].script.push(0)
+    assert validate(t,small_limits()) is .Err(.TooBigScriptPublicKey(1,5))
+    t.inputs[1].signature_script=zeros(6)
+    assert validate(t,small_limits()) is .Err(.TooBigSignatureScript(1,5))
+}
+test "coinbase no inputs, zero committed mass" {
+    let t=cb()
+    assert validate(t,small_limits()) is .Ok(_)
+    t.storage_mass=1
+    assert validate(t,small_limits()) is .Err(.CoinbaseNonZeroMassCommitment)
+    t.inputs.push(input_at(1))
+    assert validate(t,small_limits()) is .Err(.CoinbaseHasInputs(1))
+}
+test "coinbase output count uses K+2 and coinbase-specific script bound" {
+    let t=cb()
+    let l=small_limits()
+    l.max_outputs=1
+    t.outputs.push(base_output())
+    t.outputs.push(base_output())
+    assert validate(t,l) is .Ok(_)
+    t.outputs[1].script.push(0)
+    assert validate(t,l) is .Err(.CoinbaseScriptPublicKeyTooLong(1))
+    t.outputs.push(base_output())
+    assert validate(t,l) is .Err(.CoinbaseTooManyOutputs(4,3))
+}
+test "coinbase ordinary script bound precedes coinbase-specific bound" {
+    let t=cb()
+    t.outputs[0].script=zeros(6)
+    assert validate(t,small_limits()) is .Err(.TooBigScriptPublicKey(0,5))
+}
+test "individual value zero and MAX_SOMPI boundary" {
+    let t=base()
+    t.outputs[0].value=0
+    assert validate(t,default_limits()) is .Err(.TxOutZero(0))
+    t.outputs[0].value=2900000000000000000
+    assert validate(t,default_limits()) is .Ok(_)
+    t.outputs[0].value=2900000000000000001
+    assert validate(t,default_limits()) is .Err(.TxOutTooHigh(0))
+    t.outputs[0].value=std.u64.MAX
+    assert validate(t,default_limits()) is .Err(.TxOutTooHigh(0))
+}
+test "aggregate payout exact maximum and excess" {
+    let t=base()
+    t.outputs[0].value=2899999999999999999
+    let o=base_output()
+    o.value=1
+    t.outputs.push(move o)
+    assert validate(t,default_limits()) is .Ok(_)
+    t.outputs[1].value=2
+    assert validate(t,default_limits()) is .Err(.TotalTxOutTooHigh)
+}
+test "duplicate exact outpoint rejected independent of scripts or sequence" {
+    let t=base()
+    let other=input_at(0)
+    other.sequence=999
+    other.signature_script.push(1)
+    t.inputs.push(move other)
+    assert validate(t,default_limits()) is .Err(.TxDuplicateInputs)
+}
+test "duplicates distinguished by ID and index" {
+    let t=base()
+    let other=input_at(0)
+    other.transaction_id[0]=42
+    t.inputs.push(move other)
+    t.inputs.push(input_at(1))
+    assert validate(t,default_limits()) is .Ok(_)
+    t.inputs.push(input_at(0))
+    assert validate(t,default_limits()) is .Err(.TxDuplicateInputs)
+}
+test "duplicates follow output value check precedes gas" {
+    let t=base()
+    t.inputs.push(input_at(0))
+    t.gas=1
+    t.outputs[0].value=0
+    assert validate(t,default_limits()) is .Err(.TxOutZero(0))
+    t.outputs[0].value=1
+    assert validate(t,default_limits()) is .Err(.TxDuplicateInputs)
+}
+test "gas field and reserved system subnets" {
+    let t=base()
+    t.gas=1
+    assert validate(t,default_limits()) is .Err(.GasBeforeToccata)
+    t.version=1; t.inputs[0].commit=.Budget(2)
+    assert validate(t,default_limits()) is .Err(.GasOnSystemSubnet)
+    t.subnet[1]=1
+    assert validate(t,default_limits()) is .Ok(_)
+    t.subnet[19]=1
+    assert validate(t,default_limits()) is .Err(.SubnetworksDisabled)
+}
+test "reserved subnetwork IDs only native/coinbase" {
+    let t=base()
+    for i in 2..256 {
+        t.subnet[0]=i.to_u8()
+        assert validate(t,default_limits()) is .Err(.SubnetworksDisabled)
+    }
+    t.version=1; t.inputs[0].commit=.Budget(0)
+    for i in 2..256 {
+        t.subnet[0]=i.to_u8()
+        assert validate(t,default_limits()) is .Err(.SubnetworksDisabled)
+    }
+    t.subnet[0]=0
+    assert validate(t,default_limits()) is .Ok(_)
+    let coin=cb()
+    coin.version=1
+    assert validate(coin,default_limits()) is .Ok(_)
+}
+test "user lane requires v1 and 16-byte zero suffix" {
+    let t=base()
+    t.subnet[3]=7
+    assert validate(t,default_limits()) is .Err(.SubnetworksDisabled)
+    t.version=1; t.inputs[0].commit=.Budget(0)
+    t.subnet[0]=255
+    assert validate(t,default_limits()) is .Ok(_)
+    t.subnet[4]=1
+    assert validate(t,default_limits()) is .Err(.SubnetworksDisabled)
+}
+test "version and commitment tags, including explicitly present zero" {
+    let t=base()
+    t.inputs[0].commit=.Budget(0)
+    assert validate(t,default_limits()) is .Err(.ComputeBudgetInV0(0,0))
+    t.version=1
+    assert validate(t,default_limits()) is .Ok(_)
+    t.inputs[0].commit=.Sigops(0)
+    assert validate(t,default_limits()) is .Err(.SigopCountInV1(0,0))
+    t.version=2
+    assert validate(t,default_limits()) is .Err(.UnknownTxVersion(2))
+}
+test "version zero covenant rejected, version one binding presence allowed only structurally" {
+    let t=base()
+    t.outputs[0].covenant=.Some(Covenant {authorizing_input:65535,id:[8u8;32]})
+    assert validate(t,default_limits()) is .Err(.CovenantBindingInV0(0))
+    t.version=1; t.inputs[0].commit=.Budget(0)
+    // Header/UTXO contextual covenant checks are purposefully not here.
+    assert validate(t,default_limits()) is .Ok(_)
+}
+test "non-contextual mass exact ordinary vector" {
+    let t=base()
+    // 94 fixed + 52 input + 21 output = 167; output SPK contributes 5 bytes;
+    // compute=167+50+1000, transient=167*4.
+    let .Ok(m)=noncontextual_masses(t,default_limits(),1,10) else { assert false; return }
+    assert m.estimated_size==167 && m.compute_mass==1217 && m.transient_mass==668
+}
+test "non-contextual mass v1 covenant and larger scripts" {
+    let t=base()
+    t.version=1
+    t.inputs[0].commit=.Budget(5)
+    t.inputs[0].signature_script=zeros(66)
+    t.outputs[0].script=zeros(34)
+    t.outputs[0].covenant=.Some(Covenant {authorizing_input:0,id:[42u8;32]})
+    t.payload=zeros(8)
+    let .Ok(m)=noncontextual_masses(t,default_limits(),1,10) else { assert false; return }
+    // 94 + 54 + 66 + (18+34+34) + 8 = 308.
+    assert m.estimated_size==308 && m.compute_mass==1168 && m.transient_mass==1232
+}
+test "coinbase non-contextual masses zero but estimate meaningful" {
+    let t=cb()
+    let .Ok(m)=noncontextual_masses(t,default_limits(),1,10) else { assert false; return }
+    assert m.estimated_size==115 && m.compute_mass==0 && m.transient_mass==0
+}
+test "mass rejects wrong tag or invalid transaction without a number" {
+    let t=base()
+    t.inputs[0].commit=.Budget(0)
+    assert noncontextual_masses(t,default_limits(),1,10) is .Err(.ComputeBudgetInV0(0,0))
+    t.inputs[0].commit=.Sigops(1)
+    t.outputs[0].value=0
+    assert noncontextual_masses(t,default_limits(),1,10) is .Err(.TxOutZero(0))
+}
+test "mass rejects overflow with caller factors" {
+    let t=base()
+    assert noncontextual_masses(t,default_limits(),std.u64.MAX,10) is .Err(.MassOverflow)
+    assert noncontextual_masses(t,default_limits(),1,std.u64.MAX) is .Err(.MassOverflow)
+    // each term fits but final sum does not.
+    assert noncontextual_masses(t,default_limits(),std.u64.MAX/167,std.u64.MAX/5) is .Err(.MassOverflow)
+}
+
+// Projection of upstream v2.3.0 valid_tx from validate_tx_in_isolation_test,
+// retaining the version, widths, counts, values, lengths and commit tag that
+// isolation/noncontextual mass actually consume. Synthetic zero script bytes:
+// intentionally no validation or reproduction of any real signatures.
+test "reference isolation fixture shape with independent estimated mass" {
+    let t=base()
+    t.inputs[0].signature_script=zeros(140)
+    t.inputs[0].sequence=std.u64.MAX
+    t.inputs[0].commit=.Sigops(0)
+    t.outputs[0].value=0x2123e300
+    t.outputs[0].script=zeros(25)
+    let o=base_output()
+    o.value=0x108e20f00
+    o.script=zeros(25)
+    t.outputs.push(move o)
+    let l=default_limits()
+    l.max_inputs=10; l.max_outputs=15
+    assert validate(t,l) is .Ok(_)
+    let .Ok(m)=noncontextual_masses(t,l,1,10) else { assert false; return }
+    assert m.estimated_size==372 && m.compute_mass==912 && m.transient_mass==1488
+    t.subnet[0]=3
+    assert validate(t,l) is .Err(.SubnetworksDisabled)
+}
+
+test "default coinbase K plus two outputs boundary" {
+    let t=cb()
+    for i in 1..126 { t.outputs.push(base_output()) }
+    assert validate(t,default_limits()) is .Ok(_)
+    t.outputs.push(base_output())
+    assert validate(t,default_limits()) is .Err(.CoinbaseTooManyOutputs(127,126))
+}

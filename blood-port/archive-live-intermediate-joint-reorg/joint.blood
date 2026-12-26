@@ -1,0 +1,199 @@
+// Original scope4 IBD milestones, now one immutable joint generation for
+// selected-chain physical maps AND existing 16-shard state manifests.
+// Same local map keys/WAL and 104-page partition as verified full map;
+// no full5000 Proof substitution or current admission capability.
+namespace kaspa.archive_shards
+pub const JOINT_FORWARD:u64=40
+pub const JOINT_PAGES:u64=104
+pub const JOINT_CAP:u64=5001
+pub const JOINT_LEN:u64=5040
+pub struct JointRef{pub row:u64,pub id:Vec<u8>}
+pub struct JointEntry{pub revision:u64,pub count:u64,pub digest:Vec<u8>,pub length:u64}
+pub struct JointMarker{pub revision:u64,pub row:u64,pub source:Vec<u8>,pub receipt:Vec<u8>,pub state_generation:Vec<u8>,pub checkpoint:Vec<u8>,pub path_pin:Vec<u8>,pub previous:Vec<u8>,pub highest:u64,pub entries:Vec<JointEntry>}
+priv struct JointPlan{priv marker:JointMarker,priv bytes:Vec<u8>,priv objects:Vec<Option<Vec<u8>>>,priv images:Vec<Vec<u8>>,priv removals:Vec<u64>,priv additions:Vec<u64>}
+pub struct JointMilestones{priv base:VirtualMilestones,priv chains:Vec<Vec<JointRef>>,priv groups:Vec<Vec<Vec<kaspa.persist.Row>>>,priv joint:Vec<JointPlan>}
+pub struct JointStatus{pub state:MilestoneStatus,pub marker:JointMarker,pub generation:Vec<u8>,pub map_images:Vec<Vec<u8>>,pub map_removed:Vec<u64>,pub map_added:Vec<u64>,pub changed_pages:u64,pub removed_ids_absent:bool,pub archival_only:bool,pub current_admission_allowed:bool}
+pub struct JointArchiveView{priv status:JointStatus,priv pages:Vec<kaspa.persist.Snapshot>,priv bytes:Vec<u8>}
+pub struct JointCurrent{priv impossible:Vec<u8>}
+priv fn joint_key(tag:u8,v:[u8])->Vec<u8>{let a:Vec<u8>=[tag];put(mut a,v);a}
+priv fn joint_index_bytes(n:u64)->Vec<u8>{let a:Vec<u8>=[];le(mut a,n,8);a}
+priv fn joint_groups(v:[JointRef])->Option<Vec<Vec<kaspa.persist.Row>>>{
+ if v.len()==0||v.len()>JOINT_CAP||v[0].row!=0{return .None}
+ let g:Vec<Vec<kaspa.persist.Row>>=[];for _ in 0..JOINT_PAGES{g.push([])}
+ for i in 0..v.len(){
+  let r=v[i];if r.id.len()!=32||(i>0&&r.row<=v[i-1].row){return .None}
+  let a=i/128;let b=JOINT_FORWARD+(r.id[0]>>2).to_u64();let n=joint_index_bytes(i)
+  if g[b].len()>=kaspa.persist.MAX_ROWS{return .None}
+  g[a].push(kaspa.persist.Row{key:joint_key(20,n),value:r.id.clone()});g[b].push(kaspa.persist.Row{key:joint_key(21,r.id),value:move n})
+ }
+ g[0].push(kaspa.persist.Row{key:[22],value:joint_index_bytes(v.len()-1)})
+ for i in 0..JOINT_PAGES{let q=g[i].clone();q.sort_by(order);if !(kaspa.persist.initial(q) is .Ok){return .None};g[i]=move q}
+ .Some(move g)
+}
+priv fn joint_marker(m:JointMarker)->Vec<u8>{
+ let b=cp(b"KBVJMAP1");le(mut b,m.revision,8);le(mut b,m.row,8)
+ for v in [m.source.clone(),m.receipt.clone(),m.state_generation.clone(),m.checkpoint.clone(),m.path_pin.clone(),m.previous.clone()]{put(mut b,v)}
+ le(mut b,m.highest,8)
+ for e in m.entries{le(mut b,e.revision,8);le(mut b,e.count,2);put(mut b,e.digest);le(mut b,e.length,4)}
+ let d=sha(b);put(mut b,d);b
+}
+priv fn joint_parse(b:[u8])->Option<JointMarker>{
+ if b.len()!=JOINT_LEN||b[0..8]!=b"KBVJMAP1"||sha(b[0..JOINT_LEN-32])!=b[JOINT_LEN-32..JOINT_LEN]{return .None}
+ let rev=get(b,8,8);let row=get(b,16,8);let high=get(b,216,8);let route=milestone_route()
+ if rev>=route.len()||row!=route[rev]||high>=JOINT_CAP||high>row||(rev==0)!=(b[184..216]==zero()){return .None}
+ for i in 0..5{if b[24+32*i..56+32*i]==zero(){return .None}}
+ let entries:Vec<JointEntry>=[];let forward:u64=0;let reverse:u64=0
+ for i in 0..JOINT_PAGES{
+  let at=224+i*46;let r=get(b,at,8);let c=get(b,at+8,2);let n=get(b,at+42,4)
+  if r>rev||c>kaspa.persist.MAX_ROWS||n<65||n>MAX_OBJECT{return .None}
+  if i<JOINT_FORWARD{
+   let start=i*128;let exact=if start>high{0u64}else{let remain=high-start+1;if remain<128{remain}else{128u64}}
+   if c!=exact+(if i==0{1u64}else{0u64}){return .None};forward+=c
+  }else{reverse+=c}
+  entries.push(JointEntry{revision:r,count:c,digest:cp(b[at+10..at+42]),length:n})
+ }
+ if forward!=high+2||reverse!=high+1{return .None}
+ .Some(JointMarker{revision:rev,row:row,source:cp(b[24..56]),receipt:cp(b[56..88]),state_generation:cp(b[88..120]),checkpoint:cp(b[120..152]),path_pin:cp(b[152..184]),previous:cp(b[184..216]),highest:high,entries:move entries})
+}
+priv fn joint_entry_eq(a:JointEntry,b:JointEntry)->bool{a.revision==b.revision&&a.count==b.count&&a.digest==b.digest&&a.length==b.length}
+priv fn joint_plan(base:VirtualMilestones,source:[u8],rev:u64,chain:[JointRef],groups:Vec<Vec<kaspa.persist.Row>>,old_groups:Option<Vec<Vec<kaspa.persist.Row>>>,prior:Option<JointPlan>)->Result<JointPlan,Error>{
+ if rev>=base.plans.len()||groups.len()!=JOINT_PAGES||chain.len()==0||chain[chain.len()-1].row!=base.paths[rev].row||source.len()!=32{return .Err(.Authority)}
+ let entries:Vec<JointEntry>=[];let objects:Vec<Option<Vec<u8>>>=[];let images:Vec<Vec<u8>>=[];let rem:Vec<u64>=[];let add:Vec<u64>=[];let prev=zero()
+ if prior is .Some(p){if rev!=p.marker.revision+1||old_groups.is_none(){return .Err(.Identity)};prev=sha(p.bytes)}else if rev!=0||old_groups.is_some(){return .Err(.Authority)}
+ for i in 0..JOINT_PAGES{
+  let local:u64=0;let raw:Vec<u8>=[]
+  if prior is .Some(p){
+   let .Some(old)=old_groups else{return .Err(.Authority)}
+   let e=p.marker.entries[i];let d=batch(old[i],groups[i]);rem.push(d.remove.len());add.push(d.add.len())
+   let .Some(b)=image(old[i],e.revision) else{return .Err(.Row)}
+   if sha(kaspa.persist.encode(b))!=p.images[i]{return .Err(.Identity)}
+   if d.remove.len()==0&&d.add.len()==0{
+    entries.push(e.clone());objects.push(.None);images.push(p.images[i].clone());continue
+   }
+   if e.revision==std.u64.MAX{return .Err(.Bounds)};local=e.revision+1
+   let .Ok(f)=kaspa.journal.encode_frame(b,e.revision,d) else{return .Err(.Journal)}
+   let wal=kaspa.journal.wal_header(b);put(mut wal,f.frame);raw=bundle(b,wal)
+  }else{
+   rem.push(0);add.push(0);let .Some(b)=image(groups[i],0) else{return .Err(.Row)};raw=bundle(b,kaspa.journal.wal_header(b))
+  }
+  let .Some(s)=recover(raw,local) else{return .Err(.Journal)}
+  let .Some(want)=image(groups[i],local) else{return .Err(.Row)}
+  let enc=kaspa.persist.encode(want);if kaspa.persist.encode(s)!=enc{return .Err(.Identity)}
+  entries.push(JointEntry{revision:local,count:groups[i].len(),digest:sha(raw),length:raw.len()});images.push(sha(enc));objects.push(.Some(move raw))
+ }
+ let m=JointMarker{revision:rev,row:base.paths[rev].row,source:cp(source),receipt:base.receipt.clone(),state_generation:sha(base.plans[rev].manifest),checkpoint:base.checkpoint_pins[rev].clone(),path_pin:base.paths[rev].pin.clone(),previous:move prev,highest:chain.len()-1,entries:move entries}
+ let bytes=joint_marker(m);if !(joint_parse(bytes) is .Some){return .Err(.Corrupt)}
+ .Ok(JointPlan{marker:move m,bytes:move bytes,objects:move objects,images:move images,removals:move rem,additions:move add})
+}
+// The prior actual IBD body Proof + exact IbdRange are mandatory. No raw
+// map/state, caller-supplied root or other FullProof is accepted here.
+pub fn joint_milestones(p:kaspa.archive_ibd_gate.Proof,r:IbdRange)->Result<JointMilestones,Error>{
+ let base=virtual_milestones(p,r)?;let h=kaspa.archive_ibd_gate.verified_history(p);let report=kaspa.archive_ibd_gate.report(p)
+ let chains:Vec<Vec<JointRef>>=[];let groups:Vec<Vec<Vec<kaspa.persist.Row>>>=[];let plans:Vec<JointPlan>=[]
+ for rev in 0..base.plans.len(){
+  let row=base.paths[rev].row;let .Some(path)=kaspa.archive_history.selected_chain(h,row) else{return .Err(.Authority)}
+  let .Some(pin)=milestone_path_pin(h,path) else{return .Err(.Authority)}
+  if pin!=base.paths[rev].pin{return .Err(.Identity)}
+  let chain:Vec<JointRef>=[]
+  for i in 0..path.len(){let .Some(b)=kaspa.archive_history.block(h,path[i]) else{return .Err(.Authority)};chain.push(JointRef{row:path[i],id:b.id.clone()})}
+  let .Some(g)=joint_groups(chain) else{return .Err(.Row)}
+  let q=joint_plan(base,report.source_pin,rev,chain,g,if rev==0{.None}else{.Some(groups[rev-1].clone())},if rev==0{.None}else{.Some(plans[rev-1].clone())})?
+  plans.push(q);chains.push(chain);groups.push(g)
+ }
+ .Ok(JointMilestones{base:move base,chains:move chains,groups:move groups,joint:move plans})
+}
+priv fn joint_map_object(prefix:str,e:JointEntry)->Result<Vec<u8>,Error> needs {std.sys.Fs}{
+ let .Some(f)=path(prefix,"chain-page-",e.digest) else{return .Err(.Path)}
+ let raw=read(f,MAX_OBJECT)?;if raw.len()!=e.length||sha(raw)!=e.digest{return .Err(.Corrupt)};.Ok(move raw)
+}
+priv fn joint_by_height_raw(v:[kaspa.persist.Snapshot],n:u64,highest:u64)->Option<Vec<u8>>{if n>highest||v.len()!=JOINT_PAGES{return .None};kaspa.persist.get(v[n/128],joint_key(20,joint_index_bytes(n)))}
+priv fn joint_by_id_raw(v:[kaspa.persist.Snapshot],id:[u8],highest:u64)->Option<u64>{
+ if id.len()!=32||v.len()!=JOINT_PAGES{return .None};let k=kaspa.persist.get(v[JOINT_FORWARD+(id[0]>>2).to_u64()],joint_key(21,id))?
+ if k.len()!=8{return .None};let n=get(k,0,8);if joint_by_height_raw(v,n,highest)!=.Some(cp(id)){return .None};.Some(n)
+}
+priv fn joint_load(prefix:str,j:JointMilestones,rev:u64)->Result<JointArchiveView,Error> needs {std.sys.Fs}{
+ if rev>=j.joint.len(){return .Err(.Bounds)};let p=j.joint[rev]
+ let .Some(f)=path(prefix,"joint-manifest-",sha(p.bytes)) else{return .Err(.Path)}
+ let saved=read(f,JOINT_LEN)?;if saved!=p.bytes{return .Err(.Corrupt)};let .Some(m)=joint_parse(saved) else{return .Err(.Corrupt)}
+ let sp=j.base.plans[rev];if sha(sp.manifest)!=m.state_generation||m.receipt!=j.base.receipt||m.checkpoint!=j.base.checkpoint_pins[rev]||m.path_pin!=j.base.paths[rev].pin||m.row!=sp.mark.row||m.highest+1!=j.chains[rev].len(){return .Err(.Identity)}
+ let a=load(prefix,sp.manifest,j.base.witnesses[rev])?;let state=milestone_disk(j.base,a,rev)?
+ let pages:Vec<kaspa.persist.Snapshot>=[];let changed:u64=0
+ for i in 0..JOINT_PAGES{
+  let e=m.entries[i];let raw=joint_map_object(prefix,e)?
+  if p.objects[i] is .Some(x){if raw!=x{return .Err(.Corrupt)};changed+=1}
+  else{if rev==0||!joint_entry_eq(e,j.joint[rev-1].marker.entries[i]){return .Err(.Corrupt)}}
+  let .Some(s)=recover(raw,e.revision) else{return .Err(.Journal)};let .Some(exact)=image(j.groups[rev][i],e.revision) else{return .Err(.Row)}
+  let enc=kaspa.persist.encode(s);if kaspa.persist.count(s)!=e.count||enc!=kaspa.persist.encode(exact)||sha(enc)!=p.images[i]{return .Err(.Corrupt)}
+  pages.push(move s)
+ }
+ if kaspa.persist.get(pages[0],[22])!=.Some(joint_index_bytes(m.highest)){return .Err(.Identity)}
+ for i in 0..j.chains[rev].len(){let id=j.chains[rev][i].id;if joint_by_height_raw(pages,i,m.highest)!=.Some(id.clone())||joint_by_id_raw(pages,id,m.highest)!=.Some(i){return .Err(.Identity)}}
+ if joint_by_height_raw(pages,m.highest+1,m.highest).is_some(){return .Err(.Identity)}
+ if rev>0{
+  if m.previous!=sha(j.joint[rev-1].bytes)||sp.mark.previous!=j.joint[rev-1].marker.state_generation{return .Err(.Identity)}
+  for row in j.base.paths[rev].removed{
+   let found=false
+   for z in j.chains[rev-1]{if z.row==row{if joint_by_id_raw(pages,z.id,m.highest).is_some(){return .Err(.Identity)};found=true}}
+   if !found{return .Err(.Identity)}
+  }
+ }
+ let status=JointStatus{state:move state,marker:move m,generation:sha(p.bytes),map_images:p.images.clone(),map_removed:p.removals.clone(),map_added:p.additions.clone(),changed_pages:changed,removed_ids_absent:true,archival_only:true,current_admission_allowed:false}
+ .Ok(JointArchiveView{status:move status,pages:move pages,bytes:p.bytes.clone()})
+}
+priv fn joint_pointer(prefix:str)->Result<Option<Vec<u8>>,Error> needs {std.sys.Fs}{
+ let .Some(f)=pointer(prefix) else{return .Err(.Path)};let st=try std.sys.Fs.lstat(f)
+ if st is .Err(e){if e.kind is .NotFound{return .Ok(.None)};return .Err(.Missing)}
+ let b=read(f,JOINT_LEN)?;if joint_parse(b).is_none(){return .Err(.Corrupt)};.Ok(.Some(move b))
+}
+pub fn joint_reopen(prefix:str,j:JointMilestones)->Result<Vec<JointStatus>,Error> needs {std.sys.Fs}{
+ let .Some(b)=joint_pointer(prefix)? else{return .Ok([])};let .Some(m)=joint_parse(b) else{return .Err(.Corrupt)}
+ if m.revision>=j.joint.len()||b!=j.joint[m.revision].bytes{return .Err(.Identity)}
+ let out:Vec<JointStatus>=[];for i in 0..m.revision+1{let a=joint_load(prefix,j,i)?;out.push(a.status.clone())}
+ if joint_pointer(prefix)?!=.Some(b.clone()){return .Err(.Stale)};.Ok(move out)
+}
+// Exactly one physical active marker, old state-only manifest is immutable
+// content only. Existing scope3/4 readers and writers refuse joint pointer.
+priv fn joint_stage(prefix:str,j:JointMilestones,rev:u64,partial:bool)->Result<(),Error> needs {std.sys.Fs}{
+ if rev>=j.joint.len(){return .Err(.Bounds)};let p=j.joint[rev]
+ stage(prefix,j.base.plans[rev],SHARDS)?
+ for i in 0..JOINT_PAGES{if p.objects[i] is .Some(raw){let .Some(f)=path(prefix,"chain-page-",p.marker.entries[i].digest) else{return .Err(.Path)};immutable(f,raw)?;if partial{return .Ok(())}}}
+ if partial{return .Err(.Bounds)}
+ let .Some(f)=path(prefix,"joint-manifest-",sha(p.bytes)) else{return .Err(.Path)};immutable(f,p.bytes)
+}
+priv fn joint_publish(prefix:str,j:JointMilestones,rev:u64,before:Option<Vec<u8>>)->Result<JointStatus,Error> needs {std.sys.Fs}{
+ if joint_pointer(prefix)?!=before{return .Err(.Stale)}
+ joint_stage(prefix,j,rev,false)?;let v=joint_load(prefix,j,rev)?
+ if joint_pointer(prefix)?!=before{return .Err(.Stale)}
+ let .Some(f)=pointer(prefix) else{return .Err(.Path)}
+ if (try std.sys.Fs.write_durable(f,v.bytes.clone(),std.os.SyncMode.Stable)) is .Err{return .Err(.CommitUnknown)}
+ let .Some(raw)=joint_pointer(prefix)? else{return .Err(.CommitUnknown)};if raw!=v.bytes{return .Err(.CommitUnknown)}
+ .Ok(v.status.clone())
+}
+pub fn joint_seed(prefix:str,j:JointMilestones)->Result<JointStatus,Error> needs {std.sys.Fs}{
+ let now=joint_reopen(prefix,j)?;if now.len()==1{return .Ok(now[0].clone())};if now.len()!=0{return .Err(.Existing)}
+ joint_publish(prefix,j,0,.None)
+}
+pub fn joint_commit(prefix:str,j:JointMilestones,rev:u64)->Result<JointStatus,Error> needs {std.sys.Fs}{
+ if rev==0||rev>=j.joint.len(){return .Err(.Bounds)}
+ let now=joint_reopen(prefix,j)?;if now.len()==rev+1{return .Ok(now[rev].clone())};if now.len()!=rev{return .Err(.Stale)}
+ joint_publish(prefix,j,rev,.Some(j.joint[rev-1].bytes.clone()))
+}
+// Actual process-death lab only at scope4 g2 reorg. Both stages leave the
+// old joint pointer; one after new state objects + first changed map page,
+// another after full successor immutable joint manifest; no publication.
+pub fn joint_stage_reorg(prefix:str,j:JointMilestones,partial:bool)->Result<JointStatus,Error> needs {std.sys.Fs}{
+ let before=joint_reopen(prefix,j)?;if before.len()!=2{return .Err(.Stale)}
+ joint_stage(prefix,j,2,partial)?;if !partial{let _=joint_load(prefix,j,2)?}
+ let after=joint_reopen(prefix,j)?;if after.len()!=2||after[1].generation!=before[1].generation{return .Err(.Stale)}
+ .Ok(after[1].clone())
+}
+// Generation-pinned read-only opaque map view from the same proof and store.
+pub fn joint_archive_view(prefix:str,j:JointMilestones,rev:u64,pin:[u8],active:bool)->Result<JointArchiveView,Error> needs {std.sys.Fs}{
+ if rev>=j.joint.len()||pin!=sha(j.joint[rev].bytes){return .Err(.Identity)}
+ let now=joint_reopen(prefix,j)?;if rev>=now.len()||(active&&rev+1!=now.len()){return .Err(.Stale)}
+ joint_load(prefix,j,rev)
+}
+pub fn joint_view_status(v:JointArchiveView)->JointStatus{v.status.clone()}
+pub fn joint_by_height(v:JointArchiveView,n:u64)->Option<Vec<u8>>{joint_by_height_raw(v.pages,n,v.status.marker.highest)}
+pub fn joint_by_id(v:JointArchiveView,id:[u8])->Option<u64>{joint_by_id_raw(v.pages,id,v.status.marker.highest)}
+pub fn joint_request_current(_j:JointMilestones)->Result<JointCurrent,Error>{.Err(.Authority)}

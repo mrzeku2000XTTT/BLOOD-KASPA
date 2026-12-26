@@ -1,0 +1,64 @@
+// Same-running original actual SMT+depth+virtual gate remains before joint
+// map+UTXO staging. One new joint pointer, no legacy state pointer write.
+namespace kaspa.archive_complete
+priv struct MilestoneResult{state:kaspa.archive_shards.JointStatus,report:str}
+priv fn json_nums(a:[u64])->str{let out="";for i in 0..a.len(){if i>0{out="${out},"};out="${out}${a[i]}"};"[${out}]"}
+priv fn json_hashes(a:[Vec<u8>])->str{let out="";for i in 0..a.len(){if i>0{out="${out},"};out="${out}${q(a[i])}"};"[${out}]"}
+priv fn joint_fields(s:kaspa.archive_shards.JointStatus)->str{
+ let m=s.marker
+ "\"jointGeneration\":${q(s.generation)},\"jointPrevious\":${q(m.previous)},\"stateGeneration\":${q(m.state_generation)},\"chainSource\":${q(m.source)},\"pathPin\":${q(m.path_pin)},\"highest\":${m.highest},\"mapImageDigests\":${json_hashes(s.map_images)},\"mapRemoved\":${json_nums(s.map_removed)},\"mapAdded\":${json_nums(s.map_added)},\"changedMapPages\":${s.changed_pages},\"removedIdsAbsent\":${s.removed_ids_absent}"
+}
+priv fn state_fields(s:kaspa.archive_shards.IbdStatus)->str{
+ let m=s.marker
+ "\"archiveScope\":${m.scope},\"revision\":${m.revision},\"row\":${m.row},\"id\":${q(m.id)},\"root\":${q(m.root)},\"sequence\":${q(m.sequence)},\"count\":${m.count},\"previous\":${q(m.previous)},\"digest\":${q(s.digest)},\"proofReceipt\":${q(s.proof_receipt)},\"checkpointPin\":${q(s.checkpoint_pin)},\"verifiedDiskRoot\":${q(s.verified_disk_root)},\"canonicalRows\":${s.canonical_rows},\"imageDigests\":${json_hashes(s.image_digests)},\"archivalOnly\":true,\"currentAdmissionAllowed\":false,\"activeCurrentStateWriteAllowed\":false"
+}
+priv fn milestone_status(s:kaspa.archive_shards.JointStatus)->str{
+ let p=s.state.path
+ "{${state_fields(s.state.physical)},${joint_fields(s)},\"common\":${p.common},\"removed\":${json_nums(p.removed)},\"added\":${json_nums(p.added)},\"localComplement\":${p.local_complement}}"
+}
+priv fn milestone_state_json(s:kaspa.archive_shards.JointStatus)->str{"{\"scope\":\"archival skip-PoW joint virtual milestone journal only\",${state_fields(s.state.physical)},${joint_fields(s)}}"}
+priv fn check_milestone(s:kaspa.archive_shards.JointStatus,rev:u64)->bool{
+ let rows=[206u64,256,257,319,320];let p=s.state.physical;let m=s.marker
+ rev<rows.len()&&p.marker.scope==4&&p.marker.revision==rev&&p.marker.row==rows[rev]&&s.state.path.row==rows[rev]&&
+ p.proof_receipt.len()==32&&p.verified_disk_root==p.marker.root&&p.canonical_rows==p.marker.count&&p.archival_only&&!p.current_admission_allowed&&!p.active_current_state_write_allowed&&s.state.path.local_complement==(rev==3)&&
+ m.revision==rev&&m.row==rows[rev]&&m.state_generation==p.digest&&m.checkpoint==p.checkpoint_pin&&m.receipt==p.proof_receipt&&m.path_pin==s.state.path.pin&&m.entries.len()==104&&s.map_images.len()==104&&s.map_removed.len()==104&&s.map_added.len()==104&&s.removed_ids_absent&&s.archival_only&&!s.current_admission_allowed
+}
+priv fn run_virtual_milestones(prefix:str,c:Complete,virt:VirtualJoin,pause:u8)->Result<MilestoneResult,Error> needs {std.sys.Fs,std.sys.Stdio}{
+ let z=report(c)
+ if !z.verified_archive_only||z.current_admission_allowed||z.active_current_state_write_allowed||
+ !eqhex(virt.identity,b"c33705e0ad3eed7e7add4135d06780fea60d37f3ec722c2b84cefec97884b3ca")||
+ !eqhex(virt.pin,b"a4427c0de9f0d3fdf062753fcf4e586fd15833df7d7a6ce3ee93fb34a6a0eb4d")||pause>2{return .Err(.Binding)}
+ let .Ok(route)=kaspa.archive_shards.joint_milestones(c.body,c.range) else{return .Err(.Storage)}
+ if !(kaspa.archive_shards.joint_request_current(route) is .Err(.Authority)){return .Err(.CurrentUnavailable)}
+ let .Ok(statuses)=kaspa.archive_shards.joint_reopen(prefix,route) else{return .Err(.Storage)}
+ if statuses.len()>5||(pause>0&&statuses.len()>2){return .Err(.Binding)}
+ if statuses.len()==0{
+  let .Ok(s)=kaspa.archive_shards.joint_seed(prefix,route) else{return .Err(.Storage)}
+  if !check_milestone(s,0){return .Err(.Storage)};statuses.push(s)
+ }
+ for rev in 0..statuses.len(){if !check_milestone(statuses[rev],rev){return .Err(.Storage)}}
+ for rev in statuses.len()..5{
+  if pause>0&&rev==2{
+   let .Ok(s)=kaspa.archive_shards.joint_stage_reorg(prefix,route,pause==1) else{return .Err(.Storage)}
+   if !check_milestone(s,1)||s.generation!=statuses[1].generation{return .Err(.Storage)}
+   let _=paused("LIVE JOINT DURABLE BARRIER ${milestone_status(s)}")
+   return .Err(.Storage)
+  }
+  let .Ok(s)=kaspa.archive_shards.joint_commit(prefix,route,rev) else{return .Err(.Storage)}
+  if !check_milestone(s,rev)||s.marker.previous!=statuses[rev-1].generation||s.state.physical.marker.previous!=statuses[rev-1].state.physical.digest{return .Err(.Storage)}
+  statuses.push(s)
+ }
+ let .Ok(finals)=kaspa.archive_shards.joint_reopen(prefix,route) else{return .Err(.Storage)}
+ if finals.len()!=5||statuses.len()!=5{return .Err(.Storage)}
+ let out=""
+ for rev in 0..5{if !check_milestone(finals[rev],rev)||milestone_status(finals[rev])!=milestone_status(statuses[rev]){return .Err(.Storage)};if rev>0{out="${out},"};out="${out}${milestone_status(finals[rev])}"}
+ let high=finals[4]
+ if high.state.physical.marker.id!=z.high||high.state.physical.marker.root!=z.high_root||high.state.physical.marker.sequence!=z.high_sequence||high.state.physical.canonical_rows!=422{return .Err(.Storage)}
+ // Native actual sealed reader verifies old selected tip was removed and
+ // new selected tip is exact; no physical inverse route invented.
+ let .Ok(active)=kaspa.archive_shards.joint_archive_view(prefix,route,4,high.generation,true) else{return .Err(.Storage)}
+ let .Ok(old)=kaspa.archive_shards.joint_archive_view(prefix,route,3,finals[3].generation,false) else{return .Err(.Storage)}
+ let id=finals[3].state.physical.marker.id
+ if kaspa.archive_shards.joint_by_height(active,high.marker.highest)!=.Some(z.high.clone())||kaspa.archive_shards.joint_by_id(active,z.high)!=.Some(high.marker.highest)||kaspa.archive_shards.joint_by_id(active,id).is_some()||kaspa.archive_shards.joint_by_id(old,id)!=.Some(finals[3].marker.highest)||!(kaspa.archive_shards.joint_archive_view(prefix,route,3,finals[3].generation,true) is .Err(.Stale)){return .Err(.Storage)}
+ .Ok(MilestoneResult{state:high.clone(),report:"{\"scope\":\"archival skip-PoW joint virtual milestone journal only\",\"route\":[206,256,257,319,320],\"statuses\":[${out}],\"activeJoint\":${q(high.generation)},\"currentAdmissionAllowed\":false}"})
+}

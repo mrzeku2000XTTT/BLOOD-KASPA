@@ -1,0 +1,50 @@
+// Independent native requester. Plan supplies only exact outbound bytes and
+// expected inbound digest/schema/route/count, never received response bytes.
+namespace kaspa.archive_on_demand_requester
+priv fn hex(a:[u8])->str{let b=std.text.Builder.new();for x in a{b.push_hex(x.to_u64(),2,.Lower)};b.finish()}
+priv fn cp(a:[u8])->Vec<u8>{let b:Vec<u8>=[];b.push_bytes(a);move b}
+priv fn mark(s:str) needs {std.sys.Stdio} fails {std.sys.IoError}{std.sys.Stdio.write_out(s)?}
+priv fn num(a:[u8],at:u64,n:u64)->u64{let x:u64=0;for i in 0..n{x|=a[at+i].to_u64()<<(8*i)};x}
+priv struct Item{send:bool,raw:Vec<u8>,field:u32,route:u32,count:u64,hash:Vec<u8>}
+priv struct Recipe{status:u64,items:Vec<Item>}
+priv fn recipe(a:[u8])->Option<Recipe>{
+ if a.len()<13||a.len()>16384||a[0..8]!=b"KBAODP01"{return .None};let status=a[8].to_u64();let count=num(a,9,2);if count==0||count>80||(status!=0&&status!=3&&status!=8&&status!=12){return .None}
+ let i:u64=11;let rows:Vec<Item>=[]
+ for k in 0..count{
+  if i>=a.len(){return .None};let kind=a[i];i+=1
+  if kind==0{if a.len()-i<4{return .None};let n=num(a,i,4);i+=4;if n==0||n>4096||n>a.len()-i{return .None};let w=cp(a[i..i+n]);i+=n;if kaspa.archive_on_demand.decode(w).is_none(){return .None};rows.push(Item{send:true,raw:move w,field:0,route:0,count:0,hash:[]})}
+  else if kind==1{if a.len()-i<42{return .None};let f=num(a,i,4).to_u32();let r=num(a,i+4,4).to_u32();let n=num(a,i+8,2);let hash=cp(a[i+10..i+42]);i+=42;if f!=2&&f!=41&&f!=43{return .None};rows.push(Item{send:false,raw:[],field:f,route:r,count:n,hash:move hash})}
+  else{return .None}
+ };if i!=a.len()||!rows[0].send{return .None};.Some(Recipe{status:status,items:move rows})
+}
+priv fn recv(mut ch:grpc.Channel,rx:grpc.CallReceiver)->Vec<u8> needs {std.sys.Net,std.sys.Poll,std.sys.Clock} fails {grpc.Status}{let .Some(r)=grpc.Channel.recv(mut ch,rx)? else{fail grpc.Status.internal("early archive read end")};move r}
+priv fn handshake(mut ch:grpc.Channel,tx:grpc.CallSender,rx:grpc.CallReceiver)->bool needs {std.sys.Net,std.sys.Poll,std.sys.Clock} fails {grpc.Status}{
+ let .Some(v)=kaspa.archive_on_demand.version(false,std.sys.Clock.wall().ns/1000000) else{return false};grpc.Channel.send(mut ch,tx,v)?;let vv=false;let aa=false
+ for i in 0..2{let .Some(m)=kaspa.peerhandshake.decode_message(recv(mut ch,rx)?) else{return false};if m is .Version(r){if vv||!kaspa.archive_on_demand.gate(r,true){return false};vv=true;grpc.Channel.send(mut ch,tx,kaspa.peerhandshake.encode_verack())?}else if m is .Verack{if aa{return false};aa=true}else{return false}}
+ if !vv||!aa||!(kaspa.peerhandshake.decode_message(recv(mut ch,rx)?) is .Some(.Ready)){return false};grpc.Channel.send(mut ch,tx,kaspa.peerhandshake.encode_ready())?
+ if recv(mut ch,rx)?!=kaspa.archive_on_demand.ping(false,kaspa.archive_on_demand.CHALLENGE){return false};grpc.Channel.send(mut ch,tx,kaspa.archive_on_demand.ping(true,kaspa.archive_on_demand.CHALLENGE))?;true
+}
+priv fn check(item:Item,raw:[u8])->bool{
+ if cp(std.crypto.sha256(raw))!=item.hash{return false};let .Some(m)=kaspa.archive_on_demand.decode(raw) else{return false};if m.payload_field!=item.field||m.request_id!=0||m.response_id!=item.route{return false}
+ if m.payload_field==41{let .Some(h)=kaspa.peerheader.decode_headers_chunk(m.payload) else{return false};return h.len()==item.count&&h.len()>0}
+ if m.payload_field==2{let .Some(b)=kaspa.peerblockbody.decode_block(m.payload) else{return false};return b.body.transactions.len()==item.count&&b.body.hash_merkle_root==b.header.header.hash_merkle_root}
+ m.payload_field==43&&m.payload.len()==0&&item.count==0
+}
+priv fn exchange(mut ch:grpc.Channel,plan:Recipe)->bool needs {std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Stdio,std.sys.Process} fails {grpc.Status,std.sys.IoError}{
+ let pair=grpc.Channel.bidi_stream(mut ch,kaspa.archive_on_demand.PATH,grpc.CallOptions.default().with_timeout_ms(20000))?;let tx=pair.0;let rx=pair.1
+ if !handshake(mut ch,tx,rx)?{return false};mark("ONDEMAND HANDSHAKE 11 matched_pong=true PID ${std.sys.Process.pid()}\n")?
+ for i in plan.items{
+  if i.send{grpc.Channel.send(mut ch,tx,i.raw.clone())?;mark("EVENT send ${hex(i.raw)}\n")?}
+  else{let raw=recv(mut ch,rx)?;if !check(i,raw){return false};mark("EVENT recv ${hex(raw)}\n")?}
+ }
+ if plan.status==0{grpc.Channel.half_close(mut ch,tx)?;let done=grpc.Channel.recv(mut ch,rx)?;grpc.Channel.release(mut ch,rx);if done.is_some(){return false}}
+ else{let e:Option<grpc.Status>=try{let _=grpc.Channel.recv(mut ch,rx)?;.None}catch{err=>.Some(err)};grpc.Channel.release(mut ch,rx);let .Some(x)=e else{return false};if (plan.status==3&&x.code!=.InvalidArgument)||(plan.status==8&&x.code!=.ResourceExhausted)||(plan.status==12&&x.code!=.Unimplemented){return false}}
+ mark("ONDEMAND CLOSED status=${plan.status} PID ${std.sys.Process.pid()}\n")?;true
+}
+priv fn port(s:str)->Option<u16>{if s.len()==0||s.len()>5{return .None};let n:u64=0;for i in 0..s.len(){let c=s.byte(i);if c<48||c>57{return .None};n=n*10+(c-48).to_u64()};if n<1024||n>65535{return .None};.Some(n.to_u16())}
+priv fn run(p:u16,path:str)->u8 needs {std.sys.Fs,std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Random,http.HostLookup,std.sys.Stdio,std.sys.Process}{
+ let .Ok(raw)=try std.sys.Fs.read_regular_bounded_nofollow(path,16384) else{return 2};let .Some(plan)=recipe(raw.view_of()) else{return 2}
+ let ch:grpc.Channel=try{let cfg=grpc.ChannelConfig.cleartext("127.0.0.1",p)?.with_private_ips().with_connect_timeout_ms(2000).with_default_timeout_ms(20000).with_envelope_limits(grpc.EnvelopeLimits{max_send_message_bytes:kaspa.archive_on_demand.LIMIT,max_recv_message_bytes:kaspa.archive_on_demand.LIMIT}).with_queue_limits(128,4194304);grpc.Channel.open(move cfg)?}catch{e=>{std.sys.Stdio.eprintln("archive reader channel: $e");return 2}}
+ let ok=try{exchange(mut ch,plan)?}catch{grpc.Status{message,..}=>{std.sys.Stdio.eprintln("archive reader exchange: ${message}");false},_=>{std.sys.Stdio.eprintln("archive reader I/O failure");false}};grpc.Channel.close(move ch);if ok{0}else{1}
+}
+pub fn main()->u8 needs {std.sys.Env}{let .Some(p)=std.sys.Env.arg(0) else{return 3};let .Some(f)=std.sys.Env.arg(1) else{return 3};if std.sys.Env.arg(2).is_some(){return 3};let .Some(n)=port(p) else{return 3};provide{http.LiteralLookup,std.sys.Host}{run(n,f)}}

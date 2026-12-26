@@ -1,0 +1,206 @@
+// Local archived fixture pool lifecycle bound to the actual canonical durable
+// UTXO marker and original ChildProofs. Same package as prior mempool so
+// read-only state checks can use sealed pool internals; no current issuer,
+// network, signing, live admission, or new storage implementation.
+namespace kaspa.mempool_validation
+
+pub const TRACKED_LIMIT:u64=32
+pub const ARCHIVE_PATH_LIMIT:u64=4
+@derive(Copy,Eq)
+pub enum TrackedState{ReadyFixture,OrphanFixture,AcceptedInObservedArchive,RejectedOnRecheck}
+@derive(Copy)
+pub enum LifecycleError{
+ Disk(kaspa.archive_indexed_disk.Error),Availability(kaspa.utxo_availability.Error),
+ Policy(Rule),WrongProof,StaleHead,Identity,Limit,DuplicateTracked,Invariant
+}
+pub struct TrackedView{
+ pub id:[u8;32],pub full_hash:[u8;32],pub stage:TrackedState,
+ pub fee:Option<u64>,pub mass:Option<u64>,pub missing:Vec<kaspa.utxo_availability.Key>,pub refusal:Option<Rule>,
+ pub observed_archive_full:Option<[u8;32]>
+}
+priv struct Tracked{candidate:Candidate,view:TrackedView}
+pub struct ArchiveMemSession{
+ priv path:str,priv witness:kaspa.archive_indexed_disk.Witness,
+ priv bound:kaspa.historical_indexed.Bound,priv full:kaspa.utxo_availability.FullState,
+ priv pool:Pool,priv proof_path:Vec<kaspa.historical_indexed.ChildProof>,
+ priv generation:Vec<u8>,priv revision:u64,priv tracked:Vec<Tracked>
+}
+pub struct ArchiveMemReport{
+ pub row:u64,pub block_id:[u8;32],pub root:Vec<u8>,pub persisted_utxo_count:u64,pub generation:Vec<u8>,pub revision:u64,
+ pub observed_acceptance_intervals:u64,pub observed_accepted_count:u64,
+ pub tracked:Vec<TrackedView>,pub ready:u64,pub orphan:u64,pub accepted_tracked:u64,pub rejected_tracked:u64,
+ pub archive_only:bool,pub current_admission:bool,pub pool_persisted:bool
+}
+priv struct DiskView{active:kaspa.archive_indexed_disk.Active,state:kaspa.utxo_availability.FullState}
+priv fn bound_equal(a:kaspa.historical_indexed.Bound,b:kaspa.historical_indexed.Bound)->bool{
+ kaspa.historical_indexed.at(a)==kaspa.historical_indexed.at(b)&&kaspa.historical_indexed.block_id(a)==kaspa.historical_indexed.block_id(b)&&
+ kaspa.historical_indexed.root(a)==kaspa.historical_indexed.root(b)&&kaspa.historical_indexed.count(a)==kaspa.historical_indexed.count(b)&&
+ kaspa.historical_indexed.daa(a)==kaspa.historical_indexed.daa(b)
+}
+priv fn edge(p:kaspa.historical_indexed.ChildProof,parent:kaspa.historical_indexed.Bound,child:kaspa.historical_indexed.Bound)->bool{
+ if !bound_equal(kaspa.historical_indexed.child_bound(p),child){return false}
+ let .Some(s)=kaspa.historical_indexed.source_receipt(p,0) else{return false}
+ s.row==kaspa.historical_indexed.at(parent)&&s.id==kaspa.historical_indexed.block_id(parent)
+}
+priv fn marker_bound(a:kaspa.archive_indexed_disk.Active,b:kaspa.historical_indexed.Bound)->bool{
+ let m=kaspa.archive_indexed_disk.marker(a)
+ m.row==kaspa.historical_indexed.at(b)&&m.id==vb(kaspa.historical_indexed.block_id(b))&&m.root==kaspa.historical_indexed.root(b)&&m.count==kaspa.historical_indexed.count(b)
+}
+priv fn load_disk(path:str,w:kaspa.archive_indexed_disk.Witness,b:kaspa.historical_indexed.Bound)->Result<DiskView,LifecycleError> needs {std.sys.Fs}{
+ let actual=kaspa.archive_indexed_disk.reopen(path,w)
+ let a=match actual{.Ok(x)=>x,.Err(e)=>return .Err(.Disk(e))}
+ if !marker_bound(a,b){return .Err(.Identity)}
+ let x=kaspa.archive_indexed_disk.restore_index(a)
+ let idx=match x{.Ok(i)=>i,.Err(e)=>return .Err(.Disk(e))}
+ let aa=kaspa.utxo_availability.archive_anchor(b)
+ let anchor=match aa{.Ok(q)=>q,.Err(e)=>return .Err(.Availability(e))}
+ // Real disk restored canonical typed UTXOs are the input; no use of a
+ // supplied arbitrary known-root list and no UTXO availability inference.
+ let q=kaspa.utxo_availability.verify_complete(anchor,kaspa.historical_indexed.index_rows(idx))
+ let s=match q{.Ok(v)=>v,.Err(e)=>return .Err(.Availability(e))}
+ .Ok(DiskView{active:move a,state:move s})
+}
+priv fn check_head(s:ArchiveMemSession)->Result<(),LifecycleError> needs {std.sys.Fs}{
+ let q=kaspa.archive_indexed_disk.reopen(s.path,s.witness)
+ let .Ok(a)=q else{return .Err(.StaleHead)}
+ let m=kaspa.archive_indexed_disk.marker(a)
+ if !marker_bound(a,s.bound)||m.revision!=s.revision||kaspa.archive_indexed_disk.active_digest(a)!=s.generation{return .Err(.StaleHead)}
+ .Ok(())
+}
+priv fn fresh_pool(b:kaspa.historical_indexed.Bound,s:kaspa.utxo_availability.FullState,policy:Policy,proofs:[kaspa.historical_indexed.ChildProof])->Result<Pool,LifecycleError>{
+ if proofs.len()==0||proofs.len()>ARCHIVE_PATH_LIMIT{return .Err(.WrongProof)}
+ if !bound_equal(kaspa.historical_indexed.child_bound(proofs[proofs.len()-1]),b){return .Err(.WrongProof)}
+ let q=new_fixture_pool(b,s,policy)
+ let p=match q{.Ok(v)=>v,.Err(e)=>return .Err(.Policy(e))}
+ for i in 0..proofs.len(){
+  let proof=proofs[i]
+  if i>0&&!edge(proof,kaspa.historical_indexed.child_bound(proofs[i-1]),kaspa.historical_indexed.child_bound(proof)){return .Err(.WrongProof)}
+  // This is the observed archive acceptance registry along sealed proof
+  // intervals only. It is not all past transaction membership.
+  for j in 0..kaspa.historical_indexed.source_count(proof){
+   let .Some(sr)=kaspa.historical_indexed.source_receipt(proof,j) else{return .Err(.WrongProof)}
+   for t in sr.accepted{let id=vb(t.id);if p.accepted.contains(id){return .Err(.WrongProof)};p.accepted.insert(move id,true)}
+  }
+ }
+ .Ok(p)
+}
+priv fn accepted_full(proofs:[kaspa.historical_indexed.ChildProof],id:[u8;32])->Option<[u8;32]>{
+ for p in proofs{
+  for j in 0..kaspa.historical_indexed.source_count(p){
+   let sr=kaspa.historical_indexed.source_receipt(p,j)?
+   for t in sr.accepted{if t.id==id{return .Some(t.full_hash)}}
+  }
+ };.None
+}
+priv fn from_outcome(c:Candidate,o:Outcome)->TrackedView{
+ let f:Option<u64>=.None;let m:Option<u64>=.None
+ if o.rank is .Some(r){f=.Some(r.fee);m=.Some(r.mass)}
+ TrackedView{id:c.id,full_hash:c.full,stage:if o.disposition==Disposition.ReadyFixture{.ReadyFixture}else{.OrphanFixture},
+ fee:f,mass:m,missing:o.missing.clone(),refusal:.None,observed_archive_full:.None}
+}
+priv fn terminal(c:Candidate,stage:TrackedState,reason:Option<Rule>)->TrackedView{
+ TrackedView{id:c.id,full_hash:c.full,stage:stage,fee:.None,mass:.None,missing:[],refusal:reason,observed_archive_full:.None}
+}
+// Sanity-check all tracked states against actual bounded pool contents,
+// conflict owner maps, byte accounting and acceptance registry.
+priv fn invariant(s:ArchiveMemSession)->bool{
+ if s.tracked.len()>TRACKED_LIMIT||s.pool.root!=kaspa.historical_indexed.root(s.bound)||s.pool.anchor_id!=kaspa.historical_indexed.block_id(s.bound){return false}
+ let seen:std.BTreeMap<Vec<u8>,bool>=std.BTreeMap.new()
+ let ready:u64=0;let orphans:u64=0;let bytes:u64=0;let own:u64=0;let own_orphans:u64=0
+ for t in s.tracked{
+  let id=vb(t.candidate.id)
+  if seen.contains(id)||t.view.id!=t.candidate.id||t.view.full_hash!=t.candidate.full{return false}
+  seen.insert(id.clone(),true)
+  match t.view.stage{
+   .ReadyFixture=>{
+    let .Some(v)=s.pool.ready.get_cloned(id) else{return false}
+    if s.pool.accepted.contains(id)||s.pool.orphans.contains(id)||v.candidate.full!=t.candidate.full||v.candidate.raw!=t.candidate.raw||
+     t.view.fee!=.Some(v.rank.fee)||t.view.mass!=.Some(v.rank.mass)||t.view.missing.len()!=0||t.view.observed_archive_full.is_some(){return false}
+    for i in v.candidate.tx.inputs{if s.pool.owners.get_cloned(key_bytes(i))!=.Some(id.clone()){return false};own+=1}
+    bytes+=v.candidate.raw.len();ready+=1
+   }
+   .OrphanFixture=>{
+    let .Some(v)=s.pool.orphans.get_cloned(id) else{return false}
+    if s.pool.accepted.contains(id)||s.pool.ready.contains(id)||v.candidate.full!=t.candidate.full||v.candidate.raw!=t.candidate.raw||
+     t.view.fee.is_some()||t.view.mass.is_some()||t.view.missing!=v.missing||v.missing.len()==0||t.view.observed_archive_full.is_some(){return false}
+    for i in v.candidate.tx.inputs{if s.pool.orphan_owners.get_cloned(key_bytes(i))!=.Some(id.clone()){return false};own_orphans+=1}
+    bytes+=v.candidate.raw.len();orphans+=1
+   }
+   .AcceptedInObservedArchive=>{
+    if !s.pool.accepted.contains(id)||s.pool.ready.contains(id)||s.pool.orphans.contains(id)||t.view.refusal.is_some()||t.view.observed_archive_full.is_none()||t.view.observed_archive_full!=accepted_full(s.proof_path,t.candidate.id){return false}
+   }
+   .RejectedOnRecheck=>{
+    if s.pool.accepted.contains(id)||s.pool.ready.contains(id)||s.pool.orphans.contains(id)||t.view.refusal.is_none()||t.view.observed_archive_full.is_some(){return false}
+   }
+  }
+ }
+ ready==s.pool.ready.len()&&orphans==s.pool.orphans.len()&&bytes==s.pool.bytes&&own==s.pool.owners.len()&&own_orphans==s.pool.orphan_owners.len()
+}
+pub fn open_archive_mem(path:str,w:kaspa.archive_indexed_disk.Witness,initial:kaspa.historical_indexed.ChildProof,policy:Policy)->Result<ArchiveMemSession,LifecycleError> needs {std.sys.Fs}{
+ let b=kaspa.historical_indexed.child_bound(initial)
+ let disk=load_disk(path,w,b)?
+ let marker=kaspa.archive_indexed_disk.marker(disk.active)
+ let proofs:Vec<kaspa.historical_indexed.ChildProof>=[initial.clone()]
+ let p=fresh_pool(b,disk.state,policy,proofs)?
+ let s=ArchiveMemSession{path:path.clone(),witness:w.clone(),bound:move b,full:move disk.state,pool:move p,proof_path:move proofs,
+ generation:kaspa.archive_indexed_disk.active_digest(disk.active),revision:marker.revision,tracked:[]}
+ if !invariant(s){return .Err(.Invariant)}
+ .Ok(s)
+}
+pub fn observe_archive_mem(s:ArchiveMemSession,raw:[u8])->Result<ArchiveMemSession,LifecycleError> needs {std.sys.Fs}{
+ check_head(s)?
+ if s.tracked.len()>=TRACKED_LIMIT{return .Err(.Limit)}
+ let q=prepare(raw);let c=match q{.Ok(v)=>v,.Err(e)=>return .Err(.Policy(e))}
+ for t in s.tracked{if t.candidate.id==c.id{return .Err(.DuplicateTracked)}}
+ let z=submit_fixture(s.pool,s.bound,s.full,c,Options{allow_orphan:true,rbf:.Forbidden})
+ let t=match z{.Ok(v)=>v,.Err(e)=>return .Err(.Policy(e))}
+ let next=s.clone();next.pool=next_pool(t)
+ next.tracked.push(Tracked{candidate:c.clone(),view:from_outcome(c,outcome(t))})
+ if !invariant(next){return .Err(.Invariant)}
+ .Ok(move next)
+}
+// Only following an already committed, linked durable generation, exact
+// matching actual selected ChildProof; no storage write performed here.
+pub fn recheck_archive_mem(s:ArchiveMemSession,next_w:kaspa.archive_indexed_disk.Witness,next_b:kaspa.historical_indexed.Bound,proof:kaspa.historical_indexed.ChildProof)->Result<ArchiveMemSession,LifecycleError> needs {std.sys.Fs}{
+ let disk=load_disk(s.path,next_w,next_b)?
+ let m=kaspa.archive_indexed_disk.marker(disk.active)
+ if s.revision==std.u64.MAX||m.revision!=s.revision+1||m.previous!=s.generation||kaspa.archive_indexed_disk.active_digest(disk.active)==s.generation{return .Err(.StaleHead)}
+ let old=kaspa.archive_indexed_disk.reopen_generation(s.path,s.generation,s.witness)
+ let .Ok(prior)=old else{return .Err(.StaleHead)}
+ if !marker_bound(prior,s.bound)||kaspa.archive_indexed_disk.marker(prior).revision!=s.revision{return .Err(.StaleHead)}
+ let path=s.proof_path.clone()
+ if edge(proof,s.bound,next_b){
+  if path.len()>=ARCHIVE_PATH_LIMIT{return .Err(.Limit)}
+  path.push(proof.clone())
+ }else if edge(proof,next_b,s.bound){
+  if path.len()<2||!edge(path[path.len()-1],next_b,s.bound){return .Err(.WrongProof)}
+  if (try path.pop()) is .Err{return .Err(.WrongProof)}
+ }else{return .Err(.WrongProof)}
+ let p=fresh_pool(next_b,disk.state,s.pool.policy,path)?
+ let tracked:Vec<Tracked>=[]
+ for old in s.tracked{
+  let c=old.candidate
+  let v=terminal(c,.RejectedOnRecheck,.Some(.UnsupportedContext))
+  if p.accepted.contains(vb(c.id)){v=terminal(c,.AcceptedInObservedArchive,.None);v.observed_archive_full=accepted_full(path,c.id)}
+  else{
+   let q=submit_fixture(p,next_b,disk.state,c,Options{allow_orphan:true,rbf:.Forbidden})
+   match q{.Ok(t)=>{p=next_pool(t);v=from_outcome(c,outcome(t))},.Err(e)=>{v=terminal(c,.RejectedOnRecheck,.Some(e))}}
+  }
+  tracked.push(Tracked{candidate:c.clone(),view:move v})
+ }
+ let next=ArchiveMemSession{path:s.path.clone(),witness:next_w.clone(),bound:next_b.clone(),full:move disk.state,
+ pool:move p,proof_path:move path,generation:kaspa.archive_indexed_disk.active_digest(disk.active),revision:m.revision,tracked:move tracked}
+ if !invariant(next){return .Err(.Invariant)}
+ check_head(next)?
+ .Ok(next)
+}
+pub fn inspect_archive_mem(s:ArchiveMemSession)->Result<ArchiveMemReport,LifecycleError> needs {std.sys.Fs}{
+ check_head(s)?
+ if !invariant(s){return .Err(.Invariant)}
+ let v:Vec<TrackedView>=[];let a:u64=0;let r:u64=0
+ for t in s.tracked{v.push(t.view.clone());if t.view.stage==TrackedState.AcceptedInObservedArchive{a+=1};if t.view.stage==TrackedState.RejectedOnRecheck{r+=1}}
+ .Ok(ArchiveMemReport{row:kaspa.historical_indexed.at(s.bound),block_id:kaspa.historical_indexed.block_id(s.bound),root:kaspa.historical_indexed.root(s.bound),
+ persisted_utxo_count:kaspa.utxo_availability.full_count(s.full),generation:s.generation.clone(),revision:s.revision,
+ observed_acceptance_intervals:s.proof_path.len(),observed_accepted_count:s.pool.accepted.len(),tracked:move v,ready:s.pool.ready.len(),orphan:s.pool.orphans.len(),accepted_tracked:a,rejected_tracked:r,
+ archive_only:true,current_admission:false,pool_persisted:false})
+}

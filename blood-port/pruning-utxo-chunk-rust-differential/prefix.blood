@@ -1,0 +1,101 @@
+// Pure prefix arithmetic/physical row review, no DB, trust, or publication.
+// Arbitrary partitions are diagnostic. Wire completion must independently
+// pass the strict existing pruningwire observer's exact sender protocol.
+namespace kaspa.utxo_prefix
+
+pub const MAX_ROWS:u64=2048
+pub const MAX_BYTES:u64=4194304
+pub const MAX_CHUNKS:u64=64
+@derive(Copy)
+pub enum Error { Pin,Ordinal,Bounds,Row,Order,Arithmetic,Root,Checkpoint,Wire,Authority }
+pub struct Stage {
+    priv point:Vec<u8>,priv expected:Vec<u8>,priv chunks:u64,priv rows:u64,
+    priv last:Vec<u8>,priv physical:Vec<u8>,priv acc:kaspa.utxocommitment.MuHash
+}
+pub struct Report {
+    pub point:Vec<u8>,pub expected:Vec<u8>,pub rows:u64,pub chunks:u64,
+    pub root:Vec<u8>,pub serialized:Vec<u8>,pub physical_sha256:Vec<u8>,
+    pub physical_bytes:u64,pub last:Vec<u8>,pub root_matches:bool,
+    pub current_import_allowed:bool
+}
+pub struct WireReview {priv report:Report}
+priv fn cp(v:[u8])->Vec<u8>{let b:Vec<u8>=[];b.push_bytes(v);b}
+priv fn le(mut b:Vec<u8>,n:u64){for i in 0..8{b.push(((n>>(8*i))&255).to_u8())}}
+priv fn blob(mut b:Vec<u8>,v:[u8]){le(mut b,v.len());b.push_bytes(v)}
+priv fn less(a:[u8],b:[u8])->bool{
+    let n=if a.len()<b.len(){a.len()}else{b.len()}
+    for i in 0..n{if a[i]<b[i]{return true};if a[i]>b[i]{return false}}
+    a.len()<b.len()
+}
+pub fn begin(point:[u8],expected:[u8])->Result<Stage,Error>{
+    if point.len()!=32||expected.len()!=32{return .Err(.Pin)}
+    .Ok(Stage{point:cp(point),expected:cp(expected),chunks:0,rows:0,last:[],physical:[],acc:kaspa.utxocommitment.empty()})
+}
+// Validate all bounded, strictly monotonic physical keys and exact
+// current value bytes before replacing the immutable input prefix.
+pub fn append(s:Stage,point:[u8],ordinal:u64,rows:[kaspa.utxostate.Record])->Result<Stage,Error>{
+    if point!=s.point{return .Err(.Pin)}
+    if ordinal!=s.chunks{return .Err(.Ordinal)}
+    if rows.len()>1000||s.chunks>=MAX_CHUNKS||rows.len()>MAX_ROWS-s.rows{return .Err(.Bounds)}
+    let last=s.last.clone();let encoded:Vec<u8>=[]
+    for r in rows{
+        let .Some(k)=kaspa.utxokey.encode_key(r.tx_id,r.index) else{return .Err(.Row)}
+        if last.len()!=0&&!less(last,k){return .Err(.Order)}
+        let .Some(v)=kaspa.utxovalue.encode_entry(kaspa.utxovalue.Entry{
+            amount:r.amount,version:r.script_version,script:r.script.clone(),
+            block_daa_score:r.daa_score,is_coinbase:r.coinbase,covenant_id:r.covenant_id.clone()},false) else{return .Err(.Row)}
+        if k.len()+v.len()+16>MAX_BYTES-s.physical.len()-encoded.len(){return .Err(.Bounds)}
+        blob(mut encoded,k);blob(mut encoded,v);last=move k
+    }
+    let acc=s.acc.clone()
+    for r in rows{
+        let .Some(a)=kaspa.utxocommitment.insert_utxo(acc,r) else{return .Err(.Arithmetic)}
+        acc=move a
+    }
+    let p=s.physical.clone();p.push_bytes(encoded)
+    .Ok(Stage{point:s.point.clone(),expected:s.expected.clone(),chunks:s.chunks+1,rows:s.rows+rows.len(),
+        last:move last,physical:move p,acc:move acc})
+}
+pub fn report(s:Stage)->Result<Report,Error>{
+    let .Some(serialized)=kaspa.utxocommitment.serialize(s.acc) else{return .Err(.Arithmetic)}
+    let .Some(root)=kaspa.utxocommitment.finalize(s.acc) else{return .Err(.Arithmetic)}
+    let p:Vec<u8>=[];le(mut p,s.rows);p.push_bytes(s.physical)
+    .Ok(Report{point:s.point.clone(),expected:s.expected.clone(),rows:s.rows,chunks:s.chunks,
+        root:root.clone(),serialized:move serialized,physical_sha256:cp(std.crypto.sha256(p)),
+        physical_bytes:p.len(),last:s.last.clone(),root_matches:root==s.expected,current_import_allowed:false})
+}
+pub fn checkpoint(s:Stage)->Result<Vec<u8>,Error>{
+    let .Ok(r)=report(s) else{return .Err(.Arithmetic)}
+    let b=cp(b"KBUPREF1");b.push_bytes(r.point);b.push_bytes(r.expected)
+    le(mut b,r.chunks);le(mut b,r.rows);blob(mut b,r.last);b.push_bytes(r.serialized)
+    le(mut b,r.physical_bytes);b.push_bytes(r.physical_sha256)
+    .Ok(move b)
+}
+// A checkpoint is only a diagnostic digest. Never deserialize private
+// state from it: replay the independently supplied typed original rows.
+pub fn reopen(point:[u8],root:[u8],chunks:[Vec<kaspa.utxostate.Record>],pin:[u8])->Result<Stage,Error>{
+    if chunks.len()>MAX_CHUNKS{return .Err(.Bounds)}
+    let .Ok(s)=begin(point,root) else{return .Err(.Pin)}
+    for i in 0..chunks.len(){
+        let .Ok(n)=append(s,point,i,chunks[i]) else{return .Err(.Checkpoint)}
+        s=move n
+    }
+    let .Ok(p)=checkpoint(s) else{return .Err(.Checkpoint)}
+    if p!=pin{return .Err(.Checkpoint)}
+    .Ok(move s)
+}
+pub fn arithmetic_complete(s:Stage)->Result<Report,Error>{
+    let .Ok(r)=report(s) else{return .Err(.Arithmetic)}
+    if r.chunks==0||!r.root_matches{return .Err(.Root)}
+    .Ok(move r)
+}
+// A separate, opaque strict wire review is mandatory for wire completion;
+// no new import token or current status is exposed.
+pub fn bind_wire(s:Stage,w:kaspa.pruningwire.UtxoReview)->Result<WireReview,Error>{
+    let .Ok(r)=arithmetic_complete(s) else{return .Err(.Root)}
+    if kaspa.pruningwire.utxo_point(w)!=r.point||kaspa.pruningwire.utxo_root(w)!=r.root||
+       kaspa.pruningwire.utxo_rows(w)!=r.rows||kaspa.pruningwire.utxo_chunks(w)!=r.chunks{return .Err(.Wire)}
+    .Ok(WireReview{report:move r})
+}
+pub fn wire_report(w:WireReview)->Report{w.report.clone()}
+pub fn current_import(w:WireReview)->Result<bool,Error>{.Err(.Authority)}

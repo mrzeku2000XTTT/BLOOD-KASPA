@@ -1,0 +1,125 @@
+namespace kaspa.utxo_prefix
+priv fn actual(point:[u8],root:[u8],parts:[u64],gold:[Golden],e:kaspa.peerstream.Envelope,done:kaspa.peerstream.Envelope,rows:[kaspa.utxostate.Record])->bool{
+    let .Ok(base)=begin(point,root) else{return false}
+    let s=base.clone();let at:u64=0
+    for j in 0..parts.len(){
+        let .Ok(next)=append(s,point,j,rows[at..at+parts[j]]) else{return false}
+        s=move next;at+=parts[j]
+        let .Ok(r)=report(s) else{return false}
+        if !matches(r,gold[j])||r.root_matches!=(j+1==parts.len()){return false}
+        if j==0{
+            let .Ok(p)=checkpoint(s) else{return false}
+            let z:Vec<kaspa.utxostate.Record>=[]
+            for k in 0..at{z.push(rows[k].clone())}
+            let .Ok(re)=reopen(point,root,[z.clone()],p) else{return false}
+            let .Ok(x)=checkpoint(re) else{return false}
+            if x!=p{return false}
+            let bad=p.clone();bad[bad.len()-1]=bad[bad.len()-1]^1
+            if !(reopen(point,root,[z.clone()],bad) is .Err(.Checkpoint)){return false}
+        }
+    }
+    if at!=rows.len(){return false}
+    let .Ok(a)=arithmetic_complete(s) else{return false}
+    let .Ok(full)=append(base,point,0,rows) else{return false}
+    let .Ok(r)=report(full) else{return false}
+    if r.root!=a.root||r.physical_sha256!=a.physical_sha256||r.serialized!=a.serialized{return false}
+    let .Ok(start)=kaspa.pruningwire.start_utxo(point,root,0) else{return false}
+    let wire=start.state
+    if !(kaspa.pruningwire.receive_utxo(mut wire,e,1) is .Ok(.Data)){return false}
+    if kaspa.pruningwire.utxo_review(wire).is_some(){return false}
+    if !(kaspa.pruningwire.receive_utxo(mut wire,done,2) is .Ok(.Done)){return false}
+    let .Some(w)=kaspa.pruningwire.utxo_review(wire) else{return false}
+    if !(bind_wire(s,w) is .Err(.Wire)){return false}
+    let .Ok(checked)=bind_wire(full,w) else{return false}
+    let report=wire_report(checked)
+    if !matches(report,gold[gold.len()-1])||!(current_import(checked) is .Err(.Authority)){return false}
+    true
+}
+priv fn read_envelope(name:str,expected:[u8])->Option<kaspa.peerstream.Envelope > needs {std.sys.Fs} {
+    let .Ok(raw)=try std.sys.Fs.read_regular_bounded_nofollow(name,2097152) else{return .None}
+    if cp(std.crypto.sha256(raw.view_of()))!=expected{return .None}
+    kaspa.peerstream.decode_envelope(raw.view_of(),2097152)
+}
+test "official original p206 physical prefixes and exact observed sender wire"{
+    provide {std.sys.Host}{
+        let .Some(e)=read_envelope("point206-wire25.bin",wire206()) else{assert false;return}
+        let .Some(d)=read_envelope("point206-wire34.bin",done206()) else{assert false;return}
+        let .Some(rows)=kaspa.pruningimport.decode_chunk(e.payload) else{assert false;return}
+        assert actual(point206(),root206(),parts206(),golden206(),e,d,rows)
+        // Prior strict observer rejects fragmentary short chunks and
+        // duplicate/regressing rows rather than deferring to final root.
+        let .Some(rev)=kaspa.pruningimport.encode_chunk([rows[1].clone(),rows[0].clone()]) else{assert false;return}
+        let .Ok(x)=kaspa.pruningwire.start_utxo(point206(),root206(),0) else{assert false;return};let a=x.state
+        assert kaspa.pruningwire.receive_utxo(mut a,msg(25,rev),1) is .Err(.Duplicate)
+        let .Some(one)=kaspa.pruningimport.encode_chunk([rows[0].clone()]) else{assert false;return}
+        let .Ok(x2)=kaspa.pruningwire.start_utxo(point206(),root206(),0) else{assert false;return};let b=x2.state
+        assert kaspa.pruningwire.receive_utxo(mut b,msg(25,one),1) is .Ok(.Data)
+        assert kaspa.pruningwire.receive_utxo(mut b,msg(25,one),2) is .Err(.Order)
+        let .Ok(x3)=kaspa.pruningwire.start_utxo(point206(),root206(),0) else{assert false;return};let c=x3.state
+        assert kaspa.pruningwire.receive_utxo(mut c,msg(25,one),1) is .Ok(.Data)
+        assert kaspa.pruningwire.receive_utxo(mut c,msg(34,[]),2) is .Err(.Commitment)
+    }
+}
+test "official original p602 physical prefixes and exact observed sender wire"{
+    provide {std.sys.Host}{
+        let .Some(e)=read_envelope("point602-wire25.bin",wire602()) else{assert false;return}
+        let .Some(d)=read_envelope("point602-wire34.bin",done602()) else{assert false;return}
+        let .Some(rows)=kaspa.pruningimport.decode_chunk(e.payload) else{assert false;return}
+        assert actual(point602(),root602(),parts602(),golden602(),e,d,rows)
+    }
+}
+priv fn synthetic_rows(rows:[kaspa.utxostate.Record])->Option<Vec<kaspa.utxostate.Record>>{
+    let idx=[0u32,1u32,2u32,255u32,256u32,257u32,65535u32,65536u32,65537u32,16777216u32,16777217u32,4294967294u32,4294967295u32]
+    // Exact independent physical ordering for variable width LE keys.
+    let extras:Vec<kaspa.utxostate.Record>=[]
+    for i in 0..idx.len(){
+        let x=kaspa.utxostate.Record{tx_id:Vec.filled(32,171u8),index:idx[i],amount:100+i,script_version:0,script:[81u8,i.to_u8()],daa_score:601,coinbase:false,covenant_id:if i==12{.Some(Vec.filled(32,90u8))}else{.None}}
+        extras.push(x)
+    }
+    let out:Vec<kaspa.utxostate.Record>=[];let used:Vec<u64>=[]
+    let pos:u64=0
+    while out.len()<1000{
+        let best:u64=extras.len();let key:Vec<u8>=[]
+        if pos<rows.len(){
+            let .Some(k)=kaspa.utxokey.encode_key(rows[pos].tx_id,rows[pos].index) else{return .None}
+            key=move k
+        }
+        for i in 0..extras.len(){
+            let seen=false;for j in used{if j==i{seen=true}}
+            if !seen{
+                let .Some(k)=kaspa.utxokey.encode_key(extras[i].tx_id,extras[i].index) else{return .None}
+                if key.len()==0||less(k,key){key=move k;best=i}
+            }
+        }
+        if best==extras.len(){if pos>=rows.len(){return .None};out.push(rows[pos].clone());pos+=1}
+        else{out.push(extras[best].clone());used.push(best)}
+    }
+    .Some(move out)
+}
+test "synthetic exact 1000 boundary requires empty final chunk and explicit Done"{
+    provide {std.sys.Host}{
+        let .Some(e)=read_envelope("point602-wire25.bin",wire602()) else{assert false;return}
+        let .Some(real)=kaspa.pruningimport.decode_chunk(e.payload) else{assert false;return}
+        let .Some(rows)=synthetic_rows(real) else{assert false;return}
+        let point=Vec.filled(32,68u8);let root=synthetic_root()
+        let .Ok(base)=begin(point,root) else{assert false;return}
+        let .Ok(s)=append(base,point,0,rows) else{assert false;return}
+        let .Ok(r)=report(s) else{assert false;return};assert matches(r,synthetic_golden())
+        let .Ok(t)=append(s,point,1,[]) else{assert false;return}
+        let .Some(payload)=kaspa.pruningimport.encode_chunk(rows) else{assert false;return}
+        let .Ok(x)=kaspa.pruningwire.start_utxo(point,root,0) else{assert false;return};let w=x.state
+        assert kaspa.pruningwire.receive_utxo(mut w,msg(25,payload),1) is .Ok(.Data)
+        let invalid=w.clone()
+        assert kaspa.pruningwire.receive_utxo(mut invalid,msg(34,[]),2) is .Err(.Incomplete)
+        assert kaspa.pruningwire.utxo_review(invalid).is_none()
+        let dupe=w.clone()
+        let .Some(dup)=kaspa.pruningimport.encode_chunk([rows[999].clone()]) else{assert false;return}
+        assert kaspa.pruningwire.receive_utxo(mut dupe,msg(25,dup),2) is .Err(.Duplicate)
+        assert kaspa.pruningwire.receive_utxo(mut w,msg(25,[]),2) is .Ok(.Data)
+        assert kaspa.pruningwire.receive_utxo(mut w,msg(34,[]),3) is .Ok(.Done)
+        let .Some(v)=kaspa.pruningwire.utxo_review(w) else{assert false;return}
+        let .Ok(y)=bind_wire(t,v) else{assert false;return}
+        assert matches(wire_report(y),synthetic_golden())
+        assert current_import(y) is .Err(.Authority)
+    }
+}

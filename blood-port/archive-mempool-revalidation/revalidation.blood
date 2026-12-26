@@ -1,0 +1,184 @@
+// Original high-priority *population-only* manager review, separate from
+// stronger authenticated archive context validation. No live pool writes.
+namespace kaspa.mempool_validation
+@derive(Copy,Eq)
+pub enum RevalScope{Control,ArchiveComparison}
+@derive(Copy,Eq)
+pub enum RevalError{Bounds,Invariant,WrongProof,InvalidSchedule}
+@derive(Copy,Eq)
+pub enum RevalAction{AcceptedSkip,AlreadyGone,ProvisionalSkip,Refreshed,MissingRemoved,InvalidCascade,ConcurrentGone}
+pub struct RevalEntry{
+ pub candidate:PopCandidate,pub fee:u64,pub compute:u64,pub transient:u64,pub storage:u64,pub base_bytes:u64
+}
+pub struct RevalSchedule{
+ pub high_order:Vec<[u8;32]>,pub accepted:Vec<[u8;32]>,pub before_population:Vec<[u8;32]>,
+ pub before_update:Vec<[u8;32]>,pub injected_invalid:Vec<[u8;32]>,pub budget:u64
+}
+pub struct RevalEvent{
+ pub id:[u8;32],pub action:RevalAction,pub slots:Vec<Option<PopSlot>>,pub missing:Vec<LifePoint>,pub removed:Vec<[u8;32]>
+}
+pub struct RevalChunk{pub ids:Vec<[u8;32]>}
+pub struct RevalReview{
+ pub scope:RevalScope,pub events:Vec<RevalEvent>,pub chunks:Vec<RevalChunk>,pub advertised:Vec<[u8;32]>,
+ pub survivors:Vec<RevalEntry>,pub ready_ids:Vec<[u8;32]>,pub bytes_before:u64,pub bytes_after:u64,
+ pub valid:u64,pub accepted:u64,pub other:u64,pub missing:u64,pub invalid:u64,
+ pub current_admission:bool
+}
+priv fn rv_ids(entries:[RevalEntry])->Vec<[u8;32]>{let v:Vec<[u8;32]>=[];for x in entries{v.push(x.candidate.id)};life_sort_ids(v)}
+priv fn rv_find(entries:[RevalEntry],id:[u8;32])->Option<RevalEntry>{for x in entries{if x.candidate.id==id{return .Some(x.clone())}};.None}
+priv fn rv_desc(entries:[RevalEntry],id:[u8;32])->Vec<[u8;32]>{
+ let p:Vec<PopCandidate>=[];for x in entries{p.push(x.candidate.clone())};pop_desc(p,id)
+}
+priv fn rv_has_id(ids:[[u8;32]],id:[u8;32])->bool{for k in ids{if k==id{return true}};false}
+priv fn rv_remove(entries:[RevalEntry],ids:[[u8;32]])->Vec<RevalEntry>{let v:Vec<RevalEntry>=[];for x in entries{if !rv_has_id(ids,x.candidate.id){v.push(x.clone())}};move v}
+priv fn rv_slot_bytes(e:RevalEntry)->u64{
+ // Controlled base size includes all fixed inline fields. Only the excess
+ // above original SCRIPT_VECTOR_SIZE=35 changes with refreshed UTXO scripts.
+ let n=e.base_bytes
+ for q in e.candidate.slots{if q is .Some(s){if s.output.script.len()>35{n+=s.output.script.len()-35}}}
+ n
+}
+priv fn rv_bytes(v:[RevalEntry])->u64{let n:u64=0;for x in v{n+=rv_slot_bytes(x)};n}
+priv fn rv_unique(v:[[u8;32]])->bool{let a:Vec<[u8;32]>=[];for x in v{if a.contains(x){return false};a.push(x)};true}
+priv fn rv_validate(entries:[RevalEntry],root:[PopSlot],sch:RevalSchedule,scope:RevalScope)->Result<(),RevalError>{
+ if entries.len()>64||root.len()>1024||sch.budget==0||sch.budget>COMPUTE_LIMIT||sch.accepted.len()>128||sch.high_order.len()>64||sch.before_population.len()>64||sch.before_update.len()>64||sch.injected_invalid.len()>64{return .Err(.Bounds)}
+ let popscope=if scope==RevalScope.Control{PopScope.Control}else{PopScope.ArchiveComparison}
+ let p:Vec<PopCandidate>=[];let high:Vec<[u8;32]>=[];for x in entries{
+  if x.base_bytes==0||x.base_bytes>MAX_POOL_BYTES||x.fee>kaspa.mass.max_sompi()||x.transient>TRANSIENT_LIMIT||fee_mass(x.compute,x.transient)==0||!pop_all(x.candidate){return .Err(.Bounds)}
+  if scope==RevalScope.ArchiveComparison&&(x.compute>COMPUTE_LIMIT||x.storage>STORAGE_LIMIT){return .Err(.Bounds)}
+  p.push(x.candidate.clone());if x.candidate.priority==LifePriority.High{high.push(x.candidate.id)}
+ }
+ if pop_validate(p,popscope) is .Err{return .Err(.Invariant)}
+ if life_sort_ids(high)!=life_sort_ids(sch.high_order)||!rv_unique(sch.high_order)||!rv_unique(sch.accepted)||!rv_unique(sch.before_population)||!rv_unique(sch.before_update)||!rv_unique(sch.injected_invalid){return .Err(.InvalidSchedule)}
+ for id in sch.before_population{if rv_find(entries,id).is_none(){return .Err(.InvalidSchedule)}}
+ for id in sch.before_update{if rv_find(entries,id).is_none(){return .Err(.InvalidSchedule)}}
+ for id in sch.injected_invalid{if !sch.high_order.contains(id)||scope!=RevalScope.Control{return .Err(.InvalidSchedule)}}
+ let seen:Vec<LifePoint>=[];for r in root{
+  if seen.contains(r.point)||!pop_output_ok(r.output)||r.daa==std.u64.MAX||r.kind!=(if scope==RevalScope.Control{SlotKind.ControlSupplied}else{SlotKind.RootedArchive}){return .Err(.Invariant)}
+  seen.push(r.point)
+ }
+ .Ok(())
+}
+priv fn rv_topo(entries:[RevalEntry],order:[[u8;32]])->Result<Vec<[u8;32]>,RevalError>{
+ // Same Kahn queue initial order and direct high-priority-only edges.
+ // Independent sibling order is deterministic here, while Rust HashSet
+ // traversal order is unspecified. Fixtures avoid sibling-order reliance.
+ let queue:Vec<[u8;32]>=[];let out:Vec<[u8;32]>=[];let deps:Vec<Vec<[u8;32]>>=[]
+ for id in order{let .Some(e)=rv_find(entries,id) else{return .Err(.Invariant)};let d:Vec<[u8;32]>=[];for i in e.candidate.inputs{if rv_has_id(order,i.id)&&!d.contains(i.id){d.push(i.id)}};if d.len()==0{queue.push(id)};deps.push(d)}
+ let at:u64=0;while at<queue.len(){let id=queue[at];at+=1;out.push(id);for j in 0..order.len(){if deps[j].contains(id){let satisfied=true;for d in deps[j]{if !out.contains(d){satisfied=false}};if satisfied{queue.push(order[j])}}}}
+ if out.len()!=order.len(){return .Err(.Invariant)};.Ok(move out)
+}
+priv fn rv_event(id:[u8;32],a:RevalAction,slots:[Option<PopSlot>],missing:[LifePoint],removed:[[u8;32]])->RevalEvent{
+ let s:Vec<Option<PopSlot>>=[];let m:Vec<LifePoint>=[];let r:Vec<[u8;32]>=[];for x in slots{s.push(x.clone())};for x in missing{m.push(x)};for x in removed{r.push(x)}
+ RevalEvent{id:id,action:a,slots:move s,missing:move m,removed:move r}
+}
+priv fn rv_run(entries:[RevalEntry],root:[PopSlot],sch:RevalSchedule,scope:RevalScope)->Result<RevalReview,RevalError>{
+ rv_validate(entries,root,sch,scope)?
+ let order=rv_topo(entries,sch.high_order)?;let pool=rv_remove(entries,[]);if order.len()>0{pool=rv_remove(entries,sch.before_population)}
+ let ev:Vec<RevalEvent>=[];let wait:Vec<RevalEntry>=[];let accepted:u64=0;let other:u64=0;let valid:u64=0;let missing:u64=0;let invalid:u64=0
+ let parents:Vec<PopCandidate>=[];for x in pool{parents.push(x.candidate.clone())}
+ let .Ok(model)=pop_make(if scope==RevalScope.Control{.Control}else{.ArchiveComparison},parents,[],sch.accepted) else{return .Err(.Invariant)}
+ for id in order{
+  if sch.accepted.contains(id){accepted+=1;ev.push(rv_event(id,.AcceptedSkip,[],[],[]));continue}
+  let .Some(c)=rv_find(pool,id) else{other+=1;ev.push(rv_event(id,.AlreadyGone,[],[],[]));continue}
+  let clear=c.candidate.clone();for elem in mut clear.slots{elem=.None}
+  let p=pop_main_review(model,clear)
+  if p.impossible_input.is_some(){return .Err(.Invariant)}
+  if pop_all(p.candidate){valid+=1;ev.push(rv_event(id,.ProvisionalSkip,p.candidate.slots,[],[]));continue}
+  c.candidate=p.candidate;wait.push(c)
+ }
+ let chunks:Vec<RevalChunk>=[];let lower:u64=0
+ while lower<wait.len(){
+  let total:u64=0;let upper=wait.len()
+  for i in lower..wait.len(){let x=fee_mass(wait[i].compute,wait[i].transient);total=if x>std.u64.MAX-total{std.u64.MAX}else{total+x};if total>=sch.budget{upper=if i==lower{lower+1}else{i};break}}
+  let batch:Vec<[u8;32]>=[];for i in lower..upper{batch.push(wait[i].candidate.id)}
+  chunks.push(RevalChunk{ids:move batch});lower=upper
+ }
+ // Actual consensus callback only fills remaining UTXO slots, never
+ // recalculates fee/mass or validates signatures/maturity. All callbacks
+ // complete before the write phase. Injected other errors are Control only.
+ let supplied:Vec<RevalEntry>=[];let absent:Vec<Vec<LifePoint>>=[]
+ for x in wait{
+  let n=x.clone();let m:Vec<LifePoint>=[]
+  for i in 0..n.candidate.inputs.len(){if n.candidate.slots[i].is_some(){continue};let point=n.candidate.inputs[i];let sl:Option<PopSlot>=for s in root{if s.point==point{break .Some(s.clone())}}else{.None};if sl.is_none(){m.push(point)};n.candidate.slots[i]=sl}
+  supplied.push(n);absent.push(m)
+ }
+ if supplied.len()>0{pool=rv_remove(pool,sch.before_update)}
+ let advertised:Vec<[u8;32]>=[]
+ for i in 0..supplied.len(){
+  let x=supplied[i];let id=x.candidate.id;let m=absent[i]
+  if sch.injected_invalid.contains(id){
+   invalid+=1;let gone=rv_desc(pool,id);if rv_find(pool,id).is_some(){gone.push(id)};gone=life_sort_ids(gone);pool=rv_remove(pool,gone);ev.push(rv_event(id,.InvalidCascade,x.candidate.slots,m,gone));continue
+  }
+  if m.len()>0{
+   missing+=1;let gone:Vec<[u8;32]>=[];if rv_find(pool,id).is_some(){gone.push(id)};pool=rv_remove(pool,gone);ev.push(rv_event(id,.MissingRemoved,x.candidate.slots,m,gone));continue
+  }
+  let at:Option<u64>=for j in 0..pool.len(){if pool[j].candidate.id==id{break .Some(j)}}else{.None}
+  if at is .Some(j){pool[j]=x.clone();valid+=1;advertised.push(id);ev.push(rv_event(id,.Refreshed,x.candidate.slots,[],[]))}
+  else{other+=1;ev.push(rv_event(id,.ConcurrentGone,x.candidate.slots,[],[]))}
+ }
+ pool.sort_by{a,b=>life_id_cmp(a.candidate.id,b.candidate.id)}
+ let ready:Vec<[u8;32]>=[];for x in pool{let d=false;for i in x.candidate.inputs{if rv_find(pool,i.id).is_some(){d=true}};if !d{ready.push(x.candidate.id)}}
+ .Ok(RevalReview{scope:scope,events:move ev,chunks:move chunks,advertised:move advertised,survivors:pool.clone(),ready_ids:move ready,bytes_before:rv_bytes(entries),bytes_after:rv_bytes(pool),valid:valid,accepted:accepted,other:other,missing:missing,invalid:invalid,current_admission:false})
+}
+pub fn review_control_revalidation(entries:[RevalEntry],root:[PopSlot],sch:RevalSchedule)->Result<RevalReview,RevalError>{rv_run(entries,root,sch,.Control)}
+pub struct RootedRevalidation{
+ pub id:[u8;32],pub full_hash:[u8;32],pub source_accepted:bool,pub old_fee:u64,pub old_mass:u64,
+ pub fee:Option<u64>,pub mass:Option<u64>,pub refusal:Option<Rule>,pub population:Vec<PopulatedEvidence>,
+ pub actual_signature_verified:bool,pub original_advertised:bool,pub original_retained:bool
+}
+pub struct ArchiveRevalidation{
+ pub old_row:u64,pub new_row:u64,pub old_root:Vec<u8>,pub new_root:Vec<u8>,pub direction:PromotionDirection,
+ pub original:RevalReview,pub rooted:Vec<RootedRevalidation>,pub current_admission:bool
+}
+priv fn rv_proof_matches(old:PromotionSession,step:PromotionStep)->bool{
+ let next=promotion_next(step);let r=step.receipt
+ if !promo_invariant(old)||!promo_invariant(next)||old.revision==std.u64.MAX||next.revision!=old.revision+1||r.revision!=next.revision||!promo_bound_eq(old.base,next.base)||r.previous_row!=kaspa.historical_indexed.at(old.head)||r.next_row!=kaspa.historical_indexed.at(next.head)||r.previous_root!=kaspa.historical_indexed.root(old.head)||r.next_root!=kaspa.historical_indexed.root(next.head)||!r.full_delta_matched||r.current_admission{return false}
+ if old.pool.policy.accept_non_standard!=next.pool.policy.accept_non_standard||old.pool.policy.relay_fee!=next.pool.policy.relay_fee||old.pool.policy.ready_limit!=next.pool.policy.ready_limit||old.pool.policy.orphan_limit!=next.pool.policy.orphan_limit||old.pool.policy.byte_limit!=next.pool.policy.byte_limit{return false}
+ let shared=if old.history.len()<next.history.len(){old.history.len()}else{next.history.len()}
+ for i in 0..shared{if !promo_bound_eq(kaspa.historical_indexed.child_bound(old.history[i]),kaspa.historical_indexed.child_bound(next.history[i])){return false}}
+ if old.tracks.len()!=next.tracks.len()||old.tracks.len()!=r.changes.len(){return false}
+ for j in 0..old.tracks.len(){let a=old.tracks[j];let b=next.tracks[j];let c=r.changes[j];if a.candidate.raw!=b.candidate.raw||a.candidate.id!=c.id||a.view.status!=c.old||b.view.status!=c.next{return false}}
+ if r.direction==PromotionDirection.Forward{
+  if next.history.len()!=old.history.len()+1{return false}
+  let p=next.history[next.history.len()-1];let .Some(s)=kaspa.historical_indexed.source_receipt(p,0) else{return false}
+  if s.row!=kaspa.historical_indexed.at(old.head)||s.id!=kaspa.historical_indexed.block_id(old.head)||!promo_bound_eq(kaspa.historical_indexed.child_bound(p),next.head){return false}
+ }else{
+  if old.history.len()!=next.history.len()+1{return false}
+  let p=old.history[old.history.len()-1];let .Some(s)=kaspa.historical_indexed.source_receipt(p,0) else{return false}
+  if s.row!=kaspa.historical_indexed.at(next.head)||s.id!=kaspa.historical_indexed.block_id(next.head)||!promo_bound_eq(kaspa.historical_indexed.child_bound(p),old.head){return false}
+ }
+ true
+}
+// Opaque old session + actual sealed transition only. All old ready
+// candidates are designated high for this deterministic comparison.
+// Original stored-byte accounting uses controlled canonical-size base;
+// not production heap-byte estimation. Rooted revalidation separate.
+pub fn review_archived_revalidation(old:PromotionSession,step:PromotionStep)->Result<ArchiveRevalidation,RevalError>{
+ if !rv_proof_matches(old,step){return .Err(.WrongProof)}
+ let next=promotion_next(step);let reg=match promo_registry(next.history){.Ok(v)=>v,.Err(_)=>return .Err(.Invariant)}
+ let entries:Vec<RevalEntry>=[];let roots:Vec<PopSlot>=[];let accepted:Vec<[u8;32]>=[];let remove:Vec<[u8;32]>=[];let high:Vec<[u8;32]>=[];for r in reg{accepted.push(r.id)}
+ for e in old.pool.ready.entries_cloned(){
+  let c=e.1.candidate;let rank=e.1.rank
+  let p=match pop_from_candidate(c,old.full){.Ok(v)=>v,.Err(_)=>return .Err(.Invariant)}
+  let q=match pop_from_candidate(c,next.full){.Ok(v)=>v,.Err(_)=>return .Err(.Invariant)}
+  for i in q.slots{if i is .Some(s){roots.push(s.clone())}}
+  entries.push(RevalEntry{candidate:p,fee:rank.fee,compute:c.compute,transient:c.transient,storage:c.tx.storage_mass,base_bytes:c.raw.len()})
+  high.push(c.id);if accepted.contains(c.id){remove.push(c.id)}
+ }
+ high=life_sort_ids(high)
+ let r=rv_run(entries,roots,RevalSchedule{high_order:high.clone(),accepted:move accepted,before_population:move remove,before_update:[],injected_invalid:[],budget:COMPUTE_LIMIT},.ArchiveComparison)?
+ let v:Vec<RootedRevalidation>=[]
+ for id in high{
+  let .Some(t)=old.pool.ready.get_cloned(vb(id)) else{return .Err(.Invariant)};let c=t.candidate
+  let originally=r.advertised.contains(id);let retained=rv_find(r.survivors,id).is_some()
+  let z=RootedRevalidation{id:id,full_hash:c.full,source_accepted:promo_accepted(reg,id).is_some(),old_fee:t.rank.fee,old_mass:t.rank.mass,fee:.None,mass:.None,refusal:.None,population:[],actual_signature_verified:false,original_advertised:originally,original_retained:retained}
+  if z.source_accepted{z.refusal=.Some(.RejectAlreadyAccepted)}
+  else{match validate_fixture(c,next.head,next.full,old.pool.policy){
+   .Ok(rank)=>{z.fee=.Some(rank.fee);z.mass=.Some(rank.mass);z.population=match promo_population(c,next.full){.Ok(v)=>v,.Err(_)=>return .Err(.Invariant)};z.actual_signature_verified=true},
+   .Err(e)=>{z.refusal=.Some(e)}
+  }}
+  v.push(z)
+ }
+ .Ok(ArchiveRevalidation{old_row:kaspa.historical_indexed.at(old.head),new_row:kaspa.historical_indexed.at(next.head),old_root:kaspa.historical_indexed.root(old.head),new_root:kaspa.historical_indexed.root(next.head),direction:step.receipt.direction,original:move r,rooted:move v,current_admission:false})
+}

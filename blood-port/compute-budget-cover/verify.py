@@ -13,7 +13,6 @@ import re
 import shutil
 import subprocess
 import sys
-import tempfile
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -23,11 +22,6 @@ MAX_BUDGET = 65535
 U64_MAX = (1 << 64) - 1
 VCVARS = r"C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat"
 CLANG = r"C:\Program Files\LLVM\bin\clang.exe"
-SCRATCH = (
-    "bk-cover-vcenv.json",
-    "bk-cover-vcenv-dump.py",
-    "bk-cover-vcenv.cmd",
-)
 
 
 def cover_charged(required):
@@ -153,14 +147,17 @@ def prove():
     print("PASS source ledger", len(ledger.read_bytes().splitlines()), "files")
 
 
-def source_ledger():
+def source_ledger(root=HERE):
     rows = []
-    for path in sorted(HERE.rglob("*")):
-        if not path.is_file() or path.name == "SOURCE-SHA256.txt" or "__pycache__" in path.parts or ".blood" in path.parts:
+    for path in root.rglob("*"):
+        relative = path.relative_to(root)
+        if ".blood" in relative.parts:
             continue
-        rel = path.relative_to(HERE).as_posix()
-        rows.append("%s  %s" % (hashlib.sha256(path.read_bytes()).hexdigest(), rel))
-    return ("\n".join(rows) + "\n").encode("ascii")
+        if not path.is_file() or relative.as_posix() == "SOURCE-SHA256.txt" or "__pycache__" in relative.parts:
+            continue
+        rows.append((relative.as_posix(), hashlib.sha256(path.read_bytes()).hexdigest()))
+    # Sort strings, since WindowsPath compares case-insensitively.
+    return "".join("%s  %s\n" % (digest, name) for name, digest in sorted(rows)).encode("ascii")
 
 
 def blood_executable():
@@ -182,41 +179,23 @@ def base_env():
     return env
 
 
-def cleanup_scratch():
-    root = Path(tempfile.gettempdir())
-    for name in SCRATCH:
-        path = root / name
-        if path.exists():
-            path.unlink()
-
-
 def native_env():
-    out = Path(tempfile.gettempdir()) / SCRATCH[0]
-    helper = Path(tempfile.gettempdir()) / SCRATCH[1]
-    helper.write_bytes(
-        ("import json, os, pathlib\npathlib.Path(%r).write_bytes(json.dumps(dict(os.environ)).encode())\n" % str(out)).encode("ascii")
-    )
-    script = Path(tempfile.gettempdir()) / SCRATCH[2]
-    script.write_bytes(
-        (
-            "@echo off\r\n"
-            'call "%s" >nul\r\n'
-            'set "BLOOD_CC=%s"\r\n'
-            'set "PATH=%s;%%PATH%%"\r\n'
-            "set BLOOD_TOOLCHAIN_AUTO=0\r\n"
-            "set BLOOD_OFFLINE=1\r\n"
-            "set BLOOD_NO_VERDICT_CACHE=1\r\n"
-            '"%s" "%s"\r\n'
-            % (VCVARS, CLANG, str(Path(CLANG).parent), sys.executable, helper)
-        ).encode("ascii")
-    )
-    subprocess.run(["cmd", "/c", str(script)], check=True)
-    env = __import__("json").loads(out.read_bytes())
-    env["BLOOD_TOOLCHAIN_AUTO"] = "0"
-    env["BLOOD_OFFLINE"] = "1"
-    env["BLOOD_NO_VERDICT_CACHE"] = "1"
-    env["BLOOD_CC"] = CLANG
-    env["BLOOD_EXE"] = blood_executable()
+    env = base_env()
+    if os.name != "nt":
+        return env
+    if not env.get("VSCMD_VER") and Path(VCVARS).is_file():
+        # Capture in memory. The environment may contain private values.
+        result = subprocess.run(
+            'cmd.exe /d /u /c call "%s" >nul && set' % VCVARS,
+            env=env, stdout=subprocess.PIPE, check=True,
+        )
+        for line in result.stdout.decode("utf-16-le").splitlines():
+            name, sep, value = line.partition("=")
+            if name and sep:
+                env[name.upper()] = value
+    if not env.get("BLOOD_CC") and Path(CLANG).is_file():
+        env["BLOOD_CC"] = CLANG
+        env["PATH"] = str(Path(CLANG).parent) + os.pathsep + env.get("PATH", "")
     return env
 
 
@@ -230,35 +209,27 @@ def run_blood(args, env):
 def run_engine(engine):
     prove()
     env = native_env() if engine == "native" else base_env()
-    try:
-        run_blood(["check"], env)
-        lint = subprocess.run(
-            [blood_executable(), "lint"],
-            cwd=HERE,
-            env=env,
-            check=False,
-            capture_output=True,
-        )
-        lint_text = lint.stdout.decode("utf-8", "replace") + lint.stderr.decode("utf-8", "replace")
-        print(lint_text.strip())
-        if lint.returncode != 0 or "0 lint findings" not in lint_text:
-            raise SystemExit("lint findings")
-        timeout = "600" if engine == "native" else "180"
-        args = ["test", "--engine", engine, "--timeout", timeout]
-        if engine == "native":
-            args.append("--release")
-        run_blood(args, env)
-        print("PASS blood", engine)
-    finally:
-        if engine == "native":
-            cleanup_scratch()
+    run_blood(["check"], env)
+    lint = subprocess.run(
+        [blood_executable(), "lint"],
+        cwd=HERE,
+        env=env,
+        check=False,
+        capture_output=True,
+    )
+    lint_text = lint.stdout.decode("utf-8", "replace") + lint.stderr.decode("utf-8", "replace")
+    print(lint_text.strip())
+    if lint.returncode != 0 or "0 lint findings" not in lint_text:
+        raise SystemExit("lint findings")
+    timeout = "600" if engine == "native" else "180"
+    args = ["test", "--engine", engine, "--timeout", timeout]
+    if engine == "native":
+        args.append("--release")
+    run_blood(args, env)
+    print("PASS blood", engine)
 
 
 def main():
-    os.environ["BLOOD_EXE"] = os.environ.get("BLOOD_EXE", r"C:\Users\mrzek\.blood-0.0.22\bin\blood.exe")
-    os.environ["BLOOD_TOOLCHAIN_AUTO"] = "0"
-    os.environ["BLOOD_OFFLINE"] = "1"
-    os.environ["BLOOD_NO_VERDICT_CACHE"] = "1"
     if "--ledger" in sys.argv:
         (HERE / "SOURCE-SHA256.txt").write_bytes(source_ledger())
         print("wrote ledger", len(source_ledger().splitlines()))

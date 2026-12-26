@@ -1,0 +1,55 @@
+namespace kaspa.archive_dynamic
+priv fn label_schedule(e:ScheduleError)->str{match e{.Bounds=>"Bounds",.Graph=>"Graph",.Body=>"Body",.Duplicate=>"Duplicate",.Stale=>"Stale",.WrongPeer=>"WrongPeer",.Route=>"Route",.Terminal=>"Terminal"}}
+priv fn qualify(mut ch:grpc.Channel,tx:grpc.CallSender,rx:grpc.CallReceiver,l:Local,mut c:Transient,peer:u64)->bool needs {std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Stdio,std.sys.Process} fails {grpc.Status,std.sys.IoError}{
+ mark("PAIR QUALIFY source=${peer}\n")?;let .Some(id)=failover_handshake(mut ch,tx,rx,mut c)? else{return false};if id!=Vec.filled(16,if peer==0{232u8}else{233u8}){return false};let nonce=c.challenges[c.challenges.len()-1]
+ let .Ok(n)=negotiate(mut ch,tx,rx,l)? else{return false};let .Ok(s)=score_fresh(mut ch,tx,rx,l,n,801)? else{return false};let .Ok(g)=headers(mut ch,tx,rx,l,n)? else{return false};if !rebind(mut c,n,s,g){return false}
+ mark("PAIR QUALIFIED source=${peer} id=${hex(id)} nonce=${nonce} graph=${hex(g.graph_pin)} currentAdmission=false PID ${std.sys.Process.pid()}\n")?;true
+}
+priv fn send_ticket(mut ch:grpc.Channel,tx:grpc.CallSender,p:Pool,t:Ticket) needs {std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Stdio} fails {grpc.Status,std.sys.IoError}{
+ let payload:Vec<u8>=[];for i in t.start..t.end{hash_field(mut payload,1,p.graph.missing[i].id)};let .Some(w)=kaspa.archive_on_demand.encode(10,t.route,0,payload) else{fail grpc.Status.internal("bounded schedule request")};grpc.Channel.send(mut ch,tx,w.clone())?;mark("SCHED EVENT ${t.peer} send ${hex(w)}\n")?;mark("SCHED ISSUE peer=${t.peer} route=${t.route} start=${t.start} end=${t.end} active=${outstanding(p)} ordered=${p.ordered}\n")?
+}
+@derive(Copy,Eq) priv enum Drain{Complete,Interrupted,Refused(ScheduleError)}
+priv fn drain(mut ch:grpc.Channel,rx:grpc.CallReceiver,mut p:Pool,t:Ticket)->Drain needs {std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Stdio} fails {grpc.Status,std.sys.IoError}{
+ for _ in t.start..t.end{
+  let response=try{grpc.Channel.recv(mut ch,rx)?}catch{e=>{if e.code==.Unavailable{return .Interrupted};fail e}}
+  let .Some(raw)=response else{return .Refused(.Terminal)};mark("SCHED EVENT ${t.peer} recv ${hex(raw)}\n")?;let .Some(m)=kaspa.archive_on_demand.decode(raw) else{return .Refused(.Route)}
+  if accept(mut p,t.peer,m) is .Err(e){mark("SCHED REFUSE peer=${t.peer} responseRoute=${m.response_id} expectedRoute=${t.route} reason=${label_schedule(e)} accepted=${p.accepted} ordered=${p.ordered}\n")?;return .Refused(e)}
+ }
+ if p.active[t.peer].is_some(){return .Refused(.Terminal)};mark("SCHED COMPLETE peer=${t.peer} route=${t.route} accepted=${p.accepted} ordered=${p.ordered} active=${outstanding(p)}\n")?;.Complete
+}
+priv struct PairResult{evidence:Option<ScheduledEvidence>,error:Option<ScheduleError>,accepted:u64,ordered:u64}
+priv fn refuse(p:Pool,e:ScheduleError)->PairResult{PairResult{evidence:.None,error:.Some(e),accepted:p.accepted,ordered:p.ordered}}
+priv fn work(mut a:grpc.Channel,at:grpc.CallSender,ar:grpc.CallReceiver,mut b:grpc.Channel,bt:grpc.CallSender,br:grpc.CallReceiver,l:Local)->PairResult needs {std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Stdio,std.sys.Process} fails {grpc.Status,std.sys.IoError}{
+ let c=Transient{};let empty=PairResult{evidence:.None,error:.Some(.Graph),accepted:0,ordered:0}
+ if !qualify(mut a,at,ar,l,mut c,0)?||!qualify(mut b,bt,br,l,mut c,1)?{return empty};let .Some(g)=c.graph else{return empty};let .Some(p)=pool(g,c.challenges) else{return empty}
+ for _ in 0..16{
+  if p.ordered==p.slots.len(){break}
+  let ta=issue(mut p,0);if ta is .Some(t){send_ticket(mut a,at,p,t)?}
+  let tb=issue(mut p,1);if tb is .Some(t){send_ticket(mut b,bt,p,t)?}
+  if ta.is_none()&&tb.is_none(){return refuse(p,.Bounds)}
+  // Both sends precede either receive. Deliberately consume B first even
+  // when its range follows A's, then release only contiguous earlier bodies.
+  if tb is .Some(t){let d=drain(mut b,br,mut p,t)?;if d is .Refused(e){return refuse(p,e)};if d!=.Complete{return refuse(p,.Terminal)}}
+  if ta is .Some(t){let d=drain(mut a,ar,mut p,t)?;if d is .Refused(e){return refuse(p,e)};if d==.Interrupted{if !interrupt(mut p,0){return refuse(p,.Terminal)};let .Some(r)=p.retry else{return refuse(p,.Terminal)};mark("SCHED RETIRE peer=0 route=${t.route} missingStart=${r.start} missingEnd=${r.end} accepted=${p.accepted} ordered=${p.ordered} retryPeer=1\n")?}}
+ }
+ if p.ordered!=p.slots.len(){return refuse(p,.Bounds)}
+ if p.enabled[0]{grpc.Channel.half_close(mut a,at)?;if grpc.Channel.recv(mut a,ar)?.is_some(){return refuse(p,.Stale)}}
+ grpc.Channel.half_close(mut b,bt)?;if grpc.Channel.recv(mut b,br)?.is_some(){return refuse(p,.Stale)}
+ let e=finish_pool(p);if e.is_none(){return refuse(p,.Body)};PairResult{evidence:e,error:.None,accepted:p.accepted,ordered:p.ordered}
+}
+priv fn exchange_pair(mut a:grpc.Channel,mut b:grpc.Channel,l:Local)->PairResult needs {std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Stdio,std.sys.Process} fails {grpc.Status,std.sys.IoError}{
+ let ap=grpc.Channel.bidi_stream(mut a,kaspa.archive_on_demand.PATH,grpc.CallOptions.default().with_timeout_ms(60000))?;let bp=grpc.Channel.bidi_stream(mut b,kaspa.archive_on_demand.PATH,grpc.CallOptions.default().with_timeout_ms(60000))?;let ar=ap.1;let br=bp.1
+ let r=work(mut a,ap.0,ar,mut b,bp.0,br,l)?;grpc.Channel.release(mut a,ar);grpc.Channel.release(mut b,br);r
+}
+priv fn open_pair_port(p:u16)->grpc.Channel needs {std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Random,http.HostLookup} fails {grpc.Status}{let cfg=grpc.ChannelConfig.cleartext("127.0.0.1",p)?.with_private_ips().with_connect_timeout_ms(3000).with_default_timeout_ms(60000).with_envelope_limits(grpc.EnvelopeLimits{max_send_message_bytes:kaspa.archive_on_demand.LIMIT,max_recv_message_bytes:kaspa.archive_on_demand.LIMIT}).with_queue_limits(128,4194304);grpc.Channel.open(move cfg)?}
+priv fn run_pair(pa:u16,pb:u16,path:str,mode:str)->u8 needs {std.sys.Fs,std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Random,http.HostLookup,std.sys.Stdio,std.sys.Process} fails {grpc.Status,std.sys.IoError}{
+ if pa==pb{return 3};let .Ok(raw)=try std.sys.Fs.read_regular_bounded_nofollow(path,MAX_SOURCE) else{return 2};let .Ok(l)=open_local(raw.view_of()) else{return 2}
+ let a=open_pair_port(pa)?;let b=try{open_pair_port(pb)?}catch{e=>{grpc.Channel.close(move a);fail e}}
+ let result=try{exchange_pair(mut a,mut b,l)?}catch{grpc.Status{message,..}=>{std.sys.Stdio.eprintln("pair grpc: ${message}");PairResult{evidence:.None,error:.Some(.Terminal),accepted:0,ordered:0}},_=>{std.sys.Stdio.eprintln("pair I/O failure");PairResult{evidence:.None,error:.Some(.Terminal),accepted:0,ordered:0}}};grpc.Channel.close(move b);grpc.Channel.close(move a)
+ if result.evidence is .Some(e){if mode!="full"&&mode!="retry"{return 1};let r=scheduled_report(e);if r.retries!=(if mode=="retry"{1}else{0}){return 1};mark("PAIR ACQUIRED bodies=${r.bodies} transactions=${r.transactions} routes=${r.routes} retries=${r.retries} peakOutstanding=${r.peak_outstanding} graph=${hex(r.graph)} body=${hex(r.body)} routePin=${hex(r.route_pin)} currentAdmission=false stateApplied=false PID ${std.sys.Process.pid()}\n")?;return 0}
+ let .Some(e)=result.error else{return 1};let ok=(mode=="duplicate"&&e==.Duplicate)||(mode=="stale"&&e==.Stale)||(mode=="wrong-peer"&&e==.WrongPeer);if !ok{return 1};mark("PAIR REFUSED mode=${mode} reason=${label_schedule(e)} accepted=${result.accepted} ordered=${result.ordered} candidate=false currentAdmission=false PID ${std.sys.Process.pid()}\n")?;0
+}
+priv fn main_pair()->u8 needs {std.sys.Env,std.sys.Fs,std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Random,http.HostLookup,std.sys.Stdio,std.sys.Process} fails {grpc.Status,std.sys.IoError}{
+ let .Some(pa)=std.sys.Env.arg(0) else{return 3};let .Some(pb)=std.sys.Env.arg(1) else{return 3};let .Some(path)=std.sys.Env.arg(2) else{return 3};let .Some(mode)=std.sys.Env.arg(3) else{return 3};if std.sys.Env.arg(4)!=.Some("--archive-candidate-only")||std.sys.Env.arg(5).is_some()||(mode!="full"&&mode!="retry"&&mode!="duplicate"&&mode!="stale"&&mode!="wrong-peer"){return 3};let .Some(a)=port(pa) else{return 3};let .Some(b)=port(pb) else{return 3};run_pair(a,b,path,mode)?
+}
+pub fn main()->u8 needs {std.sys.Env}{provide{http.LiteralLookup,std.sys.Host}{try{main_pair()?}catch{grpc.Status{message,..}=>{std.sys.Stdio.eprintln("pair requester grpc: ${message}");1},_=>{std.sys.Stdio.eprintln("pair requester I/O");1}}}}

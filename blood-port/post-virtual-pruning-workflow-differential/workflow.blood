@@ -1,0 +1,162 @@
+// Exact original archive selected-chain pruning workflow diagnostic.
+// Metadata and per-diff atomic position markers are modeled, not physical state.
+namespace kaspa.scalable_proof
+@derive(Copy,Eq)pub enum WorkflowError{Source,Layout,Bounds,Ancestry,Recovery,Authority,Binding}
+pub struct PruningWorkflow{priv history:DepthHistory,priv timestamps:Vec<u64>}
+pub struct WorkflowStart{
+ pub history:Vec<u64>,pub position:u64,pub retention_root:u64,pub checkpoint:u64,pub archival:bool,pub retention_ms:Option<u64>
+}
+@derive(Copy)pub struct WorkflowMessage{pub sink:u64,pub transitional:bool,pub stop_after:u64}
+pub struct WorkflowReport{
+ pub point:u64,pub position:u64,pub retention_root:u64,pub checkpoint:u64,pub index:u64,pub history:Vec<u64>,
+ pub events:u64,pub diff_batches:u64,pub movements:u64,pub prune_callbacks:u64,pub trace:Vec<u8>,
+ pub pending_position:bool,pub pending_retention:bool,pub observed_status:bool,pub physical_root_verified:bool,pub current_allowed:bool
+}
+pub struct PruningMovePlan{
+ priv source:Vec<u8>,priv old_point:u64,priv old_position:u64,priv old_root:u64,priv old_checkpoint:u64,
+ priv sink:u64,priv sink_id:Vec<u8>,priv virtual_blue:u64,priv points:Vec<u64>,priv chain:Vec<u64>,priv retention_root:u64
+}
+pub struct MoveReview{
+ pub source:Vec<u8>,pub sink:u64,pub sink_id:Vec<u8>,pub virtual_blue:u64,pub points:Vec<u64>,pub chain:Vec<u64>,
+ pub prior_point:u64,pub next_retention_root:u64,pub physical_write:bool,pub current_allowed:bool
+}
+priv fn pp_event(mut b:Vec<u8>,t:u64,a:u64,c:u64){le(mut b,t);le(mut b,a);le(mut b,c)}
+priv fn pp_path(h:DepthHistory,from:u64,to:u64)->Result<Vec<u64>,WorkflowError>{
+ if from>=h.rows.len()||to>=h.rows.len(){return .Err(.Bounds)}
+ let r:Vec<u64>=[];let p=to
+ for _ in 0..h.rows.len(){
+  if p==from{let out:Vec<u64>=[];for i in 0..r.len(){out.push(r[r.len()-1-i])};return .Ok(move out)}
+  r.push(p);let q=h.rows[p].selected;if q>=p{return .Err(.Ancestry)};p=q
+ };.Err(.Ancestry)
+}
+priv fn pp_sample_path(h:DepthHistory,from:u64,to:u64)->Result<Vec<u64>,WorkflowError>{
+ if from>=h.rows.len()||to>=h.rows.len(){return .Err(.Bounds)}
+ let out:Vec<u64>=[];let p=to
+ for _ in 0..h.rows.len(){
+  if p==from{let z:Vec<u64>=[];for i in 0..out.len(){z.push(out[out.len()-1-i])};return .Ok(move z)}
+  out.push(p);let q=h.rows[p].sample;if q>=p{return .Err(.Ancestry)};p=q
+ };.Err(.Ancestry)
+}
+pub fn open_pruning_workflow(raw:[u8],expected:[u8])->Result<PruningWorkflow,WorkflowError>{
+ let .Ok(s)=open_archive(raw,expected) else{return .Err(.Source)}
+ let .Ok(h)=open_depth_history(s,expected) else{return .Err(.Source)}
+ let ts:Vec<u64>=[];let p:u64=16
+ for i in 0..h.rows.len(){
+  if raw.len()-p<37||raw[p..p+32]!=h.rows[i].id{return .Err(.Source)}
+  let .Some(n)=uint(raw,p+33,4) else{return .Err(.Source)};p+=37
+  if n>raw.len()-p{return .Err(.Source)}
+  let .Some(q)=kaspa.header.parse_preimage(raw[p..p+n]) else{return .Err(.Source)}
+  ts.push(q.timestamp);p+=n
+ }
+ if p!=raw.len(){return .Err(.Source)}
+ .Ok(PruningWorkflow{history:move h,timestamps:move ts})
+}
+priv fn pp_start(w:PruningWorkflow,s:WorkflowStart)->Result<(),WorkflowError>{
+ let h=w.history;let n=h.rows.len()
+ if s.history.len()==0||s.history.len()>n||s.history[0]!=0||s.position>=n||s.retention_root>=n||s.checkpoint>=n{return .Err(.Layout)}
+ let point=s.history[s.history.len()-1]
+ if point>=n{return .Err(.Layout)}
+ let expected=pp_sample_path(h,0,point)?
+ if expected!=s.history[1..s.history.len()]{return .Err(.Layout)}
+ // The full point lineage, current prior position and retained roots must
+ // be on the selected path. Retention root/checkpoint are named samples.
+ if !s.history.contains(s.retention_root)||!s.history.contains(s.checkpoint){return .Err(.Layout)}
+ let _cp=pp_sample_path(h,s.checkpoint,s.retention_root)?
+ let _pos=pp_path(h,s.position,point)?
+ .Ok(())
+}
+priv fn pp_depth(h:DepthHistory,point:u64,virtual_blue:u64)->bool{
+ point<h.rows.len()&&virtual_blue>=h.rows[point].score&&virtual_blue-h.rows[point].score>=DEPTH_PRUNE
+}
+priv fn pp_next(h:DepthHistory,old:u64,sink:u64)->Result<Vec<u64>,WorkflowError>{
+ if old>=h.rows.len()||sink>=h.rows.len(){return .Err(.Bounds)}
+ let r=h.rows[sink]
+ if sink==0||r.score<h.rows[old].score||r.score-h.rows[old].score<DEPTH_PRUNE{return .Ok([])}
+ // Original assumes the local point is on candidate's selected chain.
+ // Check that actual retained graph before consulting expected samples.
+ let _p=pp_path(h,old,sink)?
+ let .Some((_s,p))=sampling(h.rows,r.selected,r.score) else{return .Err(.Source)}
+ if p!=r.declared_point{return .Err(.Binding)}
+ if h.rows[p].score<=h.rows[old].score{return .Ok([])}
+ pp_sample_path(h,old,p)
+}
+priv fn pp_retention(w:PruningWorkflow,old:u64,point:u64,sink:u64,ms:Option<u64>)->Result<u64,WorkflowError>{
+ if point>=w.timestamps.len()||old>=w.timestamps.len()||sink>=w.timestamps.len(){return .Err(.Bounds)}
+ let _path=pp_sample_path(w.history,old,point)?
+ let .Some(m)=ms else{return .Ok(point)}
+ let now=w.timestamps[sink];let target=if m>now{0}else{now-m}
+ let q=point
+ for _ in 0..w.history.rows.len(){
+  if q==old||w.timestamps[q]<=target{return .Ok(q)}
+  let p=w.history.rows[q].sample;if p>=q{return .Err(.Ancestry)};q=p
+ };.Err(.Ancestry)
+}
+@derive(Copy)priv struct MoveResult{position:u64,done:bool,diffs:u64}
+priv fn pp_move(h:DepthHistory,from:u64,point:u64,virtual_blue:u64,tr:bool,stop:u64,already:u64,mut trace:Vec<u8>)->Result<MoveResult,WorkflowError>{
+ if !pp_depth(h,point,virtual_blue){return .Ok(MoveResult{position:from,done:false,diffs:0})}
+ let path=pp_path(h,from,point)?;let pos=from;let d:u64=0
+ for r in path{
+  if already+d>=stop||tr{return .Ok(MoveResult{position:pos,done:false,diffs:d})}
+  pp_event(mut trace,4,r,0);d+=1;pos=r;pp_event(mut trace,5,r,already+d)
+ }
+ // Only the original sanity-check callback boundary, not a real MuHash.
+ pp_event(mut trace,6,point,0)
+ .Ok(MoveResult{position:pos,done:true,diffs:d})
+}
+// Exact original worker branch/event order; explicitly models only
+// recovery flags, marker/selected-diff requests and prune call boundaries.
+pub fn audit_workflow(w:PruningWorkflow,start:WorkflowStart,messages:[WorkflowMessage])->Result<WorkflowReport,WorkflowError>{
+ pp_start(w,start)?
+ if messages.len()>32{return .Err(.Bounds)}
+ let h=w.history;let history=start.history.clone();let point=history[history.len()-1];let pos=start.position
+ let root=start.retention_root;let checkpoint=start.checkpoint;let trace:Vec<u8>=[];let recovered=false;let total:u64=0;let moves:u64=0;let prunes:u64=0
+ for m in messages{
+  if m.sink>=h.rows.len(){return .Err(.Bounds)}
+  let vs=h.rows[m.sink].score+1;let prior_d:u64=0;pp_event(mut trace,0,m.sink,vs)
+  if !recovered{
+   if pos!=point{
+    let r=pp_move(h,pos,point,vs,m.transitional,m.stop_after,prior_d,mut trace)?;pos=r.position;total+=r.diffs;prior_d+=r.diffs
+    if !r.done{continue}
+   }
+   if !pp_depth(h,point,vs)||m.transitional{continue}
+   if checkpoint!=root{
+    pp_event(mut trace,7,point,root);prunes+=1;if !start.archival{checkpoint=root}
+   }
+   recovered=true
+  }
+  let points=pp_next(h,point,m.sink)?
+  if points.len()==0{continue}
+  // If an earlier same-worker interrupted move left the UTXO position
+  // behind, do not fake the original missing diff-state precondition.
+  if pos!=point{return .Err(.Recovery)}
+  let old=point
+  for p in points{history.push(p);pp_event(mut trace,1,p,history.len()-1)}
+  point=history[history.len()-1];moves+=1;pp_event(mut trace,2,point,history.len()-1)
+  if !start.archival{
+   root=pp_retention(w,root,point,m.sink,start.retention_ms)?;pp_event(mut trace,3,root,0)
+  }
+  let r=pp_move(h,old,point,vs,m.transitional,m.stop_after,prior_d,mut trace)?;pos=r.position;total+=r.diffs
+  if r.done{pp_event(mut trace,7,point,root);prunes+=1;if !start.archival{checkpoint=root}}
+ }
+ .Ok(WorkflowReport{point:point,position:pos,retention_root:root,checkpoint:checkpoint,index:history.len()-1,history:move history,
+ events:trace.len()/24,diff_batches:total,movements:moves,prune_callbacks:prunes,trace:sha(trace),pending_position:pos!=point,pending_retention:checkpoint!=root,observed_status:false,physical_root_verified:false,current_allowed:false})
+}
+// Safe future transition prerequisite, stricter than original low-level
+// workflow. No publication authority: caller must hold verified old state,
+// exact current commit and full rooted UTXO differences to do real writes.
+pub fn plan_pruning_move(w:PruningWorkflow,s:WorkflowStart,sink:u64,expected_id:[u8])->Result<PruningMovePlan,WorkflowError>{
+ pp_start(w,s)?
+ let h=w.history;let old=s.history[s.history.len()-1]
+ if s.position!=old||s.checkpoint!=s.retention_root{return .Err(.Recovery)}
+ if sink>=h.rows.len()||h.rows[sink].id!=expected_id{return .Err(.Binding)}
+ let vs=h.rows[sink].score+1
+ if !pp_depth(h,old,vs){return .Err(.Recovery)}
+ let pts=pp_next(h,old,sink)?;let point=if pts.len()==0{old}else{pts[pts.len()-1]}
+ let path=pp_path(h,old,point)?
+ let root=if s.archival||pts.len()==0{s.retention_root}else{pp_retention(w,s.retention_root,point,sink,s.retention_ms)?}
+ .Ok(PruningMovePlan{source:h.source.clone(),old_point:old,old_position:s.position,old_root:s.retention_root,old_checkpoint:s.checkpoint,sink:sink,sink_id:h.rows[sink].id.clone(),virtual_blue:vs,points:move pts,chain:move path,retention_root:root})
+}
+pub fn pruning_move_review(p:PruningMovePlan)->MoveReview{
+ MoveReview{source:p.source.clone(),sink:p.sink,sink_id:p.sink_id.clone(),virtual_blue:p.virtual_blue,points:p.points.clone(),chain:p.chain.clone(),prior_point:p.old_point,next_retention_root:p.retention_root,physical_write:false,current_allowed:false}
+}
+pub fn current_pruning_move(_p:PruningMovePlan)->Result<(),WorkflowError>{.Err(.Authority)}

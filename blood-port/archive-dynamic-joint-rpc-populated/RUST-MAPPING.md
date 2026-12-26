@@ -1,0 +1,21 @@
+# Pinned Rusty Kaspa v2.3.0 reference mapping
+
+| Original | Blood-native bounded archived equivalent |
+|---|---|
+| rpc/service/src/service.rs::get_virtual_chain_from_block_v2_call | Official 1114/1115 request/response on explicitly generation-bound historical route, default FULL, exact NONE/LOW/HIGH/FULL optional presence, removed high-to-low, added low-to-high, original whole merged-source budget640 under archival merge-set64. Actual stored historical sink score distance filter (not current confirmations), same active verified joint selected path. |
+| rpc/service/src/converter/consensus.rs::get_chain_blocks_accepted_transactions | Actual accepted per-source original order, including all source groups toward budget. ChainBlockHeader is original accepting header, each accepted tx refers to its own merged original source body, source hash/time only when requested. |
+| rpc/core/src/convert/verbosity.rs and model/verbosity.rs::requires_populated_transaction | All enum profiles preserve nested message presence; even NONE needs populated SignableTransaction. Converter signable path always returns subnet/gas/payload/storageMass including explicit zero/empty; no silently omitting optional default. |
+| rpc/service/src/converter/consensus.rs::convert_signable_transaction_with_verbosity, get_input_verbose_data_with_verbosity, convert_utxo_entry_with_verbosity | Exact optional tx/utxo/verbose fields for original accepted source bodies and actual root-bound removed UTXO entries. For original scope all output/prevout scripts are P2PK and no covenants. Original archive Devnet address prefix, public-only pure checksum codec. Other script/covenant/missing context refuse. |
+| consensus/core/src/header.rs::CompressedParents, rpc/grpc/core/src/convert/optional/header.rs | Exact cumulative consecutive parent-level run compression for HIGH/FULL. Canonical header verification against original hash/root/sequence, no fabricated levels. |
+| consensus/src/pipeline/virtual_processor/utxo_inquirer.rs::get_populated_transactions_by_block_acceptance_data | Original first lookup accepting block UTXO diff.removed. All296 actual ordinary input occurrences came from original fully verified selected-parent prestate and are removed from child state, independent exact accepted spend receipts. No same-mergeset created-and-spent fallback used or claimed; missing state or surviving outpoint refuses. |
+| rpc/service/src/service.rs::get_transactions_by_accepting_block_call, consensus/src/consensus/mod.rs::get_transactions_by_accepting_block and utxo_inquirer.rs::find_txs_from_acceptance_data | Official1124/1125; hash points to explicit original archived accepting block even off active selected chain, or exact DAA on active retained historical selected path only. Returned in request ID order; empty/duplicate/unknown/missing selector rejected, no partial result. Local 60-ID/4096-byte bound stricter than original8192. Historical DAA binary search lower bound uses archive genesis, explicitly not current retention. |
+| rpc/core/src/convert/tx.rs::From<&SignableTransaction> for RpcOptionalTransaction | Exact full optional tx+UTXO amount/key/coinbase/DAA; transaction ID/full hash present, no invented compute mass/source block/time or UTXO/output verbose data on this separate plain projection. |
+| consensus/src/consensus/mod.rs::calculate_transaction_non_contextual_masses; consensus/core/src/mass/mod.rs | Existing Blood isolation/mass validation typed original transaction, archive parameters byte1/script10/K20. All actual ordinary computed masses matched public source acceptance receipt, coinbase mass zero. |
+| crypto/txscript/src/script_class.rs, standard.rs, crypto/addresses | Existing exact public Blood address codec, pinned original standard script class extraction and Devnet prefix kaspadev. No private key/signing. |
+| rpc/grpc/core/proto/messages.proto and rpc.proto | Official V2 and accepting-block fields and optional scalar/message presence; independent official protoc encoding/decoding exact actual response bytes. |
+
+No claim current TN10 or mainnet state/retention root/admission, virtual
+state, confirmations, or notification delivery. This archive scope is
+skip-PoW. Official live RPC path and older generations refuse. Actual
+api errors describe archival context instead of pretending to be
+current node RpcError messages.

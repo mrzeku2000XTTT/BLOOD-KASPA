@@ -1,0 +1,60 @@
+namespace kaspa.archive_dynamic
+priv const SPARSE_BYTES:u64=4194304
+priv const SPARSE_EVENTS:u64=128
+priv struct SparseObservation{peer:u64,incoming:bool,raw:Vec<u8>}
+priv struct SparseMeta{seed:u16,protocol:u32,discovery_nonce:u64,response:Vec<u8>,nonces:Vec<u64>}
+pub struct RecordedSparse{priv meta:SparseMeta,priv ports:Vec<u16>,priv source:Vec<u8>,priv graph:Graph,priv point:Vec<u8>,priv score_anchor:Vec<u8>,priv zooms:u64,priv score_count:u64,priv saved:Pool,priv events:u64,priv digest:Vec<u8>}
+pub struct SparseReport{pub source:Vec<u8>,pub graph:Vec<u8>,pub digest:Vec<u8>,pub events:u64,pub recorded:u64,pub ordered:u64,pub transactions:u64,pub pending_route:u32,pub pending_next:u64,pub pending_end:u64,pub port_a:u16,pub port_b:u16,pub actual_live_receive_claim:bool,pub current_admission:bool,pub archival_state_applied:bool}
+pub fn sparse_report(s:RecordedSparse)->SparseReport{let t=s.saved.active[0];SparseReport{source:s.source.clone(),graph:s.graph.graph_pin.clone(),digest:s.digest.clone(),events:s.events,recorded:s.saved.accepted,ordered:s.saved.ordered,transactions:s.saved.transactions,pending_route:if t is .Some(v){v.route}else{0},pending_next:if t is .Some(v){v.next}else{0},pending_end:if t is .Some(v){v.end}else{0},port_a:s.ports[0],port_b:s.ports[1],actual_live_receive_claim:false,current_admission:false,archival_state_applied:false}}
+priv fn sparse_ports(m:SparseMeta)->Option<Vec<u16>>{
+ if m.seed<1024||m.discovery_nonce==0||m.nonces.len()!=2||m.nonces[0]==0||m.nonces[1]==0||m.nonces[0]==m.nonces[1]||m.discovery_nonce==m.nonces[0]||m.discovery_nonce==m.nonces[1]||m.response.len()>1024{return .None}
+ let .Ok(a)=kaspa.peer_addresses.import_response(m.seed,m.protocol,m.response) else{return .None};kaspa.peer_addresses.pair_targets(a)
+}
+priv fn sparse_encode(l:Local,m:SparseMeta,events:[SparseObservation])->Option<Vec<u8>>{
+ if sparse_ports(m).is_none()||events.len()==0||events.len()>SPARSE_EVENTS{return .None}
+ let a=cp(b"KBDSPJ01");a.push_bytes(l.source);c_le(mut a,m.seed.to_u64(),2);c_le(mut a,m.protocol.to_u64(),4);put64(mut a,m.discovery_nonce);c_le(mut a,m.response.len(),4);a.push_bytes(m.response)
+ for i in 0..2{a.push_bytes(Vec.filled(16,if i==0{232u8}else{233u8}));put64(mut a,m.nonces[i])};c_le(mut a,events.len(),4)
+ for e in events{if e.peer>1||e.raw.len()==0||e.raw.len()>kaspa.archive_on_demand.LIMIT||a.len()>SPARSE_BYTES-38||e.raw.len()>SPARSE_BYTES-38-a.len(){return .None};a.push(e.peer.to_u8());a.push(if e.incoming{1}else{0});c_le(mut a,e.raw.len(),4);a.push_bytes(e.raw)}
+ a.push_bytes(sha(a));if a.len()>SPARSE_BYTES{return .None};.Some(move a)
+}
+priv struct SparseDecoded{meta:SparseMeta,events:Vec<SparseObservation>}
+priv fn sparse_decode(l:Local,b:[u8],expected:[u8])->Option<SparseDecoded>{
+ if expected.len()!=32||b.len()<142||b.len()>SPARSE_BYTES||sha(b)!=expected||b[0..8]!=b"KBDSPJ01"||b[8..40]!=l.source||sha(b[0..b.len()-32])!=b[b.len()-32..b.len()]{return .None}
+ let seed=num(b,40,2)?.to_u16();let protocol=num(b,42,4)?.to_u32();let nonce=num(b,46,8)?;let len=num(b,54,4)?;let i:u64=58
+ if len>1024||len>b.len()-i{return .None};let response=cp(b[i..i+len]);i+=len;if b.len()-i<84{return .None};let nonces:Vec<u64>=[]
+ for j in 0..2{if b[i..i+16]!=Vec.filled(16,if j==0{232u8}else{233u8}){return .None};nonces.push(num(b,i+16,8)?);i+=24}
+ let n=num(b,i,4)?;i+=4;if n==0||n>SPARSE_EVENTS{return .None};let m=SparseMeta{seed:seed,protocol:protocol,discovery_nonce:nonce,response:response,nonces:nonces};if sparse_ports(m).is_none(){return .None}
+ let events:Vec<SparseObservation>=[];let end=b.len()-32
+ for _ in 0..n{if i>end||end-i<6||b[i]>1||b[i+1]>1{return .None};let peer=b[i].to_u64();let incoming=b[i+1]==1;let z=num(b,i+2,4)?;i+=6;if z==0||z>kaspa.archive_on_demand.LIMIT||z>end-i{return .None};events.push(SparseObservation{peer:peer,incoming:incoming,raw:cp(b[i..i+z])});i+=z}
+ if i!=end||sparse_encode(l,m,events)!=.Some(cp(b)){return .None};.Some(SparseDecoded{meta:m,events:events})
+}
+priv fn ticket_wire(p:Pool,t:Ticket)->Option<Vec<u8>>{if t.end>p.graph.missing.len()||t.start>=t.end{return .None};let b:Vec<u8>=[];for i in t.start..t.end{hash_field(mut b,1,p.graph.missing[i].id)};kaspa.archive_on_demand.encode(10,t.route,0,b)}
+priv fn sparse_replay(l:Local,d:SparseDecoded,digest:[u8])->Option<RecordedSparse>{
+ let .Ok(a)=candidate_begin(l) else{return .None};let .Ok(b)=candidate_begin(l) else{return .None};let p:Option<Pool>=.None;let .Some(ports)=sparse_ports(d.meta) else{return .None}
+ for e in d.events{
+  if p.is_none(){
+   let o=Observation{incoming:e.incoming,raw:e.raw.clone()}
+   if a.phase!=.Bodies{if e.peer!=0{return .None};let .Ok(x)=candidate_observe(a,o) else{return .None};a=move x}
+   else{if e.peer!=1||b.phase==.Bodies{return .None};let .Ok(x)=candidate_observe(b,o) else{return .None};b=move x}
+   if a.phase==.Bodies&&b.phase==.Bodies{let g=a.graph?;let h=b.graph?;if !same_graph(g,h)||a.point!=b.point||a.score_anchor!=b.score_anchor||a.zooms!=b.zooms||a.score_hashes!=b.score_hashes||a.edges.len()!=24||b.edges.len()!=24{return .None};p=pool(g,d.meta.nonces);if p.is_none(){return .None}}
+   continue
+  }
+  let s=p?
+  if !e.incoming{if s.accepted!=0||s.next_index>=16||e.peer!=(if s.next_index==0{0}else{1}){return .None};let t=issue(mut s,e.peer)?;if ticket_wire(s,t)!=.Some(e.raw.clone()){return .None}}
+  else{if s.next_index!=16||e.peer!=(if s.closed.len()==0{1}else{0}){return .None};let m=kaspa.archive_on_demand.decode(e.raw)?;if kaspa.archive_on_demand.encode(m.payload_field,m.request_id,m.response_id,m.payload)!=.Some(e.raw.clone())||accept(mut s,e.peer,m).is_err(){return .None}}
+  p=.Some(move s)
+ }
+ let s=p?;let t=s.active[0]?;if s.active[1].is_some()||s.closed.len()!=1||s.closed[0].ticket.route!=803||s.closed[0].outcome!=.Complete||t.route!=802||t.start!=0||t.end!=8||t.next!=3||s.accepted!=11||s.ordered!=3||s.next_index!=16||s.next_route!=804||s.peak_active!=2||d.events.len()!=61{return .None}
+ for i in 0..s.slots.len(){if s.slots[i].is_some()!=(i<3||(i>=8&&i<16)){return .None}}
+ .Some(RecordedSparse{meta:d.meta.clone(),ports:ports,source:l.source.clone(),graph:s.graph.clone(),point:a.point.clone(),score_anchor:a.score_anchor.clone(),zooms:a.zooms,score_count:a.score_hashes,saved:s,events:d.events.len(),digest:cp(digest)})
+}
+priv fn sparse_open(l:Local,b:[u8],expected:[u8])->Option<RecordedSparse>{sparse_replay(l,sparse_decode(l,b,expected)?,expected)}
+priv fn sparse_pointer(d:[u8])->Vec<u8>{let a=cp(b"KBDSPP01");a.push_bytes(d);a.push_bytes(sha(a));move a}
+priv fn sparse_reopen(prefix:str,l:Local,digest:[u8])->Result<RecordedSparse,CandidateError> needs {std.sys.Fs}{
+ if digest.len()!=32{return .Err(.Binding)};let .Some(f)=c_path(prefix,"sparse-active",[]) else{return .Err(.Path)};let before=c_read(f,72)?;if before!=sparse_pointer(digest){return .Err(.Stale)}
+ let .Some(path)=c_path(prefix,"sparse-object-",digest) else{return .Err(.Path)};let b=c_read(path,SPARSE_BYTES)?;let .Some(s)=sparse_open(l,b,digest) else{return .Err(.Corrupt)};if c_read(f,72)?!=before{return .Err(.Stale)};.Ok(s)
+}
+priv fn sparse_commit(prefix:str,l:Local,m:SparseMeta,events:[SparseObservation])->Result<RecordedSparse,CandidateError> needs {std.sys.Fs}{
+ let .Some(b)=sparse_encode(l,m,events) else{return .Err(.Bounds)};let d=sha(b);if sparse_open(l,b,d).is_none(){return .Err(.Binding)}
+ let .Some(f)=c_path(prefix,"sparse-active",[]) else{return .Err(.Path)};if c_exists(f)?{return .Err(.Existing)};let .Some(path)=c_path(prefix,"sparse-object-",d) else{return .Err(.Path)};c_immutable(path,b)?;if c_exists(f)?{return .Err(.Stale)};c_stable(f,sparse_pointer(d))?;sparse_reopen(prefix,l,d)
+}

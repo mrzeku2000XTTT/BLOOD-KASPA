@@ -1,0 +1,58 @@
+namespace kaspa.archive_dynamic
+// Bounded archive-only two-source scheduler. Each actual channel has its own
+// source ID. Issued route identities are monotonic and never reused; no
+// response becomes ordered evidence until every prior missing index is filled.
+@derive(Copy,Eq) priv enum ScheduleError{Bounds,Graph,Body,Duplicate,Stale,WrongPeer,Route,Terminal}
+@derive(Copy,Eq) priv enum Retirement{Complete,Interrupted}
+priv struct Ticket{peer:u64,route:u32,start:u64,end:u64,next:u64}
+priv struct ClosedTicket{ticket:Ticket,outcome:Retirement}
+@derive(Copy) priv struct Range{start:u64,end:u64}
+priv struct Pool{
+ graph:Graph,nonces:Vec<u64>,slots:Vec<Option<Vec<u8>>>,active:Vec<Option<Ticket>>=[.None,.None],enabled:Vec<bool>=[true,true],closed:Vec<ClosedTicket>=[],retry:Option<Range>=.None,
+ next_index:u64=0,next_route:u32=802,ordered:u64=0,accepted:u64=0,bytes:u64=0,transactions:u64=0,peak_active:u64=0,retries:u64=0
+}
+priv fn pool(g:Graph,nonces:[u64])->Option<Pool>{if g.missing.len()==0||g.missing.len()>128||nonces.len()!=2||nonces[0]==0||nonces[1]==0||nonces[0]==nonces[1]{return .None};.Some(Pool{graph:g.clone(),nonces:[nonces[0],nonces[1]],slots:Vec.filled(g.missing.len(),.None)})}
+priv fn outstanding(p:Pool)->u64{let count:u64=0;for t in p.active{if t.is_some(){count+=1}};count}
+priv fn issue(mut p:Pool,peer:u64)->Option<Ticket>{
+ if peer>1||!p.enabled[peer]||p.active[peer].is_some()||p.next_route<802||p.next_route>=834||p.closed.len()+outstanding(p)>=16{return .None}
+ let r=if p.retry is .Some(x){if x.start>=x.end||x.end>p.next_index{return .None};p.retry=.None;x}else{
+  if p.next_index>=p.graph.missing.len(){return .None};let start=p.next_index;let end=if p.graph.missing.len()-start>8{start+8}else{p.graph.missing.len()};p.next_index=end;Range{start:start,end:end}}
+ for i in r.start..r.end{if p.slots[i].is_some(){return .None};for t in p.active{if t is .Some(x)&&i>=x.start&&i<x.end{return .None}}}
+ let t=Ticket{peer:peer,route:p.next_route,start:r.start,end:r.end,next:r.start};p.next_route+=1;p.active[peer]=.Some(t.clone());let n=outstanding(p);if n>p.peak_active{p.peak_active=n};.Some(t)
+}
+priv fn route_check(p:Pool,peer:u64,route:u32)->Result<Ticket,ScheduleError>{
+ if peer>1||route==0{return .Err(.Route)}
+ if p.active[peer] is .Some(t)&&t.route==route{return .Ok(t.clone())}
+ for t in p.active{if t is .Some(x)&&x.route==route{return .Err(.WrongPeer)}}
+ for t in p.closed{if t.ticket.route==route{return .Err(.Stale)}};.Err(.Route)
+}
+priv fn interrupt(mut p:Pool,peer:u64)->bool{
+ if peer>1||p.retries!=0||p.retry.is_some()||!p.enabled[peer]{return false};let .Some(t)=p.active[peer] else{return false}
+ if t.next<t.start||t.next>=t.end{return false};p.active[peer]=.None;p.enabled[peer]=false;p.retry=.Some(Range{start:t.next,end:t.end});p.retries+=1;p.closed.push(ClosedTicket{ticket:t.clone(),outcome:.Interrupted});true
+}
+priv fn accept(mut p:Pool,peer:u64,m:kaspa.peerstream.Envelope)->Result<(),ScheduleError>{
+ if m.payload_field!=2||m.request_id!=0{return .Err(.Route)};let t=route_check(p,peer,m.response_id)?
+ if t.next>=t.end||t.end>p.slots.len()||p.slots[t.next].is_some()||m.payload.len()>MAX_CACHE_BYTES-p.bytes{return .Err(.Bounds)}
+ let .Some(w)=kaspa.peerblockbody.decode_block(m.payload) else{return .Err(.Body)}
+ let .Some(i)=known_index(p.graph.missing,w.header.hash) else{return .Err(.Body)};if p.slots[i].is_some(){return .Err(.Duplicate)};if i!=t.next{return .Err(.Body)}
+ let .Some(c)=checked_cached_body(p.graph.missing[i],m.payload) else{return .Err(.Body)}
+ p.slots[i]=.Some(m.payload.clone());p.accepted+=1;p.transactions+=c.count;p.bytes+=m.payload.len();t.next+=1
+ if t.next==t.end{p.closed.push(ClosedTicket{ticket:t.clone(),outcome:.Complete});p.active[peer]=.None}else{p.active[peer]=.Some(t.clone())}
+ while p.ordered<p.slots.len()&&p.slots[p.ordered].is_some(){p.ordered+=1};.Ok(())
+}
+// A distinct opaque all-live structural acquisition report, never current
+// authority. No conversion from caller-supplied graph/blocks or from metadata.
+pub struct ScheduledEvidence{priv graph:Graph,priv nonces:Vec<u64>,priv blocks:Vec<Vec<u8>>,priv body_pin:Vec<u8>,priv route_pin:Vec<u8>,priv transactions:u64,priv routes:u64,priv retries:u64,priv peak:u64}
+pub struct ScheduleReport{pub graph:Vec<u8>,pub body:Vec<u8>,pub route_pin:Vec<u8>,pub source_nonces:Vec<u64>,pub bodies:u64,pub transactions:u64,pub routes:u64,pub retries:u64,pub peak_outstanding:u64,pub archival_only:bool,pub current_admission:bool,pub state_applied:bool}
+pub fn scheduled_report(a:ScheduledEvidence)->ScheduleReport{ScheduleReport{graph:a.graph.graph_pin.clone(),body:a.body_pin.clone(),route_pin:a.route_pin.clone(),source_nonces:a.nonces.clone(),bodies:a.blocks.len(),transactions:a.transactions,routes:a.routes,retries:a.retries,peak_outstanding:a.peak,archival_only:true,current_admission:false,state_applied:false}}
+pub fn scheduled_block(a:ScheduledEvidence,i:u64)->Option<Vec<u8>>{if i>=a.blocks.len(){return .None};.Some(a.blocks[i].clone())}
+pub fn scheduled_header(a:ScheduledEvidence,i:u64)->Option<Vec<u8>>{if i>=a.graph.received.len(){return .None};.Some(a.graph.received[i].canonical.clone())}
+priv fn finish_pool(p:Pool)->Option<ScheduledEvidence>{
+ if outstanding(p)!=0||p.retry.is_some()||p.next_index!=p.slots.len()||p.ordered!=p.slots.len()||p.accepted!=p.slots.len()||p.peak_active!=2||p.closed.len()>16{return .None}
+ let b=cp(b"KBDBODY1");b.push_bytes(p.graph.graph_pin);put64(mut b,p.slots.len());let blocks:Vec<Vec<u8>>=[];let tx:u64=0
+ for i in 0..p.slots.len(){let x=p.slots[i]?;let w=checked_cached_body(p.graph.missing[i],x)?;b.push_bytes(w.committed);blocks.push(x.clone());tx+=w.count};if tx!=p.transactions{return .None}
+ // Commit chronological ticket retirement, peer identity, range and exact
+ // accepted extent; not a consensus/proof adoption or authenticated identity.
+ let r=cp(b"KBDPAR01");r.push_bytes(p.graph.graph_pin);for i in 0..2{r.push_bytes(Vec.filled(16,if i==0{232u8}else{233u8}));put64(mut r,p.nonces[i])};put64(mut r,p.closed.len());for x in p.closed{let t=x.ticket;put64(mut r,t.peer);put64(mut r,t.route.to_u64());put64(mut r,t.start);put64(mut r,t.end);put64(mut r,t.next);r.push(if x.outcome==.Complete{1}else{0})}
+ .Some(ScheduledEvidence{graph:p.graph.clone(),nonces:p.nonces.clone(),blocks:move blocks,body_pin:sha(b),route_pin:sha(r),transactions:tx,routes:p.closed.len(),retries:p.retries,peak:p.peak_active})
+}

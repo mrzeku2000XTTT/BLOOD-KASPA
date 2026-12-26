@@ -1,0 +1,142 @@
+// Original selection-validation retry orchestration, ID/fee diagnostics
+// only. No headers, rewards, jobs, nonce, mining or live state.
+namespace kaspa.mempool_validation
+@derive(Copy,Eq)
+pub enum SelectRule{Valid,Missing,Invalid}
+@derive(Copy,Eq)
+pub enum AuditMode{Standard,Infallible}
+@derive(Copy,Eq)
+pub enum SelectionAuditError{Bounds,Invariant,WrongScope,WrongProof,Unsupported,WrongRoster}
+pub struct SelectionVerdict{pub id:[u8;32],pub lane:[u8;20],pub gas:u64,pub rule:SelectRule,pub fee:u64}
+pub struct SelectionTape{pub ids:Vec<[u8;32]>}
+pub struct SelectionAttempt{
+ pub mode:AuditMode,pub branch:SelectorBranch,pub frontier:Vec<[u8;32]>,pub batches:Vec<SelectionTape>,
+ pub valid:Vec<[u8;32]>,pub fees:Vec<u64>,pub invalid:Vec<SelectionVerdict>,
+ pub successful:bool,pub returned:bool,pub removed:Vec<[u8;32]>,pub missing_roots:Vec<[u8;32]>,pub invalid_roots:Vec<[u8;32]>
+}
+pub struct SelectionAudit{
+ pub scope:PriorityScope,pub attempts:Vec<SelectionAttempt>,pub final_ids:Vec<[u8;32]>,pub final_fees:Vec<u64>,
+ pub final_main:Vec<[u8;32]>,pub final_frontier:Vec<[u8;32]>,pub current_admission:bool
+}
+priv fn sa_find(v:[SelectionVerdict],id:[u8;32])->Option<SelectionVerdict>{for x in v{if x.id==id{return .Some(x.clone())}};.None}
+priv fn sa_order(main:[LifeEntry])->Vec<LifeEntry>{let a=life_frontier(main);a.sort_by{a,b=>reference_weight_order(PriorityKey{id:b.id,fee:b.fee,mass:b.mass},PriorityKey{id:a.id,fee:a.fee,mass:a.mass}).unwrap_or(.Equal)};a}
+priv fn sa_frontier_ids(main:[LifeEntry])->Vec<[u8;32]>{let a:Vec<[u8;32]>=[];for x in sa_order(main){a.push(x.id)};a}
+priv fn sa_valid(main:[LifeEntry],roster:[SelectionVerdict],p:SequencePolicy,max_attempts:u64)->bool{
+ if main.len()>64||roster.len()!=main.len()||!valid_seq_policy(p)||max_attempts==0||max_attempts>5{return false}
+ if life_validate(main) is .Err{return false}
+ let seen:Vec<[u8;32]>=[];for x in roster{
+  if seen.contains(x.id)||x.gas>GAS_LIMIT||x.fee>kaspa.mass.max_sompi()||life_find(main,x.id).is_none(){return false};seen.push(x.id)
+ };true
+}
+priv fn sa_items(main:[LifeEntry],v:[SelectionVerdict],order:[[u8;32]])->Result<Vec<SequenceItem>,SelectionAuditError>{
+ let found:Vec<[u8;32]>=[];let out:Vec<SequenceItem>=[];for id in order{
+  if found.contains(id){return .Err(.WrongRoster)};found.push(id)
+  let .Some(x)=life_find(main,id) else{return .Err(.WrongRoster)};let .Some(r)=sa_find(v,id) else{return .Err(.WrongRoster)}
+  out.push(SequenceItem{id:id,mass:x.mass,lane:r.lane,gas:r.gas})
+ };.Ok(out)
+}
+priv fn sa_attempt(main:[LifeEntry],v:[SelectionVerdict],p:SequencePolicy,tape:SelectionTape,mode:AuditMode)->Result<SelectionAttempt,SelectionAuditError>{
+ let frontier=sa_order(main);let ids:Vec<[u8;32]>=[];let total:u64=0;for x in frontier{ids.push(x.id);if x.mass>COMPUTE_LIMIT{return .Err(.Bounds)};total+=x.mass}
+ let .Some(branch)=source_priority_branch(total,p.mass) else{return .Err(.Bounds)}
+ // Prior explicit-draw model covers mutating-tree arithmetic; this
+ // orchestration refuses that branch rather than claim random sampler.
+ if branch==SelectorBranch.MutatingTree{return .Err(.Unsupported)}
+ let order=ids.clone();if branch==SelectorBranch.Sequence{order=tape.ids.clone();for i in order{if !ids.contains(i){return .Err(.WrongRoster)}}}
+ else if tape.ids.len()!=0{return .Err(.WrongRoster)}
+ let items=sa_items(frontier,v,order)?
+ let .Ok(s)=start_sequence_control(items,p) else{return .Err(.Invariant)}
+ let batches:Vec<SelectionTape>=[];let valid:Vec<[u8;32]>=[];let fees:Vec<u64>=[];let invalid:Vec<SelectionVerdict>=[]
+ let repeat=true;let attempt:u64=0
+ while repeat{
+  repeat=false
+  if attempt>64{return .Err(.Bounds)};attempt+=1
+  // TakeAll drains on first select; rejected lane/gas skips are never
+  // reconsidered on the next iteration, no matter how much was invalid.
+  let chosen:Vec<[u8;32]>=[];if branch!=SelectorBranch.TakeAll||attempt==1{
+   let .Ok(z)=sequence_next(s) else{return .Err(.Invariant)}
+   chosen=sequence_chosen(z);s=sequence_state(z)
+  }
+  batches.push(SelectionTape{ids:chosen.clone()})
+  for id in chosen{
+   let .Some(x)=sa_find(v,id) else{return .Err(.WrongRoster)}
+   if x.rule==SelectRule.Valid{valid.push(id);fees.push(x.fee)}
+   else{
+    invalid.push(x.clone());repeat=true
+    if branch==SelectorBranch.Sequence{s=match sequence_reject(s,id){.Ok(z)=>z,.Err(_)=>return .Err(.Invariant)}}
+   }
+  }
+ }
+ let success=branch==SelectorBranch.TakeAll||sequence_report(s).successful
+ .Ok(SelectionAttempt{mode:mode,branch:branch,frontier:move ids,batches:move batches,valid:move valid,fees:move fees,invalid:move invalid,successful:success,returned:success||mode==AuditMode.Infallible,removed:[],missing_roots:[],invalid_roots:[]})
+}
+priv fn sa_review(main:[LifeEntry],roster:[SelectionVerdict],p:SequencePolicy,tapes:[SelectionTape],max_attempts:u64,scope:PriorityScope)->Result<SelectionAudit,SelectionAuditError>{
+ if !sa_valid(main,roster,p,max_attempts)||tapes.len()==0||tapes.len()>5{return .Err(.Bounds)}
+ let pool:Vec<LifeEntry>=[];for x in main{pool.push(x.clone())}
+ let attempts:Vec<SelectionAttempt>=[]
+ for i in 0..tapes.len(){
+  let mode=if i+1<max_attempts{AuditMode.Standard}else{AuditMode.Infallible}
+  let r=sa_attempt(pool,roster,p,tapes[i],mode)?
+  if r.returned{
+   if i+1!=tapes.len(){return .Err(.WrongRoster)}
+   let ids=r.valid.clone();let fees=r.fees.clone();attempts.push(r)
+   return .Ok(SelectionAudit{scope:scope,attempts:move attempts,final_ids:move ids,final_fees:move fees,final_main:life_ids(pool),final_frontier:sa_frontier_ids(pool),current_admission:false})
+  }
+  let invalid=r.invalid.clone();invalid.sort_by{a,b=>life_id_cmp(a.id,b.id)}
+  let gone:Vec<[u8;32]>=[];let missing:Vec<[u8;32]>=[];let other:Vec<[u8;32]>=[]
+  // In original unsuccessful Standard loop, Missing only removes one
+  // root; other rule failure removes its main descendants regardless
+  // of priority. Unordered source HashMap iteration is normalized here.
+  for a in invalid{
+   if a.rule==SelectRule.Missing{missing.push(a.id)}else{other.push(a.id)}
+   if life_has(pool,a.id){
+    let removed:Vec<[u8;32]>=[];if a.rule!=SelectRule.Missing{removed=life_desc(pool,a.id)}
+    removed.push(a.id);for d in removed{if !gone.contains(d){gone.push(d)}}
+    pool=life_without(pool,removed)
+   }
+  }
+  r.removed=life_sort_ids(gone);r.missing_roots=move missing;r.invalid_roots=move other;attempts.push(r)
+ }
+ .Err(.WrongRoster)
+}
+pub fn review_control_selection_validation(s:LifecycleReview,v:[SelectionVerdict],p:SequencePolicy,tapes:[SelectionTape],max_attempts:u64)->Result<SelectionAudit,SelectionAuditError>{
+ if s.scope!=PriorityScope.Control{return .Err(.WrongScope)}
+ // No orphan slot/write coupling in this candidate-order comparison;
+ // exact original orphan effects covered separately by block event.
+ if s.orphans.len()!=0{return .Err(.Unsupported)}
+ sa_review(s.main,v,p,tapes,max_attempts,.Control)
+}
+pub struct ArchiveCandidateAudit{pub id:[u8;32],pub full_hash:[u8;32],pub old_fee:u64,pub old_mass:u64,pub checked_fee:Option<u64>,pub checked_mass:Option<u64>,pub reason:Option<Rule>,pub signature_verified:bool}
+pub struct ArchiveSelectionValidation{
+ pub pre_rollback_root:Vec<u8>,pub rolled_root:Vec<u8>,
+ pub stale:SelectionAudit,pub reconciled:SelectionAudit,pub stale_context:Vec<ArchiveCandidateAudit>,
+ pub reconciled_context:Vec<ArchiveCandidateAudit>,pub current_admission:bool
+}
+priv struct ArchiveAuditInput{main:Vec<LifeEntry>,v:Vec<SelectionVerdict>,checked:Vec<ArchiveCandidateAudit>}
+priv fn sa_archive_input(source:PromotionSession,root:PromotionSession)->Result<ArchiveAuditInput,SelectionAuditError>{
+ let entries:Vec<LifeEntry>=[];let v:Vec<SelectionVerdict>=[];let trace:Vec<ArchiveCandidateAudit>=[]
+ for e in source.pool.ready.entries_cloned(){
+  let c=e.1.candidate;let old_rank=e.1.rank
+  let old=archive_life_entry(c,.Some(old_rank),LifeMark{id:c.id,added:kaspa.historical_indexed.daa(source.head),priority:.High});entries.push(old)
+  let z=ArchiveCandidateAudit{id:c.id,full_hash:c.full,old_fee:old_rank.fee,old_mass:old_rank.mass,checked_fee:.None,checked_mass:.None,reason:.None,signature_verified:false}
+  let k=SelectionVerdict{id:c.id,lane:c.tx.subnet,gas:c.tx.gas,rule:.Invalid,fee:0}
+  match validate_fixture(c,root.head,root.full,permissive_policy()){
+   .Ok(rank)=>{z.checked_fee=.Some(rank.fee);z.checked_mass=.Some(rank.mass);z.signature_verified=true;k.rule=.Valid;k.fee=rank.fee},
+   .Err(e)=>{z.reason=.Some(e);if e==Rule.MissingAvailability{k.rule=.Missing}}
+  }
+  trace.push(z);v.push(k)
+ }
+ trace.sort_by{a,b=>life_id_cmp(a.id,b.id)};.Ok(ArchiveAuditInput{main:move entries,v:move v,checked:move trace})
+}
+// Real stale pre-rollback ready roster and actual target-root
+// reconstituted roster. Both are immutable and full signature/context
+// rechecked. No automatic re-add or historical cache clearing.
+pub fn review_archived_selection_reorg(old:PromotionSession,back:PromotionStep)->Result<ArchiveSelectionValidation,SelectionAuditError>{
+ if back.receipt.direction!=PromotionDirection.Rollback||!rv_proof_matches(old,back){return .Err(.WrongProof)}
+ let rolled=promotion_next(back)
+ let stale=sa_archive_input(old,rolled)?;let fresh=sa_archive_input(rolled,rolled)?
+ let p=SequencePolicy{mass:COMPUTE_LIMIT,lanes:50,gas:GAS_LIMIT}
+ let r=sa_review(stale.main,stale.v,p,[SelectionTape{ids:[]}],5,.Archived)?
+ let f=sa_review(fresh.main,fresh.v,p,[SelectionTape{ids:[]}],5,.Archived)?
+ for x in fresh.checked{if !x.signature_verified||x.checked_mass!=.Some(x.old_mass)||x.checked_fee!=.Some(x.old_fee){return .Err(.Invariant)}}
+ .Ok(ArchiveSelectionValidation{pre_rollback_root:kaspa.historical_indexed.root(old.head),rolled_root:kaspa.historical_indexed.root(rolled.head),stale:r,reconciled:f,stale_context:stale.checked.clone(),reconciled_context:fresh.checked.clone(),current_admission:false})
+}

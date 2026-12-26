@@ -1,0 +1,76 @@
+namespace kaspa.archive_dynamic
+priv fn record_qualify(mut ch:grpc.Channel,tx:grpc.CallSender,rx:grpc.CallReceiver,l:Local,peer:u64,mut c:Transient,mut events:Vec<SparseObservation>)->Option<CandidatePrefix> needs {std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Stdio,std.sys.Process} fails {grpc.Status,std.sys.IoError}{
+ let .Some(id)=failover_handshake(mut ch,tx,rx,mut c)? else{return .None};if id!=Vec.filled(16,if peer==0{232u8}else{233u8}){return .None}
+ let nonce=c.challenges[c.challenges.len()-1];let .Ok(s)=candidate_begin(l) else{return .None}
+ for _ in 0..64{
+  if s.phase==.Bodies{mark("SPARSE QUALIFIED peer=${peer} id=${hex(id)} nonce=${nonce} graph=${hex(candidate_report(s).graph_pin)} PID ${std.sys.Process.pid()}\n")?;return .Some(s)}
+  let o=if s.pending is .Some(raw){grpc.Channel.send(mut ch,tx,raw.clone())?;mark("SPARSE EVENT ${peer} send ${hex(raw)}\n")?;Observation{incoming:false,raw:raw.clone()}}
+   else{let raw=recv(mut ch,rx)?;mark("SPARSE EVENT ${peer} recv ${hex(raw)}\n")?;Observation{incoming:true,raw:move raw}}
+  let .Ok(next)=candidate_observe(s,o) else{return .None};s=move next;events.push(SparseObservation{peer:peer,incoming:o.incoming,raw:o.raw.clone()})
+ };.None
+}
+priv fn seed_send(mut ch:grpc.Channel,tx:grpc.CallSender,p:Pool,t:Ticket,mut events:Vec<SparseObservation>)->bool needs {std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Stdio} fails {grpc.Status,std.sys.IoError}{
+ let .Some(w)=ticket_wire(p,t) else{return false};grpc.Channel.send(mut ch,tx,w.clone())?;mark("SPARSE EVENT ${t.peer} send ${hex(w)}\n")?;events.push(SparseObservation{peer:t.peer,incoming:false,raw:w.clone()});true
+}
+priv fn seed_read(mut ch:grpc.Channel,rx:grpc.CallReceiver,mut p:Pool,peer:u64,count:u64,mut events:Vec<SparseObservation>)->bool needs {std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Stdio} fails {grpc.Status,std.sys.IoError}{
+ for _ in 0..count{let raw=recv(mut ch,rx)?;mark("SPARSE EVENT ${peer} recv ${hex(raw)}\n")?;let .Some(m)=kaspa.archive_on_demand.decode(raw) else{return false};if accept(mut p,peer,m).is_err(){return false};events.push(SparseObservation{peer:peer,incoming:true,raw:raw.clone()})};true
+}
+priv fn seed_exchange(mut a:grpc.Channel,mut b:grpc.Channel,l:Local,prefix:str,seed:u16,protocol:u32,d:DiscoveryEvidence)->Result<RecordedSparse,CandidateError> needs {std.sys.Fs,std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Stdio,std.sys.Process} fails {grpc.Status,std.sys.IoError}{
+ let ap=grpc.Channel.bidi_stream(mut a,kaspa.archive_on_demand.PATH,grpc.CallOptions.default().with_timeout_ms(60000))?;let bp=grpc.Channel.bidi_stream(mut b,kaspa.archive_on_demand.PATH,grpc.CallOptions.default().with_timeout_ms(60000))?
+ let c=Transient{};let events:Vec<SparseObservation>=[]
+ let .Some(x)=record_qualify(mut a,ap.0,ap.1,l,0,mut c,mut events)? else{return .Err(.Graph)};let .Some(y)=record_qualify(mut b,bp.0,bp.1,l,1,mut c,mut events)? else{return .Err(.Graph)}
+ let .Some(g)=x.graph else{return .Err(.Graph)};let .Some(h)=y.graph else{return .Err(.Graph)};if !same_graph(g,h)||x.point!=y.point||x.score_anchor!=y.score_anchor||x.zooms!=y.zooms||x.score_hashes!=y.score_hashes{return .Err(.Graph)}
+ let .Some(p)=pool(g,c.challenges) else{return .Err(.Graph)};let .Some(ta)=issue(mut p,0) else{return .Err(.Bounds)};if !seed_send(mut a,ap.0,p,ta,mut events)?{return .Err(.Bounds)}
+ let .Some(tb)=issue(mut p,1) else{return .Err(.Bounds)};if !seed_send(mut b,bp.0,p,tb,mut events)?||outstanding(p)!=2{return .Err(.Bounds)}
+ if !seed_read(mut b,bp.1,mut p,1,8,mut events)?||p.accepted!=8||p.ordered!=0||!seed_read(mut a,ap.1,mut p,0,3,mut events)?||p.accepted!=11||p.ordered!=3{return .Err(.Binding)}
+ // Keep both active connections open while the stable recorded prefix is
+ // independently reopened. Actual external SIGKILL terminates the seed.
+ let m=SparseMeta{seed:seed,protocol:protocol,discovery_nonce:d.nonce,response:d.raw.clone(),nonces:c.challenges.clone()};sparse_commit(prefix,l,m,events)
+}
+priv fn seed_run_sparse(seed:u16,protocol:u32,l:Local,prefix:str)->u8 needs {std.sys.Fs,std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Random,http.HostLookup,std.sys.Stdio,std.sys.Process} fails {grpc.Status,std.sys.IoError}{
+ let .Ok(d)=discover(seed,protocol) else{return 2};let .Some(ports)=kaspa.peer_addresses.pair_targets(d.manager) else{return 2};mark("SPARSE DISCOVER phase=seed ports=${ports[0]},${ports[1]} nonce=${d.nonce} metadataOnly=true\n")?
+ let a=open_pair_port(ports[0])?;let b=try{open_pair_port(ports[1])?}catch{e=>{grpc.Channel.close(move a);fail e}}
+ let v=try{seed_exchange(mut a,mut b,l,prefix,seed,protocol,d)?}catch{grpc.Status{message,..}=>{std.sys.Stdio.eprintln("seed transport: ${message}");.Err(.Terminal)},_=>.Err(.Terminal)}
+ if v is .Err(_){grpc.Channel.close(move b);grpc.Channel.close(move a);return 2};let .Ok(s)=v else{grpc.Channel.close(move b);grpc.Channel.close(move a);return 2};let q=sparse_report(s)
+ let status=try{mark("SPARSE COMMITTED digest=${hex(q.digest)} events=${q.events} retained=${q.recorded} ordered=${q.ordered} tx=${q.transactions} oldRoute=${q.pending_route} oldNext=${q.pending_next} oldEnd=${q.pending_end} active=1 currentAdmission=false PID ${std.sys.Process.pid()}\n")?;let wait=std.bytes.Bytes.new();std.sys.Stdio.read_in(mut wait)?;true}catch{_=>{std.sys.Stdio.eprintln("seed hold I/O failure");false}}
+ grpc.Channel.close(move b);grpc.Channel.close(move a);if status{1}else{2}
+}
+priv struct MixedResult{evidence:Option<SparseMixedEvidence>,reason:Option<ScheduleError>,accepted:u64,ordered:u64}
+priv fn sparse_refuse(p:Pool,e:ScheduleError)->MixedResult{MixedResult{evidence:.None,reason:.Some(e),accepted:p.accepted,ordered:p.ordered}}
+priv fn resume_work(mut a:grpc.Channel,at:grpc.CallSender,ar:grpc.CallReceiver,mut b:grpc.Channel,bt:grpc.CallSender,br:grpc.CallReceiver,l:Local,old:RecordedSparse)->MixedResult needs {std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Stdio,std.sys.Process} fails {grpc.Status,std.sys.IoError}{
+ let c=Transient{};let no=MixedResult{evidence:.None,reason:.Some(.Graph),accepted:11,ordered:3};if !qualify(mut a,at,ar,l,mut c,0)?||!qualify(mut b,bt,br,l,mut c,1)?{return no}
+ let .Some(p)=restore_sparse(old,c) else{return no};mark("SPARSE REBOUND oldRoutes=802,803 newEpoch=850 retained=${p.accepted} ordered=${p.ordered} currentAdmission=false\n")?
+ for _ in 0..16{
+  if p.ordered==p.slots.len(){break};let ta=issue(mut p,0);if ta is .Some(t){send_ticket(mut a,at,p,t)?};let tb=issue(mut p,1);if tb is .Some(t){send_ticket(mut b,bt,p,t)?}
+  if ta.is_none()&&tb.is_none(){return sparse_refuse(p,.Bounds)}
+  if tb is .Some(t){let d=drain(mut b,br,mut p,t)?;if d is .Refused(e){return sparse_refuse(p,e)};if d!=.Complete{return sparse_refuse(p,.Terminal)}}
+  if ta is .Some(t){let d=drain(mut a,ar,mut p,t)?;if d is .Refused(e){return sparse_refuse(p,e)};if d!=.Complete{return sparse_refuse(p,.Terminal)}}
+ }
+ if p.ordered!=p.slots.len(){return sparse_refuse(p,.Bounds)}
+ grpc.Channel.half_close(mut a,at)?;if grpc.Channel.recv(mut a,ar)?.is_some(){return sparse_refuse(p,.Stale)}
+ grpc.Channel.half_close(mut b,bt)?;if grpc.Channel.recv(mut b,br)?.is_some(){return sparse_refuse(p,.Stale)}
+ let e=finish_sparse_mixed(old,p);if e.is_none(){return sparse_refuse(p,.Body)};MixedResult{evidence:e,reason:.None,accepted:p.accepted,ordered:p.ordered}
+}
+priv fn resume_exchange(mut a:grpc.Channel,mut b:grpc.Channel,l:Local,old:RecordedSparse)->MixedResult needs {std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Stdio,std.sys.Process} fails {grpc.Status,std.sys.IoError}{
+ let ap=grpc.Channel.bidi_stream(mut a,kaspa.archive_on_demand.PATH,grpc.CallOptions.default().with_timeout_ms(60000))?;let bp=grpc.Channel.bidi_stream(mut b,kaspa.archive_on_demand.PATH,grpc.CallOptions.default().with_timeout_ms(60000))?
+ let r=resume_work(mut a,ap.0,ap.1,mut b,bp.0,bp.1,l,old)?;grpc.Channel.release(mut a,ap.1);grpc.Channel.release(mut b,bp.1);r
+}
+priv fn resume_run_sparse(seed:u16,protocol:u32,l:Local,prefix:str,digest:[u8],mode:str)->u8 needs {std.sys.Fs,std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Random,http.HostLookup,std.sys.Stdio,std.sys.Process} fails {grpc.Status,std.sys.IoError}{
+ let .Ok(old)=sparse_reopen(prefix,l,digest) else{mark("SPARSE LOCAL REFUSED candidate=false\n")?;return 2};if old.meta.seed!=seed{mark("SPARSE LOCAL REFUSED seed binding candidate=false\n")?;return 2}
+ let q=sparse_report(old);mark("SPARSE COLD digest=${hex(q.digest)} retained=${q.recorded} ordered=${q.ordered} epochRetired=true allLive=false PID ${std.sys.Process.pid()}\n")?
+ let d=discover(seed,protocol);if d is .Err(e){if mode!="duplicate-address"||e!=.Duplicate||sparse_reopen(prefix,l,digest).is_err(){return 2};mark("SPARSE DISCOVERY REFUSED DuplicateAddress archiveDial=false\n")?;return 0}
+ let .Ok(fresh)=d else{return 2};let .Some(ports)=kaspa.peer_addresses.pair_targets(fresh.manager) else{return 2};if mode=="duplicate-address"||fresh.nonce==old.meta.discovery_nonce||ports!=old.ports{return 2};mark("SPARSE DISCOVER phase=resume ports=${ports[0]},${ports[1]} nonce=${fresh.nonce} metadataOnly=true\n")?
+ let a=open_pair_port(ports[0])?;let b=try{open_pair_port(ports[1])?}catch{e=>{grpc.Channel.close(move a);fail e}}
+ let r=try{resume_exchange(mut a,mut b,l,old)?}catch{grpc.Status{message,..}=>{std.sys.Stdio.eprintln("resume transport: ${message}");MixedResult{evidence:.None,reason:.Some(.Terminal),accepted:11,ordered:3}},_=>{std.sys.Stdio.eprintln("resume local I/O failure");MixedResult{evidence:.None,reason:.Some(.Terminal),accepted:11,ordered:3}}};grpc.Channel.close(move b);grpc.Channel.close(move a)
+ if sparse_reopen(prefix,l,digest).is_err(){return 2}
+ if r.evidence is .Some(e){if mode!="full"{return 1};let q=sparse_mixed_report(e);mark("SPARSE RESUMED digest=${hex(q.original_pin)} recorded=${q.recorded} new=${q.newly_received} tx=${q.transactions} routes=${q.routes} peakOutstanding=${q.peak_outstanding} graph=${hex(q.graph)} body=${hex(q.body)} routePin=${hex(q.route)} allLive=false currentAdmission=false stateApplied=false PID ${std.sys.Process.pid()}\n")?;return 0}
+ if mode!="stale-epoch"||r.reason!=.Some(.Stale){return 1};mark("SPARSE REFUSED stale-epoch retained=${r.accepted} ordered=${r.ordered} candidate=false currentAdmission=false PID ${std.sys.Process.pid()}\n")?;0
+}
+priv fn digest_arg(x:str)->Option<Vec<u8>>{if x.len()!=64{return .None};let b:Vec<u8>=[];for i in 0..32{let a=x.byte(2*i);let c=x.byte(2*i+1);let h=if a>=48&&a<=57{a-48}else if a>=97&&a<=102{a-87}else{return .None};let j=if c>=48&&c<=57{c-48}else if c>=97&&c<=102{c-87}else{return .None};b.push(h*16+j)};.Some(move b)}
+priv fn sparse_main()->u8 needs {std.sys.Env,std.sys.Fs,std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Random,http.HostLookup,std.sys.Stdio,std.sys.Process} fails {grpc.Status,std.sys.IoError}{
+ let .Some(action)=std.sys.Env.arg(0) else{return 3};let .Some(port_text)=std.sys.Env.arg(1) else{return 3};let .Some(v)=std.sys.Env.arg(2) else{return 3};let .Some(local)=std.sys.Env.arg(3) else{return 3};let .Some(prefix)=std.sys.Env.arg(4) else{return 3};let .Some(seed)=port(port_text) else{return 3};let protocol:u32=if v=="10"{10}else if v=="11"{11}else{return 3}
+ let .Ok(raw)=c_read(local,MAX_SOURCE) else{return 2};let .Ok(l)=open_local(raw) else{return 2}
+ if action=="seed-hold"{if std.sys.Env.arg(5)!=.Some("--archive-candidate-only")||std.sys.Env.arg(6).is_some(){return 3};return seed_run_sparse(seed,protocol,l,prefix)?}
+ if action!="resume"{return 3};let .Some(pin)=std.sys.Env.arg(5) else{return 3};let .Some(mode)=std.sys.Env.arg(6) else{return 3};if std.sys.Env.arg(7)!=.Some("--archive-candidate-only")||std.sys.Env.arg(8).is_some()||(mode!="full"&&mode!="stale-epoch"&&mode!="duplicate-address"){return 3};let .Some(d)=digest_arg(pin) else{return 3};resume_run_sparse(seed,protocol,l,prefix,d,mode)?
+}
+pub fn main()->u8 needs {std.sys.Env}{provide{http.LiteralLookup,std.sys.Host}{try{sparse_main()?}catch{grpc.Status{message,..}=>{std.sys.Stdio.eprintln("sparse grpc: ${message}");1},_=>{std.sys.Stdio.eprintln("sparse I/O");1}}}}

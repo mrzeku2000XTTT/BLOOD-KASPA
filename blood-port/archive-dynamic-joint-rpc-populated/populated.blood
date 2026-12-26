@@ -1,0 +1,259 @@
+// Original historical accepted transactions and V2 chain projections. The
+// sealed History contains exact original per-source native acceptance and
+// complete original snapshots. No signer, broadcast, active/current virtual
+// state, invented entries or mutable acceptance index.
+namespace kaspa.archive_dynamic
+priv const POP_MAX_IDS:u64=60 // local canonical request bound, not Rust8192
+priv struct PopEntry{source_row:u64,source_id:Vec<u8>,ordinal:u64,tx:kaspa.peerblockbody.TxWitness,entries:Vec<kaspa.utxostate.Record>,compute:u64}
+priv struct PopRow{groups:u64,txs:Vec<PopEntry>}
+priv struct PopTable{rows:Vec<PopRow>,pin:Vec<u8>,accepted:u64,inputs:u64,groups:u64}
+priv struct V2Op{start:Vec<u8>,verbosity:u64,confirm:u64}
+priv struct TxOp{hash:Option<Vec<u8>>,score:Option<u64>,ids:Vec<Vec<u8>>}
+priv fn pop_array32(x:[u8])->Option<[u8;32]>{if x.len()!=32{return .None};let a:[u8;32]=[0u8;32];for i in 0..32{a[i]=x[i]};.Some(a)}
+priv fn pop_array20(x:[u8])->Option<[u8;20]>{if x.len()!=20{return .None};let a:[u8;20]=[0u8;20];for i in 0..20{a[i]=x[i]};.Some(a)}
+priv fn pop_mass(w:kaspa.peerblockbody.TxWitness)->Option<u64>{
+ let t=w.tx;let net=pop_array20(t.subnet)?;let inputs:Vec<kaspa.validation.Input>=[];let outputs:Vec<kaspa.validation.Output>=[]
+ for i in t.inputs{let id=pop_array32(i.transaction_id)?;let commit=if t.version==0{kaspa.validation.Commit.Sigops(i.sigops)}else{kaspa.validation.Commit.Budget(i.budget)}
+  inputs.push(kaspa.validation.Input{transaction_id:id,index:i.index,signature_script:i.signature_script.clone(),sequence:i.sequence,commit:commit})}
+ for o in t.outputs{if o.has_covenant{return .None};outputs.push(kaspa.validation.Output{value:o.value,script_version:o.script_version,script:o.script.clone(),covenant:.None})}
+ let typed=kaspa.validation.Tx{version:t.version,inputs:move inputs,outputs:move outputs,lock_time:t.lock_time,subnet:net,gas:t.gas,payload:t.payload.clone(),storage_mass:t.storage_mass}
+ let limits=kaspa.validation.default_limits();limits.ghostdag_k=20
+ let .Ok(m)=kaspa.validation.noncontextual_masses(typed,limits,1,10) else{return .None};.Some(m.compute_mass)
+}
+priv fn pop_lookup(rows:[kaspa.utxostate.Record],id:[u8],index:u32)->Option<kaspa.utxostate.Record>{
+ let found:Option<kaspa.utxostate.Record>=.None
+ for x in rows{if x.index==index&&x.tx_id==id{if found.is_some(){return .None};found=.Some(x.clone())}};found
+}
+priv fn pop_table(v:QView)->Option<PopTable>{
+ let h=v.history;let n=kaspa.archive_history.count(h);let tab=acceptance_table(v)?
+ if n!=321||tab.rows!=320||tab.groups!=936||tab.ids!=616{return .None}
+ let bodies:Vec<kaspa.peerblockbody.BodyWitness>=[];let headers:Vec<kaspa.archive_history.Block>=[]
+ for row in 0..n{
+  let b=kaspa.archive_history.block(h,row)?;let body=kaspa.peerblockbody.decode_body(b.body_wire)?
+  if !kaspa.header.matches_preimage_hash(b.header_preimage,b.id)||b.body_merkle_root!=body.hash_merkle_root||
+     body.transactions.len()!=b.transaction_ids.len()||body.transactions.len()!=b.full_hashes.len()||body.transactions.len()!=b.canonical_transactions.len(){return .None}
+  for i in 0..body.transactions.len(){let t=body.transactions[i];if t.id!=b.transaction_ids[i]||t.full_hash!=b.full_hashes[i]||t.canonical!=b.canonical_transactions[i]{return .None}}
+  bodies.push(move body);headers.push(move b)
+ }
+ let pre=cp(b"KBPAC002");put64(mut pre,n-1)
+ let rows:Vec<PopRow>=[PopRow{groups:0,txs:[]}];let total:u64=0;let inputs:u64=0;let gc:u64=0
+ for i in 1..n{
+  let b=headers[i];let groups=kaspa.archive_history.accepted_records(h,i)?;let sp=b.selected_row?
+  if groups.len()==0||groups[0].source_id!=headers[sp].id{return .None}
+  put64(mut pre,i);pre.push_bytes(b.id);pre.push_bytes(b.utxo_root);put64(mut pre,groups.len())
+  let txs:Vec<PopEntry>=[];let spent:Vec<Vec<u8>>=[]
+  let old=kaspa.archive_history.state_rows(h,sp);let new=kaspa.archive_history.state_rows(h,i)
+  for group in groups{
+   let source:Option<u64>=for r in 0..i{if headers[r].id==group.source_id{break .Some(r)}}else{.None}
+   let sr=source?;pre.push_bytes(group.source_id);put64(mut pre,group.entries.len());gc+=1
+   for e in group.entries{
+    if e.ordinal>=bodies[sr].transactions.len(){return .None}
+    let t=bodies[sr].transactions[e.ordinal];if t.id!=e.id||t.tx.version!=e.version||t.tx.subnet!=e.lane_id{return .None}
+    let entries:Vec<kaspa.utxostate.Record>=[]
+    for input in t.tx.inputs{
+     // Original UTXO inquirer first checks accepting block diff.removed.
+     // For this genuine original scope every accepted input comes from
+     // the fully verified selected parent's accepted-past prestate and
+     // disappears in the accepting block's root-bound complete state.
+     // Do not infer input entries from outputs in a mere body. Same-
+     // mergeset creation/spend fallback is not proven by this fixture,
+     // so refuse when either complete state/membership/removal is absent.
+     let a=old?;let z=new?;let found=pop_lookup(a,input.transaction_id,input.index)?
+     if pop_lookup(z,input.transaction_id,input.index).is_some()||found.covenant_id.is_some(){return .None}
+     let k=input.transaction_id.clone();put64(mut k,input.index.to_u64());if spent.contains(k){return .None};spent.push(k)
+     entries.push(found);inputs+=1
+    }
+    let compute=pop_mass(t)?;put64(mut pre,e.ordinal);pre.push_bytes(t.id);pre.push_bytes(t.full_hash);put64(mut pre,compute);put64(mut pre,entries.len())
+    for r in entries{let raw=kaspa.utxocommitment.utxo_bytes(r)?;put64(mut pre,raw.len());pre.push_bytes(raw)}
+    txs.push(PopEntry{source_row:sr,source_id:group.source_id.clone(),ordinal:e.ordinal,tx:t.clone(),entries:move entries,compute:compute});total+=1
+   }
+  }
+  let groups_count=groups.len();rows.push(PopRow{groups:groups_count,txs:move txs})
+ }
+ if rows.len()!=n||total!=tab.ids||gc!=tab.groups{return .None}
+ .Some(PopTable{rows:move rows,pin:sha(pre),accepted:total,inputs:inputs,groups:gc})
+}
+// Proto3 *optional* scalar presence: Some(0) must be emitted, distinct from
+// None. All official V2 optional values below follow the actual Rust map.
+priv fn pop_num(mut b:Vec<u8>,f:u64,n:u64){qappend(mut b,f*8);qappend(mut b,n)}
+priv fn pop_v2(raw:[u8])->Option<V2Op>{
+ let p:u64=0;let hash:Vec<u8>=[];let level:u64=3;let has=false;let confirm:u64=0;let c=false
+ while p<raw.len(){let k=qvar(raw,p)?;let v=qvar(raw,k.end)?;p=v.end
+  if k.n==10{if hash.len()!=0||v.n>raw.len()-p{return .None};hash=qhash(raw[p..p+v.n])?;p+=v.n}
+  else if k.n==16{if has||v.n>3{return .None};has=true;level=v.n}
+  else if k.n==24{if c{return .None};c=true;confirm=v.n}else{return .None}
+ }
+ if hash.len()!=32{return .None};.Some(V2Op{start:move hash,verbosity:level,confirm:confirm})
+}
+priv fn pop_query(raw:[u8])->Option<TxOp>{
+ let p:u64=0;let hash:Option<Vec<u8>>=.None;let score:Option<u64>=.None;let ids:Vec<Vec<u8>>=[]
+ while p<raw.len(){let k=qvar(raw,p)?;let v=qvar(raw,k.end)?;p=v.end
+  if k.n==10{if hash.is_some()||score.is_some()||v.n>raw.len()-p{return .None};hash=.Some(qhash(raw[p..p+v.n])?);p+=v.n}
+  else if k.n==16{if hash.is_some()||score.is_some(){return .None};score=.Some(v.n)}
+  else if k.n==26{if ids.len()>=POP_MAX_IDS||v.n>raw.len()-p{return .None};ids.push(qhash(raw[p..p+v.n])?);p+=v.n}
+  else{return .None}
+ }
+ if hash.is_none()&&score.is_none(){return .None};.Some(TxOp{hash:move hash,score:score,ids:move ids})
+}
+priv fn pop_level(mut out:Vec<u8>,raw:[u8],cumulative:u64)->bool{
+ if cumulative==0||cumulative>255||raw.len()%32!=0{return false};let r:Vec<u8>=[]
+ for i in 0..raw.len()/32{qtext(mut r,1,hex(raw[i*32..i*32+32]))};qnum(mut r,2,cumulative);qbytes(mut out,4,r);true
+}
+priv fn pop_header(b:kaspa.archive_history.Block,level:u64)->Option<Vec<u8>>{
+ let h=kaspa.header.parse_preimage(b.header_preimage)?
+ if level>3||!kaspa.header.matches_preimage_hash(b.header_preimage,b.id)||h.utxo_commitment!=b.utxo_root||h.accepted_id_merkle_root!=b.sequence||h.timestamp>9223372036854775807{return .None}
+ let out:Vec<u8>=[];qtext(mut out,2,hex(b.id));if level==0{return .Some(move out)}
+ pop_num(mut out,3,h.version.to_u64())
+ if level>=2{
+  let ofs:u64=0;let prior:Vec<u8>=[];let have=false;let count:u64=0
+  if h.level_counts.len()>255{return .None}
+  for n in h.level_counts{
+   if n>(h.parents.len()-ofs)/32{return .None};let raw=cp(h.parents[ofs..ofs+n*32]);ofs+=n*32
+   if have&&prior!=raw{if !pop_level(mut out,prior,count){return .None}}
+   prior=raw;have=true;count+=1
+  }
+  if ofs!=h.parents.len(){return .None};if have{if !pop_level(mut out,prior,count){return .None}}
+  qtext(mut out,5,hex(h.hash_merkle_root));qtext(mut out,6,hex(h.accepted_id_merkle_root))
+  if level==3{qtext(mut out,7,hex(h.utxo_commitment))}
+ }
+ pop_num(mut out,8,h.timestamp);pop_num(mut out,9,h.bits.to_u64());pop_num(mut out,10,h.nonce);pop_num(mut out,11,h.daa_score);qtext(mut out,12,qwork(h.blue_work_be));pop_num(mut out,13,h.blue_score)
+ if level==3{qtext(mut out,14,hex(h.pruning_point))};.Some(move out)
+}
+// Pinned archive profile configured Devnet address prefix. The complete
+// original scope has one supported standard Schnorr pubkey script in all
+// outputs/spent entries. Upstream errors on invalid address extraction.
+priv fn pop_script(version:u16,script:[u8])->Option<Vec<u8>>{
+ if version!=0||script.len()!=34||script[0]!=32||script[33]!=172{return .None}
+ let x:Vec<u8>=[];qnum(mut x,1,version.to_u64());qtext(mut x,2,hex(script));.Some(move x)
+}
+priv fn pop_address(version:u16,script:[u8],level:u64)->Option<Vec<u8>>{
+ let out:Vec<u8>=[];if level==0{return .Some(move out)}
+ if pop_script(version,script).is_none(){return .None}
+ let text=kaspa.address.encode("kaspadev",0,script[1..33])?;qtext(mut out,2,"pubkey");qtext(mut out,3,text);.Some(move out)
+}
+priv fn pop_utxo(x:kaspa.utxostate.Record,level:u64,plain:bool)->Option<Vec<u8>>{
+ if x.covenant_id.is_some(){return .None}
+ let out:Vec<u8>=[]
+ if level>=2||plain{pop_num(mut out,2,x.amount);let key=pop_script(x.script_version,x.script)?;qbytes(mut out,3,key)}
+ if level==3||plain{pop_num(mut out,4,x.daa_score)}
+ if level>=2||plain{pop_num(mut out,5,if x.coinbase{1u64}else{0u64})}
+ if !plain{let verbose=pop_address(x.script_version,x.script,level)?;qbytes(mut out,6,verbose)}
+ .Some(move out)
+}
+priv fn pop_transaction(h:kaspa.archive_history.History,e:PopEntry,level:u64,plain:bool)->Option<Vec<u8>>{
+ let t=e.tx;let tx=t.tx;let origin=kaspa.archive_history.block(h,e.source_row)?
+ if level>3||origin.id!=e.source_id||e.ordinal>=origin.transaction_ids.len()||origin.transaction_ids[e.ordinal]!=t.id||
+    origin.full_hashes[e.ordinal]!=t.full_hash||tx.inputs.len()!=e.entries.len(){return .None}
+ let out:Vec<u8>=[];if level==3||plain{pop_num(mut out,2,tx.version.to_u64())}
+ for j in 0..tx.inputs.len(){
+  let i=tx.inputs[j];let x=e.entries[j];if x.tx_id!=i.transaction_id||x.index!=i.index{return .None}
+  let item:Vec<u8>=[]
+  if level>=2||plain{let point:Vec<u8>=[];qtext(mut point,2,hex(i.transaction_id));pop_num(mut point,3,i.index.to_u64());qbytes(mut item,2,point)}
+  if level>=1||plain{qtext(mut item,3,hex(i.signature_script))}
+  if level>=2||plain{pop_num(mut item,4,i.sequence);pop_num(mut item,5,i.sigops.to_u64())}
+  let entry=pop_utxo(x,level,plain)?;let data:Vec<u8>=[];qbytes(mut data,2,entry);qbytes(mut item,6,data)
+  if level>=2||plain{pop_num(mut item,7,i.budget.to_u64())};qbytes(mut out,3,item)
+ }
+ for o in tx.outputs{
+  if o.has_covenant{return .None};let item:Vec<u8>=[]
+  if level>=1||plain{let key=pop_script(o.script_version,o.script)?;pop_num(mut item,2,o.value);qbytes(mut item,3,key)}
+  if !plain{let verbose=pop_address(o.script_version,o.script,level)?;qbytes(mut item,4,verbose)}
+  qbytes(mut out,4,item)
+ }
+ if level==3||plain{pop_num(mut out,5,tx.lock_time)}
+ // Actual original *signable* converter always includes these four
+ // scalar fields even at NONE/LOW; preserve optional zero/empty presence.
+ qtext(mut out,6,hex(tx.subnet));pop_num(mut out,7,tx.gas);qtext(mut out,8,hex(tx.payload));pop_num(mut out,9,tx.storage_mass)
+ let verbose:Vec<u8>=[]
+ if level>=1||plain{qtext(mut verbose,2,hex(t.id));qtext(mut verbose,3,hex(t.full_hash))}
+ if level>=2&&!plain{pop_num(mut verbose,4,e.compute)}
+ if level>=1&&!plain{qtext(mut verbose,5,hex(origin.id));pop_num(mut verbose,6,origin.timestamp)}
+ // GetTransactionsByAcceptingBlock uses From<&SignableTransaction>, not
+ // the verbosity converter. UTXO inquirer did not cache mass and this
+ // projection must NOT invent source hash/time or compute-mass presence.
+ qbytes(mut out,10,verbose);if out.len()>QUERY_LIMIT/2{return .None};.Some(move out)
+}
+// Exact V2 added/removed path and acceptance group budget on the actual
+// verified joint selected map. This is not a committed current virtual.
+priv fn pop_chain(v:QView,r:QReq,p:PopTable)->Result<Vec<u8>,QError>{
+ let .Some(op)=pop_v2(r.payload) else{return .Err(.Malformed)}
+ let .Some(start)=kaspa.archive_history.by_id(v.history,op.start) else{return .Ok(qfailure(r,"block not found in bounded archive"))}
+ let g=range_open(v)?;let .Some(path)=kaspa.archive_history.selected_chain(v.history,start.row) else{return .Err(.Identity)}
+ let body:Vec<u8>=[];let at:Option<u64>=.None
+ for i in 0..path.len(){
+  let row=path[path.len()-1-i];let .Some(b)=kaspa.archive_history.block(v.history,row) else{return .Err(.Identity)}
+  if kaspa.dynamic_store.joint_by_id(v.joint,b.id) is .Some(h){
+   if h>=g.chain.len()||g.chain[h]!=row||kaspa.dynamic_store.joint_by_height(v.joint,h)!=.Some(b.id.clone()){return .Err(.Identity)};at=.Some(h);break
+  }
+  qtext(mut body,1,hex(b.id))
+ }
+ let .Some(h)=at else{return .Err(.Identity)}
+ let .Some(tip)=kaspa.archive_history.block(v.history,g.tip) else{return .Err(.Identity)}
+ let added:Vec<u64>=[];for i in h+1..g.chain.len(){if added.len()>=ACCEPT_BUDGET{break};added.push(g.chain[i])}
+ // Same historical blue-score distance gate as V1 (not current confirmations).
+ let end=added.len();while op.confirm>0&&end>0{let .Some(b)=kaspa.archive_history.block(v.history,added[end-1]) else{return .Err(.Identity)};if tip.blue>=b.blue&&tip.blue-b.blue>op.confirm{break};end-=1}
+ let groups:u64=0;let payloads:Vec<Vec<u8>>=[];let kept:u64=0
+ for j in 0..end{
+  let row=added[j];if row>=p.rows.len(){return .Err(.Identity)}
+  let a=p.rows[row];if a.groups==0||a.groups!=g.rows[row].merge.len(){return .Err(.Identity)}
+  if a.groups>ACCEPT_BUDGET-groups{break};groups+=a.groups
+  let .Some(b)=kaspa.archive_history.block(v.history,row) else{return .Err(.Identity)}
+  let .Some(header)=pop_header(b,op.verbosity) else{return .Err(.Identity)}
+  let record:Vec<u8>=[];qbytes(mut record,2,header)
+  for tx in a.txs{let .Some(data)=pop_transaction(v.history,tx,op.verbosity,false) else{return .Err(.Identity)};if record.len()+data.len()+10>QUERY_LIMIT{return .Err(.Bounds)};qbytes(mut record,3,data)}
+  payloads.push(record);kept+=1
+ }
+ for j in 0..kept{qtext(mut body,2,hex(g.rows[added[j]].rank.id))}
+ for rec in payloads{if body.len()+rec.len()+10>QUERY_LIMIT{return .Err(.Bounds)};qbytes(mut body,3,rec)}
+ .Ok(qwrap(r,body))
+}
+priv fn pop_at_score(v:QView,g:ArchiveRange,target:u64)->Option<u64>{
+ let tip=kaspa.archive_history.block(v.history,g.tip)?;let gap=if tip.daa>=target{tip.daa-target}else{0u64};let hi=g.chain.len()-1;let lo=if hi>=gap{hi-gap}else{0u64}
+ // Original exact DAA lookup by binary search of physical selected height,
+ // bounded from explicit archive genesis, not a claimed retention root.
+ while lo<=hi{
+  let m=lo+(hi-lo)/2;let row=g.chain[m];let x=kaspa.archive_history.block(v.history,row)?
+  if x.daa==target{return .Some(row)}
+  if x.daa>target{if m==0{return .None};hi=m-1}else{lo=m+1}
+ };.None
+}
+priv fn pop_by_accepting(v:QView,r:QReq,p:PopTable)->Result<Vec<u8>,QError>{
+ let .Some(op)=pop_query(r.payload) else{return .Err(.Malformed)}
+ if op.ids.len()==0{return .Ok(qfailure(r,"accepted transaction ID filter must not be empty"))}
+ let seen:Vec<Vec<u8>>=[];for id in op.ids{if seen.contains(id){return .Ok(qfailure(r,"duplicate accepted transaction ID"))};seen.push(id.clone())}
+ let row:u64=0
+ if op.hash is .Some(id){
+  let .Some(b)=kaspa.archive_history.by_id(v.history,id) else{return .Ok(qfailure(r,"accepting hash not found in bounded archive"))};row=b.row
+ }else{
+  let g=range_open(v)?;let .Some(score)=op.score else{return .Err(.Malformed)}
+  let .Some(x)=pop_at_score(v,g,score) else{return .Ok(qfailure(r,"no accepting block at exact archived selected-chain DAA score"))};row=x
+ }
+ if row==0||row>=p.rows.len(){return .Ok(qfailure(r,"accepting block data unavailable in bounded archive"))}
+ let a=p.rows[row];let body:Vec<u8>=[]
+ // Original filtered requests return in *request* order, not group/body
+ // order. Unknown ID does not return a silently partial result.
+ for id in op.ids{
+  let e:Option<PopEntry>=for x in a.txs{if x.tx.id==id{break .Some(x.clone())}}else{.None}
+  let .Some(t)=e else{return .Ok(qfailure(r,"transaction ID not accepted by specified archived block"))}
+  let .Some(tx)=pop_transaction(v.history,t,3,true) else{return .Err(.Identity)}
+  if body.len()+tx.len()+10>QUERY_LIMIT{return .Err(.Bounds)};qbytes(mut body,1,tx)
+ }
+ .Ok(qwrap(r,body))
+}
+test "archival populated protobuf optional scalar and selector semantics"{
+ let b:Vec<u8>=[];pop_num(mut b,2,0);qnum(mut b,3,0);assert b==[16,0]
+ let x:Vec<u8>=[10,64];for _ in 0..64{x.push(97)}
+ let .Some(d)=pop_v2(x) else{assert false;return};assert d.verbosity==3&&d.confirm==0
+ x.push_bytes([16,0,24,7]);let .Some(z)=pop_v2(x) else{assert false;return};assert z.verbosity==0&&z.confirm==7
+ x.push_bytes([16,2]);assert pop_v2(x).is_none()
+ let .Some(q)=pop_query([16,0]) else{assert false;return};assert q.score==.Some(0)&&q.ids.len()==0
+ assert pop_query([16,0,16,1]).is_none();assert pop_query([26,0]).is_none()
+}
+test "archival populated standard address and zero optional UTXO fields"{
+ let s:Vec<u8>=[32];for _ in 0..32{s.push(0)};s.push(172)
+ let .Some(a)=pop_address(0,s,1) else{assert false;return};assert a.len()>60
+ assert pop_address(0,s,0)==.Some([]);assert pop_script(1,s).is_none()
+ let x=kaspa.utxostate.Record{tx_id:Vec.filled(32,0u8),index:0,amount:1,script_version:0,script:s,daa_score:0,coinbase:false,covenant_id:.None}
+ let .Some(u)=pop_utxo(x,3,true) else{assert false;return}
+ assert u[u.len()-4..u.len()]==[32,0,40,0]
+}

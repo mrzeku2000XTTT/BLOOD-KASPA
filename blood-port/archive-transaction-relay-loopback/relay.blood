@@ -1,0 +1,148 @@
+// Strict bounded official P2P tx inventory/request/response codec and
+// archive-only ready snapshot. No peer server or broadcast in this module.
+namespace kaspa.mempool_validation
+
+pub const RELAY_BATCH:u64=32
+pub const RELAY_WIRE:u64=8192
+@derive(Copy,Eq)
+pub enum RelayError{Encoding,Bounds,Duplicate,Identity,Scope,Stale,WrongResponse}
+pub struct RelayTx{
+ pub id:[u8;32],pub full_hash:[u8;32],pub canonical:Vec<u8>
+}
+pub enum RelayResponse{Found(RelayTx),NotFound([u8;32])}
+priv struct RelayReady{pub id:[u8;32],pub full:[u8;32],pub message:Vec<u8>}
+pub struct ArchiveRelay{
+ priv row:u64,priv root:Vec<u8>,priv generation:Vec<u8>,priv ready:Vec<RelayReady>,
+ priv orphan:u64,priv accepted:u64
+}
+pub struct ArchiveRelayReport{
+ pub row:u64,pub root:Vec<u8>,pub generation:Vec<u8>,pub ids:Vec<[u8;32]>,pub orphan_excluded:u64,pub accepted_excluded:u64,
+ pub archive_only:bool,pub current_admission:bool
+}
+priv fn relay_var(mut a:Vec<u8>,n:u64){let v=n;while v>=128{a.push((128|(v&127)).to_u8());v=v>>7};a.push(v.to_u8())}
+priv fn relay_number(mut a:Vec<u8>,field:u64,n:u64){if n==0{return};relay_var(mut a,field*8);relay_var(mut a,n)}
+priv fn relay_bytes(mut a:Vec<u8>,field:u64,d:[u8]){relay_var(mut a,field*8+2);relay_var(mut a,d.len());a.push_bytes(d)}
+priv fn relay_outer(field:u32,payload:Vec<u8>)->Option<Vec<u8>>{
+ kaspa.peerstream.encode_envelope(kaspa.peerstream.Envelope{payload_field:field,request_id:0,response_id:0,payload:payload.clone()},RELAY_WIRE)
+}
+priv fn relay_nested_id(id:[u8;32])->Vec<u8>{
+ let x:Vec<u8>=[];relay_bytes(mut x,1,id);move x
+}
+// Fixed-width actual nested TransactionId: repeated field1,
+// inner field1 bytes exactly32; canonical minimal tag/length only.
+pub fn encode_relay_ids(field:u32,ids:[[u8;32]])->Result<Vec<u8>,RelayError>{
+ if field!=12&&field!=15{return .Err(.Scope)}
+ if ids.len()==0||ids.len()>RELAY_BATCH{return .Err(.Bounds)}
+ let a:Vec<u8>=[];let seen:Vec<[u8;32]>=[]
+ for id in ids{
+  if seen.contains(id){return .Err(.Duplicate)};seen.push(id)
+  relay_bytes(mut a,1,relay_nested_id(id))
+ }
+ let .Some(w)=relay_outer(field,a) else{return .Err(.Encoding)}
+ .Ok(move w)
+}
+pub fn decode_relay_ids(raw:[u8],field:u32)->Result<Vec<[u8;32]>,RelayError>{
+ if field!=12&&field!=15{return .Err(.Scope)}
+ let .Some(e)=kaspa.peerstream.decode_envelope(raw,RELAY_WIRE) else{return .Err(.Encoding)}
+ if e.payload_field!=field||e.request_id!=0||e.response_id!=0{return .Err(.Scope)}
+ let n=e.payload.len()
+ if n==0||n%36!=0||n/36>RELAY_BATCH{return .Err(.Bounds)}
+ let out:Vec<[u8;32]>=[]
+ for i in 0..n/36{
+  let p=i*36;let d=e.payload
+  if d[p]!=10||d[p+1]!=34||d[p+2]!=10||d[p+3]!=32{return .Err(.Encoding)}
+  let .Some(id)=a32(d[p+4..p+36]) else{return .Err(.Encoding)}
+  if out.contains(id){return .Err(.Duplicate)};out.push(id)
+ };.Ok(move out)
+}
+priv fn encode_relay_notfound(id:[u8;32])->Option<Vec<u8>>{
+ let p:Vec<u8>=[];relay_bytes(mut p,1,relay_nested_id(id))
+ relay_outer(21,p)
+}
+// Official P2P binary fields, distinct from earlier hex-string
+// RpcTransaction codec. Supported prior fully validated archive v0 native
+// transactions only; inverse already verified peerblockbody decoder.
+pub fn encode_archived_transaction(canonical:[u8])->Result<Vec<u8>,RelayError>{
+ let .Ok(c)=prepare(canonical) else{return .Err(.Encoding)}
+ let .Some(t)=kaspa.body.parse_full(canonical) else{return .Err(.Encoding)}
+ if t.version!=0||t.subnet!=[0u8;20]||t.gas!=0||t.payload.len()!=0||t.inputs.len()==0{return .Err(.Scope)}
+ let a:Vec<u8>=[]
+ relay_number(mut a,1,t.version.to_u64())
+ for i in t.inputs{
+  let .Some(id)=a32(i.transaction_id) else{return .Err(.Encoding)}
+  if i.budget!=0{return .Err(.Scope)}
+  let o:Vec<u8>=[];relay_bytes(mut o,1,relay_nested_id(id));relay_number(mut o,2,i.index.to_u64())
+  let x:Vec<u8>=[];relay_bytes(mut x,1,o)
+  if i.signature_script.len()!=0{relay_bytes(mut x,2,i.signature_script)}
+  relay_number(mut x,3,i.sequence);relay_number(mut x,4,i.sigops.to_u64());relay_bytes(mut a,2,x)
+ }
+ for o in t.outputs{
+  if o.has_covenant{return .Err(.Scope)}
+  let k:Vec<u8>=[];if o.script.len()!=0{relay_bytes(mut k,1,o.script)};relay_number(mut k,2,o.script_version.to_u64())
+  let x:Vec<u8>=[];relay_number(mut x,1,o.value);relay_bytes(mut x,2,k);relay_bytes(mut a,3,x)
+ }
+ relay_number(mut a,4,t.lock_time)
+ let net:Vec<u8>=[];relay_bytes(mut net,1,t.subnet);relay_bytes(mut a,5,net);relay_number(mut a,6,t.gas)
+ relay_number(mut a,9,t.storage_mass)
+ let .Some(msg)=relay_outer(3,a) else{return .Err(.Bounds)}
+ // Exact inverse to the earlier tested wire decoder, including canonical
+ // ID and full witness hash. This is isolation evidence, not admission.
+ let .Some(w)=kaspa.peerstream.decode_envelope(msg,RELAY_WIRE) else{return .Err(.Encoding)}
+ let .Some(t2)=kaspa.peerblockbody.decode_transaction(w.payload) else{return .Err(.Encoding)}
+ if t2.canonical!=canonical||t2.id!=vb(c.id)||t2.full_hash!=vb(c.full){return .Err(.Identity)}
+ .Ok(move msg)
+}
+pub fn decode_relay_response(msg:[u8],expected:[u8;32])->Result<RelayResponse,RelayError>{
+ let .Some(e)=kaspa.peerstream.decode_envelope(msg,RELAY_WIRE) else{return .Err(.Encoding)}
+ if e.request_id!=0||e.response_id!=0{return .Err(.Scope)}
+ if e.payload_field==21{
+  let p=e.payload
+  if p.len()!=36||p[0]!=10||p[1]!=34||p[2]!=10||p[3]!=32{return .Err(.Encoding)}
+  let .Some(id)=a32(p[4..36]) else{return .Err(.Encoding)}
+  if id!=expected{return .Err(.WrongResponse)}
+  return .Ok(.NotFound(id))
+ }
+ if e.payload_field!=3{return .Err(.Scope)}
+ let .Some(w)=kaspa.peerblockbody.decode_transaction(e.payload) else{return .Err(.Encoding)}
+ let .Ok(c)=prepare(w.canonical) else{return .Err(.Encoding)}
+ if c.id!=expected{return .Err(.WrongResponse)}
+ if w.id!=vb(c.id)||w.full_hash!=vb(c.full)||c.tx.version!=0||c.tx.subnet!=[0u8;20]{return .Err(.Identity)}
+ .Ok(.Found(RelayTx{id:c.id,full_hash:c.full,canonical:w.canonical.clone()}))
+}
+// Only exact fresh archived durable Session; readiness revalidated against
+// actual typed persistent UTXO rows and original signature/mass. This sealed
+// lab snapshot is served only on dedicated isolated local fixture transport.
+pub fn build_archive_relay(s:ArchiveMemSession)->Result<ArchiveRelay,RelayError> needs {std.sys.Fs}{
+ if !(check_head(s) is .Ok)||!invariant(s){return .Err(.Stale)}
+ let ranks=ready_order(s.pool)
+ if ranks.len()==0||ranks.len()>RELAY_BATCH{return .Err(.Bounds)}
+ let ready:Vec<RelayReady>=[]
+ for rank in ranks{
+  let .Some(r)=s.pool.ready.get_cloned(vb(rank.id)) else{return .Err(.Identity)}
+  let .Ok(q)=validate_fixture(r.candidate,s.bound,s.full,s.pool.policy) else{return .Err(.Identity)}
+  if q.id!=rank.id||q.fee!=rank.fee||q.mass!=rank.mass{return .Err(.Identity)}
+  let w=encode_archived_transaction(r.candidate.raw)?
+  ready.push(RelayReady{id:r.candidate.id,full:r.candidate.full,message:move w})
+ }
+ let accepted:u64=0;for t in s.tracked{if t.view.stage==TrackedState.AcceptedInObservedArchive{accepted+=1}}
+ if !(check_head(s) is .Ok){return .Err(.Stale)}
+ .Ok(ArchiveRelay{row:kaspa.historical_indexed.at(s.bound),root:kaspa.historical_indexed.root(s.bound),generation:s.generation.clone(),ready:move ready,
+ orphan:s.pool.orphans.len(),accepted:accepted})
+}
+pub fn archive_relay_report(r:ArchiveRelay)->ArchiveRelayReport{
+ let a:Vec<[u8;32]>=[];for e in r.ready{a.push(e.id)}
+ ArchiveRelayReport{row:r.row,root:r.root.clone(),generation:r.generation.clone(),ids:move a,orphan_excluded:r.orphan,accepted_excluded:r.accepted,archive_only:true,current_admission:false}
+}
+pub fn archive_relay_inventory(r:ArchiveRelay)->Result<Vec<u8>,RelayError>{
+ encode_relay_ids(15,archive_relay_report(r).ids)
+}
+pub fn serve_archive_relay_request(r:ArchiveRelay,wire:[u8])->Result<Vec<Vec<u8>>,RelayError>{
+ let ids=decode_relay_ids(wire,12)?
+ let out:Vec<Vec<u8>>=[]
+ for id in ids{
+  let found:Option<Vec<u8>>=for t in r.ready{if t.id==id{break .Some(t.message.clone())}}else{.None}
+  if found is .Some(msg){out.push(msg)}
+  else{let .Some(m)=encode_relay_notfound(id) else{return .Err(.Encoding)};out.push(move m)}
+ }
+ .Ok(move out)
+}

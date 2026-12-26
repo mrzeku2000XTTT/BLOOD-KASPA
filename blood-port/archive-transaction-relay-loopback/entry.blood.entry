@@ -1,0 +1,194 @@
+// Dedicated archive-only h2c fixture service; numeric loopback only.
+namespace kaspa.mempool_validation
+const RELAY_PATH:str="/protowire.P2P/MessageStream"
+priv fn relay_limits()->grpc.EnvelopeLimits{grpc.EnvelopeLimits{max_recv_message_bytes:RELAY_WIRE,max_send_message_bytes:RELAY_WIRE}}
+priv fn relay_peer_id(server:bool)->Vec<u8>{let r:Vec<u8>=[];for i in 0..16{r.push(if server{81}else{82})};move r}
+priv fn relay_version(p:u32,server:bool)->Vec<u8> fails {grpc.Status}{
+ let .Some(w)=kaspa.peerhandshake.encode_version(kaspa.peerhandshake.VersionInfo{
+ protocol_version:p,services:0,timestamp_bits:123,address:.None,peer_id:relay_peer_id(server),
+ user_agent:[66,108,111,111,100,45,65,114,99,104,105,118,101,84,120,76,97,98],disable_relay_tx:false,
+ subnetwork_id:.None,network:kaspa.peerhandshake.tn10_name()}) else{fail grpc.Status.internal("archive version")}
+ move w
+}
+priv fn relay_gate(v:kaspa.peerhandshake.VersionInfo,p:u32,server:bool)->bool{
+ if v.peer_id!=relay_peer_id(server)||v.disable_relay_tx||v.protocol_version!=p{return false}
+ let g=kaspa.peerhandshake.gate(v,relay_peer_id(!server),[127,0,0,1],[])
+ g is .Accepted(n)&&n==p
+}
+priv fn relay_ping(pong:bool,nonce:u64)->Vec<u8>{kaspa.p2pcodec.encode_keepalive(kaspa.p2pcodec.Keepalive{pong:pong,nonce:nonce})}
+priv fn relay_require(ok:bool) fails {grpc.Status}{if !ok{fail grpc.Status.internal("archive relay transcript mismatch")}}
+priv fn relay_hex(v:[u8])->str{let b=std.text.Builder.new();for x in v{b.push_hex(x.to_u64(),2,.Lower)};b.finish()}
+priv fn relay_mark(s:str) needs {std.sys.Stdio} fails {std.sys.IoError}{std.sys.Stdio.write_out(s)?}
+priv struct RelayHandler{plan:ArchiveRelay,p:u32,stage:u8=0,rejected:bool=false,sent:u64=0,request:Vec<u8>=[]}
+impl grpc.ServerHandler for RelayHandler{
+ fn start(mut h:Self,mut call:grpc.ServerCall) fails {grpc.Status}{
+  if h.stage!=0||!call.path_eq(RELAY_PATH){fail grpc.Status.unimplemented("isolated archive relay lab only")}
+  if !(call.encoding() is .Identity){fail grpc.Status.invalid_argument("identity only")}
+  call.negotiate_response_encoding(.IdentityOnly);call.send_message(relay_version(h.p,true)?)?;h.stage=1
+ }
+ fn message(mut h:Self,mut call:grpc.ServerCall,raw:Vec<u8>) fails {grpc.Status}{
+  try{relay_handle(mut h,mut call,raw)?}catch{e=>{h.rejected=true;fail e}}
+ }
+ fn half_close(mut h:Self,mut call:grpc.ServerCall) fails {grpc.Status}{
+  if h.stage!=7||h.sent!=5{fail grpc.Status.failed_precondition("incomplete archive relay batch")}
+  call.finish(grpc.Status.ok());h.stage=8
+ }
+ fn cancel(mut h:Self,mut call:grpc.ServerCall,cause:grpc.CancelCause){h.stage=255}
+}
+priv fn relay_handle(mut h:RelayHandler,mut call:grpc.ServerCall,raw:[u8]) fails {grpc.Status}{
+ if h.stage==1{
+  let .Some(.Version(v))=kaspa.peerhandshake.decode_message(raw) else{fail grpc.Status.invalid_argument("Version expected")}
+  if !relay_gate(v,h.p,false){fail grpc.Status.invalid_argument("dedicated archive peer only")}
+  call.send_message(kaspa.peerhandshake.encode_verack())?;h.stage=2;return
+ }
+ if h.stage==2{
+  if !(kaspa.peerhandshake.decode_message(raw) is .Some(.Verack)){fail grpc.Status.invalid_argument("Verack expected")}
+  call.send_message(kaspa.peerhandshake.encode_ready())?;h.stage=3;return
+ }
+ if h.stage==3{
+  if !(kaspa.peerhandshake.decode_message(raw) is .Some(.Ready)){fail grpc.Status.invalid_argument("Ready expected")}
+  h.stage=4;return
+ }
+ if h.stage==4{
+  if raw!=relay_ping(false,150){fail grpc.Status.invalid_argument("Ping expected")}
+  call.send_message(relay_ping(true,150))?;call.send_message(relay_ping(false,18446744073709551615))?;h.stage=5;return
+ }
+ if h.stage==5{
+  if raw!=relay_ping(true,18446744073709551615){fail grpc.Status.invalid_argument("Pong expected")}
+  let .Ok(w)=archive_relay_inventory(h.plan) else{fail grpc.Status.internal("verified ready inventory required")}
+  call.send_message(w)?;h.stage=6;return
+ }
+ if h.stage==6{
+  h.request=vb(raw)
+  let .Ok(res)=serve_archive_relay_request(h.plan,raw) else{fail grpc.Status.invalid_argument("bounded unique transaction request required")}
+  if res.len()!=5{fail grpc.Status.invalid_argument("only five-ID fixture request supported")}
+  for w in res{call.send_message(w.clone())?;h.sent+=1}
+  h.stage=7;return
+ }
+ fail grpc.Status.failed_precondition("unexpected extra message")
+}
+priv fn relay_snapshot(path:str,after:bool)->Option<ArchiveRelay> needs {std.sys.Fs}{
+ let .Some(f)=kaspa.archive_indexed_disk.lifecycle_test_fixture() else{return .None}
+ let .Ok(p)=kaspa.archive_indexed_disk.initial(f.w0) else{return .None}
+ let .Ok(a)=kaspa.archive_indexed_disk.initialize(path,p,f.w0) else{return .None}
+ let .Ok(s)=open_archive_mem(path,f.w0,f.old_proof,permissive_policy()) else{return .None}
+ for raw in checkpoint_raws(){let .Ok(n)=observe_archive_mem(s,raw) else{return .None};s=move n}
+ if after{
+  let .Ok(plan)=kaspa.archive_indexed_disk.prepare(a,f.w0,f.w1) else{return .None}
+  let .Ok(_)=kaspa.archive_indexed_disk.commit(path,plan,f.w0,f.w1) else{return .None}
+  if !(build_archive_relay(s) is .Err(.Stale)){return .None}
+  let .Ok(n)=recheck_archive_mem(s,f.w1,f.next,f.next_proof) else{return .None};s=move n
+ }
+ let .Ok(saved)=save_archive_mem_checkpoint(s) else{return .None}
+ let ws=if after{f.w1.clone()}else{f.w0.clone()}
+ let proofs:Vec<kaspa.historical_indexed.ChildProof>=[f.old_proof.clone()]
+ if after{proofs.push(f.next_proof.clone())}
+ let .Ok(restored)=restore_archive_mem_checkpoint(path,ws,proofs,permissive_policy(),saved.digest) else{return .None}
+ let .Ok(view)=inspect_archive_mem(restored) else{return .None}
+ if view.generation!=saved.generation||view.root!=saved.root||view.current_admission{return .None}
+ let .Ok(found)=query_archive_mem_checkpoint(restored,view.root,checkpoint_ids()[2]) else{return .None}
+ if found.is_none(){return .None}
+ let .Ok(plan)=build_archive_relay(restored) else{return .None}
+ let r=archive_relay_report(plan)
+ let idx:u64=if after{1}else{0}
+ if r.root!=expected_roots()[idx]||r.generation!=expected_generations()[idx]||r.row!=(if after{5000}else{4996})||
+ r.ids!=relay_fixture_ready(after)||r.orphan_excluded!=1||r.accepted_excluded!=(if after{2}else{0})||r.current_admission||!r.archive_only{return .None}
+ .Some(move plan)
+}
+priv fn relay_wait(l:std.os.Fd)->bool needs {std.sys.Poll} fails {std.sys.IoError}{
+ let p=std.sys.Poll.open()?
+ let r=try{std.sys.Poll.register_fd(mut p,l.borrow(),std.sys.Token{raw:1},std.sys.Interest.of(.Readable))?;let ev:Vec<std.sys.PollEvent>=[];let n=std.sys.Poll.wait(mut p,mut ev,.Some(60000000000))?;n>0&&ev.len()>0&&ev[0].readable}
+ std.sys.Poll.close(mut p)?;match r{.Ok(x)=>x,.Err(e)=>fail e}
+}
+priv struct RelayRun{stage:u8,rejected:bool,sent:u64,request:Vec<u8>}
+priv fn relay_serve(path:str,mode:str,p:u32)->u8 needs {std.sys.Fs,std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Process,std.sys.Stdio} fails {std.sys.IoError}{
+ let after=mode!="before"
+ let .Some(plan)=relay_snapshot(path,after) else{std.sys.Stdio.eprintln("archival pool root refused");return 1}
+ let r=archive_relay_report(plan)
+ let l=std.sys.Net.listen(std.sys.SocketAddr.localhost(0),std.sys.ListenOptions{backlog:1,reuse_addr:false})?;defer std.sys.Net.close_quiet(move l)
+ let port=std.sys.Net.local_port(l)?;let pid=std.sys.Process.pid()
+ relay_mark("READY 127.0.0.1 ${port} PID ${pid} row=${r.row} root=${relay_hex(r.root)} generation=${relay_hex(r.generation)} ready=${r.ids.len()} accepted=${r.accepted_excluded} orphan=${r.orphan_excluded} current=false\n")?
+ if !relay_wait(l)?{return 2}
+ let fd=std.sys.Net.accept_nonblocking(l)?
+ let cfg=http.H2Config{mode:.Streaming,max_streams:1,max_body:65536,max_send_body:65536,max_buffered:65536,max_send_buffered:65536}
+ let sock:http.H2Socket=try{http.H2Socket.accept(move fd,cfg)?}catch{e=>{std.sys.Stdio.eprintln("archive relay transport: $e");return 1}}
+ let conn=grpc.ServerConnection.new_with_limits(move sock,RelayHandler{plan:move plan,p:p},relay_limits())
+ let start=std.sys.Clock.now()
+ while !conn.is_closed()&&std.sys.Clock.now()-start<30000000000{conn.poll(std.sys.Clock.now()+2000000)}
+ let closed=conn.is_closed();let end=conn.dual_read<RelayHandler,RelayRun>(|h:RelayHandler|{RelayRun{stage:h.stage,rejected:h.rejected,sent:h.sent,request:h.request.clone()}});conn.close()
+ if !closed{return 2}
+ if mode=="duplicate"{if !end.rejected||end.sent!=0||end.request!=relay_fixture_bad_request(){return 1}}
+ else{if end.rejected||end.sent!=5||end.stage!=8||end.request!=relay_fixture_request(){return 1}}
+ relay_mark("ARCHIVE RELAY SERVER CLOSED protocol=${p} mode=${mode} sent=${end.sent} rejected=${end.rejected} PID ${pid}\n")?;0
+}
+priv fn relay_recv(mut ch:grpc.Channel,rx:grpc.CallReceiver)->Vec<u8> needs {std.sys.Net,std.sys.Poll,std.sys.Clock} fails {grpc.Status}{
+ let .Some(r)=grpc.Channel.recv(mut ch,rx)? else{fail grpc.Status.internal("unexpected relay stream EOF")};move r
+}
+priv fn relay_exchange(mut ch:grpc.Channel,mode:str,p:u32)->bool needs {std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Stdio} fails {grpc.Status,std.sys.IoError}{
+ let pair=grpc.Channel.bidi_stream(mut ch,RELAY_PATH,grpc.CallOptions.default().with_timeout_ms(30000))?
+ let tx=pair.0;let rx=pair.1
+ grpc.Channel.send(mut ch,tx,relay_version(p,false)?)?
+ let .Some(.Version(v))=kaspa.peerhandshake.decode_message(relay_recv(mut ch,rx)?) else{return false}
+ relay_require(relay_gate(v,p,true))?
+ relay_require(kaspa.peerhandshake.decode_message(relay_recv(mut ch,rx)?) is .Some(.Verack))?
+ grpc.Channel.send(mut ch,tx,kaspa.peerhandshake.encode_verack())?
+ relay_require(kaspa.peerhandshake.decode_message(relay_recv(mut ch,rx)?) is .Some(.Ready))?
+ grpc.Channel.send(mut ch,tx,kaspa.peerhandshake.encode_ready())?
+ grpc.Channel.send(mut ch,tx,relay_ping(false,150))?
+ relay_require(relay_recv(mut ch,rx)?==relay_ping(true,150))?
+ relay_require(relay_recv(mut ch,rx)?==relay_ping(false,18446744073709551615))?
+ grpc.Channel.send(mut ch,tx,relay_ping(true,18446744073709551615))?
+ let after=mode!="before"
+ let inv=relay_recv(mut ch,rx)?
+ relay_require(inv==relay_fixture_inventory(after))?
+ let .Ok(ids)=decode_relay_ids(inv,15) else{return false}
+ relay_require(ids==relay_fixture_ready(after))?
+ relay_mark("EVENT inventory ${relay_hex(inv)}\n")?
+ if mode=="duplicate"{
+  grpc.Channel.send(mut ch,tx,relay_fixture_bad_request())?
+  let err:Option<grpc.Status>=try{let _=grpc.Channel.recv(mut ch,rx)?;.None}catch{e=>.Some(e)}
+  grpc.Channel.release(mut ch,rx)
+  let .Some(e)=err else{return false}
+  if e.code!=.InvalidArgument{return false}
+  relay_mark("ARCHIVE RELAY DUPLICATE REFUSED replies=0\n")?;return true
+ }
+ let req=relay_fixture_ids()
+ let .Ok(w)=encode_relay_ids(12,req) else{return false}
+ relay_require(w==relay_fixture_request())?
+ grpc.Channel.send(mut ch,tx,w.clone())?;relay_mark("EVENT request ${relay_hex(w)}\n")?
+ let expected=relay_fixture_expected(after)
+ let found:u64=0;let missing:u64=0
+ for i in 0..req.len(){
+  let msg=relay_recv(mut ch,rx)?
+  relay_require(msg==expected[i])?
+  let .Ok(resp)=decode_relay_response(msg,req[i]) else{return false}
+  if resp is .Found(t){relay_require(ids.contains(t.id))?;found+=1}
+  else{let .NotFound(n)=resp else{return false};if n!=req[i]{return false};missing+=1}
+  relay_mark("EVENT reply ${i} ${relay_hex(msg)}\n")?
+ }
+ if found!=(if after{1}else{3})||found+missing!=5{return false}
+ grpc.Channel.half_close(mut ch,tx)?
+ relay_require(grpc.Channel.recv(mut ch,rx)?.is_none())?
+ grpc.Channel.release(mut ch,rx)
+ relay_mark("ARCHIVE RELAY EXACT found=${found} notfound=${missing} current=false\n")?;true
+}
+priv fn relay_port(s:str)->Option<u16>{
+ if s.len()==0||s.len()>5{return .None};let n:u64=0;for i in 0..s.len(){let c=s.byte(i);if c<48||c>57{return .None};n=n*10+(c-48).to_u64()}
+ if n<1024||n>65535{return .None};.Some(n.to_u16())
+}
+priv fn relay_client(port:u16,mode:str,p:u32)->u8 needs {std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Random,http.HostLookup,std.sys.Stdio,std.sys.Process} fails {std.sys.IoError}{
+ let ch:grpc.Channel=try{let cfg=grpc.ChannelConfig.cleartext("127.0.0.1",port)?.with_private_ips().with_connect_timeout_ms(2000).with_default_timeout_ms(30000).with_envelope_limits(relay_limits()).with_queue_limits(16,65536);grpc.Channel.open(move cfg)?}catch{e=>{std.sys.Stdio.eprintln("archive relay transport: $e");return 1}}
+ let ok=try{relay_exchange(mut ch,mode,p)?}catch{grpc.Status{message,..}=>{std.sys.Stdio.eprintln("archive relay exchange: ${message}");false},e=>{std.sys.Stdio.eprintln("archive relay IO: $e");false}}
+ grpc.Channel.close(move ch)
+ if !ok{return 1}
+ relay_mark("ARCHIVE RELAY CLIENT CLOSED protocol=${p} mode=${mode} PID ${std.sys.Process.pid()}\n")?;0
+}
+pub fn main()->u8 needs {std.sys.Env}{
+ let .Some(op)=std.sys.Env.arg(0) else{return 3};let .Some(mode)=std.sys.Env.arg(1) else{return 3};let .Some(v)=std.sys.Env.arg(2) else{return 3}
+ if std.sys.Env.arg(3).is_some()||(mode!="before"&&mode!="after"&&mode!="duplicate"){return 3}
+ let p:u32=if mode=="before"{10}else{11}
+ provide{std.sys.Host,http.LiteralLookup}{
+  try{if op=="server"{relay_serve(v,mode,p)?}else if op=="client"{let .Some(port)=relay_port(v) else{return 3};relay_client(port,mode,p)?}else{3}}
+  catch{e=>{std.sys.Stdio.eprintln("archive relay local: $e");1}}
+ }
+}

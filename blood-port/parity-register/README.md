@@ -107,6 +107,7 @@ On every relevant assignment: map exact source feature and network-specific acti
 - Prepared, not scored: every staged shard image lists its keys in strictly increasing bytewise order. Native 81/81. The VM still refuses that host test. This is not the append commit. See `../next-tn10-nonzero-append-image/README.md`.
 - Prepared, not scored: every staged shard script is the same 34 bytes, `20faf635b55a0dfd8344370b504d282c8dbdf585b0a77ac04cec49229f39a7aa89ac`. Native 81/81. The VM still refuses that host test. This is not script execution, not the forward diff pin, and not the append commit. See `../next-tn10-nonzero-append-image/README.md`.
 - Prepared, not scored: every staged shard value stores a non-zero amount and version 0. Native 81/81. The VM still refuses that host test. This is not the append commit and not the forward diff pin. See `../next-tn10-nonzero-append-image/README.md`.
+- Prepared, not scored: every staged shard DAA field, the eight bytes after the shared script, is from 36 through 694. Native 81/81. The VM still refuses that host test. This does not authenticate that field against a header, and it is not the append commit or the forward diff pin. See `../next-tn10-nonzero-append-image/README.md`.
 - Main remains owner-controlled. No real funds or mainnet testing without separate scope.
 
 This register does not change the protocol or assign completion to Rust-backed wrappers. Read it alongside `../NORTH_STAR.md`.

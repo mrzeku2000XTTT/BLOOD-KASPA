@@ -1,0 +1,125 @@
+// Exact actual received compact proof + root-backed UTXO bytes and
+// independent original reconstructed KIP21 SMT. Full original retained
+// ancestry is required: compact proof omits true shortcut row3.
+namespace kaspa.scalable_proof
+@derive(Copy,Eq) pub enum ReceivedSmtError{Source,Compact,History,Wire,Pin,Crypto,Authority}
+pub struct ReceivedSmtReport{
+ pub source:Vec<u8>,pub point:Vec<u8>,pub point_row:u64,pub point_score:u64,pub compact_wire:Vec<u8>,pub compact_geometry:Vec<u8>,
+ pub full_geometry:Vec<u8>,pub full_layout:Vec<u8>,pub selected_parent:Vec<u8>,pub parent_row:u64,pub parent_score:u64,
+ pub shortcut:Vec<u8>,pub shortcut_row:u64,pub shortcut_score:u64,pub finality:u64,pub shortcut_threshold:u64,
+ pub chain_links:u64,pub chain_digest:Vec<u8>,pub root:Vec<u8>,pub sequence:Vec<u8>,pub smt_root:Vec<u8>,pub smt_lanes:u64,
+ pub utxo_rows:u64,pub smt_wire_pin:Vec<u8>,pub utxo_wire_pin:Vec<u8>,pub prior_snapshot_pin:Vec<u8>,
+ pub compact_point_present:bool,pub compact_parent_present:bool,pub compact_shortcut_present:bool,
+ pub full_original_ancestry_required:bool,pub shortcut_selected_history_verified:bool,pub root_and_sequence_crypto_verified:bool,
+ pub smt_reconstructed_not_received:bool,pub current_context_authenticated:bool,pub import_allowed:bool
+}
+pub struct ReceivedSmt{priv report:ReceivedSmtReport,priv link:ArchiveStateLink}
+priv fn received_smt_frames_pin(point:[u8],frames:[Vec<u8>],domain:[u8])->Option<Vec<u8>>{
+    if point.len()!=32||domain.len()!=8||frames.len()!=2{return .None}
+    let b=bytes(domain);append(mut b,point);le(mut b,frames.len());let total:u64=0
+    for f in frames{if f.len()==0||f.len()>20971520||f.len()>67108864-total{return .None};total+=f.len();le(mut b,f.len());append(mut b,f)}
+    .Some(sha(b))
+}
+priv fn rs_source_header(s:Source,data:[u8],row:u64)->Option<kaspa.header.Header>{
+    if row>=s.rows.len()||data.len()<16||data.len()>MAX_SOURCE{return .None}
+    let p:u64=16
+    for i in 0..row+1{
+        if p>data.len()||data.len()-p<37{return .None}
+        let size=uint(data,p+33,4)?
+        let id=bytes(data[p..p+32]);p+=37
+        if size>16384||size>data.len()-p||id!=s.rows[i].id{return .None}
+        if i==row{
+            let h=kaspa.header.parse_preimage(data[p..p+size])?
+            if kaspa.hash.header_hash(h)!=.Some(id){return .None};return .Some(h)
+        }
+        p+=size
+    }
+    .None
+}
+// Exact selected-parent chain through fully known original GHOSTDAG
+// geometry, using *actual global header* score threshold, not compact
+// local proof score. Return the entire audited selected chain to shortcut.
+priv fn rs_history(s:Source,g:Geometry,point:u64,finality:u64)->Result<Vec<u64>,ReceivedSmtError>{
+    if g.source!=s.pin||g.point!=point||g.levels.len()!=255||point>=s.rows.len()||finality==0{return .Err(.History)}
+    let n=s.rows.len();let l=g.levels[0];let ix=Vec.filled(n,l.len())
+    for i in 0..l.len(){if l[i].row>=n||ix[l[i].row]!=l.len(){return .Err(.History)};ix[l[i].row]=i}
+    let j=point;let path:Vec<u64>=[point];let max=s.rows[point].score
+    if max<=finality{return .Err(.History)};let threshold=max-finality-1
+    while s.rows[j].score>threshold&&j!=s.genesis{
+        if ix[j]>=l.len(){return .Err(.History)}
+        let .Some(q)=l[ix[j]].selected else{return .Err(.History)}
+        let ps=parents(s,j,0)
+        if q>=n||ix[q]>=l.len()||ps.len()==0||q!=ps[0]||s.rows[q].score>=s.rows[j].score||q>=j{return .Err(.History)}
+        j=q;path.push(j);if path.len()>n{return .Err(.History)}
+    }
+    if j==point||s.rows[j].score>threshold{return .Err(.History)}
+    .Ok(path)
+}
+pub fn review_received_compact_smt(s:Source,d:ArchiveDescriptor,compact:CompactReview,data:[u8],
+    utxo:[Vec<u8>],smt:[Vec<u8>],independent_smt:[u8])->Result<ReceivedSmt,ReceivedSmtError>{
+    if !(s.scope is .OriginalCustom450SkipPow)||d.source!=s.pin||d.point!=206||data.len()>MAX_SOURCE||sha(data)!=s.pin{return .Err(.Source)}
+    let c=compact_review_report(compact);let r=c.produced
+    if r.source!=s.pin||r.point!=206||r.point_id!=received_smt_expected_point()||r.descriptor!=d.digest||
+        r.wire_pin!=layout_wire_pin()||c.geometry.digest!=layout_geom_pin()||c.geometry.level0_score!=168||
+        r.refs!=471||r.unique!=175||!c.independent_wire_receive||!c.exact_descriptor_rosters||!c.canonical_codec_roundtrip||
+        !c.archived_skip_pow||r.captured_peer||r.live_adoption_allowed||c.current_admission_allowed||c.trusted_history_authenticated||
+        c.point_root!=received_smt_expected_root()||c.point_sequence!=received_smt_expected_seq(){return .Err(.Compact)}
+    let .Some(sp)=received_smt_frames_pin(r.point_id,smt,b"KBRSMT01") else{return .Err(.Wire)}
+    let .Some(up)=received_smt_frames_pin(r.point_id,utxo,b"KBRUTX01") else{return .Err(.Wire)}
+    if sp!=independent_smt||sp!=received_smt_expected_smt_pin()||up!=received_smt_expected_utxo_pin(){return .Err(.Pin)}
+    let .Ok(g)=archive_geometry(s,206) else{return .Err(.History)}
+    let .Ok(a)=archive_apply_geometry(s,g) else{return .Err(.History)}
+    let q=apply_report(a)
+    if q.point!=206||q.selected_context!=203||q.shortcut!=3||!q.full_retained_ancestry_matches||q.trusted_set_authenticated||q.state_import_allowed{return .Err(.History)}
+    let path=rs_history(s,g,206,200)?
+    let b:Vec<u8>=[];for j in path{le(mut b,j)}
+    if path.len()!=67||path[1]!=203||path[path.len()-1]!=3||sha(b)!=received_smt_expected_chain()||
+        s.rows[206].score!=204||s.rows[203].score!=199||s.rows[3].score!=1||
+        s.rows[203].id!=received_smt_expected_parent()||s.rows[3].id!=received_smt_expected_shortcut(){return .Err(.History)}
+    // Point and selected parent come directly from actual received
+    // CompactReview. The real shortcut must be absent here and separately
+    // recovered from exact complete original canonical source.
+    let pw:Option<Vec<u8>>=.None;let parw:Option<Vec<u8>>=.None;let shortcut_present=false
+    let pool=compact_review_headers(compact)
+    for w in pool{
+        if w.hash==r.point_id{
+            if pw.is_some(){return .Err(.Compact)}
+            pw=archive_compact_header_wire(w.header)
+        }
+        if w.hash==s.rows[203].id{
+            if parw.is_some(){return .Err(.Compact)}
+            parw=archive_compact_header_wire(w.header)
+        }
+        if w.hash==s.rows[3].id{shortcut_present=true}
+    }
+    let .Some(point_wire)=pw else{return .Err(.Compact)}
+    let .Some(parent_wire)=parw else{return .Err(.Compact)}
+    if shortcut_present{return .Err(.Compact)}
+    let .Some(sh)=rs_source_header(s,data,3) else{return .Err(.Source)}
+    let .Some(shortcut_wire)=archive_compact_header_wire(sh) else{return .Err(.Source)}
+    let uf:Vec<Vec<u8>>=[];for v in utxo{uf.push(v.clone())}
+    let sf:Vec<Vec<u8>>=[];for v in smt{sf.push(v.clone())}
+    let x=ArchiveSnapshotInput{point_wire:point_wire,parent_wire:parent_wire,shortcut_wire:shortcut_wire,utxo:move uf,smt:move sf}
+    // Exact original reconstructed SMT witness is NOT peer received.
+    // The UTXO bytes are the actual prior same-stream point snapshot;
+    // existing full-ancestry verifier checks both root and KIP21 sequence
+    // cryptographically with actual selected parent + inactivity shortcut.
+    let .Some(pin)=archive_snapshot_pin(x) else{return .Err(.Wire)}
+    if pin!=received_smt_expected_snapshot_pin(){return .Err(.Pin)}
+    let .Ok(link)=verify_archive_snapshot(s,g,a,x,pin) else{return .Err(.Crypto)}
+    let z=archive_snapshot_report(link)
+    if z.source!=s.pin||z.point!=r.point_id||z.proof_digest!=summary(g).digest||z.expected_utxo_root!=c.point_root||
+        z.expected_sequence!=c.point_sequence||z.utxo_rows!=198||z.smt_lanes!=1||z.smt_root!=received_smt_expected_smt_root()||
+        z.archive_shortcut!=s.rows[3].id||!z.utxo_root_matches||!z.sequence_matches||!z.selected_history_bound||
+        z.current_historical_context_authenticated||z.current_import_allowed{return .Err(.Crypto)}
+    .Ok(ReceivedSmt{link:move link,report:ReceivedSmtReport{source:s.pin.clone(),point:r.point_id.clone(),point_row:206,point_score:204,
+        compact_wire:r.wire_pin.clone(),compact_geometry:c.geometry.digest.clone(),full_geometry:summary(g).digest.clone(),full_layout:q.layout_digest.clone(),
+        selected_parent:s.rows[203].id.clone(),parent_row:203,parent_score:199,shortcut:s.rows[3].id.clone(),shortcut_row:3,shortcut_score:1,
+        finality:200,shortcut_threshold:3,chain_links:path.len()-1,chain_digest:sha(b),root:z.expected_utxo_root.clone(),sequence:z.expected_sequence.clone(),
+        smt_root:z.smt_root.clone(),smt_lanes:z.smt_lanes,utxo_rows:z.utxo_rows,smt_wire_pin:sp,utxo_wire_pin:up,prior_snapshot_pin:pin,
+        compact_point_present:true,compact_parent_present:true,compact_shortcut_present:false,full_original_ancestry_required:true,
+        shortcut_selected_history_verified:true,root_and_sequence_crypto_verified:true,smt_reconstructed_not_received:true,current_context_authenticated:false,import_allowed:false}})
+}
+pub fn received_smt_report(x:ReceivedSmt)->ReceivedSmtReport{x.report.clone()}
+pub fn received_smt_state_link(x:ReceivedSmt)->ArchiveStateLink{x.link.clone()}
+pub fn received_smt_adoption(_x:ReceivedSmt)->Result<(),ReceivedSmtError>{.Err(.Authority)}

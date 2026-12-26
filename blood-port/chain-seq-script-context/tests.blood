@@ -1,0 +1,104 @@
+namespace kaspa.chain_seq_script
+fn hex_bytes(s:str)->Vec<u8>{
+    let b:Vec<u8>=[]
+    for i in 0..s.len()/2{
+        let a=s.byte(2*i);let c=s.byte(2*i+1)
+        b.push((if a>=97{a-87}else{a-48})*16+(if c>=97{c-87}else{c-48}))
+    }
+    move b
+}
+fn ctx()->kaspa.v1_context.V1Context{
+    kaspa.v1_context.V1Context{post_toccata:true,header:kaspa.context_validation.HeaderContext{header_daa_score:5000000000000,past_median_time_ms:5000000000000,pov_daa_score:5000000000000}}
+}
+fn fixture(c:Case)->(kaspa.validation.Tx,Vec<kaspa.context_validation.UtxoEntry>){
+    let sig:Vec<u8>=[]
+    let spk:Vec<u8>=if c.inactive{[0,0x63,0xd4,0x68,0x51]}else{[0xd4,0x87]}
+    if !c.empty&&!c.inactive{
+        sig.push(32);for b in c.commitment{sig.push(b)}
+        sig.push(c.hash.len().to_u8());for b in c.hash{sig.push(b)}
+    }
+    let t=kaspa.validation.Tx{version:1,inputs:[kaspa.validation.Input{transaction_id:[0u8;32],index:0,signature_script:move sig,sequence:std.u64.MAX,commit:.Budget(300)}],
+        outputs:[kaspa.validation.Output{value:9000000000,script_version:0,script:[0x51],covenant:.None}],lock_time:0,subnet:[0u8;20],gas:0,payload:[],storage_mass:11}
+    let view:Vec<kaspa.context_validation.UtxoEntry>=[kaspa.context_validation.UtxoEntry{transaction_id:[0u8;32],index:0,unspent:true,amount:10000000000,script_version:0,
+        script:move spk,block_daa_score:0,is_coinbase:false,covenant_id:.None}]
+    (move t,move view)
+}
+fn label(r:Result<Execution,Error>,expect:str)->bool{
+    if r is .Ok(v){return (expect=="OK"&&v.used_script_units==33||expect=="SKIP"&&v.used_script_units==0)&&v.stack.len()==1&&equal(v.stack[0],[1])}
+    let .Err(e)=r else{return false}
+    match e{
+        .Chain(.InvalidLengthOfBlockHash(_))=>expect=="LENGTH",
+        .Chain(.BlockAlreadyPruned)=>expect=="MISSING",
+        .Chain(.BlockNotSelected)=>expect=="NOT_SELECTED",
+        .Chain(.BlockIsTooDeep)=>expect=="TOO_DEEP",
+        .ChainAccessorUnavailable=>expect=="UNAVAILABLE",
+        .InvalidStackOperation(1,0)=>expect=="STACK",
+        .EvalFalse=>expect=="FALSE",
+        _=>false
+    }
+}
+fn cases(a:kaspa.archive_seq_accessor.Archive,v:[Case])->bool{
+    for c in v{
+        let .Ok(acc)=kaspa.archive_seq_accessor.for_child(a,c.child) else{return false}
+        let desc=kaspa.archive_seq_accessor.review(acc)
+        if desc.child!=c.child||desc.finality_depth!=200||desc.current_authority||!desc.archive_only||!desc.declared_header_commitments_only{return false}
+        let (t,view)=fixture(c)
+        let r=if c.access{diagnose_archive_input(t,view,ctx(),0,acc)}else{execute_input(t,view,ctx(),0)}
+        if !label(r,c.expected){return false}
+    }
+    true
+}
+test "actual canonical archive header context and exact stack errors" {
+    let input=kaspa.archive_pruning.small_source()
+    let .Ok(a)=kaspa.archive_seq_accessor.open_original(input) else{assert false;return}
+    assert kaspa.archive_seq_accessor.for_child(a,0) is .Err(.WrongPointOfView)
+    assert kaspa.archive_seq_accessor.for_child(a,32) is .Err(.WrongPointOfView)
+    assert cases(a,small_cases())
+    let .Ok(acc)=kaspa.archive_seq_accessor.for_child(a,31) else{assert false;return}
+    let .Ok(r)=diagnose_archive_input(upstream_legacy_schnorr_tx(),upstream_legacy_schnorr_view(),ctx(),0,acc) else{assert false;return}
+    assert r.used_sigops==1 && r.used_script_units==100001
+}
+test "mutated source header fails before accessor issuance" {
+    let a=kaspa.archive_pruning.small_source()
+    a[31].preimage[100]=a[31].preimage[100]^1
+    assert kaspa.archive_seq_accessor.open_original(a) is .Err(.Source(.PinMismatch))
+}
+test "exact 199/200/201 edge known arithmetic and original script unavailable ordering"{
+    let c=small_cases()[9]
+    let(t,v)=fixture(c)
+    assert execute_input(t,v,ctx(),0) is .Err(.ChainAccessorUnavailable)
+    let cx=ctx();cx.post_toccata=false
+    assert execute_input(t,v,cx,0) is .Err(.Covenant(.ActivationNotEstablished))
+}
+test "actual accessor works in P2SH redeem and charges exact new stack bytes"{
+    let .Ok(a)=kaspa.archive_seq_accessor.open_original(kaspa.archive_pruning.small_source()) else{assert false;return}
+    let c=small_cases()[0]
+    let .Ok(acc)=kaspa.archive_seq_accessor.for_child(a,c.child) else{assert false;return}
+    let (t,v)=fixture(c)
+    let redeem:Vec<u8>=[0xd4u8,0x87]
+    let .Ok(h)=kaspa.script_crypto.hash_step(0xaau8,[redeem.clone()],200u64) else{assert false;return}
+    let spk:Vec<u8>=[0xaa,32];for b in h.stack[0]{spk.push(b)};spk.push(0x87)
+    v[0].script=move spk
+    t.inputs[0].signature_script.push(2)
+    for b in redeem{t.inputs[0].signature_script.push(b)}
+    let .Ok(r)=diagnose_archive_input(t,v,ctx(),0,acc) else{assert false;return}
+    assert r.used_script_units==70 && r.used_sigops==0 && equal(r.stack[0],[1])
+}
+test "actual d4 pushed bytes cross committed budget at fourth opcode" {
+    let .Ok(a)=kaspa.archive_seq_accessor.open_original(kaspa.archive_pruning.small_source()) else{assert false;return}
+    let c=small_cases()[0]
+    let .Ok(acc)=kaspa.archive_seq_accessor.for_child(a,c.child) else{assert false;return}
+    let (t,v)=fixture(c)
+    t.inputs[0].signature_script.clear()
+    for i in 0..4{t.inputs[0].signature_script.push(32);for b in c.hash{t.inputs[0].signature_script.push(b)}}
+    let spk:Vec<u8>=[]
+    for i in 0..4{spk.push(0xd4);spk.push(0x75)}
+    for i in 0..125{spk.push(0x61)}
+    spk.push(0x51);assert spk.len()==134
+    v[0].script=move spk
+    t.storage_mass=0;t.inputs[0].commit=.Budget(0)
+    assert diagnose_archive_input(t,v,ctx(),0,acc) is .Err(.ExceededCommittedScriptUnits(10028,9999))
+    t.inputs[0].commit=.Budget(1)
+    let .Ok(r)=diagnose_archive_input(t,v,ctx(),0,acc) else{assert false;return}
+    assert r.used_script_units==10028 && r.allowed_script_units==19999 && equal(r.stack[0],[1])
+}

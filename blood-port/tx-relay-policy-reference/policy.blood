@@ -1,0 +1,102 @@
+// Bounded pure original transaction relay policy. No network, random
+// service, mempool, live consensus, inventory emission or authority.
+namespace kaspa.tx_relay_policy
+pub const TPS_THRESHOLD:u64=3000
+pub const TPS_LOW:u64=1500
+pub const THROTTLE_SAMPLE_MS:u64=10000
+pub const THROTTLED_FANOUT:u64=8
+pub const SCAN_INTERVAL_NS:u64=10000000000
+pub const LAB_MAX_REQUESTS:u64=4096
+pub const LAB_MAX_PEERS:u64=128
+priv const MAX:u64=18446744073709551615
+priv fn sub(a:u64,b:u64)->u64{if a>b{a-b}else{0}}
+priv fn times1000(a:u64)->u64{if a>MAX/1000{MAX}else{a*1000}}
+priv fn min(a:u64,b:u64)->u64{if a<b{a}else{b}}
+priv fn add_sat(a:u64,b:u64)->u64{if a>MAX-b{MAX}else{a+b}}
+priv fn rate(count:u64,elapsed_ns:u64,force_one:bool)->u64{
+ let d=elapsed_ns/1000000
+ if d==0{if force_one{return times1000(count)};return MAX};times1000(count)/d
+}
+@derive(Copy,Eq) pub enum PolicyError{Bounds,Overflow,DuplicatePeer,Permutation,NotRunning}
+@derive(Copy) pub struct Sample{pub count:u64,pub elapsed_ns:u64}
+@derive(Copy) pub struct ThrottleState{priv throttled:bool,priv last_wall_ms:u64,priv snapshot:Sample}
+@derive(Copy) pub struct ThrottleReport{pub sampled:bool,pub throttled:bool,pub measured_tps:Option<u64>,pub last_wall_ms:u64,pub snapshot:Sample,pub fixture_only:bool,pub broadcast_allowed:bool}
+pub fn start_throttle(last_wall_ms:u64,snapshot:Sample)->ThrottleState{ThrottleState{throttled:false,last_wall_ms:last_wall_ms,snapshot:snapshot}}
+pub fn throttle_tick(mut q:ThrottleState,now:u64,next:Sample)->Result<ThrottleReport,PolicyError>{
+ if q.last_wall_ms>MAX-THROTTLE_SAMPLE_MS{return .Err(.Overflow)}
+ // Exact outer flow comparison is strictly "now > next_check_time".
+ if now<=q.last_wall_ms+THROTTLE_SAMPLE_MS{return .Ok(ThrottleReport{sampled:false,throttled:q.throttled,measured_tps:.None,last_wall_ms:q.last_wall_ms,snapshot:q.snapshot,fixture_only:true,broadcast_allowed:false})}
+ let delta=sub(next.count,q.snapshot.count);let elapsed=sub(next.elapsed_ns,q.snapshot.elapsed_ns);q.snapshot=next;q.last_wall_ms=now
+ let measured:Option<u64>=.None
+ // Source checks rate only for positive count delta, preserving hysteresis
+ // if the counters stop or regress. The snapshot still advances.
+ if delta>0{let tps=rate(delta,elapsed,false);measured=.Some(tps)
+  if !q.throttled&&tps>TPS_THRESHOLD{q.throttled=true}else if q.throttled&&tps<TPS_LOW{q.throttled=false}
+ }
+ .Ok(ThrottleReport{sampled:true,throttled:q.throttled,measured_tps:measured,last_wall_ms:q.last_wall_ms,snapshot:q.snapshot,fixture_only:true,broadcast_allowed:false})
+}
+pub struct RequestPolicyReport{pub measured_tps:u64,pub overage:u64,pub limit:u64,pub scanned:u64,pub selected:Vec<u64>,pub fixture_only:bool,pub admission_allowed:bool}
+priv fn request_arithmetic(snapshot:Sample,latest:Sample,throttled:bool)->(u64,u64,u64){
+ // Exact upstream request_transactions subtraction direction:
+ // curr_snapshot - latest, both components saturating. Do not silently
+ // reverse it. Monotonic cumulative samples therefore produce zero here.
+ let delta=sub(snapshot.count,latest.count);let elapsed=sub(snapshot.elapsed_ns,latest.elapsed_ns);let tps=rate(delta,elapsed,true)
+ let over=if throttled&&tps>TPS_THRESHOLD{tps-TPS_THRESHOLD}else{0};(tps,over,sub(TPS_THRESHOLD,over))
+}
+// Availability entries are independently supplied *unknown transaction*
+// reservation successes at each original input position. No IDs, requests,
+// or local mempool state are created. Preserve the source loop's check
+// AFTER attempting insertion, including zero-limit first-attempt behavior.
+pub fn request_policy(snapshot:Sample,latest:Sample,throttled:bool,available:[bool])->Result<RequestPolicyReport,PolicyError>{
+ if available.len()>LAB_MAX_REQUESTS{return .Err(.Bounds)};let (tps,over,limit)=request_arithmetic(snapshot,latest,throttled)
+ let selected:Vec<u64>=[];let scanned:u64=0
+ for i in 0..available.len(){scanned+=1;if available[i]{selected.push(i)};if throttled&&selected.len()>=limit{break}}
+ .Ok(RequestPolicyReport{measured_tps:tps,overage:over,limit:limit,scanned:scanned,selected:move selected,fixture_only:true,admission_allowed:false})
+}
+pub fn throttle_request_policy(q:ThrottleState,latest:Sample,available:[bool])->Result<RequestPolicyReport,PolicyError>{request_policy(q.snapshot,latest,q.throttled,available)}
+@derive(Copy) pub struct SimPeer{pub key:u64,pub outbound:bool}
+@derive(Copy) pub struct FanoutQuota{pub outbound:u64,pub inbound:u64}
+pub struct FanoutPlan{pub throttled:bool,pub quota:FanoutQuota,pub selected:Vec<u64>,pub independent_order_only:bool,pub broadcast_allowed:bool}
+pub fn fanout_quota(num:u64,total_outbound:u64,total_inbound:u64)->Result<FanoutQuota,PolicyError>{
+ if num==0||num>LAB_MAX_PEERS||total_outbound>LAB_MAX_PEERS||total_inbound>LAB_MAX_PEERS||total_outbound+total_inbound>LAB_MAX_PEERS{return .Err(.Bounds)}
+ let out=min(num/2+num%2,total_outbound)
+ if add_sat(total_inbound,out)<num{out=min(sub(num,total_inbound),total_outbound)}
+ let inn=min(sub(num,out),total_inbound);.Ok(FanoutQuota{outbound:out,inbound:inn})
+}
+// Supply an independent selection permutation, not a local RNG or claim
+// of exact rand::IteratorRandom sequence. Source quotas are exact, and the
+// ordered externally supplied sample represents one eligible choice.
+// Without throttle the source traverses all of its hub peer values; this
+// lab reports the supplied unique peer order and ignores sample order.
+pub fn fanout_plan(throttled:bool,peers:[SimPeer],sample_order:[u64])->Result<FanoutPlan,PolicyError>{
+ if peers.len()>LAB_MAX_PEERS{return .Err(.Bounds)}
+ let all:Vec<u64>=[];let total_out:u64=0
+ for p in peers{if all.contains(p.key){return .Err(.DuplicatePeer)};all.push(p.key);if p.outbound{total_out+=1}}
+ let total_in=peers.len()-total_out
+ if !throttled{return .Ok(FanoutPlan{throttled:false,quota:FanoutQuota{outbound:total_out,inbound:total_in},selected:move all,independent_order_only:true,broadcast_allowed:false})}
+ if sample_order.len()!=peers.len(){return .Err(.Permutation)}
+ let seen:Vec<u64>=[];let outs:Vec<u64>=[];let ins:Vec<u64>=[]
+ for id in sample_order{
+  if seen.contains(id)||!all.contains(id){return .Err(.Permutation)};seen.push(id)
+  for p in peers{if p.key==id{if p.outbound{outs.push(id)}else{ins.push(id)};break}}
+ }
+ let q=fanout_quota(THROTTLED_FANOUT,total_out,total_in)?
+ let sel:Vec<u64>=[];for i in 0..q.outbound{sel.push(outs[i])};for i in 0..q.inbound{sel.push(ins[i])}
+ .Ok(FanoutPlan{throttled:true,quota:q,selected:move sel,independent_order_only:true,broadcast_allowed:false})
+}
+@derive(Copy) pub struct ScanState{priv last_ns:u64,priv running:bool,priv jobs:u64}
+@derive(Copy) pub struct ScanReport{pub started:bool,pub running:bool,pub jobs:u64,pub aligned_last_ns:u64,pub rebroadcast_due:bool,pub fixture_only:bool,pub broadcast_allowed:bool}
+pub fn new_scan(last_ns:u64)->ScanState{ScanState{last_ns:last_ns,running:false,jobs:0}}
+pub fn scan_rebroadcast_due(q:ScanState)->bool{q.jobs%3==0}
+pub fn scan_start(mut q:ScanState,now:u64)->Result<ScanReport,PolicyError>{
+ if q.last_ns>MAX-SCAN_INTERVAL_NS{return .Err(.Overflow)}
+ // Exact source >=10s start gate and running guard; fractional duration
+ // is floored to seconds before next_multiple_of(10) alignment.
+ if q.running||now<q.last_ns+SCAN_INTERVAL_NS{return .Ok(ScanReport{started:false,running:q.running,jobs:q.jobs,aligned_last_ns:q.last_ns,rebroadcast_due:scan_rebroadcast_due(q),fixture_only:true,broadcast_allowed:false})}
+ let secs=(now-q.last_ns)/1000000000;let rem=secs%10
+ let rounded=if rem==0{secs}else{if secs>MAX-(10-rem){return .Err(.Overflow)};secs+10-rem}
+ if rounded>MAX/1000000000||q.jobs==MAX{return .Err(.Overflow)};let delta=rounded*1000000000;if q.last_ns>MAX-delta{return .Err(.Overflow)}
+ q.last_ns+=delta;q.jobs+=1;q.running=true
+ .Ok(ScanReport{started:true,running:true,jobs:q.jobs,aligned_last_ns:q.last_ns,rebroadcast_due:scan_rebroadcast_due(q),fixture_only:true,broadcast_allowed:false})
+}
+pub fn scan_done(mut q:ScanState)->Result<(),PolicyError>{if !q.running{return .Err(.NotRunning)};q.running=false;.Ok(())}

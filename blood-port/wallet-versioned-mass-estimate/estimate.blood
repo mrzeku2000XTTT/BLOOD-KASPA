@@ -1,0 +1,91 @@
+// Original SDK wallet mass estimates, using lengths only: NO fake signature
+// bytes or transaction, no signing, authority or current fee quote.
+namespace kaspa.wallet_mass_estimate
+@derive(Copy,Eq)
+pub enum Commit{Sigops(u8),Budget(u16)}
+@derive(Copy)
+pub struct Input{pub witness_bytes:u64,pub commitment:Commit,pub amount:u64,pub prior_script_bytes:u64,pub covenant:bool}
+@derive(Copy)
+pub struct Output{pub value:u64,pub script_bytes:u64,pub covenant:bool}
+@derive(Copy,Eq)
+pub enum Error{Bounds,CommitVersion(u64),CovenantV0(u64),Amount,Storage,FeeOverflow}
+@derive(Copy)
+pub struct SizeMass{pub estimated_bytes:u64,pub compute:u64,pub transient:u64}
+pub struct Estimate{
+ pub filled_empty_inputs:u64,pub minimum_signature_bytes:u64,
+ pub full:SizeMass,pub incremental:SizeMass,pub input_value:u64,pub output_value:u64,
+ pub storage_exact:u64,pub generator_storage_approx:u64,pub normalized_standard_mass:u64,
+ pub relay_mass:u64,pub min_relay_heuristic:u64,pub dust_outputs:Vec<bool>,
+ pub standard_mass_within_limit:bool,pub current_fee_quote:bool,pub current_authority:bool
+}
+priv fn normalized_transient(t:u64)->u64{
+ // Fixed current TN10/Mainnet compute/storage 500k, transient 1m:
+ // original ceil(binary64(t) * 0.5).
+ let f=t.to_f64()*0.5;let n=f.to_u64()
+ if n.to_f64()<f{n+1}else{n}
+}
+priv fn max2(a:u64,b:u64)->u64{if a>b{a}else{b}}
+priv fn dust(o:Output)->bool{
+ if o.script_bytes<33{return true}
+ let size=18+o.script_bytes+if o.covenant{34}else{0}
+ o.value/(3*(size+148))<100
+}
+pub fn estimate(version:u16,ins:[Input],outs:[Output],payload_bytes:u64,minimum_signatures:u16,additional_relay_mass:u64)->Result<Estimate,Error>{
+ if version>1||ins.len()==0||ins.len()>128||outs.len()>128||payload_bytes>65536{return .Err(.Bounds)}
+ let size:u64=94+payload_bytes;let inc_size:u64=size
+ let units:u64=0;let spk:u64=0;let full_empty:u64=0
+ let padding=66*max2(minimum_signatures.to_u64(),1)
+ let icells:Vec<kaspa.mass.Cell>=[];let ocells:Vec<kaspa.mass.Cell>=[];let ds:Vec<bool>=[]
+ let input_sum:u64=0;let output_sum:u64=0
+ for i in 0..ins.len(){
+  let x=ins[i]
+  if x.witness_bytes>250000||x.prior_script_bytes>10000{return .Err(.Bounds)}
+  if x.amount==0||x.amount>kaspa.mass.max_sompi()-input_sum{return .Err(.Amount)}
+  input_sum+=x.amount
+  units+=match x.commitment{
+   .Sigops(n)=>if version==0{n.to_u64()*1000}else{return .Err(.CommitVersion(i))},
+   .Budget(n)=>if version==1{n.to_u64()*100}else{return .Err(.CommitVersion(i))}
+  }
+  let base:u64=if version==1{54}else{52}
+  let actual=base+x.witness_bytes
+  // Original full unsigned SDK clone only pads empty scripts; incremental
+  // input estimator always adds future signature size to supplied bytes.
+  inc_size+=actual+padding
+  if x.witness_bytes==0{size+=actual+padding;full_empty+=1}else{size+=actual}
+  let .Some(p)=kaspa.mass.plurality(x.prior_script_bytes,x.covenant) else{return .Err(.Storage)}
+  icells.push(kaspa.mass.Cell{amount:x.amount,plurality:p})
+ }
+ let harmonic:u64=0
+ for i in 0..outs.len(){
+  let o=outs[i]
+  if o.script_bytes>10000{return .Err(.Bounds)}
+  if o.value==0||o.value>kaspa.mass.max_sompi()-output_sum{return .Err(.Amount)}
+  if version==0&&o.covenant{return .Err(.CovenantV0(i))}
+  output_sum+=o.value
+  let n=18+o.script_bytes+if o.covenant{34}else{0};size+=n;inc_size+=n;spk+=2+o.script_bytes
+  let .Some(p)=kaspa.mass.plurality(o.script_bytes,o.covenant) else{return .Err(.Storage)}
+  ocells.push(kaspa.mass.Cell{amount:o.value,plurality:p});ds.push(dust(o))
+  let h=kaspa.mass.storage_param()/o.value
+  if h>std.u64.MAX-harmonic{return .Err(.Storage)}
+  harmonic+=h
+ }
+ let .Some(storage)=kaspa.mass.calculate(false,icells,ocells,kaspa.mass.storage_param()) else{return .Err(.Storage)}
+ let full=SizeMass{estimated_bytes:size,compute:size+10*spk+units,transient:size*4}
+ let incremental=SizeMass{estimated_bytes:inc_size,compute:inc_size+10*spk+units,transient:inc_size*4}
+ // Original SDK's old generator estimate (TODO in upstream) uses
+ // count-only arithmetic mean + raw value harmonic, not true plurality.
+ let mean=input_sum/ins.len()
+ let deduct=ins.len()*(kaspa.mass.storage_param()/mean)
+ let approx=if harmonic>deduct{harmonic-deduct}else{0}
+ // Storage cofactor 1.0 is still cast through binary64 by Rust.
+ let norm_storage=storage.to_f64().to_u64()
+ let nonctx=max2(full.compute,normalized_transient(full.transient))
+ let standard=max2(norm_storage,nonctx)
+ let relay=nonctx.saturating_add(additional_relay_mass)
+ if relay>std.u64.MAX/100{return .Err(.FeeOverflow)}
+ let fee=if relay==0{100000}else{relay*100}
+ .Ok(Estimate{filled_empty_inputs:full_empty,minimum_signature_bytes:padding,full:full,incremental:incremental,
+  input_value:input_sum,output_value:output_sum,storage_exact:storage,generator_storage_approx:approx,normalized_standard_mass:standard,
+  relay_mass:relay,min_relay_heuristic:if fee>kaspa.mass.max_sompi(){kaspa.mass.max_sompi()}else{fee},dust_outputs:move ds,
+  standard_mass_within_limit:standard<=500000,current_fee_quote:false,current_authority:false})
+}

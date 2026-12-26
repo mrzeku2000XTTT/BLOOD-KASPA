@@ -1,0 +1,63 @@
+namespace kaspa.script_budget_vm
+fn hex_bytes(s:str)->Vec<u8>{
+    let b:Vec<u8>=[]
+    for i in 0..s.len()/2{let a=s.byte(2*i);let c=s.byte(2*i+1);b.push((if a>=97{a-87}else{a-48})*16+(if c>=97{c-87}else{c-48}))}
+    move b
+}
+fn ctx()->kaspa.v1_context.V1Context{
+    kaspa.v1_context.V1Context{post_toccata:true,header:kaspa.context_validation.HeaderContext{header_daa_score:5000000000000,past_median_time_ms:5000000000000,pov_daa_score:5000000000000}}
+}
+fn check_case(c:Case)->bool{
+    let sr=kaspa.script_budget.p2sh_sig_scanner(c.witness,c.spk)
+    if !(sr is .Ok(v) && v==c.p2sh_scan){return false}
+    let r=kaspa.script_budget.estimate(c.witness,c.spk,c.sigop_units)
+    if c.panic{return r is .Err(.OriginalOp16Panic)}
+    let .Ok(est)=r else{return false}
+    est.p2sh==c.p2sh&&est.complete==c.complete&&est.sigops_upper==c.sigops&&est.zk_units==c.zk_units&&est.total_units==c.total&&est.covering_budget==c.covering
+}
+test "actual original public signed script scanner and static byte policy cases"{
+    for c in cases(){assert check_case(c)}
+}
+test "bounded scanner refuses overlong script/instruction count rather than truncated authorization"{
+    let s:Vec<u8>=Vec.filled(4097,0x61u8)
+    assert kaspa.script_budget.estimate([],s,100000) is .Err(.LabLimit)
+    let a:Vec<u8>=Vec.filled(131073,0x61u8)
+    assert kaspa.script_budget.estimate([],a,100000) is .Err(.LabLimit)
+}
+fn run(spk:[u8],sig:[u8],budget:u16)->Result<Execution,Error>{
+    let t=kaspa.validation.Tx{version:1,inputs:[kaspa.validation.Input{transaction_id:[0u8;32],index:0,signature_script:vecbytes(sig),sequence:std.u64.MAX,commit:.Budget(budget)}],
+        outputs:[kaspa.validation.Output{value:9000000000,script_version:0,script:[0x51],covenant:.None}],lock_time:0,subnet:[0u8;20],gas:0,payload:[],storage_mass:11}
+    let v=[kaspa.context_validation.UtxoEntry{transaction_id:[0u8;32],index:0,unspent:true,amount:10000000000,script_version:0,
+        script:vecbytes(spk),block_daa_score:0,is_coinbase:false,covenant_id:.None}]
+    execute_input(t,v,ctx(),0)
+}
+test "active original ZK tag parser, commitment boundary and no proof bypass"{
+    assert run([0xa6],[],3000) is .Err(.EmptyStack)
+    assert run([0xa6],[0],3000) is .Err(.ZkTag(.MissingTag))
+    assert run([0xa6],[2,0x20,0x21],3000) is .Err(.ZkTag(.InvalidTagLength(2)))
+    assert run([0xa6],[1,0xff],3000) is .Err(.ZkTag(.UnknownTag(255)))
+    assert run([0xa6],[1,0x20],1399) is .Err(.ExceededCommittedScriptUnits(14000000,13999999))
+    assert run([0xa6],[1,0x20],1400) is .Err(.ZkVerifierUnavailable(32,14000000))
+    assert run([0xa6],[1,0x21],2499) is .Err(.ExceededCommittedScriptUnits(25000000,24999999))
+    assert run([0xa6],[1,0x21],2500) is .Err(.ZkVerifierUnavailable(33,25000000))
+    let .Ok(skipped)=run([0,0x63,0xa6,0x68,0x51],[],0) else{assert false;return}
+    assert skipped.used_script_units==0&&equal(skipped.stack[0],[1])
+    assert run([0x51],[0xa6],3000) is .Err(.SignatureScriptNotPushOnly)
+}
+test "prior real signed legacy verifier remains valid with budget overlay"{
+    let .Ok(r)=execute_input(upstream_legacy_schnorr_tx(),upstream_legacy_schnorr_view(),ctx(),0) else{assert false;return}
+    assert r.used_sigops==1&&r.used_script_units==100001
+}
+test "prior archived chain sequence opcode remains supported in combined VM"{
+    let raw=kaspa.archive_pruning.small_source()
+    let .Ok(a)=kaspa.archive_seq_accessor.open_original(raw) else{assert false;return}
+    let .Ok(acc)=kaspa.archive_seq_accessor.for_child(a,31) else{assert false;return}
+    let .Some(h)=kaspa.header.parse_preimage(raw[27].preimage) else{assert false;return}
+    let witness:Vec<u8>=[32];for b in h.accepted_id_merkle_root{witness.push(b)};witness.push(32);for b in raw[27].id{witness.push(b)}
+    let spk=[0xd4u8,0x87]
+    let t=kaspa.validation.Tx{version:1,inputs:[kaspa.validation.Input{transaction_id:[0u8;32],index:0,signature_script:move witness,sequence:std.u64.MAX,commit:.Budget(300)}],
+       outputs:[kaspa.validation.Output{value:9000000000,script_version:0,script:[0x51],covenant:.None}],lock_time:0,subnet:[0u8;20],gas:0,payload:[],storage_mass:11}
+    let v=[kaspa.context_validation.UtxoEntry{transaction_id:[0u8;32],index:0,unspent:true,amount:10000000000,script_version:0,script:vecbytes(spk),block_daa_score:0,is_coinbase:false,covenant_id:.None}]
+    let .Ok(r)=diagnose_archive_input(t,v,ctx(),0,acc) else{assert false;return}
+    assert r.used_script_units==33&&equal(r.stack[0],[1])
+}

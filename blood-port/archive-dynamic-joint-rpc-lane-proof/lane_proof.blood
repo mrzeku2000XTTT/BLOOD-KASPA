@@ -1,0 +1,161 @@
+// Historical KIP21 lane proof *generation* for sealed original branch
+// state; distinct from earlier P2P snapshot receipt/verifiers. Exact
+// upstream OwnedSmtProof canonical bitmap/terminal/siblings. No current
+// pruning/current virtual authority or import. Generic pure <=64 leaf
+// builder, actual verified archive one/two active lanes.
+namespace kaspa.archive_dynamic
+priv const LANE_MAX:u64=64
+priv const LANE_F:u64=200
+priv const LANE_FLOOR:u64=206
+priv struct SmtLeaf{key:Vec<u8>,leaf:Vec<u8>}
+priv struct LaneRow{row:u64,point:Vec<u8>,blue:u64,parent:u64,shortcut:u64,root:Vec<u8>,payload:Vec<u8>,parent_seq:Vec<u8>,shortcut_seq:Vec<u8>,sequence:Vec<u8>,lanes:Vec<kaspa.active_sequence.Lane>}
+priv struct LaneTable{rows:Vec<LaneRow>,pin:Vec<u8>,entries:u64,one:u64,two:u64}
+priv struct LaneRequest{block:Vec<u8>,key:Vec<u8>}
+priv struct BuiltLaneProof{raw:Vec<u8>,leaf:Option<Vec<u8>>,root:Vec<u8>}
+priv fn lane_bit(k:[u8],d:u64)->bool{k[d/8]&(128u8>>(d%8).to_u8())!=0}
+priv fn lane_hash(tag:[u8],a:[u8],b:[u8])->Option<Vec<u8>>{
+ if tag.len()>32||a.len()!=32||b.len()!=32{return .None};let key:[u8;32]=[0u8;32];for i in 0..tag.len(){key[i]=tag[i]}
+ let x=cp(a);x.push_bytes(b);.Some(cp(std.hash.blake3_keyed(key,x)))
+}
+priv fn lane_node(a:[u8],b:[u8])->Option<Vec<u8>>{lane_hash(b"SeqCommitActiveNode",a,b)}
+priv fn lane_collapsed(x:SmtLeaf)->Option<Vec<u8>>{lane_hash(b"SeqCommitActiveCollapsedNode",x.key,x.leaf)}
+priv fn lane_less(a:SmtLeaf,b:SmtLeaf)->std.Ordering{
+ for i in 0..32{if a.key[i]<b.key[i]{return .Less};if a.key[i]>b.key[i]{return .Greater}};.Equal
+}
+priv fn lane_order(a:kaspa.active_sequence.Lane,b:kaspa.active_sequence.Lane)->std.Ordering{
+ for i in 0..32{if a.key[i]<b.key[i]{return .Less};if a.key[i]>b.key[i]{return .Greater}};.Equal
+}
+// Sorted leaf subset; recurse only through actual nonempty forks. Common
+// prefixes ascend with exact height-specific empty sibling hash.
+priv fn lane_subroot(e:kaspa.kip21_smt.Engine,x:[SmtLeaf],depth:u64)->Option<Vec<u8>>{
+ if depth>256{return .None};if x.len()==0{return kaspa.kip21_smt.empty_at(e,256-depth)};if x.len()==1{return lane_collapsed(x[0])}
+ let d=depth;while d<256&&lane_bit(x[0].key,d)==lane_bit(x[x.len()-1].key,d){d+=1};if d>=256{return .None}
+ let at:u64=0;while at<x.len()&&!lane_bit(x[at].key,d){at+=1};if at==0||at>=x.len(){return .None}
+ let l=lane_subroot(e,x[0..at],d+1)?;let r=lane_subroot(e,x[at..x.len()],d+1)?;let root=lane_node(l,r)?
+ let k=d;while k>depth{k-=1;let empty=kaspa.kip21_smt.empty_at(e,255-k)?;root=if lane_bit(x[0].key,k){lane_node(empty,root)?}else{lane_node(root,empty)?}}
+ .Some(move root)
+}
+priv fn lane_build(e:kaspa.kip21_smt.Engine,input:[SmtLeaf],key:[u8])->Option<BuiltLaneProof>{
+ if input.len()>LANE_MAX||key.len()!=32{return .None}
+ let rows:Vec<SmtLeaf>=[];for l in input{if l.key.len()!=32||l.leaf.len()!=32||l.leaf==Vec.filled(32,0u8){return .None};rows.push(l.clone())}
+ rows.sort_by(lane_less);for i in 1..rows.len(){if rows[i].key==rows[i-1].key{return .None}}
+ let root=lane_subroot(e,rows,0)?;let active=rows.clone();let depth:u64=0;let bitmap=Vec.filled(32,255u8);let siblings:Vec<Vec<u8>>=[]
+ let terminal:u8=0;let foreign:Option<SmtLeaf>=.None;let value:Option<Vec<u8>>=.None
+ // Rust prove() sets all terminal/deeper bitmap bits to 1. Starting
+ // all-ones and clearing only actual present siblings gives the same
+ // canonical bytes even where traversal stops before leaf depth256.
+ while depth<256{
+  if active.len()==0{break}
+  if active.len()==1{
+   if active[0].key==key{terminal=1;value=.Some(active[0].leaf.clone())}
+   else{terminal=2;foreign=.Some(active[0].clone())}
+   break
+  }
+  let side=lane_bit(key,depth);let next:Vec<SmtLeaf>=[];let other:Vec<SmtLeaf>=[]
+  for l in active{if lane_bit(l.key,depth)==side{next.push(l.clone())}else{other.push(l.clone())}}
+  if other.len()>0{
+   let sibling=lane_subroot(e,other,depth+1)?;if sibling==kaspa.kip21_smt.empty_at(e,255-depth)?{return .None}
+   bitmap[depth/8]&=255u8^(1u8<<(depth%8).to_u8());siblings.push(sibling)
+  }
+  active=move next;depth+=1
+ }
+ if depth==256{if active.len()>1{return .None};if active.len()==1{if active[0].key!=key{return .None};value=.Some(active[0].leaf.clone())}}
+ let raw=bitmap.clone();raw.push(terminal)
+ if terminal!=0{if depth>=256{return .None};raw.push(depth.to_u8())}
+ if terminal==2{let f=foreign?;raw.push_bytes(f.key);raw.push_bytes(f.leaf)}
+ for sibling in siblings{raw.push_bytes(sibling)}
+ // Independent existing native streaming verifier checks proof shape,
+ // foreign-prefix nonmembership and reconstructed root. Canonical terminal
+ // bitmap bytes checked explicitly (upstream verifier ignores trailing bits).
+ let shape=kaspa.pruningwire.smt_proof_shape(raw)?
+ for d in shape.depth..256{if raw[d/8]&(1u8<<(d%8).to_u8())==0{return .None}}
+ let .Ok(check)=kaspa.kip21_smt.proof_root(e,key,value,raw) else{return .None};if check!=root{return .None}
+ .Some(BuiltLaneProof{raw:move raw,leaf:value,root:move root})
+}
+priv fn lane_requested(raw:[u8])->Option<LaneRequest>{
+ let p:u64=0;let block:Vec<u8>=[];let key:Vec<u8>=[]
+ while p<raw.len(){let k=qvar(raw,p)?;let n=qvar(raw,k.end)?;p=n.end;if n.n!=32||n.n>raw.len()-p{return .None}
+  if k.n==10&&block.len()==0{block=cp(raw[p..p+32])}
+  else if k.n==18&&key.len()==0{key=cp(raw[p..p+32])}
+  else{return .None};p+=32
+ }
+ if block.len()!=32||key.len()!=32{return .None};.Some(LaneRequest{block:move block,key:move key})
+}
+priv fn lane_fold(x:LaneRow,root:[u8])->Option<Vec<u8>>{
+ let ar=kaspa.seqcommit.activity_root_hash(x.shortcut_seq,root)?;let s=kaspa.seqcommit.seq_state_root(ar,x.payload)?;kaspa.seqcommit.seq_commit(x.parent_seq,s)
+}
+priv fn lane_table(v:QView)->Option<LaneTable>{
+ let h=v.history;let n=kaspa.archive_history.count(h);if n!=321||!(kaspa.archive_history.proof_scope(h) is .CustomArchiveSkipPowOnly){return .None}
+ let a=kaspa.active_sequence.engine(LANE_F)?;let e=kaspa.kip21_smt.engine();let pre=cp(b"KBLSRPC1");put64(mut pre,n-1)
+ let gen=kaspa.archive_history.block(h,0)?
+ let rows:Vec<LaneRow>=[LaneRow{row:0,point:gen.id,parent:0,shortcut:0,blue:gen.blue,root:kaspa.kip21_smt.empty_root(e),payload:[],parent_seq:[],shortcut_seq:[],sequence:gen.sequence,lanes:[]}]
+ let entries:u64=0;let one:u64=0;let two:u64=0
+ for row in 1..n{
+  let b=kaspa.archive_history.block(h,row)?;let w=kaspa.archive_history.lane_witness(h,row)?;let r=w.receipt
+  let p=b.selected_row?;if p>=row||r.block.id!=b.id||r.block.selected!=rows[p].point||r.block.blue!=b.blue||r.block.daa!=b.daa||r.block.timestamp!=b.timestamp||r.parent_sequence!=rows[p].sequence||r.sequence!=b.sequence||
+   r.lanes_root!=w.root||r.active_after!=w.lanes.len()||r.payload_context.len()!=32||!kaspa.header.matches_preimage_hash(b.header_preimage,b.id){return .None}
+  // Re-derive the strict inactivity-shortcut from the complete known
+  // original selected chain, not a caller-asserted shortcut or current PP.
+  let sc=p
+  while sc!=0&&((b.blue<=LANE_F)||rows[sc].blue>=b.blue-LANE_F){sc=rows[sc].parent}
+  if r.shortcut.id!=rows[sc].point||r.shortcut.blue!=rows[sc].blue||r.shortcut.sequence!=rows[sc].sequence{return .None}
+  let lanes=w.lanes.clone();for l in lanes{
+   if l.key.len()!=32||l.tip.len()!=32||l.last_blue>b.blue||b.blue-l.last_blue>LANE_F||kaspa.seqcommit.lane_key(l.id)!=.Some(l.key.clone()){return .None}
+  }
+  lanes.sort_by(lane_order)
+  let lr=kaspa.active_sequence.lane_root(a,lanes)?;if lr!=w.root{return .None}
+  let x=LaneRow{row:row,point:b.id.clone(),parent:p,shortcut:sc,blue:b.blue,root:lr,payload:r.payload_context.clone(),parent_seq:r.parent_sequence.clone(),shortcut_seq:r.shortcut.sequence.clone(),sequence:b.sequence.clone(),lanes:move lanes}
+  if lane_fold(x,x.root)!=.Some(x.sequence.clone()){return .None}
+  put64(mut pre,row);pre.push_bytes(x.point);put64(mut pre,p);put64(mut pre,sc);put64(mut pre,x.blue);pre.push_bytes(x.root);pre.push_bytes(x.payload);pre.push_bytes(x.parent_seq);pre.push_bytes(x.shortcut_seq);pre.push_bytes(x.sequence);put64(mut pre,x.lanes.len())
+  for l in x.lanes{pre.push_bytes(l.key);pre.push_bytes(l.tip);put64(mut pre,l.last_blue)}
+  entries+=x.lanes.len();if x.lanes.len()==1{one+=1}else if x.lanes.len()==2{two+=1}else{return .None};rows.push(move x)
+ }
+ .Some(LaneTable{rows:move rows,pin:sha(pre),entries:entries,one:one,two:two})
+}
+priv fn lane_rpc(v:QView,r:QReq,t:LaneTable)->Result<Vec<u8>,QError>{
+ let .Some(req)=lane_requested(r.payload) else{return .Err(.Malformed)}
+ let .Some(b)=kaspa.archive_history.by_id(v.history,req.block) else{return .Ok(qfailure(r,"block not found in bounded archive"))}
+ if b.row==0{return .Ok(qfailure(r,"genesis has no selected-parent sequence proof"))}
+ let st=kaspa.dynamic_store.joint_view_status(v.joint)
+ // Scope6 uses original retained archive point206 as explicit historical
+ // query floor, not a claim of current processing pruning authority. The
+ // floor and target must be exact active selected-chain map members.
+ let floor=t.rows[LANE_FLOOR]
+ if hex(floor.point)!="7e8da42b8fc06848695a2146822144978af24edc3cbdc18554e58d9c60afd860"||hex(floor.root)!="89e27316bd419e77fc3f97f767c0221d36d08df4f360f7fa6e43771d4c6ec277"{return .Err(.Identity)}
+ let .Some(f)=kaspa.dynamic_store.joint_by_id(v.joint,floor.point) else{return .Err(.Identity)}
+ if kaspa.dynamic_store.joint_by_height(v.joint,f)!=.Some(floor.point.clone()){return .Err(.Identity)}
+ let .Some(i)=kaspa.dynamic_store.joint_by_id(v.joint,b.id) else{return .Ok(qfailure(r,"block not in active archived selected chain"))}
+ if i<f{return .Ok(qfailure(r,"block before explicit archival proof floor"))}
+ if i>st.marker.highest||kaspa.dynamic_store.joint_by_height(v.joint,i)!=.Some(b.id.clone())||b.row>=t.rows.len(){return .Err(.Identity)}
+ let x=t.rows[b.row];if x.point!=b.id||x.sequence!=b.sequence{return .Err(.Identity)}
+ let .Some(child_chain)=kaspa.archive_history.selected_chain(v.history,b.row) else{return .Err(.Identity)}
+ if child_chain.len()!=i+1||child_chain[f]!=LANE_FLOOR||child_chain[i]!=b.row{return .Err(.Identity)}
+ let leaves:Vec<SmtLeaf>=[];let hit:Option<kaspa.active_sequence.Lane>=.None
+ for l in x.lanes{let .Some(leaf)=kaspa.kip21_smt.lane_leaf(l.tip,l.last_blue) else{return .Err(.Identity)};leaves.push(SmtLeaf{key:l.key.clone(),leaf:move leaf});if l.key==req.key{hit=.Some(l.clone())}}
+ let .Some(q)=lane_build(kaspa.kip21_smt.engine(),leaves,req.key) else{return .Err(.Identity)}
+ if q.root!=x.root||lane_fold(x,q.root)!=.Some(b.sequence.clone()){return .Err(.Identity)}
+ let body:Vec<u8>=[];qbytes(mut body,1,q.raw)
+ if hit is .Some(l){if q.leaf!=kaspa.kip21_smt.lane_leaf(l.tip,l.last_blue){return .Err(.Identity)};qbytes(mut body,2,l.tip);pop_num(mut body,3,l.last_blue)}
+ else if q.leaf.is_some(){return .Err(.Identity)}
+ qbytes(mut body,4,x.payload);qbytes(mut body,5,x.parent_seq);qbytes(mut body,6,x.shortcut_seq)
+ .Ok(qwrap(r,body))
+}
+test "archival lane proof canonical singleton inclusion and non-inclusion"{
+ let e=kaspa.kip21_smt.engine();let k=Vec.filled(32,1u8);let f=Vec.filled(32,2u8);let q=Vec.filled(32,3u8);let x=SmtLeaf{key:k.clone(),leaf:f.clone()}
+ let .Some(a)=lane_build(e,[x.clone()],k) else{assert false;return};assert a.raw.len()==34&&a.raw[0..32]==Vec.filled(32,255u8)&&a.raw[32]==1&&a.raw[33]==0&&a.leaf==.Some(f.clone())
+ let .Some(b)=lane_build(e,[x.clone()],q) else{assert false;return};assert b.raw.len()==98&&b.raw[32]==2&&b.raw[33]==0&&b.raw[34..66]==k&&b.raw[66..98]==f&&b.leaf.is_none()&&b.root==a.root
+ let .Some(v)=lane_build(e,[],q) else{assert false;return};assert v.raw.len()==33&&v.raw[0..32]==Vec.filled(32,255u8)&&v.raw[32]==0&&v.root==kaspa.kip21_smt.empty_root(e)
+ assert lane_build(e,[x.clone(),x],k).is_none()
+}
+test "archival lane proof full depth leaf sibling and actual empty branch"{
+ let e=kaspa.kip21_smt.engine();let a=Vec.filled(32,0u8);let b=a.clone();b[31]=1;let c=a.clone();c[0]=128
+ let x=SmtLeaf{key:a.clone(),leaf:Vec.filled(32,1u8)};let y=SmtLeaf{key:b.clone(),leaf:Vec.filled(32,2u8)}
+ let .Some(p)=lane_build(e,[y.clone(),x.clone()],a) else{assert false;return};assert p.raw.len()==65&&p.raw[32]==0&&p.raw[31]==127&&p.leaf==.Some(x.leaf.clone())
+ let .Some(z)=lane_build(e,[x,y],c) else{assert false;return};assert z.raw.len()==65&&z.raw[32]==0&&z.raw[0]==254&&z.leaf.is_none()&&z.root==p.root
+ let bad=p.raw.clone();bad[33]^=1;let .Ok(m)=kaspa.kip21_smt.proof_root(e,a,p.leaf,bad) else{assert false;return};assert m!=p.root
+}
+test "archival lane proof canonical request bounds"{
+ let b:Vec<u8>=[10,32];for _ in 0..32{b.push(1)};b.push_bytes([18,32]);for _ in 0..32{b.push(2)}
+ let .Some(r)=lane_requested(b) else{assert false;return};assert r.block==Vec.filled(32,1u8)&&r.key==Vec.filled(32,2u8)
+ assert lane_requested(b[0..34]).is_none();b.push_bytes([18,32]);for _ in 0..32{b.push(3)};assert lane_requested(b).is_none()
+}

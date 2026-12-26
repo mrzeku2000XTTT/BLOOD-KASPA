@@ -1,0 +1,159 @@
+// True bounded archive transaction: stage the exact already verified shard,
+// chain, metadata/body/accepted objects, then publish one joint pathname.
+// No direct state-only commit or pending view exported.
+namespace kaspa.dynamic_store
+pub struct VirtualStore{
+ priv dirs:VcPaths,priv evidence:kaspa.archive_dynamic.ColdEvidence,priv source:kaspa.archive_dynamic.BodySource,
+ priv local:str,priv complement:str,priv plan:ColdJointMilestones
+}
+priv struct VcGeneration{priv report:VcReport,priv bytes:Vec<u8>,priv selection:AcSelection}
+priv struct VcPrepared{priv before:Option<Vec<u8>>,priv prior:Vec<VcGeneration>,priv already:bool}
+priv struct VcObject{priv file:str,priv bytes:Vec<u8>}
+pub fn virtual_store_sources(dir:str,e:kaspa.archive_dynamic.ColdEvidence,local:str,complement:str)->Result<VirtualStore,Error> needs {std.sys.Fs}{
+ let dirs=vc_paths(dir)?;let .Ok(source)=kaspa.archive_dynamic.body_source_open(e,local,complement) else{return .Err(.Authority)}
+ let j=cold_joint_milestones(kaspa.archive_dynamic.cold_evidence_proof(e))?
+ if !(joint_request_current(j)is .Err(.Authority))||j.joint.len()!=3{return .Err(.Authority)}
+ .Ok(VirtualStore{dirs:move dirs,evidence:e.clone(),source:move source,local:local.clone(),complement:complement.clone(),plan:move j})
+}
+priv fn vc_guard(s:VirtualStore,old:Option<Vec<u8>>)->Result<(),Error> needs {std.sys.Fs}{
+ if vc_pointer(s.dirs.joint)?!=old{return .Err(.Stale)}
+ if kaspa.archive_dynamic.body_source_guard(s.source).is_err(){return .Err(.Authority)}
+ .Ok(())
+}
+priv fn vc_meta_plan(e:kaspa.archive_dynamic.ColdEvidence,v:ColdReader,expected:[u8])->Result<MetaPlan,Error> needs {std.sys.Fs}{
+ let s=cold_reader_status(v,v.status.selected.joint.generation)?
+ let h=kaspa.archive_dynamic.cold_archived_history(kaspa.archive_dynamic.cold_evidence_proof(e))
+ let (m,pages)=meta_build(h,s.selected,s.active_generation,s.active_mode)?
+ if m.digest!=expected||m.joint!=s.selected.joint.generation||m.state!=s.selected.joint.marker.state_generation||m.checkpoint!=s.selected.joint.marker.checkpoint{return .Err(.Identity)}
+ .Ok(MetaPlan{reader:v.clone(),evidence:e.clone(),pages:move pages,bytes:meta_manifest(m),report:move m})
+}
+priv fn vc_delta(old:[AcRef],next:[AcRef])->(u64,u64){
+ let a:u64=0;let b:u64=0;let rm:u64=0;let ad:u64=0
+ while a<old.len()&&b<next.len(){
+  let c=ac_ref_order(old[a],next[b])
+  if c==.Less{a+=1;rm+=1}else if c==.Greater{b+=1;ad+=1}else{a+=1;b+=1}
+ };(rm+old.len()-a,ad+next.len()-b)
+}
+priv fn vc_generation(s:VirtualStore,rev:u64,active_rev:u64,before:Option<Vec<u8>>,prev:Option<VcGeneration>,write:bool)->Result<VcGeneration,Error> needs {std.sys.Fs}{
+ if rev>active_rev||active_rev>=s.plan.joint.len()||(rev==0)!=prev.is_none(){return .Err(.Bounds)}
+ let .Some(pins)=vc_expected(rev) else{return .Err(.Bounds)};vc_guard(s,before)?
+ let proof=kaspa.archive_dynamic.cold_evidence_proof(s.evidence)
+ let j=s.plan.joint[rev];let anchor=s.plan.joint[active_rev]
+ let v=cold_open_bound(s.dirs.joint,proof,s.plan,VcReaderBind{active_pin:sha(anchor.bytes),rev:rev,pin:sha(j.bytes),state_pin:j.marker.state_generation.clone(),checkpoint:j.marker.checkpoint.clone(),active_mode:rev==active_rev,bytes:anchor.bytes.clone(),gate:.Some(VcGuard{expected:before.clone()})})?
+ let cold=cold_reader_status(v,sha(j.bytes))?;let cg=cold.selected
+ let mp=vc_meta_plan(s.evidence,v,pins.meta)?
+ let mv=if write{meta_cache_publish(s.dirs.meta,mp)?}else{meta_cache_open(s.dirs.meta,mp)?}
+ let bp=body_index_prepare(mv,s.local,s.complement,pins.body)?
+ let bv=if write{body_index_publish(s.dirs.body,bp)?}else{body_index_open(s.dirs.body,bp)?}
+ let ap=accepted_index_prepare(bv,pins.accepted)?
+ let av=if write{accepted_index_publish(s.dirs.accepted,ap)?}else{accepted_index_open(s.dirs.accepted,ap)?}
+ let ar=accepted_index_status(av,pins.accepted)?;let sel=ac_selected_file(av.prefix,av.plan)?
+ let before_pin=zero();let rm:u64=0;let ad:u64=0
+ if prev is .Some(p){
+  if p.report.marker.revision+1!=rev||p.report.marker.joint!=j.marker.previous{return .Err(.Identity)}
+  before_pin=p.report.generation.clone();let (r,a)=vc_delta(p.selection.refs,sel.refs);rm=r;ad=a
+ }
+ let q=cg.joint;let utxo=q.state.physical;let mark=utxo.marker;let route=q.state.path
+ if q.generation!=ar.joint||q.marker.state_generation!=ar.state||q.marker.checkpoint!=ar.checkpoint||q.marker.path_pin!=ar.path||q.marker.receipt!=ar.proof||utxo.verified_disk_root!=mark.root||mark.scope!=6||mark.revision!=rev||mark.row!=ar.row||ar.body_index!=pins.body||ar.catalog!=pins.meta||q.current_admission_allowed||utxo.current_admission_allowed||utxo.active_current_state_write_allowed||!q.archival_only{return .Err(.Identity)}
+ let r=VcMarker{revision:rev,row:ar.row,previous:move before_pin,id:mark.id.clone(),joint:ar.joint.clone(),state:ar.state.clone(),checkpoint:ar.checkpoint.clone(),path:ar.path.clone(),root:mark.root.clone(),sequence:mark.sequence.clone(),catalog:ar.catalog.clone(),body_index:ar.body_index.clone(),body_ref:ar.body_ref.clone(),accepted_index:ar.digest.clone(),acceptance_table:ar.acceptance_pin.clone(),groups:ar.group_object.clone(),selected:ar.selected_object.clone(),proof:ar.proof.clone(),candidate:ar.candidate.clone(),utxo_count:utxo.canonical_rows,selected_rows:ar.selected_rows,accepted:ar.accepted,ordinary:ar.ordinary,chain_removed:route.removed.len(),chain_added:route.added.len(),utxo_removed:cg.utxo_removed,utxo_added:cg.utxo_added,accepted_removed:rm,accepted_added:ad}
+ let raw=vc_wire(r);if vc_parse(raw).is_none()||sha(raw)!=pins.virtual_pin{return .Err(.Identity)}
+ vc_guard(s,before)?;.Ok(VcGeneration{report:VcReport{marker:move r,generation:sha(raw)},bytes:move raw,selection:move sel})
+}
+priv fn vc_saved(s:VirtualStore,g:VcGeneration)->Result<(),Error> needs {std.sys.Fs}{
+ let .Some(p)=path(s.dirs.joint,"virtual-manifest-",g.report.generation) else{return .Err(.Path)}
+ let b=read(p,VC_LEN)?;if b!=g.bytes||sha(b)!=g.report.generation||vc_parse(b).is_none(){return .Err(.Corrupt)};.Ok(())
+}
+priv fn vc_collect(s:VirtualStore,active:Option<Vec<u8>>)->Result<Vec<VcGeneration>,Error> needs {std.sys.Fs}{
+ vc_guard(s,active)?
+ let out:Vec<VcGeneration>=[]
+ if active is .Some(raw){
+  let .Some(m)=vc_parse(raw) else{return .Err(.Corrupt)}
+  let .Some(exp)=vc_expected(m.revision) else{return .Err(.Authority)}
+  if sha(raw)!=exp.virtual_pin{return .Err(.Identity)}
+  for rev in 0..m.revision+1{
+   let prev:Option<VcGeneration>=if rev==0{.None}else{.Some(out[rev-1].clone())}
+   let g=vc_generation(s,rev,m.revision,active,prev,false)?;vc_saved(s,g)?;out.push(move g)
+  }
+  if out[out.len()-1].bytes!=raw{return .Err(.Identity)}
+  if out.len()==3{
+   let a=out[0];let b=out[2]
+   if a.report.marker.root!=b.report.marker.root||a.report.marker.sequence!=b.report.marker.sequence||a.report.marker.path!=b.report.marker.path||a.report.marker.selected!=b.report.marker.selected||a.report.marker.body_ref!=b.report.marker.body_ref||a.report.marker.acceptance_table!=b.report.marker.acceptance_table||ac_select_wire(a.selection)!=ac_select_wire(b.selection){return .Err(.Identity)}
+  }
+ }
+ vc_guard(s,active)?;.Ok(move out)
+}
+priv fn vc_status_from(a:[VcGeneration])->VcStatus{
+ let history:Vec<VcReport>=[];for g in a{history.push(g.report.clone())}
+ VcStatus{active:if a.len()==0{zero()}else{a[a.len()-1].report.generation.clone()},history:move history,exact_inverse:a.len()==3,archival_only:true,current_admission:false,current_state_write:false}
+}
+pub fn virtual_reopen(s:VirtualStore,expected:[u8])->Result<VcStatus,Error> needs {std.sys.Fs}{
+ if expected.len()!=32{return .Err(.Bounds)}
+ let old=vc_pointer(s.dirs.joint)?;if vc_pin(old)!=expected{return .Err(.Stale)}
+ let r=vc_collect(s,old)?;.Ok(vc_status_from(r))
+}
+priv fn vc_begin(s:VirtualStore,previous:[u8],rev:u64,target:[u8])->Result<VcPrepared,Error> needs {std.sys.Fs}{
+ if previous.len()!=32||target.len()!=32{return .Err(.Bounds)}
+ let .Some(exp)=vc_expected(rev) else{return .Err(.Bounds)}
+ if exp.virtual_pin!=target{return .Err(.Identity)}
+ let old=vc_pointer(s.dirs.joint)?;let actual=vc_pin(old);let already=false
+ if old is .Some(b){
+  let .Some(m)=vc_parse(b) else{return .Err(.Corrupt)}
+  if actual==target&&m.revision==rev&&m.previous==previous{already=true}
+  else if actual!=previous||m.revision+1!=rev{return .Err(.Stale)}
+ }else if previous!=zero()||rev!=0{return .Err(.Stale)}
+ let hist=vc_collect(s,old)?
+ if (!already&&hist.len()!=rev)||(already&&hist.len()!=rev+1){return .Err(.Stale)}
+ .Ok(VcPrepared{before:old,prior:move hist,already:already})
+}
+priv fn vc_add(mut files:Vec<VcObject>,prefix:str,tag:str,digest:[u8],b:[u8])->Result<(),Error>{
+ if digest.len()!=32||sha(b)!=digest{return .Err(.Identity)}
+ let .Some(f)=path(prefix,tag,digest) else{return .Err(.Path)}
+ files.push(VcObject{file:move f,bytes:cp(b)});.Ok(())
+}
+priv fn vc_joint_objects(s:VirtualStore,rev:u64)->Result<Vec<VcObject>,Error>{
+ if rev>=s.plan.joint.len(){return .Err(.Bounds)}
+ let j=s.plan.joint[rev];let p=s.plan.base.plans[rev];let files:Vec<VcObject>=[]
+ for i in 0..SHARDS{vc_add(mut files,s.dirs.joint,"shard-",p.mark.entries[i].digest,p.objects[i])?}
+ vc_add(mut files,s.dirs.joint,"manifest-",sha(p.manifest),p.manifest)?
+ for i in 0..JOINT_PAGES{if j.objects[i] is .Some(raw){vc_add(mut files,s.dirs.joint,"chain-page-",j.marker.entries[i].digest,raw)?}}
+ vc_add(mut files,s.dirs.joint,"joint-manifest-",sha(j.bytes),j.bytes)?;.Ok(move files)
+}
+priv fn vc_joint_stage(s:VirtualStore,rev:u64,before:Option<Vec<u8>>,one:bool)->Result<(),Error> needs {std.sys.Fs}{
+ let o=vc_joint_objects(s,rev)?;vc_guard(s,before)?
+ // Preflight all same-generation joint objects, including later conflicts.
+ for f in o{if meta_exists(f.file)?{if read(f.file,f.bytes.len())?!=f.bytes{return .Err(.Existing)}}}
+ let n=if one{1u64}else{o.len()}
+ for i in 0..n{
+  if vc_pointer(s.dirs.joint)?!=before{return .Err(.Stale)}
+  let f=o[i];meta_write(f.file,f.bytes)?
+ }
+ vc_guard(s,before)
+}
+priv fn vc_stage_full(s:VirtualStore,rev:u64,p:VcPrepared)->Result<VcGeneration,Error> needs {std.sys.Fs}{
+ if p.already{return .Err(.Existing)}
+ vc_joint_stage(s,rev,p.before,false)?
+ let prev:Option<VcGeneration>=if rev==0{.None}else{.Some(p.prior[rev-1].clone())}
+ let g=vc_generation(s,rev,rev,p.before,prev,true)?
+ vc_guard(s,p.before)?
+ let .Some(f)=path(s.dirs.joint,"virtual-manifest-",g.report.generation) else{return .Err(.Path)}
+ meta_write(f,g.bytes)?;vc_saved(s,g)?;vc_guard(s,p.before)?;.Ok(move g)
+}
+pub fn virtual_stage(s:VirtualStore,previous:[u8],rev:u64,target:[u8],level:u8)->Result<VcStage,Error> needs {std.sys.Fs}{
+ if level>2{return .Err(.Bounds)}
+ let p=vc_begin(s,previous,rev,target)?;if p.already{return .Err(.Existing)}
+ if level==1{vc_joint_stage(s,rev,p.before,true)?}
+ else if level==2{let g=vc_stage_full(s,rev,p)?;if g.report.generation!=target{return .Err(.Identity)}}
+ vc_guard(s,p.before)?;.Ok(VcStage{old:vc_pin(p.before),target:cp(target),revision:rev,level:level})
+}
+// No state-only publication or alternate pointer. Idempotent exact target
+// retries verify the complete original generation instead of writing twice.
+pub fn virtual_commit(s:VirtualStore,previous:[u8],rev:u64,target:[u8])->Result<VcStatus,Error> needs {std.sys.Fs}{
+ let p=vc_begin(s,previous,rev,target)?
+ if p.already{return .Ok(vc_status_from(p.prior))}
+ let g=vc_stage_full(s,rev,p)?;if g.report.generation!=target{return .Err(.Identity)}
+ vc_guard(s,p.before)?
+ let .Some(ptr)=pointer(s.dirs.joint) else{return .Err(.Path)}
+ if (try std.sys.Fs.write_durable(ptr,g.bytes.clone(),std.os.SyncMode.Stable)) is .Err{return .Err(.CommitUnknown)}
+ if vc_pointer(s.dirs.joint)?!=.Some(g.bytes.clone()){return .Err(.CommitUnknown)}
+ virtual_reopen(s,target)
+}

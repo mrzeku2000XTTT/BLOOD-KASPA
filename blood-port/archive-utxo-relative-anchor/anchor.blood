@@ -1,0 +1,94 @@
+// Root-bound archival snapshot and typed selected-edge diff availability.
+// No observed block status, current consensus authority, physical writes,
+// virtual state commit, or trusted network import.
+namespace kaspa.archive_relative_anchor
+@derive(Copy,Eq) pub enum Error{Source,Scope,Bounds,Malformed,PinMismatch,RootMismatch,WrongPredecessor,DuplicateEdge,TransitionMismatch,MissingCurrentAuthority}
+@derive(Copy,Eq) pub enum Direction{Reverse,Forward}
+pub const MAX_ROWS:u64=8192
+pub const MAX_BYTES:u64=8388608
+pub const MAX_EDGES:u64=1200
+priv fn cp(x:[u8])->Vec<u8>{let b:Vec<u8>=[];b.push_bytes(x);b}
+priv fn sha(x:[u8])->Vec<u8>{cp(std.crypto.sha256(x))}
+priv fn le(mut b:Vec<u8>,n:u64){for j in 0..8{b.push(((n>>(8*j))&255).to_u8())}}
+priv fn uint(b:[u8],p:u64,w:u64)->Option<u64>{if w>8||p>b.len()||w>b.len()-p{return .None};let v:u64=0;for j in 0..w{v|=b[p+j].to_u64()<<(8*j)};.Some(v)}
+priv fn keycmp(a:[u8],b:[u8])->std.Ordering{for i in 0..36{if a[i]<b[i]{return .Less};if a[i]>b[i]{return .Greater}};.Equal}
+priv fn state_bytes(rs:[Vec<u8>])->Vec<u8>{let w:Vec<u8>=[];le(mut w,rs.len());for r in rs{le(mut w,r.len());w.push_bytes(r)};w}
+priv fn digest(rs:[Vec<u8>])->Vec<u8>{sha(state_bytes(rs))}
+priv fn record(w:[u8])->Option<kaspa.utxostate.Record>{
+ if w.len()<63||w.len()>65600||w[52]>1{return .None};let n=uint(w,55,8)?;if n>65536||w.len()!=63+n{return .None};let r=kaspa.utxostate.Record{tx_id:cp(w[0..32]),index:(uint(w,32,4)?).to_u32(),daa_score:uint(w,36,8)?,amount:uint(w,44,8)?,coinbase:w[52]==1,script_version:(uint(w,53,2)?).to_u16(),script:cp(w[63..]),covenant_id:.None};if r.amount==0||kaspa.utxocommitment.utxo_bytes(r)!=.Some(cp(w)){return .None};.Some(r)
+}
+pub struct Context{priv authority:kaspa.archive_pruning.Authority,priv roots:Vec<Vec<u8>>,priv ids:Vec<Vec<u8>>,priv pin:Vec<u8>}
+pub fn open(data:[u8])->Result<Context,Error>{
+ if sha(data)!=header_pin()||data.len()<16||data[0..8]!=b"KBPFAU01"||uint(data,8,8)!=.Some(1200){return .Err(.Source)}
+ let pos:u64=16;let inputs:Vec<kaspa.archive_pruning.Input>=[];let roots:Vec<Vec<u8>>=[];let ids:Vec<Vec<u8>>=[]
+ for _ in 0..1200{if pos>data.len()||data.len()-pos<40{return .Err(.Malformed)};let n=uint(data,pos+32,8)??0;if n==0||n>16384||n>data.len()-pos-40{return .Err(.Malformed)};let pre=cp(data[pos+40..pos+40+n]);let id=cp(data[pos..pos+32]);let .Some(h)=kaspa.header.parse_preimage(pre) else{return .Err(.Malformed)};if !kaspa.header.matches_preimage_hash(pre,id){return .Err(.Source)};roots.push(h.utxo_commitment);ids.push(id.clone());inputs.push(kaspa.archive_pruning.Input{id:move id,preimage:move pre});pos+=40+n}
+ if pos!=data.len(){return .Err(.Malformed)};let .Ok(a)=kaspa.archive_pruning.open_original(inputs) else{return .Err(.Source)};if kaspa.archive_pruning.source(a)!=header_pin(){return .Err(.Source)}
+ .Ok(Context{authority:move a,roots:move roots,ids:move ids,pin:header_pin()})
+}
+pub struct Receipt{pub source:Vec<u8>,pub row:u64,pub id:Vec<u8>,pub root:Vec<u8>,pub count:u64,pub digest:Vec<u8>,pub wire_pin:Vec<u8>,pub archive_only:bool,pub actual_status:bool,pub current_admission:bool}
+pub struct Anchor{priv receipt:Receipt,priv records:Vec<Vec<u8>>,priv accumulator:kaspa.utxocommitment.MuHash}
+pub fn receipt(a:Anchor)->Receipt{a.receipt.clone()}
+// The serialized full state is from the independently replayed original
+// canonical source. Native Blood recomputes MuHash and never trusts a stored
+// root or a caller's status. Pin additionally binds row identity (even where
+// two distinct actual sibling headers commit equal UTXO contents).
+pub fn seal(c:Context,row:u64,wire:[u8])->Result<Anchor,Error>{
+ let .Some(p)=expected_anchor(row) else{return .Err(.Scope)};if c.pin!=header_pin()||row>=c.ids.len(){return .Err(.Source)}
+ if wire.len()<88||wire.len()>MAX_BYTES||wire[0..8]!=b"KBANCH01"||uint(wire,8,8)!=.Some(row)||wire[16..48]!=c.ids[row]||wire[48..80]!=c.roots[row]{return .Err(.Malformed)}
+ if sha(wire)!=p.wire{return .Err(.PinMismatch)};let n=uint(wire,80,8)??0;if n==0||n>MAX_ROWS||n!=p.count{return .Err(.Bounds)}
+ let pos:u64=88;let rows:Vec<Vec<u8>>=[];let acc=kaspa.utxocommitment.empty()
+ for _ in 0..n{let size=uint(wire,pos,8)??0;if size<63||pos>wire.len()||wire.len()-pos<8||size>wire.len()-pos-8{return .Err(.Malformed)};let raw=cp(wire[pos+8..pos+8+size]);let .Some(r)=record(raw) else{return .Err(.Malformed)};if rows.len()>0&&keycmp(rows[rows.len()-1],raw)!=.Less{return .Err(.Malformed)};let .Some(q)=kaspa.utxocommitment.insert_utxo(acc,r) else{return .Err(.RootMismatch)};acc=move q;rows.push(move raw);pos+=8+size}
+ if pos!=wire.len()||digest(rows)!=p.digest||kaspa.utxocommitment.finalize(acc)!=.Some(c.roots[row].clone()){return .Err(.RootMismatch)}
+ .Ok(Anchor{receipt:Receipt{source:c.pin.clone(),row:row,id:c.ids[row].clone(),root:c.roots[row].clone(),count:n,digest:p.digest.clone(),wire_pin:p.wire.clone(),archive_only:true,actual_status:false,current_admission:false},records:move rows,accumulator:move acc})
+}
+priv struct Sides{add:Vec<Vec<u8>>,remove:Vec<Vec<u8>>}
+priv fn between(a:[Vec<u8>],b:[Vec<u8>])->Sides{let i:u64=0;let j:u64=0;let add:Vec<Vec<u8>>=[];let remove:Vec<Vec<u8>>=[]
+ while i<a.len()&&j<b.len(){let cmp=keycmp(a[i],b[j]);if cmp==.Less{remove.push(a[i].clone());i+=1}else if cmp==.Greater{add.push(b[j].clone());j+=1}else{if a[i]!=b[j]{remove.push(a[i].clone());add.push(b[j].clone())};i+=1;j+=1}}
+ while i<a.len(){remove.push(a[i].clone());i+=1};while j<b.len(){add.push(b[j].clone());j+=1};Sides{add:move add,remove:move remove}}
+priv fn side_pin(d:Sides)->Vec<u8>{let w=state_bytes(d.add);w.push_bytes(state_bytes(d.remove));sha(w)}
+priv fn rowmatch(a:Receipt,b:Receipt)->bool{a.source==b.source&&a.row==b.row&&a.id==b.id&&a.root==b.root&&a.digest==b.digest&&a.count==b.count&&a.wire_pin==b.wire_pin}
+priv fn typed(d:Sides,reverse:bool)->Option<kaspa.utxostate.Diff>{let add:Vec<kaspa.utxostate.Record>=[];let rem:Vec<kaspa.utxostate.Record>=[];for r in d.add{add.push(record(r)?)};for r in d.remove{rem.push(record(r)?)};.Some(if reverse{kaspa.utxostate.Diff{add:move rem,remove:move add}}else{kaspa.utxostate.Diff{add:move add,remove:move rem}})}
+pub struct Edge{priv parent:Receipt,priv child:Receipt,priv sides:Sides,priv pin:Vec<u8>}
+pub struct EdgeReport{pub parent:u64,pub child:u64,pub parent_id:Vec<u8>,pub child_id:Vec<u8>,pub add:u64,pub remove:u64,pub digest:Vec<u8>,pub state_status_authenticated:bool,pub current_admission:bool}
+pub fn edge_report(e:Edge)->EdgeReport{EdgeReport{parent:e.parent.row,child:e.child.row,parent_id:e.parent.id.clone(),child_id:e.child.id.clone(),add:e.sides.add.len(),remove:e.sides.remove.len(),digest:e.pin.clone(),state_status_authenticated:false,current_admission:false}}
+pub fn connect(c:Context,a:Anchor,b:Anchor)->Result<Edge,Error>{
+ if a.receipt.source!=c.pin||b.receipt.source!=c.pin{return .Err(.Source)};let .Some(h)=kaspa.archive_pruning.at(c.authority,b.receipt.row) else{return .Err(.Scope)};if h.id!=b.receipt.id||h.selected!=a.receipt.row||c.ids[h.selected]!=a.receipt.id{return .Err(.WrongPredecessor)}
+ let d=between(a.records,b.records);if d.add.len()>256||d.remove.len()>256{return .Err(.Bounds)};let .Some(t)=typed(d,false) else{return .Err(.Malformed)};let .Some(m)=kaspa.utxocommitment.update(a.accumulator,t,false) else{return .Err(.RootMismatch)};if kaspa.utxocommitment.finalize(m)!=.Some(b.receipt.root.clone()){return .Err(.RootMismatch)}
+ let .Some(back)=kaspa.utxocommitment.update(b.accumulator,t,true) else{return .Err(.RootMismatch)};if kaspa.utxocommitment.finalize(back)!=.Some(a.receipt.root.clone()){return .Err(.RootMismatch)}
+ let pin=side_pin(d);.Ok(Edge{parent:a.receipt.clone(),child:b.receipt.clone(),sides:move d,pin:move pin})
+}
+// The actual root-bound edge has exact full records. Apply removing every
+// exact old row before additions; reject collisions, missing removal, or
+// changed metadata. Rebuild sorted state, bounded without quadratic sorting.
+priv fn apply(rs:[Vec<u8>],d:Sides,reverse:bool)->Option<Vec<Vec<u8>>>{let rem=if reverse{d.add.clone()}else{d.remove.clone()};let add=if reverse{d.remove.clone()}else{d.add.clone()};let base:Vec<Vec<u8>>=[];let j:u64=0
+ for r in rs{if j<rem.len()&&keycmp(rem[j],r)==.Less{return .None};if j<rem.len()&&keycmp(rem[j],r)==.Equal{if rem[j]!=r{return .None};j+=1}else{base.push(r.clone())}};if j!=rem.len(){return .None}
+ let out:Vec<Vec<u8>>=[];let i:u64=0;j=0;while i<base.len()&&j<add.len(){let q=keycmp(base[i],add[j]);if q==.Equal{return .None};if q==.Less{out.push(base[i].clone());i+=1}else{out.push(add[j].clone());j+=1}}
+ while i<base.len(){out.push(base[i].clone());i+=1};while j<add.len(){out.push(add[j].clone());j+=1};if out.len()>MAX_ROWS{return .None};.Some(out)}
+pub struct Need{pub direction:Direction,pub child:u64,pub parent:u64,pub child_id:Vec<u8>,pub parent_id:Vec<u8>,pub child_root:Vec<u8>,pub parent_root:Vec<u8>,pub reverse_diff_mandatory:bool,pub forward_requires_authenticated_validation:bool}
+pub struct Blocked{pub from:u64,pub to:u64,pub split:u64,pub reverse:Vec<u64>,pub forward:Vec<u64>,pub checked_prefix:Vec<u64>,pub need:Need,pub state_write:bool,pub current_admission:bool}
+pub struct ResolvedReport{pub source:Vec<u8>,pub from:u64,pub to:u64,pub split:u64,pub reverse:Vec<u64>,pub forward:Vec<u64>,pub endpoint:Receipt,pub aggregate_digest:Vec<u8>,pub add:u64,pub remove:u64,pub state_write:bool,pub current_admission:bool,pub actual_runtime_status:bool}
+pub struct Resolved{priv report:ResolvedReport,priv endpoint:Anchor}
+pub enum Resolution{Ready(Resolved),Blocked(Blocked)}
+pub fn result(r:Resolved)->ResolvedReport{r.report.clone()}
+pub fn anchor(r:Resolved)->Anchor{r.endpoint.clone()}
+priv fn need(c:Context,j:u64,d:Direction)->Option<Need>{let h=kaspa.archive_pruning.at(c.authority,j)?;let p=h.selected;if p>=c.ids.len(){return .None};.Some(Need{direction:d,child:j,parent:p,child_id:c.ids[j].clone(),parent_id:c.ids[p].clone(),child_root:c.roots[j].clone(),parent_root:c.roots[p].clone(),reverse_diff_mandatory:d==.Reverse,forward_requires_authenticated_validation:d==.Forward})}
+// Immutable offline resolver from a genuine root-bound starting anchor,
+// with only exact selected-edge witnesses. Missing inverse is mandatory
+// restore; missing forward is a request to validate from authenticated
+// predecessor, NEVER permission to call the state committed or disqualified.
+pub fn resolve(c:Context,from:Anchor,to:u64,edges:[Edge])->Result<Resolution,Error>{
+ let start=from.receipt.row;if to>=c.ids.len()||start>=c.ids.len()||from.receipt.source!=c.pin||edges.len()>MAX_EDGES{return .Err(.Scope)}
+ let roster:Vec<Option<u64>>=Vec.filled(c.ids.len(),.None);for i in 0..edges.len(){let e=edges[i];let j=e.child.row;if j>=roster.len()||e.parent.source!=c.pin||e.child.source!=c.pin{return .Err(.Source)};if roster[j].is_some(){return .Err(.DuplicateEdge)};roster[j]=.Some(i)}
+ let x=start;let y=to;let rev:Vec<u64>=[];let tmp:Vec<u64>=[];while x!=y{if rev.len()+tmp.len()>=MAX_EDGES{return .Err(.Bounds)};if x>y{rev.push(x);let .Some(h)=kaspa.archive_pruning.at(c.authority,x) else{return .Err(.Source)};x=h.selected}else{tmp.push(y);let .Some(h)=kaspa.archive_pruning.at(c.authority,y) else{return .Err(.Source)};y=h.selected};if x>=c.ids.len()||y>=c.ids.len(){return .Err(.WrongPredecessor)}}
+ let forward:Vec<u64>=[];for k in 0..tmp.len(){forward.push(tmp[tmp.len()-1-k])};let path=rev.clone()
+ for j in forward{path.push(j)}
+ let cur=from.clone();let checked:Vec<u64>=[]
+ for k in 0..path.len(){let j=path[k];let backwards=k<rev.len();let .Some(i)=roster[j] else{let .Some(n)=need(c,j,if backwards{.Reverse}else{.Forward}) else{return .Err(.WrongPredecessor)};return .Ok(.Blocked(Blocked{from:start,to:to,split:x,reverse:rev.clone(),forward:forward.clone(),checked_prefix:move checked,need:move n,state_write:false,current_admission:false}))};let e=edges[i]
+  let old=if backwards{e.child.clone()}else{e.parent.clone()};let next=if backwards{e.parent.clone()}else{e.child.clone()};if !rowmatch(cur.receipt,old){return .Err(.WrongPredecessor)}
+  let .Some(rows)=apply(cur.records,e.sides,backwards) else{return .Err(.TransitionMismatch)};let .Some(d)=typed(e.sides,backwards) else{return .Err(.Malformed)};let .Some(m)=kaspa.utxocommitment.update(cur.accumulator,d,false) else{return .Err(.RootMismatch)}
+  if digest(rows)!=next.digest||rows.len()!=next.count||kaspa.utxocommitment.finalize(m)!=.Some(next.root.clone()){return .Err(.TransitionMismatch)};cur=Anchor{receipt:move next,records:move rows,accumulator:move m};checked.push(j)
+ }
+ if cur.receipt.row!=to||cur.receipt.id!=c.ids[to]{return .Err(.WrongPredecessor)};let d=between(from.records,cur.records)
+ .Ok(.Ready(Resolved{report:ResolvedReport{source:c.pin.clone(),from:start,to:to,split:x,reverse:move rev,forward:move forward,endpoint:cur.receipt.clone(),aggregate_digest:side_pin(d),add:d.add.len(),remove:d.remove.len(),state_write:false,current_admission:false,actual_runtime_status:false},endpoint:move cur}))
+}
+pub fn request_current(_r:Resolved)->Result<(),Error>{.Err(.MissingCurrentAuthority)}

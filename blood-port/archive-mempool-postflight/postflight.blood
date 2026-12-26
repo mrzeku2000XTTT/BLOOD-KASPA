@@ -1,0 +1,138 @@
+// Original post-validation logical staging. Does not change the actual
+// rooted archive session or issue current/live transaction authority.
+namespace kaspa.mempool_validation
+@derive(Copy,Eq)
+pub enum PostConsensus{Valid,Missing,OtherError}
+@derive(Copy,Eq)
+pub enum PostStatus{InsertedMain,StoredOrphan,DisabledOrphan,AlreadyAccepted,Duplicate,DisallowedOrphan,ConsensusError,
+ StorageLimit,InputNonStandard,SignatureCount,ComputeFee,TransientFee,RbfForbidden,RbfNoOwner,RbfTooManyOwners,RbfMissingRate,RbfRate,
+ OrphanDuplicate,OrphanMass,OrphanConflict,OrphanFull,MainFull}
+@derive(Copy,Eq)
+pub enum PostError{Bounds,Invariant,WrongScope,WrongRoot,Encoding}
+@derive(Copy)
+pub struct PostInputRule{pub class:ScriptClass,pub p2sh_sigops:u64}
+pub struct PostCandidate{pub entry:LifeEntry,pub compute:u64,pub transient:u64,pub storage:u64,pub input_rules:Vec<PostInputRule>,pub consensus:PostConsensus}
+@derive(Copy)
+pub struct PostLimits{pub main_cap:u64,pub byte_cap:u64,pub orphan_cap:u64,pub orphan_mass:u64,pub storage:u64,pub relay:u64,pub strict:bool,pub daa:u64}
+pub struct PostOptions{pub allow_orphan:bool,pub rbf:Rbf,pub missing_owner_rates:Vec<[u8;32]>,pub orphan_order:Vec<[u8;32]>}
+pub struct PostReview{
+ pub scope:PriorityScope,pub status:PostStatus,pub candidate:[u8;32],pub accepted_main:Option<[u8;32]>,pub returned_removed:Option<[u8;32]>,
+ pub rbf_removed:Vec<[u8;32]>,pub room_removed:Vec<[u8;32]>,pub orphan_evicted:Vec<[u8;32]>,
+ pub main:Vec<LifeEntry>,pub orphans:Vec<LifeEntry>,pub frontier:Vec<[u8;32]>,pub main_bytes:u64,pub evicted_count:u64,
+ pub failure_owner:Option<[u8;32]>,pub bad_input:Option<u64>,pub minimum_fee:Option<u64>,pub current_admission:bool
+}
+priv fn post_status(s:RbfReviewStatus)->Option<PostStatus>{
+ match s{.Pass=>.None,.Forbidden=>.Some(.RbfForbidden),.NoDoubleSpend=>.Some(.RbfNoOwner),.TooManyOwners=>.Some(.RbfTooManyOwners),.MissingOwnerRate=>.Some(.RbfMissingRate),.MissingIncomingRate=>.Some(.RbfMissingRate),.RateNotHigher=>.Some(.RbfRate),.AlreadyAccepted=>.Some(.AlreadyAccepted),.Duplicate=>.Some(.Duplicate),.ContextBlocked=>.Some(.ConsensusError)}
+}
+priv fn post_report(s:LifecycleReview,c:PostCandidate)->PostReview{
+ PostReview{scope:s.scope,status:.ConsensusError,candidate:c.entry.id,accepted_main:.None,returned_removed:.None,rbf_removed:[],room_removed:[],orphan_evicted:[],main:s.main.clone(),orphans:s.orphans.clone(),frontier:[],main_bytes:0,evicted_count:0,failure_owner:.None,bad_input:.None,minimum_fee:.None,current_admission:false}
+}
+priv fn post_finish(r:PostReview)->PostReview{
+ let n=r.clone();n.main.sort_by{a,b=>life_id_cmp(a.id,b.id)};n.orphans.sort_by{a,b=>life_id_cmp(a.id,b.id)}
+ n.main_bytes=life_bytes(n.main);let f:Vec<[u8;32]>=[];for x in life_frontier(n.main){f.push(x.id)};n.frontier=move f
+ n
+}
+priv fn post_control_copy(s:LifecycleReview)->LifecycleReview{let n=s.clone();n.scope=.Control; n}
+priv fn post_validate_controls(s:LifecycleReview,c:PostCandidate,l:PostLimits,o:PostOptions)->bool{
+ if !life_valid_entry(c.entry)||fee_mass(c.compute,c.transient)==0||c.entry.bytes==0||c.entry.added!=l.daa||c.input_rules.len()!=c.entry.inputs.len()||c.compute>COMPUTE_LIMIT||c.transient>TRANSIENT_LIMIT||c.storage>1000000||c.entry.mass!=normalized_mass(c.compute,c.transient,c.storage)||l.main_cap==0||l.main_cap>64||l.byte_cap==0||l.byte_cap>64000000000u64||l.orphan_cap>64||l.orphan_mass>1000000||l.storage>1000000||l.relay>kaspa.mass.max_sompi(){return false}
+ if o.orphan_order.len()!=s.orphans.len()||o.missing_owner_rates.len()>64{return false}
+ let seen:Vec<[u8;32]>=[];for id in o.orphan_order{if seen.contains(id)||!life_has(s.orphans,id){return false};seen.push(id)}
+ let missing:Vec<[u8;32]>=[];for id in o.missing_owner_rates{if missing.contains(id)||!life_has(s.main,id){return false};missing.push(id)}
+ for t in s.main{if t.bytes==0{return false}}
+ true
+}
+priv fn post_run(model:LifecycleReview,c:PostCandidate,l:PostLimits,o:PostOptions)->Result<PostReview,PostError>{
+ if !post_validate_controls(model,c,l,o){return .Err(.Bounds)}
+ let s=post_control_copy(model);let r=post_report(model,c);let id=c.entry.id
+ // Recheck accepted cache and main ID before supplied consensus result.
+ let dup=rbf_duplicate(s,id)
+ if dup==RbfReviewStatus.AlreadyAccepted||dup==RbfReviewStatus.Duplicate{r.status=post_status(dup).unwrap_or(.ConsensusError);return .Ok(post_finish(r))}
+ if c.consensus==PostConsensus.OtherError{r.status=.ConsensusError;return .Ok(post_finish(r))}
+ if c.consensus==PostConsensus.Missing{
+  if !o.allow_orphan{r.status=.DisallowedOrphan;return .Ok(post_finish(r))}
+  let owners=rbf_owner_conflicts(s,c.entry,o.missing_owner_rates);let st=rbf_count_status(o.rbf,owners)
+  if st!=RbfReviewStatus.Pass{r.status=post_status(st).unwrap_or(.ConsensusError);if st==RbfReviewStatus.Forbidden{r.failure_owner=.Some(owners[0].owner)};return .Ok(post_finish(r))}
+  // Orphan limit uses noncontextual normalized mass, not storage mass.
+  let n=c.entry.clone();n.mass=fee_mass(c.compute,c.transient)
+  let .Ok(z)=review_control_orphan_insert(s,n,l.orphan_cap,l.orphan_mass,o.orphan_order) else{return .Err(.Invariant)}
+  r.status=match z.decision{.Inserted=>.StoredOrphan,.Disabled=>.DisabledOrphan,.Duplicate=>.OrphanDuplicate,.Mass=>.OrphanMass,.DoubleSpend=>.OrphanConflict,.Full=>.OrphanFull}
+  r.orphans=orphan_insert_state(z).orphans;r.orphan_evicted=z.evicted.clone()
+  return .Ok(post_finish(r))
+ }
+ // Successful consensus callback is not necessarily post-policy success.
+ if c.storage>l.storage{r.status=.StorageLimit;return .Ok(post_finish(r))}
+ if l.strict{
+  for i in 0..c.input_rules.len(){let p=c.input_rules[i]
+   if p.class==ScriptClass.NonStandard{r.status=.InputNonStandard;r.bad_input=.Some(i);return .Ok(post_finish(r))}
+   if p.class==ScriptClass.ScriptHash&&p.p2sh_sigops>15{r.status=.SignatureCount;r.bad_input=.Some(i);return .Ok(post_finish(r))}
+  }
+  let m=minimum_fee(fee_mass(c.compute,c.transient),l.relay)
+  if c.entry.fee<m{r.minimum_fee=.Some(m);r.status=if c.compute>=normalized_transient(c.transient){.ComputeFee}else{.TransientFee};return .Ok(post_finish(r))}
+ }
+ let z=rbf_engine(s,c.entry,o.rbf,true,o.missing_owner_rates,true)
+ if z.execute!=RbfReviewStatus.Pass{r.status=post_status(z.execute).unwrap_or(.ConsensusError);r.failure_owner=z.execute_failed_owner;return .Ok(post_finish(r))}
+ let n=rbf_projection_state(z);r.rbf_removed=z.main_removed.clone();r.main=n.main.clone();r.orphans=n.orphans.clone()
+ // Orphan ID collision is not checked by original main insertion; normal
+ // manager releases the orphan before post. Preserve direct-call behavior
+ // in this diagnostic, but remove the matching orphan only from the
+ // capacity helper's local validated projection (main room ignores it).
+ let room_model=n.clone();room_model.orphans=life_without(room_model.orphans,[id])
+ let .Ok(room)=review_control_main_room(room_model,c.entry,l.main_cap,l.byte_cap) else{return .Err(.Invariant)}
+ if !room.enough{
+  // Original documented RBF-before-room partial effects survive the
+  // error in the disposable projection. No mutation of prior model.
+  r.status=.MainFull;return .Ok(post_finish(r))
+ }
+ r.room_removed=room.removed.clone();r.evicted_count=room.removed.len();r.main=life_without(r.main,room.removed);r.main.push(c.entry.clone())
+ r.accepted_main=.Some(id);r.returned_removed=z.returned_owner;r.status=.InsertedMain
+ .Ok(post_finish(r))
+}
+pub fn review_control_postflight(s:LifecycleReview,c:PostCandidate,l:PostLimits,o:PostOptions)->Result<PostReview,PostError>{
+ if s.scope!=PriorityScope.Control{return .Err(.WrongScope)};post_run(s,c,l,o)
+}
+pub struct ArchivePostflight{
+ pub row:u64,pub root:Vec<u8>,pub full_hash:[u8;32],pub rooted_rule:Option<Rule>,pub genuine_signature_verified:bool,
+ pub original:PostReview,pub current_admission:bool
+}
+// Actual rooted validation + original logical post-policy projection;
+// readiness and errors are derived from sealed source, not caller input.
+// Byte capacity uses canonical-size control proxy with generous bound,
+// NOT observed Rust heap bytes. Prior archive pool remains immutable.
+pub fn review_archived_postflight(s:PromotionSession,raw:[u8],priority:LifePriority,allow_orphan:bool,rbf:Rbf)->Result<ArchivePostflight,PostError>{
+ if !promo_invariant(s){return .Err(.WrongRoot)}
+ let .Ok(c)=prepare(raw) else{return .Err(.Encoding)}
+ let d=kaspa.historical_indexed.daa(s.head)
+ let main:Vec<LifeEntry>=[];let orphans:Vec<LifeEntry>=[];let cache:Vec<CacheEntry>=[]
+ for x in s.pool.ready.entries_cloned(){let a=x.1;let e=archive_life_entry(a.candidate,.Some(a.rank),LifeMark{id:a.candidate.id,added:d,priority:.High});e.bytes=a.candidate.raw.len();main.push(e)}
+ for x in s.pool.orphans.entries_cloned(){let a=x.1.candidate;let e=archive_life_entry(a,.None,LifeMark{id:a.id,added:d,priority:.High});e.bytes=a.raw.len();orphans.push(e)}
+ for x in s.pool.accepted.entries_cloned(){let .Some(i)=a32(x.0) else{return .Err(.Invariant)};cache.push(CacheEntry{id:i,added:d})}
+ let clock=LifeClock{main_daa:0,main_ms:0,orphan_daa:0,cache_daa:0,cache_ms:0}
+ let .Some(cfg)=source_life_defaults(1000) else{return .Err(.Invariant)}
+ let .Ok(model)=life_make(.Archived,.Some(kaspa.historical_indexed.at(s.head)),kaspa.historical_indexed.root(s.head),main,orphans,cache,clock,cfg) else{return .Err(.Invariant)}
+ let status=PostConsensus.OtherError;let rank:Option<Rank>=.None;let rooted_rule:Option<Rule>=.None
+ let dup=rbf_duplicate(model,c.id)
+ let input_rules:Vec<PostInputRule>=[]
+ if dup==RbfReviewStatus.Pass{
+  let missing=false;for i in c.tx.inputs{
+   let .Ok(a)=kaspa.utxo_availability.prove_presence(s.full,key(i)) else{return .Err(.Invariant)}
+   if a.authenticated_membership{
+    let .Some(row)=a.record else{return .Err(.Invariant)}
+    let cl=script_class(row.script_version,row.script);let v=if cl==ScriptClass.ScriptHash{p2sh_sigops(i.signature_script,row.script_version,row.script).unwrap_or(16)}else{0u64}
+    input_rules.push(PostInputRule{class:cl,p2sh_sigops:v})
+   }else if a.authenticated_absence{missing=true;input_rules.push(PostInputRule{class:.NonStandard,p2sh_sigops:0})}else{return .Err(.Invariant)}
+  }
+  if missing{
+   let unresolved_parent=false;for i in c.tx.inputs{if s.pool.ready.contains(vb(i.transaction_id)){unresolved_parent=true}}
+   if unresolved_parent{status=.OtherError;rooted_rule=.Some(.AwaitingParentContext)}else{status=.Missing;rooted_rule=.Some(.MissingAvailability)}
+  }
+  else{match validate_fixture(c,s.head,s.full,permissive_policy()){
+   .Ok(k)=>{rank=.Some(k);status=.Valid},.Err(e)=>{rooted_rule=.Some(e)}
+  }}
+ }else{for _ in c.tx.inputs{input_rules.push(PostInputRule{class:.NonStandard,p2sh_sigops:0})}}
+ let e=archive_life_entry(c,rank,LifeMark{id:c.id,added:d,priority:priority});e.bytes=c.raw.len();e.mass=normalized_mass(c.compute,c.transient,c.tx.storage_mass)
+ let pending=PostCandidate{entry:e,compute:c.compute,transient:c.transient,storage:c.tx.storage_mass,input_rules:move input_rules,consensus:status}
+ let l=PostLimits{main_cap:64,byte_cap:MAX_POOL_BYTES,orphan_cap:64,orphan_mass:ORPHAN_MASS_LIMIT,storage:STORAGE_LIMIT,relay:s.pool.policy.relay_fee,strict:!s.pool.policy.accept_non_standard,daa:d}
+ let opts=PostOptions{allow_orphan:allow_orphan,rbf:rbf,missing_owner_rates:[],orphan_order:life_ids(model.orphans)}
+ let r=post_run(model,pending,l,opts)?
+ .Ok(ArchivePostflight{row:kaspa.historical_indexed.at(s.head),root:kaspa.historical_indexed.root(s.head),full_hash:c.full,rooted_rule:rooted_rule,genuine_signature_verified:rank.is_some(),original:r,current_admission:false})
+}

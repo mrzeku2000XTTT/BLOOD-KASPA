@@ -1,0 +1,15 @@
+# Pinned Rusty Kaspa v2.3.0 accepted transaction ID mapping
+
+| Original source / method | Additive Blood equivalent | Exact supported scope |
+|---|---|---|
+| consensus/src/pipeline/virtual_processor/utxo_validation.rs, mergeset acceptance data | Retained actual accepted per-source records in staged integrated replay after native checked_sources, checked_branch and require_commit | Preserve ordered source groups even when empty, selected parent coinbase with index0 first, ordinary accepted transactions in original ordinal order, omit nonselected coinbase. Earlier original prefix proven no ordinary accepted or exact zero declines in native prior replay before retaining source entries. No inference from mere body availability or assumption that all ordinary transactions in other archives are accepted. |
+| consensus/src/consensus/mod.rs::get_blocks_acceptance_data | acceptance_for, acceptance_budget, qchain_verified | Whole per-accepting-block merged-source group budget, not number of accepted transaction IDs. Original budget64*10=640 for pinned archival profile. Stop at first group budget breach; no partial per-block records. Bounded original actual path never reaches 640; synthetic unit vectors verify boundary. |
+| consensus/src/processes/traversal_manager.rs::calculate_chain_path | qchain_verified | Existing physical selected history: find common original selected ancestor, removed high-to-low/added low-to-high; removed list not bounded by acceptance budget. Added chain count limited to640 before optional filtering. |
+| rpc/service/src/service.rs::get_virtual_chain_from_block_call | qchain_verified | Exact ordered archive chain difference; optional historical stored sink score distance filter trims added suffix where distance <= min, then acceptance truncation; explicit 0 unchanged. This is historical score arithmetic only, never current confirmations or spendability. Original service current transitional IBD/status gate not asserted; private archival route instead binds complete original proof and active joint generation. |
+| rpc/service/src/converter/consensus.rs::get_virtual_chain_accepted_transaction_ids | qchain_verified | One RpcAcceptedTransactionIds for each added accepting block, corresponding ordered merged-source accepted IDs flattened. No accepted-ID payload for removed blocks or when include flag false. |
+| rpc/grpc/core/proto/messages.proto, rpc.proto | Existing official envelope 1029→1030, minConfirmationCount optional field3, ordered removed field1, acceptance field2, added field3 | Exact official protobuf, private explicitly archival generation path. Standard current RPC route and current virtual-chain notifications refuse. |
+| rpc/service/src/service.rs::get_headers_call | Not added | Original v2.3.0 method explicitly returns NotImplemented; no invented header pagination. |
+
+No claim current UTXO application, proof/status adoption, actual current
+virtual subscriber events, real funds, signing, broadcasting, current
+PoW/time/confirmations, or full production node.

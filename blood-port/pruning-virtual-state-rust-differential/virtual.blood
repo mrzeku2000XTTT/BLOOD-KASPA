@@ -1,0 +1,149 @@
+// Read-only exact original archived point → sole-parent virtual state.
+// Actual p602 matches both original 603/604; p206 hypothetical sole-parent.
+// No status/write/virtual admission authority.
+namespace kaspa.historical_indexed
+@derive(Copy)
+pub enum VirtualError {Point,Window,History,Lanes,Body,State,Sequence,Authority}
+priv struct VirtualPins {
+ row:u64,daa:u64,bits:u32,pmt:u64,blue:u64,after_root:Vec<u8>,after_seq:Vec<u8>,after_count:u64,add:u64,remove:u64,
+ parent_root:Vec<u8>,parent_payload:Vec<u8>,parent_seq_ref:Vec<u8>,old_shortcut:Vec<u8>,shortcut:Vec<u8>,shortcut_seq:Vec<u8>,after_lanes:Vec<u8>,context:Vec<u8>,
+ daa_ids:Vec<Vec<u8>>,pmt_ids:Vec<Vec<u8>>
+}
+pub struct VirtualLane{pub id:Vec<u8>,pub key:Vec<u8>,pub tip:Vec<u8>,pub score:u64}
+pub struct VirtualReport{
+ pub point:Vec<u8>,pub row:u64,pub parent_rows:u64,pub virtual_rows:u64,pub added:u64,pub removed:u64,
+ pub daa:u64,pub bits:u32,pub pmt:u64,pub blue:u64,pub root:Vec<u8>,pub sequence:Vec<u8>,pub lanes_root:Vec<u8>,
+ pub shortcut:Vec<u8>,pub fee:u64,pub actual_child_commitment_match:bool,pub partial_status_written:bool,pub virtual_written:bool,pub current_allowed:bool
+}
+pub struct VirtualReview{priv report:VirtualReport}
+priv fn metas(z:[Vec<u8>],ids:[Vec<u8>],point:CheckedBlock)->Option<Vec<kaspa.archive_windows.Meta>>{
+ if z.len()!=ids.len(){return .None}
+ let out:Vec<kaspa.archive_windows.Meta>=[]
+ for i in 0..z.len(){
+  let .Some(hash)=hash32(b"BlockHash",z[i]) else{return .None}
+  if vec(hash)!=ids[i]{return .None}
+  let .Some(h)=kaspa.header.parse_preimage(z[i]) else{return .None}
+  out.push(kaspa.archive_windows.Meta{id:vec(hash),bits:h.bits,timestamp:h.timestamp,blue_score:h.blue_score,blue_work_be:h.blue_work_be.clone(),daa_score:h.daa_score})
+ }
+ out.push(kaspa.archive_windows.Meta{id:vec(point.id),bits:point.header.bits,timestamp:point.header.timestamp,
+  blue_score:point.header.blue_score,blue_work_be:point.header.blue_work_be.clone(),daa_score:point.header.daa_score})
+ .Some(move out)
+}
+priv fn indices(n:u64)->Vec<u64>{let v:Vec<u64>=[];for i in 0..n{v.push(i)};move v}
+priv fn check_windows(p:VirtualPins,q:CheckedBlock,dw:[Vec<u8>],mw:[Vec<u8>])->bool{
+ let .Some(d)=metas(dw,p.daa_ids,q) else{return false}
+ let .Some(m)=metas(mw,p.pmt_ids,q) else{return false}
+ let r=kaspa.archive_windows.custom_1bps()
+ let .Some(t)=kaspa.archive_windows.sampled_target(r,d,indices(dw.len()),dw.len()) else{return false}
+ let .Some(pm)=kaspa.archive_windows.sampled_pmt(r,m,indices(mw.len()),mw.len()) else{return false}
+ q.header.daa_score+1==p.daa&&q.header.blue_score+1==p.blue&&t.bits==p.bits&&pm==p.pmt
+}
+priv fn root_lanes(e:kaspa.active_sequence.Engine,lanes:[VirtualLane])->Option<Vec<u8>>{
+ let v:Vec<kaspa.active_sequence.Lane>=[]
+ for l in lanes{v.push(kaspa.active_sequence.Lane{id:l.id.clone(),key:l.key.clone(),tip:l.tip.clone(),last_blue:l.score})}
+ kaspa.active_sequence.lane_root(e,v)
+}
+// Exactly original canonical first-parent preimages from point through
+// original previous shortcut; check old and newly advanced threshold.
+priv fn check_history(p:VirtualPins,q:CheckedBlock,hist:[Vec<u8>])->Option<(Vec<u8>,Vec<u8>)>{
+ if hist.len()<2||hist.len()>256||q.header.blue_score<201{return .None}
+ let want=vec(q.id);let prev:u64=std.u64.MAX
+ let oldcut=q.header.blue_score-201;let newcut=p.blue-201
+ let oldid:Vec<u8>=[];let oldseq:Vec<u8>=[];let newid:Vec<u8>=[];let newseq:Vec<u8>=[]
+ for i in 0..hist.len(){
+  let .Some(id)=hash32(b"BlockHash",hist[i]) else{return .None};if vec(id)!=want{return .None}
+  let .Some(h)=kaspa.header.parse_preimage(hist[i]) else{return .None}
+  if h.blue_score>=prev{return .None};prev=h.blue_score
+  if i==1&&h.accepted_id_merkle_root!=p.parent_seq_ref{return .None}
+  if newid.len()==0&&h.blue_score<=newcut{newid=vec(id);newseq=h.accepted_id_merkle_root.clone()}
+  if oldid.len()==0&&h.blue_score<=oldcut{oldid=vec(id);oldseq=h.accepted_id_merkle_root.clone();if i+1!=hist.len(){return .None}}
+  if hist.len()>i+1{
+   if h.level_counts.len()==0||h.level_counts[0]==0||h.parents.len()<32{return .None}
+   want=vec(h.parents[0..32])
+  }
+ }
+ if oldid!=p.old_shortcut||newid!=p.shortcut||newseq!=p.shortcut_seq{return .None}
+ .Some((move oldseq,move newseq))
+}
+priv fn check_parent_lanes(p:VirtualPins,q:CheckedBlock,lanes:[VirtualLane],oldseq:[u8])->bool{
+ let .Some(e)=kaspa.active_sequence.engine(200) else{return false}
+ for l in lanes{if l.score>q.header.blue_score||q.header.blue_score-l.score>200{return false}}
+ let .Some(lr)=root_lanes(e,lanes) else{return false};if lr!=p.parent_root{return false}
+ let .Some(a)=kaspa.seqcommit.activity_root_hash(oldseq,lr) else{return false}
+ let .Some(s)=kaspa.seqcommit.seq_state_root(a,p.parent_payload) else{return false}
+ let .Some(seq)=kaspa.seqcommit.seq_commit(p.parent_seq_ref,s) else{return false}
+ seq==q.header.accepted_id_merkle_root
+}
+priv fn lane_index(l:[VirtualLane],key:[u8])->Option<u64>{
+ for i in 0..l.len(){if l[i].key==key{return .Some(i)}};.None
+}
+// Recompute the actual sole-source KIP21 transition from prior math-bound
+// full lanes and actual accepted own transaction identities (CB first).
+priv fn next_sequence(p:VirtualPins,q:CheckedBlock,lanes:[VirtualLane],shortcut:[u8])->Option<Vec<u8>>{
+ let .Some(e)=kaspa.active_sequence.engine(200) else{return .None}
+ let .Some(ctx)=kaspa.seqcommit.mergeset_context_hash(q.header.timestamp,p.daa,p.blue) else{return .None}
+ if ctx!=p.context{return .None}
+ let active:Vec<VirtualLane>=[]
+ for l in lanes{if p.blue-l.score<=200{active.push(l.clone())}}
+ let cb=Vec.filled(20,0u8);cb[0]=1
+ let native=Vec.filled(20,0u8)
+ let ids=[cb,native]
+ for id in ids{
+  let flat:Vec<u8>=[]
+  for j in 0..q.txs.len(){
+   if vec(q.txs[j].subnet)==id{
+    let .Some(l)=kaspa.seqcommit.activity_leaf(vec(q.ids[j]),q.txs[j].version,j.to_u32()) else{return .None}
+    flat.push_bytes(l)
+   }
+  }
+  if flat.len()==0{continue}
+  let .Some(k)=kaspa.seqcommit.lane_key(id) else{return .None}
+  let .Some(ad)=kaspa.seqcommit.activity_digest_lane(flat) else{return .None}
+  let prior=q.header.accepted_id_merkle_root.clone();let j=lane_index(active,k)
+  if j is .Some(i){prior=active[i].tip.clone()}
+  let .Some(t)=kaspa.seqcommit.lane_tip_next(prior,k,ad,ctx) else{return .None}
+  let next=VirtualLane{id:id.clone(),key:k.clone(),tip:move t,score:p.blue}
+  if j is .Some(i){active[i]=next}else{active.push(next)}
+ }
+ let .Some(lr)=root_lanes(e,active) else{return .None};if lr!=p.after_lanes{return .None}
+ let source=kaspa.active_sequence.Source{id:vec(q.id),blue_work_be:q.header.blue_work_be.clone(),miner_payload:q.txs[0].payload.clone(),accepted:[]}
+ let .Some(pl)=kaspa.active_sequence.miner_payload_leaf(source) else{return .None}
+ let .Some(pr)=kaspa.seqcommit.activity_digest_lane(pl) else{return .None}
+ let .Some(a)=kaspa.seqcommit.activity_root_hash(shortcut,lr) else{return .None}
+ let .Some(pd)=kaspa.seqcommit.payload_and_context_digest(ctx,pr) else{return .None}
+ let .Some(sr)=kaspa.seqcommit.seq_state_root(a,pd) else{return .None}
+ kaspa.seqcommit.seq_commit(q.header.accepted_id_merkle_root,sr)
+}
+pub fn review_pruning_virtual(prior:PointReview,b:ArchiveBlock,rows:[kaspa.utxostate.Record],lanes:[VirtualLane],history:[Vec<u8>],dw:[Vec<u8>],mw:[Vec<u8>])->Result<VirtualReview,VirtualError>{
+ let p=if b.row==206{vp206()}else if b.row==602{vp602()}else{return .Err(.Point)}
+ let report=point_report(prior)
+ if !report.own_valid||report.row!=p.row||report.rows!=rows.len(){return .Err(.Point)}
+ let .Ok(q)=point_check(.Custom450,b) else{return .Err(.Body)}
+ if report.point!=vec(q.id)||report.root!=q.header.utxo_commitment{return .Err(.Point)}
+ if !check_windows(p,q,dw,mw){return .Err(.Window)}
+ let .Some((old,new))=check_history(p,q,history) else{return .Err(.History)}
+ if !check_parent_lanes(p,q,lanes,old){return .Err(.Lanes)}
+ let .Ok(bound)=point_bind(.Custom450,b,rows) else{return .Err(.State)}
+ let .Some(cb)=cb_diff(q,p.daa) else{return .Err(.Body)}
+ let .Ok(view)=index_apply(bound.index,cb) else{return .Err(.State)}
+ let .Some(acc)=kaspa.utxocommitment.update(bound.accumulator,cb,false) else{return .Err(.State)}
+ let adds=cb.add.len();let removes:u64=0;let fee:u64=0
+ for i in 1..q.txs.len(){
+  // Prior Full own-body proof already validated the point; rechecking
+  // supported P2PK at virtual POV is stronger than original SkipScript.
+  let .Ok(tx)=verify(.Custom450,q,i,view,p.daa) else{return .Err(.Body)}
+  let .Ok(n)=index_apply(view,tx.diff) else{return .Err(.State)}
+  let .Some(m)=kaspa.utxocommitment.update(acc,tx.diff,false) else{return .Err(.State)}
+  view=move n;acc=move m;adds+=tx.diff.add.len();removes+=tx.diff.remove.len()
+  if tx.fee>std.u64.MAX-fee{return .Err(.State)};fee+=tx.fee
+ }
+ let .Some(root)=kaspa.utxocommitment.finalize(acc) else{return .Err(.State)}
+ if root!=p.after_root||index_count(view)!=p.after_count||adds!=p.add||removes!=p.remove||fee!=report.fee{return .Err(.State)}
+ let .Some(s)=next_sequence(p,q,lanes,new) else{return .Err(.Sequence)}
+ if s!=p.after_seq{return .Err(.Sequence)}
+ .Ok(VirtualReview{report:VirtualReport{point:vec(q.id),row:p.row,parent_rows:report.rows,virtual_rows:p.after_count,added:adds,removed:removes,
+  daa:p.daa,bits:p.bits,pmt:p.pmt,blue:p.blue,root:move root,sequence:move s,lanes_root:p.after_lanes.clone(),shortcut:p.shortcut.clone(),fee:fee,
+  actual_child_commitment_match:p.row==602,partial_status_written:false,virtual_written:false,current_allowed:false}})
+}
+pub fn virtual_report(v:VirtualReview)->VirtualReport{v.report.clone()}
+pub fn current_virtual(v:VirtualReview)->Result<bool,VirtualError>{.Err(.Authority)}

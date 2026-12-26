@@ -1,0 +1,123 @@
+// Immutable historical source groups and generation-specific selected tx-ID
+// reference object, with no separate publication pointer.
+namespace kaspa.dynamic_store
+priv fn ac_dir(dir:str)->Result<str,Error> needs {std.sys.Fs}{
+ if dir.len()<25||dir.len()>1800||dir.byte(0)!=47{return .Err(.Path)}
+ let p=std.path.OsPath.from_str(dir);if p.has_nul(){return .Err(.Path)};let .Some(leaf)=p.file_name() else{return .Err(.Path)}
+ let .Ok(s)=try std.path.OsPath.from_bytes(leaf).to_str() else{return .Err(.Path)}
+ let pre="accepted-index-lab-";if s.len()<=pre.len(){return .Err(.Path)}
+ for i in 0..pre.len(){if s.byte(i)!=pre.byte(i){return .Err(.Path)}}
+ let .Ok(actual)=try std.sys.Fs.resolve(dir) else{return .Err(.Path)};let .Ok(st)=try std.sys.Fs.lstat(dir) else{return .Err(.Path)}
+ if actual!=dir||!(st.kind is .Dir){return .Err(.Path)};.Ok(std.path.join(dir,"accepted"))
+}
+priv fn ac_guard(p:AcPlan)->Result<(),Error> needs {std.sys.Fs}{
+ let r=body_index_status(p.source,p.report.body_index)?
+ if r.digest!=p.report.body_index||r.index_object!=p.report.body_ref||r.joint!=p.report.joint||r.catalog!=p.report.catalog||r.state!=p.report.state||r.checkpoint!=p.report.checkpoint||r.proof!=p.report.proof||r.candidate!=p.report.candidate{return .Err(.Identity)}
+ .Ok(())
+}
+priv fn ac_group_file(prefix:str,p:AcPlan)->Result<Vec<AcBlock>,Error> needs {std.sys.Fs}{
+ let .Some(f)=path(prefix,"group-object-",p.report.group_object) else{return .Err(.Path)}
+ let b=read(f,AC_GROUP_BYTES)?;if b!=p.groups||sha(b)!=p.report.group_object{return .Err(.Corrupt)}
+ let .Some(r)=ac_parse_groups(b) else{return .Err(.Corrupt)}
+ if ac_acceptance_pin(r)!=p.report.acceptance_pin{return .Err(.Identity)};.Ok(move r)
+}
+priv fn ac_selected_file(prefix:str,p:AcPlan)->Result<AcSelection,Error> needs {std.sys.Fs}{
+ let .Some(f)=path(prefix,"selected-object-",p.report.selected_object) else{return .Err(.Path)}
+ let b=read(f,AC_SELECTED_MAX)?;if b!=p.selected||sha(b)!=p.report.selected_object{return .Err(.Corrupt)}
+ let .Some(r)=ac_parse_select(b) else{return .Err(.Corrupt)};.Ok(move r)
+}
+priv fn ac_saved(prefix:str,p:AcPlan)->Result<(),Error> needs {std.sys.Fs}{
+ let .Some(f)=path(prefix,"manifest-",p.report.joint) else{return .Err(.Path)}
+ let b=read(f,AC_MANIFEST_BYTES)?;if b!=p.manifest||sha(b)!=p.report.digest||!ac_manifest_ok(b){return .Err(.Corrupt)};.Ok(())
+}
+priv fn ac_resolve(rows:[AcBlock],s:AcSelection,bodies:[kaspa.archive_dynamic.BodyRef],r:AcRef)->Option<AcOccurrence>{
+ if r.accepting==0||r.accepting>rows.len()||r.height==0||r.height>=s.chain.len(){return .None}
+ let b=rows[r.accepting-1];let c=s.chain[r.height]
+ if b.row!=r.accepting||c.row!=b.row||c.id!=b.id||r.group>=b.groups.len(){return .None}
+ let g=b.groups[r.group];if g.source_row!=r.source_row{return .None}
+ let body=ac_body(bodies,g.source_row,g.source_id)?;if body.body_digest!=g.body_digest{return .None}
+ for e in g.entries{
+  if e.id==r.id&&e.ordinal==r.ordinal{
+   if e.ordinal>=body.transactions{return .None}
+   return .Some(AcOccurrence{entry:e.clone(),accepting_id:b.id.clone(),accepting_row:b.row,accepting_height:r.height,accepting_sequence:b.sequence.clone(),source_id:g.source_id.clone(),source_row:g.source_row,group:r.group,body:move body})
+  }
+ };.None
+}
+priv fn ac_load(v:AcView)->Result<(Vec<AcBlock>,AcSelection,Vec<kaspa.archive_dynamic.BodyRef>),Error> needs {std.sys.Fs}{
+ let rows=ac_group_file(v.prefix,v.plan)?;let s=ac_selected_file(v.prefix,v.plan)?;let refs=bi_file(v.plan.source.prefix,v.plan.source.plan)?
+ let n:u64=0;let gc:u64=0
+ for i in 1..s.chain.len(){
+  let c=s.chain[i];let b=rows[c.row-1];if b.row!=c.row||b.id!=c.id||b.groups[0].source_id!=s.chain[i-1].id{return .Err(.Identity)}
+  for x in b.groups{
+   let .Some(body)=ac_body(refs,x.source_row,x.source_id) else{return .Err(.Identity)}
+   if body.body_digest!=x.body_digest{return .Err(.Identity)};gc+=1;n+=x.entries.len()
+  }
+ }
+ if n!=s.refs.len()||gc!=s.groups{return .Err(.Identity)}
+ for r in s.refs{if ac_resolve(rows,s,refs,r).is_none(){return .Err(.Identity)}}
+ .Ok((move rows,move s,move refs))
+}
+pub fn accepted_index_open(dir:str,p:AcPlan)->Result<AcView,Error> needs {std.sys.Fs}{
+ let pre=ac_dir(dir)?;ac_guard(p)?;ac_saved(pre,p)?
+ let v=AcView{prefix:move pre,plan:p.clone()};let _=ac_load(v)?;ac_guard(p)?;.Ok(move v)
+}
+// First missing object only, never publish a manifest. Existing planned
+// objects are checked before writing anything, including later conflicts.
+pub fn accepted_index_stage_one(dir:str,p:AcPlan)->Result<AcReport,Error> needs {std.sys.Fs}{
+ let pre=ac_dir(dir)?;ac_guard(p)?
+ let .Some(m)=path(pre,"manifest-",p.report.joint) else{return .Err(.Path)};if meta_exists(m)?{return .Err(.Existing)}
+ let .Some(a)=path(pre,"group-object-",p.report.group_object) else{return .Err(.Path)}
+ let .Some(b)=path(pre,"selected-object-",p.report.selected_object) else{return .Err(.Path)}
+ let ha=meta_exists(a)?;let hb=meta_exists(b)?
+ if ha{let _=ac_group_file(pre,p)?};if hb{let _=ac_selected_file(pre,p)?}
+ if !ha{meta_write(a,p.groups)?;let _=ac_group_file(pre,p)?}
+ else if !hb{meta_write(b,p.selected)?;let _=ac_selected_file(pre,p)?}
+ else{return .Err(.Existing)}
+ ac_guard(p)?;.Ok(p.report.clone())
+}
+pub fn accepted_index_publish(dir:str,p:AcPlan)->Result<AcView,Error> needs {std.sys.Fs}{
+ let pre=ac_dir(dir)?;ac_guard(p)?
+ let .Some(m)=path(pre,"manifest-",p.report.joint) else{return .Err(.Path)};if meta_exists(m)?{return accepted_index_open(dir,p)}
+ let .Some(a)=path(pre,"group-object-",p.report.group_object) else{return .Err(.Path)}
+ let .Some(b)=path(pre,"selected-object-",p.report.selected_object) else{return .Err(.Path)}
+ if meta_exists(a)?{let _=ac_group_file(pre,p)?};if meta_exists(b)?{let _=ac_selected_file(pre,p)?}
+ ac_guard(p)?;meta_write(a,p.groups)?;let _=ac_group_file(pre,p)?
+ ac_guard(p)?;meta_write(b,p.selected)?;let _=ac_selected_file(pre,p)?
+ let v=AcView{prefix:pre.clone(),plan:p.clone()};let _=ac_load(v)?;ac_guard(p)?
+ meta_write(m,p.manifest)?;accepted_index_open(dir,p)
+}
+priv fn ac_view_guard(v:AcView,pin:[u8])->Result<(),Error> needs {std.sys.Fs}{
+ if pin!=v.plan.report.digest{return .Err(.Stale)}
+ ac_saved(v.prefix,v.plan)?;ac_guard(v.plan)
+}
+pub fn accepted_index_status(v:AcView,pin:[u8])->Result<AcReport,Error> needs {std.sys.Fs}{
+ ac_view_guard(v,pin)?;let _=ac_load(v)?;.Ok(v.plan.report.clone())
+}
+pub fn accepted_by_tx(v:AcView,pin:[u8],id:[u8])->Result<Vec<AcOccurrence>,Error> needs {std.sys.Fs}{
+ if id.len()!=32{return .Err(.Bounds)};ac_view_guard(v,pin)?
+ let (groups,s,refs)=ac_load(v)?;let out:Vec<AcOccurrence>=[]
+ for r in s.refs{if r.id==id{let .Some(z)=ac_resolve(groups,s,refs,r) else{return .Err(.Identity)};out.push(move z)}}
+ ac_view_guard(v,pin)?;.Ok(move out)
+}
+pub fn accepted_by_block(v:AcView,pin:[u8],id:[u8])->Result<Option<AcAccepting>,Error> needs {std.sys.Fs}{
+ if id.len()!=32{return .Err(.Bounds)};ac_view_guard(v,pin)?
+ let (groups,s,refs)=ac_load(v)?;let out:Option<AcAccepting>=.None
+ for i in 1..s.chain.len(){
+  let c=s.chain[i];if c.id==id{
+   let b=groups[c.row-1];let records:Vec<AcSourceGroup>=[]
+   for j in 0..b.groups.len(){
+    let g=b.groups[j];let .Some(r)=ac_body(refs,g.source_row,g.source_id) else{return .Err(.Identity)}
+    if r.body_digest!=g.body_digest{return .Err(.Identity)};records.push(AcSourceGroup{group:j,source_row:g.source_row,source_id:g.source_id.clone(),body:move r,entries:g.entries.clone()})
+   }
+   out=.Some(AcAccepting{id:c.id.clone(),row:c.row,height:i,sequence:b.sequence.clone(),groups:move records});break
+  }
+ }
+ ac_view_guard(v,pin)?;.Ok(move out)
+}
+pub fn accepted_page(v:AcView,pin:[u8],off:u64,limit:u64)->Result<AcPage,Error> needs {std.sys.Fs}{
+ ac_view_guard(v,pin)?;let (groups,s,refs)=ac_load(v)?;let total=s.refs.len()
+ if off>total||limit==0||limit>128{return .Err(.Bounds)}
+ let end=off+(if limit>total-off{total-off}else{limit});let out:Vec<AcOccurrence>=[]
+ for i in off..end{let .Some(z)=ac_resolve(groups,s,refs,s.refs[i]) else{return .Err(.Identity)};out.push(move z)}
+ ac_view_guard(v,pin)?;.Ok(AcPage{offset:off,total:total,next:if end==total{.None}else{.Some(end)},occurrences:move out})
+}

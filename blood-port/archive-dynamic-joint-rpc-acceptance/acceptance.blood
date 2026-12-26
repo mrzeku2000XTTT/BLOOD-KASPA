@@ -1,0 +1,106 @@
+// Exact archived accepted transaction IDs from ORIGINAL sealed replay's
+// actual ordered source receipts, not "all transactions in a block".
+// Pinned Rust get_virtual_chain_from_block_call, get_blocks_acceptance_data,
+// and converter get_virtual_chain_accepted_transaction_ids.
+namespace kaspa.archive_dynamic
+priv const ACCEPT_BUDGET:u64=640 // archived merge-set size limit64 *10
+priv fn acceptance_budget(sizes:[u64],limit:u64)->u64{
+ let n:u64=0;let count:u64=0
+ for s in sizes{if s==0||s>limit-n{break};n+=s;count+=1}
+ count
+}
+priv struct AcceptanceTable{pin:Vec<u8>,rows:u64,groups:u64,ids:u64,empty:u64}
+priv fn acceptance_table(v:QView)->Option<AcceptanceTable>{
+ let n=kaspa.archive_history.count(v.history);if n!=321{return .None}
+ let b=cp(b"KBACRPC1");put64(mut b,n-1)
+ let groups:u64=0;let ids:u64=0;let empty:u64=0
+ for row in 1..n{
+  let block=kaspa.archive_history.block(v.history,row)?;let accepted=kaspa.archive_history.accepted_records(v.history,row)?
+  if block.id.len()!=32||accepted.len()==0||accepted.len()>64{return .None}
+  put64(mut b,row);b.push_bytes(block.id);put64(mut b,accepted.len())
+  for s in accepted{
+   if s.source_id.len()!=32{return .None};groups+=1;ids+=s.entries.len();if s.entries.len()==0{empty+=1}
+   b.push_bytes(s.source_id);put64(mut b,s.entries.len())
+   for a in s.entries{if a.id.len()!=32{return .None};put64(mut b,a.ordinal);b.push_bytes(a.id)}
+  }
+ }
+ .Some(AcceptanceTable{pin:sha(b),rows:n-1,groups:groups,ids:ids,empty:empty})
+}
+priv fn acceptance_for(v:QView,g:ArchiveRange,row:u64)->Result<(Vec<Vec<u8>>,u64),QError>{
+ if row==0||row>=g.rows.len(){return .Err(.Identity)}
+ // The actual sealed native replay now retains the exact accepted per-source
+ // records fed to its verified sequence transition, including empty sources.
+ let .Some(groups)=kaspa.archive_history.accepted_records(v.history,row) else{return .Err(.Identity)}
+ let merge=g.rows[row].merge
+ if groups.len()==0||groups.len()!=merge.len(){return .Err(.Identity)}
+ let ids:Vec<Vec<u8>>=[]
+ for k in 0..groups.len(){
+  let source=groups[k];let sr=merge[k]
+  if source.source_id!=g.rows[sr].rank.id{return .Err(.Identity)}
+  let .Some(b)=kaspa.archive_history.block(v.history,sr) else{return .Err(.Identity)}
+  if k==0&&(source.entries.len()==0||source.entries[0].ordinal!=0){return .Err(.Identity)}
+  let prior:Option<u64>=.None
+  for j in 0..source.entries.len(){
+   let e=source.entries[j]
+   if e.ordinal>=b.transaction_ids.len()||e.id!=b.transaction_ids[e.ordinal]||e.id.len()!=32||ids.contains(e.id)||(e.ordinal==0&&(k!=0||j!=0)){return .Err(.Identity)}
+   if prior is .Some(x){if x>=e.ordinal{return .Err(.Identity)}}
+   prior=.Some(e.ordinal);ids.push(e.id.clone())
+  }
+ }
+ .Ok((move ids,groups.len()))
+}
+priv fn qchain_verified(v:QView,r:QReq,op:QOp)->Result<Vec<u8>,QError>{
+ let .Some(start)=kaspa.archive_history.by_id(v.history,op.hash) else{return .Ok(qfailure(r,"block not found in bounded archive"))}
+ let .Some(path)=kaspa.archive_history.selected_chain(v.history,start.row) else{return .Err(.Identity)}
+ let g=range_open(v)?;let highest=g.chain.len()-1
+ if path.len()==0||path.len()>321{return .Err(.Bounds)}
+ let body:Vec<u8>=[];let common:Option<u64>=.None
+ // Removed list is high-to-low and never limited by acceptance budget.
+ for i in 0..path.len(){
+  let row=path[path.len()-1-i];let .Some(b)=kaspa.archive_history.block(v.history,row) else{return .Err(.Identity)}
+  if kaspa.dynamic_store.joint_by_id(v.joint,b.id) is .Some(n){
+   if n>highest||g.chain[n]!=row||kaspa.dynamic_store.joint_by_height(v.joint,n)!=.Some(b.id.clone()){return .Err(.Identity)}
+   common=.Some(n);break
+  }
+  qtext(mut body,1,hex(b.id))
+ }
+ let .Some(n)=common else{return .Err(.Identity)}
+ let added:Vec<u64>=[]
+ for i in n+1..g.chain.len(){if added.len()>=ACCEPT_BUDGET{break};added.push(g.chain[i])}
+ // Explicit archive-only score distance filter, never spendability/current
+ // confirmations. Upstream distance > min_confirmation_count preserves
+ // the last retained addition, removal list unchanged.
+ let confirmed=added.len()
+ if op.min_confirm>0{
+  let .Some(sink)=kaspa.archive_history.block(v.history,g.tip) else{return .Err(.Identity)}
+  while confirmed>0{
+   let .Some(b)=kaspa.archive_history.block(v.history,added[confirmed-1]) else{return .Err(.Identity)}
+   let distance=if sink.blue>=b.blue{sink.blue-b.blue}else{0u64}
+   if distance>op.min_confirm{break};confirmed-=1
+  }
+ }
+ let accepted:Vec<Vec<u8>>=[];let kept=confirmed
+ if op.large{
+  let sizes:Vec<u64>=[]
+  for j in 0..confirmed{
+   let row=added[j];let (ids,groups)=acceptance_for(v,g,row)?
+   sizes.push(groups);if acceptance_budget(sizes,ACCEPT_BUDGET)!=sizes.len(){break}
+   let one:Vec<u8>=[];qtext(mut one,1,hex(g.rows[row].rank.id));for id in ids{qtext(mut one,2,hex(id))}
+   accepted.push(one)
+  }
+  kept=accepted.len()
+  for i in 0..kept{let a=accepted[i];if body.len()+a.len()+10>QUERY_LIMIT{return .Err(.Bounds)};qbytes(mut body,2,a)}
+ }
+ for i in 0..kept{let row=added[i];if body.len()+74>QUERY_LIMIT{return .Err(.Bounds)};qtext(mut body,3,hex(g.rows[row].rank.id))}
+ .Ok(qwrap(r,body))
+}
+test "archival accepted source budget exact merge granularity"{
+ let groups:Vec<u64>=[];for _ in 0..10{groups.push(64)};groups.push(1);assert acceptance_budget(groups,640)==10
+ assert acceptance_budget([2,3,4],5)==2;assert acceptance_budget([2,4,1],5)==1;assert acceptance_budget([],640)==0
+ assert acceptance_budget([1,0,1],640)==1
+}
+test "archival accepted chain optional score parser"{
+ let data:Vec<u8>=[10,64];for _ in 0..64{data.push(97)};data.push(16);data.push(1);data.push(24);data.push(5)
+ let .Some(q)=qop(QReq{id:1,field:1029,payload:data}) else{assert false;return}
+ assert q.large&&q.confirmation&&q.min_confirm==5&&q.hash==Vec.filled(32,170u8)
+}

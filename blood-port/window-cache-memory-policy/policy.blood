@@ -1,0 +1,129 @@
+// Consensus-independent original cache resource/eviction math. Caller
+// supplies unbiased draw indexes, never modulo-reduced randomness. Pure
+// planning only, no database, state admission, or network side effects.
+namespace kaspa.window_policy
+@derive(Copy,Eq)pub enum Mode{Count,Bytes,Units}
+@derive(Copy,Eq)pub enum PolicyError{Bounds,MissingDraw(u64,u64),InvalidDraw(u64,u64),Overflow,ResourceLimit,Malformed,Binding}
+@derive(Copy)pub struct Builder{pub budget:Option<u64>,pub max_items:Option<u64>,pub unit_bytes:Option<u64>,pub min_items:u64,pub mode:Mode}
+@derive(Copy)pub struct Policy{pub mode:Mode,pub max_size:u64,pub min_items:u64}
+pub struct Built{pub policy:Policy,pub draw_ranges:Vec<u64>,pub consumed:u64}
+priv struct Tape{values:Vec<u64>,used:u64,ranges:Vec<u64>}
+priv fn draw(mut t:Tape,n:u64)->Result<u64,PolicyError>{
+ if n==0{return .Err(.Bounds)}
+ if t.used>=t.values.len(){return .Err(.MissingDraw(t.used,n))}
+ let q=t.values[t.used];if q>=n{return .Err(.InvalidDraw(q,n))}
+ t.used+=1;t.ranges.push(n);.Ok(q)
+}
+priv fn noise(n:u64,magnitude:u64,mut t:Tape)->Result<u64,PolicyError>{
+ if n==0{return .Ok(0)}
+ let k=draw(mut t,16)?
+ let x=k*magnitude;if n>18446744073709551615u64-x{return .Err(.Overflow)}
+ .Ok(n+x)
+}
+pub fn downscale(b:Builder,level:u64)->Builder{
+ let r=b
+ if b.budget is .Some(x){r.budget=.Some(if level>=64{0}else{x>>level})}
+ if b.max_items is .Some(x){r.max_items=.Some(if level>=64{0}else{x>>level})}
+ r
+}
+priv fn bounded(b:Builder)->Result<u64,PolicyError>{
+ let m=if b.max_items is .Some(x){x}else{18446744073709551615u64}
+ if b.budget is .Some(budget){
+  let .Some(unit)=b.unit_bytes else{return .Err(.Bounds)};if unit==0{return .Err(.Bounds)}
+  let z=budget/unit;return .Ok(if z<m{z}else{m})
+ }
+ .Ok(m)
+}
+pub fn build(b:Builder,draws:Vec<u64>)->Result<Built,PolicyError>{
+ if b.budget.is_none()&&b.max_items.is_none(){return .Err(.Bounds)}
+ if b.budget==.Some(18446744073709551615u64)||b.max_items==.Some(18446744073709551615u64){return .Err(.Bounds)}
+ let t=Tape{values:draws.clone(),used:0,ranges:[]}
+ let p:Policy=Policy{mode:b.mode,max_size:0,min_items:0}
+ if b.mode==.Bytes{
+  if b.max_items.is_some(){return .Err(.Bounds)}
+  let .Some(n)=b.budget else{return .Err(.Bounds)}
+  p.max_size=noise(n,512,mut t)?;p.min_items=noise(b.min_items,1,mut t)?
+ }else{
+  let n=bounded(b)?
+  if b.mode==.Count{
+   p.max_size=noise(if b.min_items>n{b.min_items}else{n},1,mut t)?
+  }else{p.max_size=noise(n,1,mut t)?;p.min_items=noise(b.min_items,1,mut t)?}
+ }
+ .Ok(Built{policy:p,draw_ranges:t.ranges.clone(),consumed:t.used})
+}
+pub struct WindowPolicies{pub budget_per_bank:u64,pub sortable_block_bytes:u64,pub daa_unit_bytes:u64,pub pmt_unit_bytes:u64,pub daa:Policy,pub pmt:Policy,pub consumed:u64,pub ranges:Vec<u64>}
+// Pinned 64-bit SortableBlock layout (32-byte hash, 24-byte work, align8).
+// Exact original ram_scale bounded by config; separate 200M budgets.
+pub fn window_budget(scale:f64,preferred:u64,daa_cap:u64,pmt_cap:u64,draws:Vec<u64>)->Result<WindowPolicies,PolicyError>{
+ if !scale.is_finite()||scale<0.1||scale>10.0||daa_cap==0||pmt_cap==0||daa_cap>1000000||pmt_cap>1000000||preferred==18446744073709551615u64{return .Err(.Bounds)}
+ let budget=(200000000.0*scale).to_u64();let dunit=daa_cap*56;let punit=pmt_cap*56
+ let d=build(Builder{budget:.Some(budget),max_items:.Some(preferred),unit_bytes:.Some(dunit),min_items:0,mode:.Count},draws)?
+ let rem:Vec<u64>=[];for j in d.consumed..draws.len(){rem.push(draws[j])}
+ let p=build(Builder{budget:.Some(budget),max_items:.Some(preferred),unit_bytes:.Some(punit),min_items:0,mode:.Count},rem)?
+ let ranges=d.draw_ranges.clone();for q in p.draw_ranges{ranges.push(q)}
+ .Ok(WindowPolicies{budget_per_bank:budget,sortable_block_bytes:56,daa_unit_bytes:dunit,pmt_unit_bytes:punit,daa:d.policy,pmt:p.policy,consumed:d.consumed+p.consumed,ranges})
+}
+@derive(Copy)pub struct Slot{pub key:u64,pub weight:u64}
+pub struct State{priv policy:Policy,priv slots:Vec<Slot>,priv tracked_size:u64}
+@derive(Copy,Eq)pub enum Action{Insert,Update,Remove,Clear}
+pub struct Report{pub action:Action,pub keys:Vec<u64>,pub weights:Vec<u64>,pub tracked_size:u64,pub evicted:Vec<u64>,pub removed:Option<u64>,pub consumed:u64,pub ranges:Vec<u64>}
+pub struct Transition{priv state:State,priv report:Report}
+pub fn empty(p:Policy)->Result<State,PolicyError>{
+ if p.mode==.Count&&p.min_items!=0{return .Err(.Bounds)}
+ .Ok(State{policy:p,slots:[],tracked_size:0})
+}
+pub fn state_policy(s:State)->Policy{s.policy}
+pub fn keys(s:State)->Vec<u64>{let v:Vec<u64>=[];for q in s.slots{v.push(q.key)};v}
+pub fn tracked_size(s:State)->u64{s.tracked_size}
+pub fn next_state(t:Transition)->State{t.state.clone()}
+pub fn transition_report(t:Transition)->Report{t.report.clone()}
+priv fn index(s:State,k:u64)->Option<u64>{for i in 0..s.slots.len(){if s.slots[i].key==k{return .Some(i)}};.None}
+priv fn remove_at(mut s:State,i:u64)->Result<Slot,PolicyError>{
+ if i>=s.slots.len(){return .Err(.Malformed)}
+ let old=s.slots[i];let last=s.slots.len()-1;s.slots[i]=s.slots[last]
+ let _=try{s.slots.remove(last)?}catch{std.NotFound{..}=>return .Err(.Malformed)}
+ if s.policy.mode!=.Count{if old.weight>s.tracked_size{return .Err(.Malformed)};s.tracked_size-=old.weight}
+ .Ok(old)
+}
+priv fn add_weight(mut s:State,x:u64)->Result<bool,PolicyError>{
+ if s.tracked_size>18446744073709551615u64-x{return .Err(.Overflow)}
+ s.tracked_size+=x;.Ok(true)
+}
+priv fn evict_tracked(mut s:State,mut t:Tape,mut ev:Vec<u64>)->Result<bool,PolicyError>{
+ while s.tracked_size>s.policy.max_size&&s.slots.len()>s.policy.min_items{
+  let q=draw(mut t,s.slots.len())?;let r=remove_at(mut s,q)?;ev.push(r.key)
+ }
+ .Ok(true)
+}
+// Return a new state only on complete valid draw plan. Source state is not
+// modified; no victim selection can occur via a missing/out-of-range draw.
+pub fn transition(s:State,op:Action,key:u64,weight:u64,draws:Vec<u64>)->Result<Transition,PolicyError>{
+ if draws.len()>512{return .Err(.ResourceLimit)}
+ let a=s.clone();let t=Tape{values:draws.clone(),used:0,ranges:[]};let ev:Vec<u64>=[];let removed:Option<u64>=.None
+ let mode=a.policy.mode
+ if a.policy.max_size!=0{
+  if op==.Insert{
+   if mode==.Count{
+    // Original Count evicts BEFORE testing equality with incoming key.
+    if a.slots.len()==a.policy.max_size{let i=draw(mut t,a.slots.len())?;let v=remove_at(mut a,i)?;ev.push(v.key)}
+    if index(a,key) is .Some(i){a.slots[i].weight=weight}
+    else{if a.slots.len()==256{return .Err(.ResourceLimit)};a.slots.push(Slot{key,weight})}
+   }else{
+    let _=add_weight(mut a,weight)?
+    if index(a,key) is .Some(i){let old=a.slots[i].weight;if old>a.tracked_size{return .Err(.Malformed)};a.tracked_size-=old;a.slots[i].weight=weight}
+    else{if a.slots.len()==256{return .Err(.ResourceLimit)};a.slots.push(Slot{key,weight})}
+    let _=evict_tracked(mut a,mut t,mut ev)?
+   }
+  }else if op==.Update{
+   if index(a,key) is .Some(i){
+    if mode!=.Count{let old=a.slots[i].weight;if old>a.tracked_size{return .Err(.Malformed)};a.tracked_size-=old;let _=add_weight(mut a,weight)?}
+    a.slots[i].weight=weight
+    if mode!=.Count{let _=evict_tracked(mut a,mut t,mut ev)?}
+   }
+  }else if op==.Remove{
+   if index(a,key) is .Some(i){let v=remove_at(mut a,i)?;removed=.Some(v.key)}
+  }else{a.slots=[];a.tracked_size=0}
+ }
+ let weights:Vec<u64>=[];for x in a.slots{weights.push(x.weight)}
+ .Ok(Transition{report:Report{action:op,keys:keys(a),weights,tracked_size:a.tracked_size,evicted:ev,removed,consumed:t.used,ranges:t.ranges.clone()},state:a})
+}

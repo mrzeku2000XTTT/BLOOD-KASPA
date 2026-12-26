@@ -1,0 +1,6 @@
+fn main(){
+ let a=std::env::args().skip(1).collect::<Vec<_>>();let n=|i:usize|a[i].parse::<u64>().unwrap();
+ if a[0]=="builder"{let m=n(1);let b=CachePolicyBuilder::new().bytes_budget(n(2) as usize).max_items(n(3) as usize).min_items(n(4) as usize).unit_bytes(n(5) as usize);let b=match m{0=>b.untracked(),1=>b.tracked_units(),2=>b.tracked_bytes(),_=>panic!()}.downscale(n(6) as u8);print(drawn(||b.build(),n(7) as usize,n(8) as usize));return;}
+ let (p,at)=if a[0]=="network"{(Params{blockrate:Blockrate{target_time_per_block:Bps::<10>::target_time_per_block(),finality_depth:Bps::<10>::finality_depth(),pruning_depth:Bps::<10>::pruning_depth()},pruning_proof_m:PRUNING_PROOF_M,difficulty_window_size:DIFFICULTY_SAMPLED_WINDOW_SIZE as usize,past_median_time_window_size:MEDIAN_TIME_SAMPLED_WINDOW_SIZE as usize},1)}else{assert_eq!(a[0],"custom");let b=n(1);let target=if b==0{2000}else{1000/b};assert_eq!(1000/target,b);(Params{blockrate:Blockrate{target_time_per_block:target,pruning_depth:n(2),finality_depth:n(3)},pruning_proof_m:n(4),difficulty_window_size:n(5) as usize,past_median_time_window_size:n(6) as usize},7)};
+ let s=a[at].parse::<f64>().unwrap();let z=std::array::from_fn(|i|n(at+1+i) as usize);let seed=n(at+8) as usize;let mut perf=PERF_PARAMS;perf.adjust_to_consensus_params(&p);storage(Config{ram_scale:s,params:p,perf},z,seed);
+}

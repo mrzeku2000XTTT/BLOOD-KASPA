@@ -1,0 +1,90 @@
+// Pure pinned Rusty Kaspa cache policy algorithm. Capacities, not memory
+// allocation; explicit layout/draw inputs keep this independent of Rust ABI.
+namespace kaspa.cache_policy
+@derive(Copy,Eq) pub enum Error{Unbounded,UnitRequired,TrackedBytesMaximum,Noise,Overflow,Scale,Layout,Parameter}
+@derive(Copy,Eq) pub enum Mode{Count,TrackedUnits,TrackedBytes}
+@derive(Copy,Eq) pub struct Policy{pub mode:Mode,pub maximum:u64,pub minimum_items:u64}
+@derive(Copy,Eq) pub struct Draws{pub maximum:u64,pub minimum:u64}
+@derive(Copy) pub struct Builder{priv budget:Option<u64>,priv desired:Option<u64>,priv minimum:u64,priv unit:Option<u64>,priv mode:Mode}
+@derive(Copy,Eq) pub struct Perf{pub header_data:u64,pub block_data:u64,pub utxo_set:u64,pub block_window:u64,pub block_threads:u64,pub virtual_threads:u64}
+@derive(Copy,Eq) pub struct Layout{pub hash:u64,pub block_hash_set:u64,pub block_status:u64,pub reachability_data:u64,pub compact_ghostdag:u64,pub compact_header:u64,pub sortable_block:u64}
+@derive(Copy,Eq) pub struct Limits{pub bps:u64,pub pruning:u64,pub finality:u64,pub proof_m:u64,pub difficulty_window:u64,pub median_window:u64}
+pub struct Named{pub name:str,pub policy:Policy}
+pub struct Plan{pub perf:Perf,pub policies:Vec<Named>,pub pruning_size:u64,pub level_minimum:u64,pub smt_branches:u64,pub smt_lanes:u64}
+priv const MAX:u64=18446744073709551615
+priv fn add(a:u64,b:u64)->Result<u64,Error>{if b>MAX-a{.Err(.Overflow)}else{.Ok(a+b)}}
+priv fn mul(a:u64,b:u64)->Result<u64,Error>{if a!=0&&b>MAX/a{.Err(.Overflow)}else{.Ok(a*b)}}
+priv fn min(a:u64,b:u64)->u64{if a<b{a}else{b}}
+priv fn max(a:u64,b:u64)->u64{if a>b{a}else{b}}
+priv fn bounded(v:u64)->Option<u64>{if v==MAX{.None}else{.Some(v)}}
+pub fn builder()->Builder{Builder{budget:.None,desired:.None,minimum:0,unit:.None,mode:.Count}}
+pub fn bytes_budget(b:Builder,v:u64)->Builder{Builder{budget:bounded(v),desired:b.desired,minimum:b.minimum,unit:b.unit,mode:b.mode}}
+pub fn max_items(b:Builder,v:u64)->Builder{Builder{budget:b.budget,desired:bounded(v),minimum:b.minimum,unit:b.unit,mode:b.mode}}
+pub fn min_items(b:Builder,v:u64)->Builder{Builder{budget:b.budget,desired:b.desired,minimum:v,unit:b.unit,mode:b.mode}}
+pub fn unit_bytes(b:Builder,v:u64)->Builder{Builder{budget:b.budget,desired:b.desired,minimum:b.minimum,unit:.Some(v),mode:b.mode}}
+pub fn count(b:Builder)->Builder{Builder{budget:b.budget,desired:b.desired,minimum:b.minimum,unit:b.unit,mode:.Count}}
+pub fn tracked_units(b:Builder)->Builder{Builder{budget:b.budget,desired:b.desired,minimum:b.minimum,unit:b.unit,mode:.TrackedUnits}}
+pub fn tracked_bytes(b:Builder)->Builder{Builder{budget:b.budget,desired:b.desired,minimum:b.minimum,unit:b.unit,mode:.TrackedBytes}}
+priv fn shrink(v:Option<u64>,level:u8)->Option<u64>{if v is .Some(n){.Some(if level>=64{0u64}else{n>>level.to_u64()})}else{.None}}
+pub fn downscale(b:Builder,level:u8)->Builder{Builder{budget:shrink(b.budget,level),desired:shrink(b.desired,level),minimum:b.minimum,unit:b.unit,mode:b.mode}}
+priv fn noise(size:u64,magnitude:u64,draw:u64)->Result<u64,Error>{if draw>15{return .Err(.Noise)};if size==0{return .Ok(0)};add(size,draw*magnitude)}
+priv fn basis(b:Builder)->Result<Policy,Error>{
+ if b.desired.is_none()&&b.budget.is_none(){return .Err(.Unbounded)}
+ if b.mode==.TrackedBytes{if b.desired.is_some(){return .Err(.TrackedBytesMaximum)};let .Some(m)=b.budget else{return .Err(.Unbounded)};return .Ok(Policy{mode:.TrackedBytes,maximum:m,minimum_items:b.minimum})}
+ let desired=if b.desired is .Some(n){n}else{MAX}
+ let clipped=desired
+ if b.budget is .Some(n){let .Some(u)=b.unit else{return .Err(.UnitRequired)};if u==0{return .Err(.UnitRequired)};clipped=min(desired,n/u)}
+ if b.mode==.Count{.Ok(Policy{mode:.Count,maximum:max(clipped,b.minimum),minimum_items:0})}else{.Ok(Policy{mode:.TrackedUnits,maximum:clipped,minimum_items:b.minimum})}
+}
+// Each nonzero field's draw is independent in [0,15]. The pure entry accepts
+// explicit draws for audit; RNG entry consumes draws only for nonzero fields.
+pub fn build(b:Builder,d:Draws)->Result<Policy,Error>{
+ if d.maximum>15||d.minimum>15{return .Err(.Noise)}
+ let x=basis(b)?;let m=if x.mode==.TrackedBytes{512u64}else{1u64}
+ .Ok(Policy{mode:x.mode,maximum:noise(x.maximum,m,d.maximum)?,minimum_items:noise(x.minimum_items,1,d.minimum)?})
+}
+pub fn build_rng(b:Builder,mut rng:std.rand.Rng)->Result<Policy,Error>{
+ let x=basis(b)?;let a=if x.maximum==0{0u64}else{std.rand.Rng.next(mut rng)%16};let c=if x.minimum_items==0{0u64}else{std.rand.Rng.next(mut rng)%16};build(b,Draws{maximum:a,minimum:c})
+}
+pub fn default_perf()->Perf{Perf{header_data:10000,block_data:200,utxo_set:10000,block_window:2000,block_threads:0,virtual_threads:0}}
+pub fn adjust_perf(p:Perf,bps:u64)->Result<Perf,Error>{.Ok(Perf{header_data:p.header_data,block_data:mul(p.block_data,min(10,max(1,bps)))?,utxo_set:p.utxo_set,block_window:p.block_window,block_threads:p.block_threads,virtual_threads:p.virtual_threads})}
+pub fn network_limits(net:kaspa.consensus_params.Network)->Limits{
+ let p=kaspa.consensus_params.parameters(net)
+ Limits{bps:kaspa.consensus_params.bps(p),pruning:p.blockrate.pruning_depth,finality:p.blockrate.finality_depth,proof_m:p.pruning_proof_m,difficulty_window:p.difficulty_window_size,median_window:p.past_median_time_window_size}
+}
+priv fn scaled(n:u64,s:f64)->u64{(n.to_f64()*s).to_u64()}
+priv fn item_policy(limit:u64,budget:u64,unit:u64,lower:u64)->Builder{min_items(unit_bytes(bytes_budget(max_items(builder(),limit),budget),unit),lower)}
+priv fn unit_policy(budget:u64,unit:u64,lower:u64)->Builder{tracked_units(min_items(unit_bytes(bytes_budget(builder(),budget),unit),lower))}
+priv fn byte_policy(budget:u64,lower:u64)->Builder{tracked_bytes(min_items(bytes_budget(builder(),budget),lower))}
+priv fn named(name:str,b:Builder,draws:[Draws],mut out:Vec<Named>)->Result<(),Error>{let i=out.len();if i>=draws.len(){return .Err(.Noise)};out.push(Named{name:name.clone(),policy:build(b,draws[i])?});.Ok(())}
+// Actual pinned storage.rs constructor call order, including multiple builds
+// on a reused builder (each has its own draws). No allocation/opening DB.
+pub fn storage_plan(l:Limits,p:Perf,s:f64,z:Layout,draws:[Draws])->Result<Plan,Error>{
+ if !s.is_finite()||s<0.1||s>10.0{return .Err(.Scale)}
+ if draws.len()!=25{return .Err(.Noise)}
+ for v in [z.hash,z.block_hash_set,z.block_status,z.reachability_data,z.compact_ghostdag,z.compact_header,z.sortable_block]{if v==0||v>65536{return .Err(.Layout)}}
+ if l.pruning==0||l.finality==0||l.proof_m==0||l.difficulty_window==0||l.median_window==0{return .Err(.Parameter)}
+ let pruning=add(l.pruning,l.finality)?;let lower=mul(2,l.proof_m)?
+ let daa=item_policy(l.pruning,scaled(30000000,s),add(z.hash,z.block_hash_set)?,0)
+ let status=item_policy(pruning,scaled(30000000,s),add(z.hash,z.block_status)?,0)
+ let reach=item_policy(pruning,scaled(100000000,s),add(z.hash,z.reachability_data)?,0)
+ let gdcompact=item_policy(pruning,scaled(15000000,s),add(z.hash,z.compact_ghostdag)?,lower)
+ let hcompact=item_policy(pruning,scaled(5000000,s),add(z.hash,z.compact_header)?,0)
+ let parents=unit_policy(scaled(80000000,s),z.hash,lower);let children=unit_policy(scaled(20000000,s),z.hash,lower)
+ let reachsets=unit_policy(scaled(100000000,s),z.hash,0)
+ let difficulty=item_policy(p.block_window,scaled(200000000,s),mul(l.difficulty_window,z.sortable_block)?,0)
+ let median=item_policy(p.block_window,scaled(200000000,s),mul(l.median_window,z.sortable_block)?,0)
+ let gd=byte_policy(scaled(80000000,s),lower);let headers=byte_policy(scaled(80000000,s),0)
+ let diffs=byte_policy(scaled(40000000,s),0);let block=max_items(builder(),p.block_data);let header=max_items(builder(),p.header_data);let utxo=max_items(builder(),p.utxo_set)
+ let tx=byte_policy(scaled(40000000,s),0);let acceptance=byte_policy(scaled(40000000,s),0);let past=max_items(builder(),1024)
+ let out:Vec<Named>=[]
+ named("statuses",status,draws,mut out)?;named("relations_parents",downscale(parents,0),draws,mut out)?;named("relations_children",downscale(children,0),draws,mut out)?
+ named("reachability_data",reach,draws,mut out)?;named("reachability_sets",reachsets,draws,mut out)?;named("reachability_relations_parents",parents,draws,mut out)?;named("reachability_relations_children",children,draws,mut out)?
+ named("ghostdag",downscale(gd,0),draws,mut out)?;named("ghostdag_compact",downscale(gdcompact,0),draws,mut out)?;named("daa_excluded",daa,draws,mut out)?
+ named("headers",headers,draws,mut out)?;named("headers_compact",hcompact,draws,mut out)?;named("depth",header,draws,mut out)?;named("selected_chain",header,draws,mut out)?
+ named("past_pruning_points",past,draws,mut out)?;named("pruning_meta",utxo,draws,mut out)?;named("pruning_samples",header,draws,mut out)?
+ named("block_transactions",tx,draws,mut out)?;named("utxo_diffs",diffs,draws,mut out)?;named("utxo_multisets",block,draws,mut out)?;named("acceptance_data",acceptance,draws,mut out)?
+ named("difficulty_window",difficulty,draws,mut out)?;named("median_time_window",median,draws,mut out)?;named("virtual_utxo",utxo,draws,mut out)?;named("smt_metadata",header,draws,mut out)?
+ .Ok(Plan{perf:p,policies:move out,pruning_size:pruning,level_minimum:lower,smt_branches:scaled(500000,s),smt_lanes:scaled(100000,s)})
+}
+pub fn network_plan(net:kaspa.consensus_params.Network,ram:f64,layout:Layout,draws:[Draws])->Result<Plan,Error>{let l=network_limits(net);let p=adjust_perf(default_perf(),l.bps)?;storage_plan(l,p,ram,layout,draws)}

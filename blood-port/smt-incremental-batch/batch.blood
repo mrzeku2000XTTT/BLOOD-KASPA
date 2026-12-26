@@ -1,0 +1,163 @@
+// Original sparse-Merkle SLO compute_root_update and per-block immutable
+// versioned write batch. No storage capability, network or status authority.
+namespace kaspa.smt_incremental
+pub const MAX_LANES:u64=64
+pub const MAX_NODES:u64=16384
+pub struct Lane {key:Vec<u8>,tip:Vec<u8>,score:u64}
+pub struct Edit {key:Vec<u8>,tip:Option<Vec<u8>>}
+pub struct BranchChange {depth:u64,key:Vec<u8>,value:Vec<u8>}
+pub struct Row {key:Vec<u8>,value:Vec<u8>}
+pub struct Tree {priv score:u64,priv nodes:Vec<BranchChange>,priv lanes:Vec<Lane>,priv root:Vec<u8>}
+pub struct Build {priv next:Tree,priv rows:Vec<Row>,priv changes:Vec<BranchChange>,priv updated:Vec<Vec<u8>>,priv structural:Vec<Vec<u8>>,priv max_depth:u64}
+@derive(Copy,Eq) pub enum Error {Bounds,Malformed,Duplicate,Root,WrongVersion,Inconsistent}
+priv struct Leaf {key:Vec<u8>,hash:Vec<u8>}
+priv fn cp(v:[u8])->Vec<u8>{let r:Vec<u8>=[];for b in v{r.push(b)};r}
+priv fn zero()->Vec<u8>{Vec.filled(32,0u8)}
+priv fn b3(tag:[u8],m:[u8])->Vec<u8>{let k:[u8;32]=[0u8;32];for i in 0..tag.len(){k[i]=tag[i]};cp(std.hash.blake3_keyed(k,m))}
+priv fn pair(tag:[u8],a:[u8],b:[u8])->Vec<u8>{let m=cp(a);m.push_bytes(b);b3(tag,m)}
+priv fn em()->Vec<Vec<u8>>{let v:Vec<Vec<u8>>=[zero()];for i in 1..257{v.push(pair(b"SeqCommitActiveNode",v[i-1],v[i-1]))};v}
+priv fn le(mut b:Vec<u8>,v:u64){for j in 0..8{b.push(((v>>(8*j))&255).to_u8())}}
+priv fn rev(mut b:Vec<u8>,s:u64){let v=std.u64.MAX-s;for j in 0..8{b.push(((v>>(8*(7-j)))&255).to_u8())}}
+priv fn lane_hash(l:Lane)->Vec<u8>{let b=l.tip.clone();le(mut b,l.score);b3(b"SeqCommitActiveLeaf",b)}
+priv fn bit(k:[u8],d:u64)->bool{(k[d/8]&(128u8>>(d%8).to_u8()))!=0}
+priv fn prefix(k:[u8],d:u64)->Vec<u8>{let b=cp(k);let i=d/8;if d%8!=0{b[i]&=(255u8<<(8-d%8).to_u8());i+=1};for j in i..32{b[j]=0};b}
+priv fn child_key(k:[u8],d:u64,right:bool)->Vec<u8>{let b=cp(k);if right{b[d/8]|=128u8>>(d%8).to_u8()};b}
+priv fn lex(a:[u8],b:[u8])->std.Ordering{let n=if a.len()<b.len(){a.len()}else{b.len()};for j in 0..n{if a[j]<b[j]{return .Less};if a[j]>b[j]{return .Greater}};if a.len()<b.len(){return .Less};if a.len()>b.len(){return .Greater};.Equal}
+priv fn cmp_leaf(a:Leaf,b:Leaf)->std.Ordering{lex(a.key,b.key)}
+priv fn cmp_lane(a:Lane,b:Lane)->std.Ordering{lex(a.key,b.key)}
+priv fn cmp_edit(a:Edit,b:Edit)->std.Ordering{lex(a.key,b.key)}
+priv fn cmp_key(a:Vec<u8>,b:Vec<u8>)->std.Ordering{lex(a,b)}
+priv fn cmp_nodes(a:BranchChange,b:BranchChange)->std.Ordering{if a.depth<b.depth{return .Less};if a.depth>b.depth{return .Greater};lex(a.key,b.key)}
+priv fn locate(v:[BranchChange],d:u64,k:[u8])->Option<u64>{for j in 0..v.len(){if v[j].depth==d&&v[j].key==k{return .Some(j)}};.None}
+priv fn read_node(store:[BranchChange],changes:[BranchChange],d:u64,k:[u8])->Vec<u8>{if locate(changes,d,k) is .Some(i){return changes[i].value.clone()};if locate(store,d,k) is .Some(i){return store[i].value.clone()};[]}
+priv fn put(mut changes:Vec<BranchChange>,d:u64,k:[u8],v:[u8])->bool{let r=BranchChange{depth:d,key:cp(k),value:cp(v)};if locate(changes,d,k) is .Some(i){changes[i]=r;return true};if changes.len()>=MAX_NODES{return false};changes.push(r);true}
+priv fn record(mut c:Vec<BranchChange>,d:u64,k:[u8],old:[u8],new:[u8])->bool{if old==new{return true};put(mut c,d,k,new)}
+priv fn collapse(k:[u8],h:[u8])->Vec<u8>{if h==zero(){return []};let r=cp(k);r.push_bytes(h);r}
+priv fn contribution(empty:[Vec<u8>],n:[u8],d:u64)->Option<Vec<u8>>{
+ if n.len()==0{return .Some(empty[255-d].clone())};if n.len()==32{return .Some(cp(n))};if n.len()==64{return .Some(pair(b"SeqCommitActiveCollapsedNode",n[0..32],n[32..64]))};.None
+}
+priv fn merged(empty:[Vec<u8>],l:[u8],r:[u8],d:u64)->Option<Vec<u8>>{
+ if l.len()==0&&r.len()==0{return .Some([])}
+ if l.len()==64&&r.len()==0{return .Some(cp(l))}
+ if r.len()==64&&l.len()==0{return .Some(cp(r))}
+ let a=contribution(empty,l,d)?;let b=contribution(empty,r,d)?;.Some(pair(b"SeqCommitActiveNode",a,b))
+}
+// Direct original compute_subtree SLO algorithm: normalized old singleton,
+// exact leaf-parent special case, sibling reads, forced promotion tombstones.
+priv fn subtree(store:[BranchChange],mut changes:Vec<BranchChange>,empty:[Vec<u8>],updates:[Leaf],depth:u64)->Option<Vec<u8>>{
+ if updates.len()==0||depth>=256{return .None}
+ let k=prefix(updates[0].key,depth);let prior=read_node(store,changes,depth,k)
+ if updates.len()==1&&prior.len()==0{
+  let x=collapse(updates[0].key,updates[0].hash);if !record(mut changes,depth,k,prior,x){return .None};return .Some(x)
+ }
+ if updates.len()==1&&prior.len()==64&&updates[0].key==prior[0..32]{
+  let x=collapse(updates[0].key,updates[0].hash);if !record(mut changes,depth,k,prior,x){return .None};return .Some(x)
+ }
+ let write_old=prior.clone();let us:Vec<Leaf>=[]
+ if prior.len()==64{
+  write_old=[]
+  let found=false;for u in updates{if u.key==prior[0..32]{found=true};us.push(u.clone())}
+  if !found{us.push(Leaf{key:cp(prior[0..32]),hash:cp(prior[32..64])});us.sort_by(cmp_leaf)}
+ }else{for u in updates{us.push(u.clone())}}
+ let split:u64=0;while split<us.len()&&!bit(us[split].key,depth){split+=1}
+ let l:Vec<u8>=[];let r:Vec<u8>=[]
+ if depth==255{
+  if us.len()>2{return .None}
+  if split>0{l=collapse(us[0].key,us[0].hash)}
+  if split<us.len(){r=collapse(us[split].key,us[split].hash)}
+ }else{
+  l=if split==0{read_node(store,changes,depth+1,child_key(k,depth,false))}else{subtree(store,mut changes,empty,us[0..split],depth+1)?}
+  r=if split==us.len(){read_node(store,changes,depth+1,child_key(k,depth,true))}else{subtree(store,mut changes,empty,us[split..us.len()],depth+1)?}
+ }
+ let x=merged(empty,l,r,depth)?
+ if depth<255&&x.len()==64{if !put(mut changes,depth+1,child_key(k,depth,bit(x[0..32],depth)),[]){return .None}}
+ if !record(mut changes,depth,k,write_old,x){return .None}
+ .Some(x)
+}
+priv fn root_node(empty:[Vec<u8>],n:[u8])->Option<Vec<u8>>{if n.len()==0{return .Some(empty[256].clone())};if n.len()==32{return .Some(cp(n))};if n.len()==64{return .Some(pair(b"SeqCommitActiveCollapsedNode",n[0..32],n[32..64]))};.None}
+priv fn calculate(store:[BranchChange],root:[u8],empty:[Vec<u8>],updates:[Leaf])->Option<(Vec<u8>,Vec<BranchChange>)>{
+ if updates.len()==0{return .Some((cp(root),[]))}
+ let c:Vec<BranchChange>=[];let n=subtree(store,mut c,empty,updates,0)?;c.sort_by(cmp_nodes);.Some((root_node(empty,n)?,c))
+}
+priv fn apply(store:[BranchChange],changes:[BranchChange])->Option<Vec<BranchChange>>{
+ let n:Vec<BranchChange>=[];for x in store{if locate(changes,x.depth,x.key).is_none(){n.push(x.clone())}}
+ for x in changes{if x.value.len()!=0{n.push(x.clone())}}
+ if n.len()>MAX_NODES{return .None};n.sort_by(cmp_nodes);.Some(n)
+}
+priv fn reconstruct(lanes:[Lane],empty:[Vec<u8>])->Option<(Vec<u8>,Vec<BranchChange>)>{
+ let leaves:Vec<Leaf>=[];for l in lanes{let h=lane_hash(l);if h==zero(){return .None};leaves.push(Leaf{key:l.key.clone(),hash:h})};leaves.sort_by(cmp_leaf)
+ let (root,c)=calculate([],empty[256],empty,leaves)?;.Some((root,apply([],c)?))
+}
+pub fn from_lanes(score:u64,lanes:[Lane],expected_root:[u8])->Result<Tree,Error>{
+ if lanes.len()>MAX_LANES{return .Err(.Bounds)};if expected_root.len()!=32{return .Err(.Malformed)}
+ let v:Vec<Lane>=[];for l in lanes{if l.key.len()!=32||l.tip.len()!=32||l.score>score{return .Err(.Malformed)};v.push(l.clone())};v.sort_by(cmp_lane)
+ for j in 1..v.len(){if v[j-1].key==v[j].key{return .Err(.Duplicate)}}
+ let e=em();let .Some((root,nodes))=reconstruct(v,e) else{return .Err(.Bounds)};if root!=expected_root{return .Err(.Root)}
+ .Ok(Tree{score:score,nodes:nodes,lanes:v,root:root})
+}
+pub fn empty()->Tree{let e=em();Tree{score:0,nodes:[],lanes:[],root:e[256].clone()}}
+pub fn tree_root(t:Tree)->Vec<u8>{t.root.clone()}
+pub fn tree_lanes(t:Tree)->Vec<Lane>{t.lanes.clone()}
+pub fn tree_nodes(t:Tree)->Vec<BranchChange>{t.nodes.clone()}
+priv fn touch_index(edits:[Edit],k:[u8])->Option<u64>{for j in 0..edits.len(){if edits[j].key==k{return .Some(j)}};.None}
+priv fn same_nodes(a:[BranchChange],b:[BranchChange])->bool{if a.len()!=b.len(){return false};for j in 0..a.len(){if a[j].depth!=b[j].depth||a[j].key!=b[j].key||a[j].value!=b[j].value{return false}};true}
+// Build's final independently reconstructed canonical full map is an
+// additional bounded integrity check. Rejects any stale/ambiguous branch
+// (including artificial key pairs colliding through depth 255 if original
+// leaf-parent update lacks the unchanged sibling). No guessed replacement.
+pub fn build(t:Tree,blue:u64,block:[u8],input:[Edit],expected_root:Option<Vec<u8>>)->Result<Build,Error>{
+ if blue<=t.score{return .Err(.WrongVersion)};if block.len()!=32||block==zero(){return .Err(.Malformed)};if input.len()>MAX_LANES{return .Err(.Bounds)}
+ let edits:Vec<Edit>=[];for x in input{if x.key.len()!=32{return .Err(.Malformed)};if x.tip is .Some(v){if v.len()!=32{return .Err(.Malformed)}};if touch_index(edits,x.key) is .Some(j){edits[j]=x.clone()}else{edits.push(x.clone())}};edits.sort_by(cmp_edit)
+ let lanes:Vec<Lane>=[];for l in t.lanes{if touch_index(edits,l.key).is_none(){lanes.push(l.clone())}}
+ let leaves:Vec<Leaf>=[];let updated:Vec<Vec<u8>>=[];let structural:Vec<Vec<u8>>=[]
+ for x in edits{if x.tip is .Some(v){let l=Lane{key:x.key.clone(),tip:v.clone(),score:blue};let h=lane_hash(l);if h==zero(){return .Err(.Malformed)};leaves.push(Leaf{key:x.key.clone(),hash:h});lanes.push(l);updated.push(x.key.clone())}else{leaves.push(Leaf{key:x.key.clone(),hash:zero()});structural.push(x.key.clone())}}
+ if lanes.len()>MAX_LANES{return .Err(.Bounds)};lanes.sort_by(cmp_lane)
+ let e=em();let .Some((r,c))=calculate(t.nodes,t.root,e,leaves) else{return .Err(.Bounds)}
+ let .Some(n)=apply(t.nodes,c) else{return .Err(.Bounds)}
+ let .Some((canonical,cn))=reconstruct(lanes,e) else{return .Err(.Bounds)}
+ if r!=canonical||!same_nodes(n,cn){return .Err(.Inconsistent)}
+ if expected_root is .Some(ex){if ex.len()!=32||ex!=r{return .Err(.Root)}}
+ let max:u64=0;let promoted:Vec<Vec<u8>>=[];let rows:Vec<Row>=[]
+ for x in c{if x.depth>max{max=x.depth};let k:Vec<u8>=[71,x.depth.to_u8()];k.push_bytes(x.key);rev(mut k,blue);k.push_bytes(block);rows.push(Row{key:k,value:x.value.clone()})
+  if x.value.len()==64{let lane=cp(x.value[0..32]);if touch_index(edits,lane).is_none()&&!promoted.contains(lane){promoted.push(lane)}}
+ }
+ for x in edits{if x.tip is .Some(v){let k:Vec<u8>=[73];k.push_bytes(x.key);rev(mut k,blue);k.push_bytes(block);rows.push(Row{key:k,value:v.clone()})}}
+ promoted.sort_by(cmp_key);for k in promoted{structural.push(k.clone())}
+ for kind in 0..2{let keys=if kind==0{updated.clone()}else{structural.clone()};if keys.len()>0{let k:Vec<u8>=[74];rev(mut k,blue);k.push(kind.to_u8());k.push_bytes(block);let v:Vec<u8>=[max.to_u8()];for id in keys{v.push_bytes(id)};rows.push(Row{key:k,value:v})}}
+ .Ok(Build{next:Tree{score:blue,nodes:n,lanes:lanes,root:r},rows:rows,changes:c,updated:updated,structural:structural,max_depth:max})
+}
+pub fn next(b:Build)->Tree{b.next.clone()}
+pub fn rows(b:Build)->Vec<Row>{b.rows.clone()}
+pub fn changes(b:Build)->Vec<BranchChange>{b.changes.clone()}
+pub fn updated(b:Build)->Vec<Vec<u8>>{b.updated.clone()}
+pub fn structural(b:Build)->Vec<Vec<u8>>{b.structural.clone()}
+pub fn max_depth(b:Build)->u64{b.max_depth}
+// Per-block metadata key and original fixed 72B bincode field order.
+// This codec is data-only; external values are never status authority.
+pub fn metadata_row(block:[u8],payload:[u8],count:u64,shortcut:[u8])->Option<Row>{
+ if block.len()!=32||block==zero()||payload.len()!=32||shortcut.len()!=32||count>MAX_LANES{return .None}
+ let k:Vec<u8>=[76];k.push_bytes(block);let v=cp(payload);le(mut v,count);v.push_bytes(shortcut);.Some(Row{key:k,value:v})
+}
+// Derive changed lanes directly from two complete qualified snapshots. Old
+// unchanged entries retain their original scores; newly created or changed
+// tips must have exactly the requested block blue score. Absent old lanes
+// become expirations. No caller-supplied edit or branch witness is trusted.
+// Pure computational bridge only: external callers still must independently
+// establish transaction acceptance, lane history, and predecessor authority.
+pub fn from_transition(t:Tree,blue:u64,block:[u8],after:[Lane],expected_root:[u8])->Result<Build,Error>{
+ if after.len()>MAX_LANES{return .Err(.Bounds)};if blue<=t.score{return .Err(.WrongVersion)}
+ let desired:Vec<Lane>=[];for l in after{if l.key.len()!=32||l.tip.len()!=32||l.score>blue{return .Err(.Malformed)};desired.push(l.clone())};desired.sort_by(cmp_lane)
+ for i in 1..desired.len(){if desired[i-1].key==desired[i].key{return .Err(.Duplicate)}}
+ let edits:Vec<Edit>=[]
+ for l in desired{
+  let old:Option<Lane>=for x in t.lanes{if x.key==l.key{break .Some(x.clone())}}else{.None}
+  let changed=true;if old is .Some(x){changed=x.tip!=l.tip||x.score!=l.score}
+  if changed{if l.score!=blue{return .Err(.WrongVersion)};edits.push(Edit{key:l.key.clone(),tip:.Some(l.tip.clone())})}
+ }
+ for l in t.lanes{let keep=false;for x in desired{if x.key==l.key{keep=true}};if !keep{edits.push(Edit{key:l.key.clone(),tip:.None})}}
+ let r=build(t,blue,block,edits,.Some(cp(expected_root)))
+ let .Ok(b)=r else{if r is .Err(e){return .Err(e)};return .Err(.Inconsistent)}
+ let got=tree_lanes(next(b));if got.len()!=desired.len(){return .Err(.Inconsistent)}
+ for i in 0..got.len(){if got[i].key!=desired[i].key||got[i].tip!=desired[i].tip||got[i].score!=desired[i].score{return .Err(.Inconsistent)}}
+ .Ok(b.clone())
+}

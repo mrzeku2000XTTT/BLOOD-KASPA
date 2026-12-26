@@ -1,0 +1,63 @@
+// Thin additive integration: existing private sampled Book payloads only.
+// No duplicate DAA, PMT, membership code or cache payload store.
+namespace kaspa.varying_window
+@derive(Copy,Eq)pub enum PolicyBridgeError{Binding,Bounds,Window,Policy,MissingDraw(u64,u64),InvalidDraw(u64,u64)}
+pub struct PolicyBank{priv pin:Vec<u8>,priv kind:CacheKind,priv state:kaspa.window_policy.State}
+pub struct PolicyWindowReport{pub window:CacheReport,pub eviction:kaspa.window_policy.Report,pub current_authority:bool}
+priv fn bank_roster(b:Book,k:CacheKind)->Vec<u64>{
+ let v:Vec<u64>=[];let entries=if k==.Daa{b.daa.clone()}else{b.pmt.clone()}
+ for e in entries{v.push(e.owner)}
+ v.sort();v
+}
+priv fn bank_matches(s:Source,b:Book,p:PolicyBank)->bool{
+ if !matching(s,b)||p.pin!=s.pin{return false}
+ let q=kaspa.window_policy.state_policy(p.state);if q.mode!=.Count||q.max_size>b.limit||q.max_size>128{return false}
+ let want=kaspa.window_policy.keys(p.state);want.sort()
+ want==bank_roster(b,p.kind)
+}
+// Book is sized to the larger count, but each policy bank can have its
+// own smaller count. Actual larger policy is explicitly unsupported.
+pub fn open_policy_bank(s:Source,b:Book,k:CacheKind,p:kaspa.window_policy.Policy)->Result<PolicyBank,PolicyBridgeError>{
+ if !matching(s,b)||bank_roster(b,k).len()!=0{return .Err(.Binding)}
+ if p.mode!=.Count||p.max_size>b.limit||p.max_size>128{return .Err(.Bounds)}
+ let .Ok(state)=kaspa.window_policy.empty(p)else{return .Err(.Policy)}
+ .Ok(PolicyBank{pin:s.pin.clone(),kind:k,state})
+}
+pub fn policy_bank_keys(p:PolicyBank)->Vec<u64>{kaspa.window_policy.keys(p.state)}
+priv fn map_error(e:kaspa.window_policy.PolicyError)->PolicyBridgeError{
+ match e{.MissingDraw(a,b)=>.MissingDraw(a,b),.InvalidDraw(a,b)=>.InvalidDraw(a,b),_=>.Policy}
+}
+priv fn remove_kind(mut b:Book,k:CacheKind,row:u64){
+ if k==.Daa{prune_bank(mut b.daa,row)}else{prune_bank(mut b.pmt,row)}
+}
+// Derive real sampled membership with existing service. Compute exact
+// policy victim before applying to cloned in-memory bank payloads. Missing
+// draw or mismatched roster leaves both supplied states unchanged.
+pub fn policy_precache(s:Source,mut b:Book,mut p:PolicyBank,row:u64,draws:Vec<u64>)->Result<PolicyWindowReport,PolicyBridgeError>{
+ if !bank_matches(s,b,p){return .Err(.Binding)}
+ let .Ok(t)=derive_sampled(s,b,row,p.kind)else{return .Err(.Window)}
+ let r=cached_report(t)
+ let result=kaspa.window_policy.transition(p.state,.Insert,row,r.rows.len(),draws)
+ let .Ok(change)=result else{let .Err(e)=result else{return .Err(.Policy)};return .Err(map_error(e))}
+ let rep=kaspa.window_policy.transition_report(change);let q=p.clone();q.state=kaspa.window_policy.next_state(change)
+ let book=b.clone();for victim in rep.evicted{remove_kind(mut book,p.kind,victim)}
+ if kaspa.window_policy.state_policy(q.state).max_size!=0{
+  let .Ok(_)=save(s,mut book,t)else{return .Err(.Binding)}
+ }
+ if !bank_matches(s,book,q){return .Err(.Binding)}
+ b=book;p=q
+ .Ok(PolicyWindowReport{window:r,eviction:rep.clone(),current_authority:false})
+}
+// Original pruning invalidates both kinds irrespective of retention.
+// In-memory conditional cache update only, never physical pruning.
+pub fn policy_invalidate_both(s:Source,mut b:Book,mut d:PolicyBank,mut p:PolicyBank,row:u64)->Result<bool,PolicyBridgeError>{
+ if !bank_matches(s,b,d)||!bank_matches(s,b,p)||d.kind!=.Daa||p.kind!=.Pmt{return .Err(.Binding)}
+ let .Ok(a)=kaspa.window_policy.transition(d.state,.Remove,row,0,[])else{return .Err(.Policy)}
+ let .Ok(c)=kaspa.window_policy.transition(p.state,.Remove,row,0,[])else{return .Err(.Policy)}
+ let nd=d.clone();nd.state=kaspa.window_policy.next_state(a)
+ let np=p.clone();np.state=kaspa.window_policy.next_state(c)
+ let next=b.clone()
+ let .Ok(existed)=invalidate_cached_owner(s,mut next,row)else{return .Err(.Binding)}
+ if !bank_matches(s,next,nd)||!bank_matches(s,next,np){return .Err(.Binding)}
+ b=next;d=nd;p=np;.Ok(existed)
+}

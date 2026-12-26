@@ -1,0 +1,101 @@
+namespace kaspa.archive_live_smt_client
+priv fn read(path:str)->Option<Vec<u8>> needs {std.sys.Fs}{
+    if path.len()==0||path.len()>2048{return .None};let .Ok(x)=try std.sys.Fs.read_regular_bounded_nofollow(path,kaspa.archive_smt_complete.MAX_SOURCE) else{return .None}
+    let a:Vec<u8>=[];a.push_bytes(x.view_of());.Some(move a)
+}
+priv fn mark(s:str) needs {std.sys.Stdio} fails {std.sys.IoError}{std.sys.Stdio.write_out(s)?}
+priv fn hex(a:[u8])->str{let b=std.text.Builder.new();for x in a{b.push_hex(x.to_u64(),2,.Lower)};b.finish()}
+priv fn now()->u64 needs {std.sys.Clock}{std.sys.Clock.now()/1000000}
+priv fn recv(mut ch:grpc.Channel,rx:grpc.CallReceiver)->Vec<u8> needs {std.sys.Net,std.sys.Poll,std.sys.Clock} fails {grpc.Status}{let .Some(r)=grpc.Channel.recv(mut ch,rx)? else{fail grpc.Status.internal("archive stream ended early")};move r}
+priv fn handshake(mut ch:grpc.Channel,tx:grpc.CallSender,rx:grpc.CallReceiver,p:u32)->bool needs {std.sys.Net,std.sys.Poll,std.sys.Clock} fails {grpc.Status}{
+    let .Some(v)=kaspa.archive_smt_complete.version(p,false,std.sys.Clock.wall().ns/1000000) else{return false};grpc.Channel.send(mut ch,tx,v)?
+    let vv=false;let aa=false
+    for i in 0..2{
+        let .Some(m)=kaspa.peerhandshake.decode_message(recv(mut ch,rx)?) else{return false}
+        if m is .Version(r){if vv||!kaspa.archive_smt_complete.gate(r,true,p){return false};vv=true;grpc.Channel.send(mut ch,tx,kaspa.peerhandshake.encode_verack())?}
+        else if m is .Verack{if aa{return false};aa=true}else{return false}
+    }
+    if !vv||!aa||!(kaspa.peerhandshake.decode_message(recv(mut ch,rx)?) is .Some(.Ready)){return false}
+    grpc.Channel.send(mut ch,tx,kaspa.peerhandshake.encode_ready())?
+    if recv(mut ch,rx)?!=kaspa.archive_smt_complete.ping(false,kaspa.archive_smt_complete.CHALLENGE){return false};grpc.Channel.send(mut ch,tx,kaspa.archive_smt_complete.ping(true,kaspa.archive_smt_complete.CHALLENGE))?;true
+}
+priv struct Capture{raw:Vec<u8>,count:u64}
+priv fn begin_capture()->Capture{let b:Vec<u8>=[];b.push_bytes(b"KBAWHSM1");b.push_bytes([203,1,0,0]);Capture{raw:move b,count:0}}
+priv fn append_event(mut c:Capture,recv:bool,raw:[u8])->bool{
+    if c.count>=459||raw.len()==0||raw.len()>262144||c.raw.len()>342069||raw.len()+5>342069-c.raw.len(){return false}
+    c.raw.push(if recv{1}else{0});for i in 0..4{c.raw.push(((raw.len()>>(8*i))&255).to_u8())};c.raw.push_bytes(raw);c.count+=1;true
+}
+priv fn send(mut ch:grpc.Channel,tx:grpc.CallSender,m:kaspa.peerstream.Envelope,mut c:Capture) needs {std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Stdio} fails {grpc.Status,std.sys.IoError}{
+    let .Some(w)=kaspa.archive_smt_complete.encode(m) else{fail grpc.Status.internal("archive request encode")}
+    grpc.Channel.send(mut ch,tx,w)?
+    if !append_event(mut c,false,w){fail grpc.Status.resource_exhausted("live receipt bound")}
+    mark("EVENT send ${hex(w)}\n")?
+}
+priv struct Received{review:kaspa.archive_smt_complete.Review,raw:Vec<u8>}
+priv enum Outcome{Complete(Received),Refused,Failed}
+priv fn transcript(mut ch:grpc.Channel,tx:grpc.CallSender,rx:grpc.CallReceiver,plan:kaspa.archive_smt_complete.Prepared,mode:str)->Outcome needs {std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Stdio,std.sys.Process} fails {grpc.Status,std.sys.IoError}{
+    let a=kaspa.archive_smt_complete.start(plan,now());let state=a.state;let c=begin_capture()
+    send(mut ch,tx,a.request,mut c)?
+    for i in 0..480{
+        let raw=recv(mut ch,rx)?
+        if !append_event(mut c,true,raw){return .Failed};mark("EVENT recv ${hex(raw)}\n")?
+        let v=kaspa.archive_smt_complete.consume(mut state,raw,now())
+        if v is .Err(_){
+            if mode=="tamper"&&kaspa.archive_smt_complete.crypto_rejected(state)&&kaspa.archive_smt_complete.review(state).is_none(){
+                grpc.Channel.release(mut ch,rx);mark("ARCHIVE SMT CRYPTO PROOFMISMATCH REFUSED no_ordinary=true no_state=true\n")?;return .Refused
+            }
+            std.sys.Stdio.eprintln("live archive SMT complete IBD refused frame ${i}");return .Failed
+        }
+        let .Ok(next)=v else{return .Failed}
+        if next is .Some(q){
+            if q.payload_field==59&&(mode=="skip"||mode=="wrongpoint"){
+                let bad=if mode=="skip"{kaspa.archive_smt_complete.first_locator()}else{let .Some(w)=kaspa.archive_smt_complete.bad_smt_request() else{return .Failed};w}
+                send(mut ch,tx,bad,mut c)?
+                let e:Option<grpc.Status>=try{let _=grpc.Channel.recv(mut ch,rx)?;.None}catch{err=>.Some(err)}
+                grpc.Channel.release(mut ch,rx)
+                let .Some(x)=e else{return .Failed};if x.code!=.InvalidArgument||kaspa.archive_smt_complete.review(state).is_some(){return .Failed}
+                mark("ARCHIVE SMT GATE REFUSED mode=${mode} no_ordinary=true no_state=true\n")?;return .Refused
+            }
+            send(mut ch,tx,q,mut c)?
+        }
+        if kaspa.archive_smt_complete.phase(state) is .Done{break}
+    }
+    let .Some(r)=kaspa.archive_smt_complete.review(state) else{return .Failed}
+    if c.count!=459||c.raw.len()!=342069{return .Failed}
+    let x=kaspa.archive_smt_complete.report(r)
+    if !x.actual_smt_checked||x.app_events!=459||x.original_app_events!=456||x.smt_app_events!=3||x.smt_lanes!=1||x.current_admission||x.pmt_complete||x.state_applied{return .Failed}
+    grpc.Channel.half_close(mut ch,tx)?;let done=grpc.Channel.recv(mut ch,rx)?;grpc.Channel.release(mut ch,rx)
+    if done.is_some(){return .Failed}
+    mark("LIVE SMT WIRE COMPLETE actual_events=459 raw_bytes=342069 smt_root=${hex(x.smt_root)} shortcut=${hex(x.shortcut)} PID ${std.sys.Process.pid()}\n")?
+    .Complete(Received{review:move r,raw:c.raw.clone()})
+}
+priv fn exchange(mut ch:grpc.Channel,mode:str,plan:kaspa.archive_smt_complete.Prepared)->Outcome needs {std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Stdio,std.sys.Process} fails {grpc.Status,std.sys.IoError}{
+    let pair=grpc.Channel.bidi_stream(mut ch,kaspa.archive_smt_complete.PATH,grpc.CallOptions.default().with_timeout_ms(300000))?;let tx=pair.0;let rx=pair.1
+    if !handshake(mut ch,tx,rx,11)?{return .Failed};mark("ARCHIVE HANDSHAKE protocol=11 matched_pong=true\n")?;transcript(mut ch,tx,rx,plan,mode)?
+}
+priv fn port_arg(s:str)->Option<u16>{if s.len()==0||s.len()>5{return .None};let n:u64=0;for i in 0..s.len(){let c=s.byte(i);if c<48||c>57{return .None};n=n*10+(c-48).to_u64()};if n<1024||n>65535{return .None};.Some(n.to_u16())}
+priv struct SourceFiles{archive:str,plan_path:str,headers:str,meta:str,local:str,proof_prefix:str,state_prefix:str}
+priv fn run(port:u16,mode:str,files:SourceFiles)->u8 needs {std.sys.Fs,std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Random,http.HostLookup,std.sys.Stdio,std.sys.Process} fails {std.sys.IoError}{
+    let .Some(a)=read(files.archive) else{return 3};let .Some(b)=read(files.plan_path) else{return 3};let .Some(h)=read(files.headers) else{return 3};let .Some(m)=read(files.meta) else{return 3};let .Some(local)=read(files.local) else{return 3}
+    if !kaspa.archive_complete.live_local_ok(local)||files.proof_prefix==files.state_prefix||files.proof_prefix.len()==0||files.state_prefix.len()==0{std.sys.Stdio.eprintln("live original local complement or durable paths refused");return 2}
+    let .Ok(plan)=kaspa.archive_smt_complete.prepare(a,b,h,m) else{std.sys.Stdio.eprintln("independent archive authority refused");return 2}
+    let ch:grpc.Channel=try{let cfg=grpc.ChannelConfig.cleartext("127.0.0.1",port)?.with_private_ips().with_connect_timeout_ms(2000).with_default_timeout_ms(300000).with_envelope_limits(grpc.EnvelopeLimits{max_send_message_bytes:kaspa.archive_smt_complete.LIMIT,max_recv_message_bytes:kaspa.archive_smt_complete.LIMIT}).with_queue_limits(128,4194304);grpc.Channel.open(move cfg)?}catch{e=>{std.sys.Stdio.eprintln("archive channel: $e");return 1}}
+    let result=try{exchange(mut ch,mode,plan)?}catch{grpc.Status{message,..}=>{std.sys.Stdio.eprintln("archive exchange: ${message}");.Failed},_=>{std.sys.Stdio.eprintln("archive exchange IO failure");.Failed}}
+    grpc.Channel.close(move ch)
+    if result is .Refused{if mode=="full"{return 1};mark("LIVE REFUSED PID ${std.sys.Process.pid()}\n")?;return 0}
+    let .Complete(r)=result else{return 1}
+    if mode!="full"{return 1}
+    // The full wire transcript and opaque validated review remain directly in
+    // THIS running native process. Never open a transcript file, no subprocess.
+    let x=kaspa.archive_complete.apply_live_smt(r.review,r.raw,a,b,local,kaspa.archive_complete.LivePaths{proof:files.proof_prefix.clone(),state:files.state_prefix.clone()})
+    let .Ok(j)=x else{std.sys.Stdio.eprintln("native live archive state handoff refused");return 2}
+    mark("LIVE STATE ${j}\n")?
+    mark("LIVE STATE COMMITTED SAME PID ${std.sys.Process.pid()}\n")?;0
+}
+pub fn main()->u8 needs {std.sys.Env}{
+    let .Some(port)=std.sys.Env.arg(0) else{return 3};let .Some(mode)=std.sys.Env.arg(1) else{return 3}
+    let .Some(a)=std.sys.Env.arg(2) else{return 3};let .Some(pn)=std.sys.Env.arg(3) else{return 3};let .Some(h)=std.sys.Env.arg(4) else{return 3};let .Some(m)=std.sys.Env.arg(5) else{return 3};let .Some(l)=std.sys.Env.arg(6) else{return 3};let .Some(pp)=std.sys.Env.arg(7) else{return 3};let .Some(sp)=std.sys.Env.arg(8) else{return 3}
+    if std.sys.Env.arg(9)!=.Some("--archive-skip-pow-only")||std.sys.Env.arg(10).is_some()||(mode!="full"&&mode!="skip"&&mode!="wrongpoint"&&mode!="tamper"){return 3}
+    let .Some(v)=port_arg(port) else{return 3}
+    provide{http.LiteralLookup,std.sys.Host}{try{run(v,mode,SourceFiles{archive:a,plan_path:pn,headers:h,meta:m,local:l,proof_prefix:pp,state_prefix:sp})?}catch{e=>{std.sys.Stdio.eprintln("archive live IBD client: $e");1}}}
+}

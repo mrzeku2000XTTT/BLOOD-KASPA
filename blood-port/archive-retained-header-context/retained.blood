@@ -1,0 +1,201 @@
+// Exact archive-only cache-miss replay after a compact proof + linked
+// trusted metadata. Full source context independently binds GHOSTDAG.
+// No current state issuer, no body replay, no store writes.
+namespace kaspa.scalable_proof
+@derive(Copy,Eq) pub enum RetainedError{Source,Proof,Trusted,Scope,Range,Context,Window,StateBinding}
+@derive(Copy,Eq) pub enum CacheEnd{Genesis,Floor,FullAtOrigin,InsufficientAtOrigin,Unknown}
+priv struct LinkedCacheMeta{sp:u64,blue:Vec<u64>,red:Vec<u64>}
+pub struct CacheWalk{pub end:CacheEnd,pub samples:Vec<u64>,pub steps:u64}
+pub struct ContextResult{
+    pub row:u64,pub daa:CacheWalk,pub pmt:CacheWalk,pub actual_daa:u64,pub derived_daa:u64,pub actual_bits:u32,pub derived_bits:Option<u32>,
+    pub expected_pmt:u64,pub derived_pmt:Option<u64>,pub daa_exact:bool,pub pmt_exact:bool,pub valid_archived_numeric_context:bool
+}
+pub struct ReplayPass{
+    pub known_trusted:u64,pub received:u64,pub already_trusted:u64,pub new_validated:u64,pub first_blocked:Option<u64>,
+    pub blocked:Option<ContextResult>,pub result_digest:Vec<u8>,pub complete_numeric_context:bool
+}
+pub struct RetainedReport{
+    pub source:Vec<u8>,pub descriptor:Vec<u8>,pub cover:Vec<u8>,pub wire:Vec<u8>,pub point:u64,pub high:u64,
+    pub point_id:Vec<u8>,pub high_id:Vec<u8>,pub low_root:Vec<u8>,pub high_root:Vec<u8>,pub low_sequence:Vec<u8>,pub high_sequence:Vec<u8>,
+    pub proof_refs:u64,pub proof_unique:u64,pub proof_level0:u64,pub level0_root:u64,pub ordered_rows:Vec<u64>,pub ordered_digest:Vec<u8>,
+    pub initial_trusted:u64,pub linked_pruned_refs:u64,pub linked_origin_fallbacks:u64,pub supplemental_rows:Vec<u64>,
+    pub baseline:ReplayPass,pub restored:ReplayPass,pub missing_pmt_not_in_level0:Vec<u64>,pub report_digest:Vec<u8>,
+    pub reference_archive_only:bool,pub original_proof_store_emission_observed:bool,pub standalone_consensus_import_allowed:bool,pub current_history_authenticated:bool
+}
+pub struct RetainedReceipt{priv report:RetainedReport}
+priv fn as_linked(c:kaspa.fullarchive_ghostdag.Coloring,known:[bool])->LinkedCacheMeta{
+    let n=known.len();let b:Vec<u64>=[];let r:Vec<u64>=[]
+    for j in c.blues{if j<n&&known[j]{b.push(j)}};for j in c.reds{if j<n&&known[j]{r.push(j)}}
+    LinkedCacheMeta{sp:if c.selected_parent<n&&known[c.selected_parent]{c.selected_parent}else{n},blue:b,red:r}
+}
+priv fn code_end(x:CacheEnd)->u8{match x{.Genesis=>0,.Floor=>1,.FullAtOrigin=>2,.InsufficientAtOrigin=>3,.Unknown=>4}}
+priv fn finished(x:CacheWalk)->bool{x.end is .Genesis||x.end is .Floor||x.end is .FullAtOrigin}
+priv fn good_rank(s:Source,heap:[u64],j:u64,cap:u64)->bool{heap.len()<cap||!(glob_rank(s,j,heap[0]) is .Less)}
+priv fn walk_cache(s:Source,m:[kaspa.archive_windows.Meta],known:[Option<LinkedCacheMeta>],row:u64,cap:u64,rate:u64)->Result<CacheWalk,RetainedError>{
+    let n=known.len();let out:Vec<u64>=[];let steps:u64=0;let j=row
+    while true{
+        if j>=n{return .Ok(CacheWalk{end:.Unknown,samples:out,steps:steps})}
+        let .Some(g)=known[j] else{return .Ok(CacheWalk{end:.Unknown,samples:out,steps:steps})}
+        let sp=g.sp
+        if sp==n{return .Ok(CacheWalk{end:if out.len()==cap{.FullAtOrigin}else{.InsufficientAtOrigin},samples:out,steps:steps})}
+        if sp>=j||known[sp].is_none(){return .Err(.Context)}
+        if sp==0{return .Ok(CacheWalk{end:.Genesis,samples:out,steps:steps})}
+        if steps!=0&&!good_rank(s,out,sp,cap){return .Ok(CacheWalk{end:.Floor,samples:out,steps:steps})}
+        if g.blue.len()==0||g.blue[0]!=sp{return .Err(.Context)}
+        let rest:Vec<u64>=[];for k in 1..g.blue.len(){rest.push(g.blue[k])};for k in g.red{rest.push(k)}
+        rest.sort_by{a,b=>glob_rank(s,b,a)}
+        let merged:Vec<u64>=[sp];for q in rest{merged.push(q)}
+        let idx:u64=0;let min=if m[j].blue_score>64{m[j].blue_score-64}else{0}
+        for q in merged{
+            if q>=j||known[q].is_none(){return .Err(.Context)}
+            if q==0||m[q].blue_score<min{continue}
+            idx+=1
+            if (m[sp].daa_score+idx)%rate!=0{continue}
+            if out.contains(q){return .Err(.Context)}
+            if !good_rank(s,out,q,cap){if steps>0{break};continue}
+            out.push(q);out=keep_samples(s,out,cap)
+        }
+        steps+=1;j=sp
+        if steps>n{return .Err(.Context)}
+    };.Err(.Context)
+}
+priv fn archive_order(s:Source,c:[kaspa.fullarchive_ghostdag.Coloring],past:[u64],words:u64,low:u64,high:u64)->Result<Vec<u64>,RetainedError>{
+    let chain:Vec<u64>=[];let j=high
+    while j!=low{if j<=low||j>=c.len(){return .Err(.Range)};chain.push(j);j=c[j].selected_parent}
+    let out:Vec<u64>=[];let seen=Vec.filled(c.len(),false)
+    for i in 0..chain.len(){
+        let g=c[chain[chain.len()-1-i]];let rest:Vec<u64>=[]
+        for k in 1..g.blues.len(){rest.push(g.blues[k])};for q in g.reds{rest.push(q)}
+        rest.sort_by{a,b=>glob_rank(s,a,b)}
+        let order:Vec<u64>=[g.selected_parent];for q in rest{order.push(q)}
+        for q in order{
+            if related(past,words,q,low){continue}
+            if seen[q]{return .Err(.Range)}
+            seen[q]=true;out.push(q)
+        }
+    }
+    if seen[high]{return .Err(.Range)};seen[high]=true;out.push(high)
+    for q in 0..c.len(){if seen[q]!=(related(past,words,q,high)&&!related(past,words,q,low)){return .Err(.Range)}}
+    .Ok(out)
+}
+priv fn check_context(s:Source,m:[kaspa.archive_windows.Meta],c:[kaspa.fullarchive_ghostdag.Coloring],
+    full:FullWindows,known:[Option<LinkedCacheMeta>],row:u64)->Result<ContextResult,RetainedError>{
+    let g=c[row];let sp=g.selected_parent;let actual=m[row];let n=known.len()
+    if sp>=row||known[sp].is_none(){return .Err(.Context)}
+    for q in parents(s,row,0){if q>=n||known[q].is_none(){return .Err(.Context)}}
+    let members=g.blues.clone();for q in g.reds{members.push(q)}
+    let lo=if actual.blue_score>64{actual.blue_score-64}else{0}
+    let count:u64=0
+    for q in members{if known[q].is_none(){return .Err(.Context)};if q!=0&&m[q].blue_score>=lo{count+=1}}
+    let daa=m[sp].daa_score+count
+    let d=walk_cache(s,m,known,row,32,2)?;let p=walk_cache(s,m,known,row,27,10)?
+    let r=kaspa.archive_windows.custom_1bps()
+    let t:Option<u32>=if finished(d){if kaspa.archive_windows.sampled_target(r,m,d.samples,sp) is .Some(x){.Some(x.bits)}else{.None}}else{.None}
+    let pm:Option<u64>=if finished(p){kaspa.archive_windows.sampled_pmt(r,m,p.samples,sp)}else{.None}
+    let de=finished(d)&&d.samples==full.d[row]&&t==.Some(actual.bits)&&daa==actual.daa_score
+    let pe=finished(p)&&p.samples==full.p[row]&&pm==.Some(full.pmt[row])&&actual.timestamp>full.pmt[row]
+    .Ok(ContextResult{row:row,daa:d,pmt:p,actual_daa:actual.daa_score,derived_daa:daa,actual_bits:actual.bits,derived_bits:t,
+        expected_pmt:full.pmt[row],derived_pmt:pm,daa_exact:de,pmt_exact:pe,valid_archived_numeric_context:de&&pe})
+}
+priv fn context_bytes(mut b:Vec<u8>,x:ContextResult){
+    le(mut b,x.row);for q in [x.daa.clone(),x.pmt.clone()]{b.push(code_end(q.end));le(mut b,q.steps);nums(mut b,q.samples)}
+    le(mut b,x.actual_daa);le(mut b,x.derived_daa);le(mut b,x.actual_bits.to_u64());le(mut b,if x.derived_bits is .Some(v){v.to_u64()}else{18446744073709551615u64})
+    le(mut b,x.expected_pmt);le(mut b,x.derived_pmt ?? 18446744073709551615u64)
+    b.push(if x.daa_exact{1u8}else{0u8});b.push(if x.pmt_exact{1u8}else{0u8})
+}
+priv fn replay_cache(s:Source,m:[kaspa.archive_windows.Meta],c:[kaspa.fullarchive_ghostdag.Coloring],
+    full:FullWindows,seed:[bool],order:[u64])->Result<ReplayPass,RetainedError>{
+    let known:Vec<Option<LinkedCacheMeta>>=Vec.filled(seed.len(),.None)
+    let count:u64=0;for j in 0..seed.len(){if seed[j]{known[j]=.Some(as_linked(c[j],seed));count+=1}}
+    let b=bytes(b"KBRCTX01");le(mut b,count);let old:u64=0;let new:u64=0;let received:u64=0
+    for j in order{
+        received+=1
+        if known[j].is_some(){old+=1;continue}
+        let g=c[j];known[j]=.Some(LinkedCacheMeta{sp:g.selected_parent,blue:g.blues.clone(),red:g.reds.clone()})
+        let q=check_context(s,m,c,full,known,j)?
+        context_bytes(mut b,q)
+        if !q.valid_archived_numeric_context{
+            known[j]=.None
+            return .Ok(ReplayPass{known_trusted:count,received:received,already_trusted:old,new_validated:new,first_blocked:.Some(j),
+                blocked:.Some(q),result_digest:sha(b),complete_numeric_context:false})
+        }
+        new+=1
+    }
+    .Ok(ReplayPass{known_trusted:count,received:received,already_trusted:old,new_validated:new,first_blocked:.None,blocked:.None,
+        result_digest:sha(b),complete_numeric_context:true})
+}
+// Archive source and descriptor are genuine previous immutable authority.
+// Exact checked archived raw metadata and independently derived full
+// original reference context must agree before replay. The core numeric
+// check deliberately never assumes proof-only partial GHOSTDAG status.
+pub fn review_retained_archive(data:[u8],pin:[u8],descriptor:ArchiveDescriptor,cover:TrustedCover,checked:CheckedCover,high:u64)->Result<RetainedReceipt,RetainedError>{
+    let .Ok(s)=open_archive(data,pin) else{return .Err(.Source)}
+    let d=descriptor_report(descriptor);let r=cover_report(cover)
+    if d.source!=pin||r.source!=pin||d.point!=r.point||d.relay!=r.frontier||d.adoption_allowed||!d.archived_skip_pow||
+        r.current_import_allowed||!r.exact_archived_history||checked.cover_pin!=r.cover_digest||checked.rows!=cover.metadata.len(){return .Err(.Trusted)}
+    if high<=r.point||high>=r.frontier||high>=s.rows.len(){return .Err(.Range)}
+    let .Ok(rosters)=reconstruct_archive_proof(s,descriptor) else{return .Err(.Proof)}
+    let .Ok(geometry)=geometry(s,r.point,rosters,false) else{return .Err(.Proof)}
+    if summary(geometry).occurrences!=d.references||summary(geometry).adoption_allowed{return .Err(.Proof)}
+    let n=r.frontier+1;let words=(n+63)/64;let past=Vec.filled(n*words,0u64)
+    let offsets:Vec<u64>=[0];let edges:Vec<u64>=[];let keys:Vec<kaspa.fullarchive_ghostdag.BlockKey>=[]
+    let meta:Vec<kaspa.archive_windows.Meta>=[];let raw:Vec<Vec<u8>>=[];let roots:Vec<Vec<u8>>=[];let at:u64=16
+    for i in 0..n{
+        let size=uint(data,at+33,4) ?? 0;let hraw=bytes(data[at+37..at+37+size]);at+=37+size
+        let .Some(h)=kaspa.header.parse_preimage(hraw) else{return .Err(.Source)}
+        let v=s.rows[i];raw.push(hraw);roots.push(h.utxo_commitment.clone())
+        keys.push(kaspa.fullarchive_ghostdag.BlockKey{hash:v.id.clone(),own_work_le:rev(v.own)})
+        meta.push(kaspa.archive_windows.Meta{id:v.id.clone(),bits:v.bits,timestamp:h.timestamp,blue_score:v.score,blue_work_be:v.work.clone(),daa_score:h.daa_score})
+        for p in parents(s,i,0){if p>=i{return .Err(.Context)};edges.push(p);for w in 0..words{past[i*words+w]|=past[p*words+w]}}
+        past[i*words+i/64]|=1u64<<(i%64);offsets.push(edges.len())
+    }
+    let .Some(c)=kaspa.fullarchive_ghostdag.color_dag(keys,offsets,edges,20) else{return .Err(.Context)}
+    let .Ok(full)=all_windows(s,meta,c) else{return .Err(.Window)}
+    let order=archive_order(s,c,past,words,r.point,high)?
+    let ordered:Vec<u8>=[];for j in order{le(mut ordered,j)}
+    let allowed=Vec.filled(n,false);let repair=Vec.filled(n,false)
+    for x in cover.metadata{
+        let j=x.row
+        if j>=n||allowed[j]||raw[j]!=x.canonical||s.rows[j].id!=x.id||!same_ghost(raw_ghost(s,c,past,words,j),x.ghost){return .Err(.Trusted)}
+        allowed[j]=true
+    }
+    // Reference-only supplemental complete ancestor closure of the
+    // original point and actual anticone; never reaches an incoming
+    // descendant or a future beyond the retained original owners.
+    for owner in r.anticone{
+        if owner>=n||!allowed[owner]||owner!=r.point&&related(past,words,r.point,owner){return .Err(.Trusted)}
+        for j in 0..n{if related(past,words,j,owner){repair[j]=true}}
+    }
+    let extra:Vec<u64>=[];let pruned:u64=0;let origin:u64=0
+    for j in 0..n{
+        if allowed[j]&&!repair[j]{return .Err(.Trusted)}
+        if repair[j]&&!allowed[j]{extra.push(j)}
+        if allowed[j]{
+            let g=raw_ghost(s,c,past,words,j);let l=as_linked(c[j],allowed)
+            pruned+=g.blues.len()+g.reds.len()-l.blue.len()-l.red.len()
+            for q in g.sizes{
+                let found=for i in 0..n{if allowed[i]&&s.rows[i].id==q.hash{break true}}else{false}
+                if !found{pruned+=1}
+            }
+            if j!=0&&l.sp>=n{origin+=1}
+        }
+    }
+    for j in order{if repair[j]&&!allowed[j]{return .Err(.Trusted)}}
+    let a=replay_cache(s,meta,c,full,allowed,order)?
+    let b=replay_cache(s,meta,c,full,repair,order)?
+    let missing:Vec<u64>=[]
+    if a.blocked is .Some(z){
+        for j in full.p[z.row]{if !z.pmt.samples.contains(j)&&!rosters[0].contains(j){missing.push(j)}}
+    }
+    let dig=bytes(b"KBRRET01");append(mut dig,pin);append(mut dig,d.digest);append(mut dig,r.cover_digest);append(mut dig,checked.wire_pin)
+    append(mut dig,sha(ordered));nums(mut dig,extra);nums(mut dig,missing);append(mut dig,a.result_digest);append(mut dig,b.result_digest)
+    let rep=RetainedReport{source:bytes(pin),descriptor:d.digest.clone(),cover:r.cover_digest.clone(),wire:checked.wire_pin.clone(),point:r.point,high:high,
+        point_id:s.rows[r.point].id.clone(),high_id:s.rows[high].id.clone(),low_root:roots[r.point].clone(),high_root:roots[high].clone(),
+        low_sequence:s.rows[r.point].seq.clone(),high_sequence:s.rows[high].seq.clone(),proof_refs:d.references,proof_unique:d.unique,
+        proof_level0:rosters[0].len(),level0_root:rosters[0][0],ordered_rows:order,ordered_digest:sha(ordered),initial_trusted:cover.metadata.len(),
+        linked_pruned_refs:pruned,linked_origin_fallbacks:origin,supplemental_rows:extra,baseline:a,restored:b,missing_pmt_not_in_level0:missing,
+        report_digest:sha(dig),reference_archive_only:true,original_proof_store_emission_observed:false,standalone_consensus_import_allowed:false,current_history_authenticated:false}
+    .Ok(RetainedReceipt{report:rep})
+}
+pub fn retained_report(r:RetainedReceipt)->RetainedReport{r.report.clone()}
+pub fn admit_current_from_retained(_r:RetainedReceipt)->Result<(),RetainedError>{.Err(.Scope)}

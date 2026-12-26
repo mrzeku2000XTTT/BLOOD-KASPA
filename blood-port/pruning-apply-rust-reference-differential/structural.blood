@@ -1,0 +1,150 @@
+// Pure, complete-known archived compact application structure only.
+// An insufficient MLS proof is never promoted by structural validity.
+namespace kaspa.scalable_proof
+@derive(Copy,Eq) pub enum ArchiveStructureError{Scope,Binding,Proof,Metadata,MissingChain,UnexpectedTail,Reachability,SelectedParent,MissingBody,Future,Parent,Ghostdag}
+pub struct ArchiveStructureReport{
+ pub point:u64,pub frontier:u64,pub reach:u64,pub level0:u64,pub trusted:u64,pub tail:u64,pub chain:u64,
+ pub overrides:u64,pub fallbacks:u64,pub overlap:u64,pub equal_work_pairs:u64,pub stable_order_diff:u64,
+ pub actual_level0_order:Vec<u64>,pub digest:Vec<u8>,pub modeled_body_markers:bool,pub status_authenticated:bool,pub current_import_allowed:bool
+}
+pub struct ArchiveStructure{priv report:ArchiveStructureReport,priv source:Vec<u8>,priv descriptor:Vec<u8>,priv cover:Vec<u8>}
+priv fn apply_norm(n:u64,j:u64)->u64{if j==n{18446744073709551615u64}else{j}}
+priv fn apply_norms(mut b:Vec<u8>,n:u64,x:[u64]){
+ le(mut b,x.len());for j in x{le(mut b,apply_norm(n,j))}
+}
+// Original stable sort by global header blue work, retaining input order
+// for equal-work unrelated siblings.
+priv fn stable_apply_work(s:Source,input:[u64])->Vec<u64>{
+ let order:Vec<u64>=[];for j in 0..input.len(){order.push(j)}
+ order.sort_by{a,b=>let c=cmp(s.rows[input[a]].work,s.rows[input[b]].work);if c is .Equal{if a<b{.Less}else if a>b{.Greater}else{.Equal}}else{c}}
+ let out:Vec<u64>=[];for j in order{out.push(input[j])};out
+}
+priv fn apply_gd_bytes(mut b:Vec<u8>,n:u64,z:LocalGD){
+ le(mut b,apply_norm(n,z.sp));apply_norms(mut b,n,z.blue);apply_norms(mut b,n,z.red)
+ let sz=z.sizes.clone();sz.sort_by{a,b=>if a.row<b.row{.Less}else if a.row>b.row{.Greater}else{.Equal}}
+ le(mut b,sz.len());for q in sz{le(mut b,apply_norm(n,q.row));le(mut b,q.n)}
+ le(mut b,z.score);append(mut b,z.work)
+}
+// Only the public sealed original descriptor+cover binding can issue the
+// opaque diagnostics. This private helper allows exact negative fixtures.
+priv fn apply_structure_parts(s:Source,point:u64,frontier:u64,rosters:[Vec<u64>],raw:[CoverMeta],tail:[u64],owners:[u64])->Result<ArchiveStructureReport,ArchiveStructureError>{
+ if !(s.scope is .OriginalCustom450SkipPow)||frontier>=s.rows.len()||point>=frontier||!relay_ok(s,point,frontier)||rosters.len()!=255||
+    rosters[0].len()==0||rosters[0][rosters[0].len()-1]!=point{return .Err(.Scope)}
+ let n=frontier+1;let st=st_new(n)
+ let trusted=Vec.filled(n,false);let own_body=Vec.filled(n,false);let tailset=Vec.filled(n,false);let has=Vec.filled(n,false)
+ let metadata:Vec<Option<kaspa.trustedwire.Ghostdag>>=Vec.filled(n,.None)
+ for l in 0..255{
+  let seen=Vec.filled(n,false)
+  for j in rosters[l]{if j>=n||seen[j]||s.rows[j].level<l{return .Err(.Proof)};seen[j]=true;has[j]=true}
+ }
+ for r in raw{
+  let j=r.row
+  if j>=n||trusted[j]||r.id!=s.rows[j].id||r.ghost.score!=s.rows[j].score||r.ghost.work!=s.rows[j].work{return .Err(.Metadata)}
+  let .Some(h)=kaspa.header.parse_preimage(r.canonical) else{return .Err(.Metadata)}
+  let .Some(id)=kaspa.hash.header_hash(h) else{return .Err(.Metadata)}
+  if id!=r.id{return .Err(.Metadata)}
+  trusted[j]=true;has[j]=true;metadata[j]=.Some(r.ghost.clone())
+ }
+ if owners.len()==0||owners[0]!=point{return .Err(.MissingBody)}
+ for j in owners{if j>=n||!trusted[j]||own_body[j]{return .Err(.MissingBody)};own_body[j]=true}
+ for j in tail{if j>=n||tailset[j]||trusted[j]{return .Err(.UnexpectedTail)};tailset[j]=true;has[j]=true}
+ // Original verify_and_build_chain_segment_map requires every chain
+ // header including the *cutoff* in trusted_header_map, not merely in the
+ // proof. This archive scope additionally checks canonical tail order.
+ let ppers=parents(s,point,0);if ppers.len()==0{return .Err(.MissingChain)}
+ let sp=ppers[0]
+ if sp>=n||!trusted[sp]&&!tailset[sp]{return .Err(.MissingChain)}
+ let sc=s.rows[sp].score;let overrides=Vec.filled(n,n);let expected_tail:Vec<u64>=[];let chain:u64=0;let j=point
+ while true{
+  if j>=n||!trusted[j]&&!tailset[j]{return .Err(.MissingChain)}
+  if !trusted[j]{expected_tail.push(j)}
+  if s.rows[j].score+200<=sc||j==s.genesis{break}
+  let p=parents(s,j,0);if p.len()==0||p[0]>=j{return .Err(.MissingChain)}
+  overrides[j]=p[0];chain+=1;j=p[0]
+ }
+ if expected_tail!=tail{return .Err(.UnexpectedTail)}
+ // Original V11 linked trusted set: explicit full entries in owner
+ // order, then DAA headers in the actual archive fixture reverse row
+ // order, retaining input order for equal header work.
+ let base:Vec<u64>=[];for x in owners{base.push(x)}
+ let at=n
+ while at>0{at-=1;if trusted[at]&&!own_body[at]{base.push(at)}}
+ let torder=stable_apply_work(s,base);let overlap:u64=0;let extended=rosters[0].clone()
+ for j in torder{
+  for l in 0..s.rows[j].level+1{if rosters[l].contains(j){overlap+=1}}
+  if !rosters[0].contains(j){extended.push(j)}
+ }
+ let level0=stable_apply_work(s,extended);let gorder=level0.clone();gorder.sort_by{a,b=>glob_rank(s,a,b)}
+ let ties:u64=0;let stable_diff:u64=0
+ for i in 0..level0.len(){
+  if i>0&&s.rows[level0[i-1]].work==s.rows[level0[i]].work{ties+=1}
+  if level0[i]!=gorder[i]{stable_diff+=1}
+ }
+ let rank=mark_sorted(has);rank.sort_by{a,b=>glob_rank(s,a,b)}
+ let body:Vec<u8>=[];nums(mut body,level0)
+ // Original all-level union, sorted by global work/hash heap; maximal
+ // parent antichain uses prior retained reachability, not level0 only.
+ for row in rank{
+  let cand:Vec<u64>=[]
+  for lev in 0..255{for p in parents(s,row,lev){if p<n&&has[p]&&!cand.contains(p){cand.push(p)}}}
+  cand.sort_by{a,b=>glob_rank(s,b,a)}
+  let maximal:Vec<u64>=[]
+  for p in cand{
+   if !st.present[p]||!(cmp(s.rows[p].work,s.rows[row].work) is .Less){return .Err(.Reachability)}
+   let covered=for q in maximal{if st_anc(st,p,q){break true}}else{false}
+   if !covered{maximal.push(p)}
+  }
+  if maximal.len()==0{maximal.push(n)}
+  let choose=maximal[0]
+  if overrides[row]!=n{if !maximal.contains(overrides[row]){return .Err(.SelectedParent)};choose=overrides[row]}
+  let .Ok(_)=st_add(mut st,row,maximal) else{return .Err(.Reachability)}
+  le(mut body,row);apply_norms(mut body,n,maximal);le(mut body,apply_norm(n,overrides[row]));le(mut body,apply_norm(n,choose))
+  let anc:Vec<u64>=[];for q in 0..n{if st_anc(st,q,row){anc.push(q)}};nums(mut body,anc)
+ }
+ for row in torder{
+  if row!=point&&st_anc(st,point,row){return .Err(.Future)}
+  if !st_anc(st,row,point)&&!own_body[row]{return .Err(.MissingBody)}
+  if own_body[row]&&row!=point&&st_anc(st,row,point){return .Err(.MissingBody)}
+ }
+ // Original level-0 retained relations and GHOSTDAG. Exact linked raw
+ // trusted values win overlaps; proof-only GD reconstructed with
+ // canonical header score/work overridden afterward.
+ let changes:u64=0;let fallback:u64=0
+ for row in level0{
+  let ps:Vec<u64>=[];for p in parents(s,row,0){if p<n&&st.meta[p].is_some(){ps.push(p)}}
+  if ps.len()==0{ps.push(n)}
+  for a in ps{
+   let count:u64=0;for b in ps{if a==b{count+=1}else if st_anc(st,a,b)||st_anc(st,b,a){return .Err(.Parent)}}
+   if count!=1{return .Err(.Parent)}
+  }
+  st.relations[row]=ps.clone()
+  let g=if metadata[row] is .Some(x){
+   let .Ok(m)=from_raw_meta(s,n,x,trusted) else{return .Err(.Metadata)}
+   if m.sp<n&&!(cmp(s.rows[m.sp].work,s.rows[row].work) is .Less){return .Err(.Metadata)}
+   if m.sp==n{fallback+=1};m
+  }else{
+   let .Ok(z)=ghost_context(s,st,ps) else{return .Err(.Ghostdag)}
+   if z.score!=s.rows[row].score||z.work!=s.rows[row].work{changes+=1}
+   z.score=s.rows[row].score;z.work=s.rows[row].work.clone();z
+  }
+  if g.score!=s.rows[row].score||g.work!=s.rows[row].work{return .Err(.Metadata)}
+  st.meta[row]=.Some(g)
+ }
+ let by_row=level0.clone();by_row.sort()
+ for j in by_row{le(mut body,j);apply_norms(mut body,n,st.relations[j]);let .Some(g)=st.meta[j] else{return .Err(.Ghostdag)};apply_gd_bytes(mut body,n,g)}
+ let wire:Vec<u8>=[]
+ for x in [point,frontier,rank.len(),level0.len(),torder.len(),tail.len(),chain,changes,fallback,overlap,ties,stable_diff]{le(mut wire,x)}
+ append(mut wire,body)
+ .Ok(ArchiveStructureReport{point:point,frontier:frontier,reach:rank.len(),level0:level0.len(),trusted:torder.len(),tail:tail.len(),chain:chain,
+ overrides:changes,fallbacks:fallback,overlap:overlap,equal_work_pairs:ties,stable_order_diff:stable_diff,actual_level0_order:level0.clone(),digest:sha(wire),modeled_body_markers:true,status_authenticated:false,current_import_allowed:false})
+}
+pub fn review_archive_application_structure(s:Source,a:ArchiveDescriptor,c:TrustedCover)->Result<ArchiveStructure,ArchiveStructureError>{
+ let r=cover_report(c);let d=descriptor_report(a)
+ if !(s.scope is .OriginalCustom450SkipPow)||r.source!=s.pin||d.source!=s.pin||r.point!=d.point||r.frontier!=d.relay||
+    !r.exact_archived_history||r.current_history_authenticated||r.current_import_allowed||d.adoption_allowed{return .Err(.Binding)}
+ let .Ok(rosters)=reconstruct_archive_proof(s,a) else{return .Err(.Proof)}
+ let report=apply_structure_parts(s,d.point,d.relay,rosters,cover_meta(c),r.header_only_tail,r.anticone)?
+ .Ok(ArchiveStructure{report:move report,source:s.pin.clone(),descriptor:d.digest.clone(),cover:r.cover_digest.clone()})
+}
+pub fn archive_structure_report(a:ArchiveStructure)->ArchiveStructureReport{a.report.clone()}
+pub fn archive_structure_adoption(_a:ArchiveStructure)->Result<(),ArchiveStructureError>{.Err(.Scope)}

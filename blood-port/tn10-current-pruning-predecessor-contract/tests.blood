@@ -1,0 +1,99 @@
+namespace kaspa.tn10_pruning_predecessor
+priv fn unhex(v:[u8])->Vec<u8>{let b:Vec<u8>=[];for j in 0..v.len()/2{let a=v[2*j];let z=v[2*j+1];b.push((if a<=57{a-48}else{a-87})*16+(if z<=57{z-48}else{z-87}))};b}
+priv fn uint(v:[u8],p:u64)->Option<u64>{if p>v.len()||v.len()-p<8{return .None};let n:u64=0;for j in 0..8{n|=v[p+j].to_u64()<<(8*j)};.Some(n)}
+priv fn fixture(v:[u8])->Option<Vec<kaspa.tn10_bundle.Input>>{
+ if v.len()<16||v.len()>2097152||v[0..8]!=b"KBTN1001"{return .None}
+ let n=uint(v,8)?;if n!=32&&n!=251{return .None}
+ let out:Vec<kaspa.tn10_bundle.Input>=[];let p:u64=16
+ for _ in 0..n{if p>v.len()||v.len()-p<40{return .None};let id=cp(v[p..p+32]);p+=32;let z=uint(v,p)?;p+=8;if z==0||z>16384||z>v.len()-p{return .None};out.push(kaspa.tn10_bundle.Input{id:move id,preimage:cp(v[p..p+z])});p+=z}
+ if p!=v.len(){return .None};.Some(out)
+}
+priv fn proof(frames:[Vec<u8>],point:[u8])->Option<kaspa.pruningwire.ProofReview>{
+ let .Ok(a)=kaspa.pruningwire.start_proof(11,71,point,1) else{return .None}
+ let s=a.state
+ for i in 0..frames.len(){
+  let .Some(w)=kaspa.peerstream.decode_envelope(frames[i],20971520) else{return .None}
+  let e=kaspa.pruningwire.receive_proof(mut s,w,i+2)
+  if i+1==frames.len(){if !(e is .Ok(.Done)){return .None}}else{if !(e is .Ok(.Data)){return .None}}
+ };kaspa.pruningwire.proof_review(s)
+}
+priv fn local()->Option<GenesisDefender>{
+ let c=real_genesis_capture()
+ let .Some(seed)=kaspa.genesis_bootstrap.bootstrap(.Testnet10) else{return .None}
+ let .Ok(r)=kaspa.genesis_wire_pruning.verify_capture(seed,c,capture_pin_expected(),genesis_pin_expected(),proof_seal_expected()) else{return .None}
+ let .Some(p)=proof(c.proof_frames,genesis_id_expected()) else{return .None}
+ let raw=kaspa.scalable_proof.Raw{id:genesis_id_expected(),preimage:genesis_raw_expected()}
+ let .Ok(g)=configured_genesis(r,p,genesis_source_expected(),raw) else{return .None};.Some(g)
+}
+priv fn same(a:[Vec<u8>],b:[Vec<u8>])->bool{
+ if a.len()!=b.len(){return false};for x in a{if !ids_contains(b,x){return false}};true
+}
+priv fn check_observation(o:Observation,n:u64,point:[u8],relay:[u8],work:[u8],score:u64,daa:u64,md:[Vec<u8>],mh:[Vec<u8>],mp:[Vec<u8>])->bool{
+ let r=report(o);r.count==n&&r.relay_id==relay&&r.declared_pruning==point&&r.claimed_relay_work==work&&r.relay_score==score&&r.relay_daa==daa&&
+ same(r.missing_direct,md)&&same(r.missing_higher,mh)&&same(r.missing_points,mp)&&r.all_fixed_declared_target&&!r.observed_point_header_present&&
+ !r.observed_bundle_is_pruning_proof&&!r.relay_status_authenticated&&!r.local_defender_authenticated
+}
+test "pure empty public capture refuses"{
+ assert observe([],[],0,[]) is .Err(.Bounds)
+ assert fixture([]).is_none()
+}
+test "actual configured genesis wire proof is local defender positive only"{
+ let .Some(g)=local() else{assert false;return}
+ let .Ok(r)=genesis_report(g) else{assert false;return}
+ assert r.point==genesis_id_expected()&&r.source==genesis_source_expected()&&r.proof_levels==251
+ assert r.comparison.reason==.DefenderGenesis&&r.comparison.defender_authenticated&&!r.comparison.relay_history_authenticated&&!r.comparison.current_adoption_allowed
+ assert r.configured_genesis_only&&!r.ordinary_local_predecessor_available
+}
+test "native genuine 32 and 251 captured fixed proofs never establish current local pruning predecessor"{
+ provide {std.sys.Host}{
+  let .Some(g)=local() else{assert false;return}
+  let w=genesis_geometry(g)
+  let .Some(a)=fixture(std.sys.Fs.read("capture32.bin")?) else{assert false;return}
+  assert observe(a,Vec.filled(32,9u8),clock_ms32(),relay_id32()) is .Err(.SourcePin)
+  let .Ok(x)=observe(a,pin32(),clock_ms32(),relay_id32()) else{assert false;return}
+  assert check_observation(x,32,declared_pruning32(),relay_id32(),relay_work_be32(),relay_score32(),relay_daa32(),missing_direct32(),missing_higher32(),missing_points32())
+  let .Some(b)=fixture(std.sys.Fs.read("capture251.bin")?) else{assert false;return}
+  let .Ok(y)=observe(b,pin251(),clock_ms251(),relay_id251()) else{assert false;return}
+  assert check_observation(y,251,declared_pruning251(),relay_id251(),relay_work_be251(),relay_score251(),relay_daa251(),missing_direct251(),missing_higher251(),missing_points251())
+  // Greater observed count does not create an adopted proof or root.
+  for o in [x.clone(),y.clone()]{
+   let p=report(o).declared_pruning
+   let .Ok(q)=requirements(p,o,.None) else{assert false;return}
+   assert !q.local_proof_geometry_present&&!q.local_defender_proof_authenticated&&!q.local_selected_header_tip_status&&!q.local_selected_tip_blue_work&&!q.local_invariants_current_profile
+   assert !q.candidate_point_header&&q.claimed_candidate_relay_is_not_local_tip&&!q.exact_pruning_points_and_finality&&!q.trusted_daa_and_ghostdag_package
+   assert !q.trusted_point_body_and_anticone&&!q.header_only_selected_chain_tail&&!q.staged_header_consensus_and_timestamps&&!q.authenticated_utxo_and_smt&&!q.stage_commit_allowed
+   assert ordinary_predecessor(p,o,.None,.None) is .Err(.MissingLocalProof)
+   assert ordinary_predecessor(p,o,.Some(w.clone()),.None) is .Err(.WrongPoint)
+   assert conditional_challenger(g,o,.None) is .Err(.MissingChallengerProof)
+   assert conditional_challenger(g,o,.Some(w.clone())) is .Err(.WrongPoint)
+   // Even when caller requests same genesis point, ordinary authority
+   // is not inferred from proof geometry or a remotely claimed relay.
+   assert ordinary_predecessor(genesis_id_expected(),o,.Some(w.clone()),.None) is .Err(.MissingLocalSelectedTip)
+   assert ordinary_predecessor(genesis_id_expected(),o,.Some(w.clone()),.Some(o.relay.clone())) is .Err(.WrongRole)
+   let real_gen=kaspa.scalable_proof.Raw{id:genesis_id_expected(),preimage:genesis_raw_expected()}
+   assert ordinary_predecessor(genesis_id_expected(),o,.Some(w.clone()),.Some(real_gen)) is .Err(.MissingLocalTipStatus)
+  }
+ }
+}
+test "native actual valid current captured header spliced into invalid genesis proof still fails geometry"{
+ let c=real_genesis_capture();let f=c.proof_frames.clone();f[250]=crop_wire()
+ let .Some(p)=proof(f,crop_id()) else{assert false;return}
+ assert kaspa.scalable_proof.from_wire(p,crop_source_expected()) is .Err(.Geometry)
+}
+test "native actual original compact p602 proof may not become a current local defender"{
+ provide {std.sys.Host}{
+  let source=std.sys.Fs.read("archive-source.bin")?
+  let pin=unhex(b"27a1673fe21f4bb2a01d1c04745a28d48737b0291a0ce3f47992eadd532c70a2")
+  let .Ok(s)=kaspa.scalable_proof.open_archive(source,pin) else{assert false;return}
+  let .Ok(a)=kaspa.scalable_proof.build_archive_descriptor(s,206,657,.None) else{assert false;return}
+  let .Ok(d)=kaspa.scalable_proof.build_archive_descriptor(s,402,855,.Some(a)) else{assert false;return}
+  let .Ok(c)=kaspa.scalable_proof.build_archive_descriptor(s,602,1052,.Some(d.clone())) else{assert false;return}
+  let .Ok(dp)=kaspa.scalable_proof.open_archived_compact_mls(s,d) else{assert false;return}
+  let .Ok(cq)=kaspa.scalable_proof.open_archived_compact_mls(s,c) else{assert false;return}
+  let .Ok(r)=kaspa.scalable_proof.compare_archived_compact_mls(s,dp,cq) else{assert false;return}
+  assert r.result==.InsufficientBlueWork&&!r.adoption_allowed
+  let .Some(t)=r.common else{assert false;return}
+  assert t.level==1&&t.common==370
+  assert reject_archive_compact(dp) is .Err(.ArchiveScope)&&reject_archive_compact(cq) is .Err(.ArchiveScope)
+ }
+}

@@ -1,0 +1,188 @@
+// Archive pruning lineage receipt, not a chain-state DB or current pointer.
+// Every cold open reauthenticates original source and actual frozen evidence.
+namespace kaspa.archive_pruning_lineage
+@derive(Copy,Eq) pub enum Error{Source,Pin,Scope,Missing,Corrupt,Existing,Stale,CommitUnknown,Path,Historical}
+pub const MAX_SOURCE:u64=4194304
+priv fn cp(v:[u8])->Vec<u8>{let b:Vec<u8>=[];b.push_bytes(v);b}
+priv fn sha(v:[u8])->Vec<u8>{cp(std.crypto.sha256(v))}
+priv fn zero()->Vec<u8>{Vec.filled(32,0u8)}
+priv fn le(mut b:Vec<u8>,n:u64){for j in 0..8{b.push(((n>>(j*8))&255).to_u8())}}
+priv fn nums(mut b:Vec<u8>,v:[u64]){le(mut b,v.len());for x in v{le(mut b,x)}}
+priv fn uint(v:[u8],p:u64)->Option<u64>{if p>v.len()||v.len()-p<8{return .None};let n:u64=0;for j in 0..8{n|=v[p+j].to_u64()<<(j*8)};.Some(n)}
+pub struct Anchor{
+ priv ctx:kaspa.archive_pruning_transition.Context,priv base:kaspa.archive_pruning_transition.Head,priv candidate_bytes:Vec<u8>
+}
+pub fn bind(data:[u8],dc:[u8],cc:[u8],db:[u8],cb:[u8])->Result<Anchor,Error>{
+ if data.len()>MAX_SOURCE||dc.len()>MAX_SOURCE||cc.len()>MAX_SOURCE||db.len()>MAX_SOURCE||cb.len()>MAX_SOURCE||
+  sha(data)!=pin_source()||sha(dc)!=pin_def_smt_context()||sha(cc)!=pin_cand_smt_context()||sha(db)!=pin_defender_file()||sha(cb)!=pin_candidate_file(){return .Err(.Pin)}
+ let .Ok(c)=kaspa.archive_pruning_transition.prepare(data,dc,cc) else{return .Err(.Source)}
+ let .Ok(h)=kaspa.archive_pruning_transition.predecessor(c,db) else{return .Err(.Source)}
+ let r=kaspa.archive_pruning_transition.head_report(h)
+ if r.seal!=pin_head402()||r.point.row!=402||r.point.source!=pin_source()||r.point.authority!=pin_authority()||
+  r.predecessor!=zero()||!r.archival_head_only||r.current_activation||r.point.current_admission||r.point.current_block_status{return .Err(.Scope)}
+ .Ok(Anchor{ctx:move c,base:move h,candidate_bytes:cp(cb)})
+}
+priv struct Generation{
+ rev:u64,bytes:Vec<u8>,digest:Vec<u8>,head:kaspa.archive_pruning_transition.Head
+}
+priv struct Pair{base:Generation,next:Generation}
+priv fn serialize(rev:u64,prev:[u8],h:kaspa.archive_pruning_transition.Head,t:Option<kaspa.archive_pruning_transition.Report>)->Option<Vec<u8>>{
+ if prev.len()!=32||rev>1{return .None}
+ let hr=kaspa.archive_pruning_transition.head_report(h);let p=hr.point
+ if p.source!=pin_source()||p.authority!=pin_authority()||!hr.archival_head_only||hr.current_activation||!p.archival_snapshot_bound||p.current_admission||p.current_block_status{return .None}
+ let transition=zero();let work_a=Vec.filled(24,0u8);let work_b=Vec.filled(24,0u8);let vf:u64=0;let vff:u64=0;let last:u64=0
+ if rev==0{
+  if prev!=zero()||hr.predecessor!=zero()||hr.seal!=pin_head402()||p.row!=402||p.relay!=855||p.rows!=587||p.history!=[0,206,402]||t.is_some(){return .None}
+ }else{
+  let .Some(r)=t else{return .None}
+  if prev!=pin_base_generation()||hr.predecessor!=pin_head402()||hr.seal!=pin_head602()||p.row!=602||p.relay!=1052||p.rows!=987||p.history!=[0,206,402,602]||
+   r.prior_head!=hr.predecessor||r.next_head!=hr.seal||r.transition!=pin_transition()||r.to.id!=p.id||r.to.snapshot!=p.snapshot||
+   r.comparison.defender_total.len()!=24||r.comparison.challenger_total.len()!=24||!r.archival_transition_allowed||r.current_adoption_allowed||
+   r.persistent_state_write_allowed||!r.header_visibility_finality_only{return .None}
+  transition=r.transition.clone();work_a=r.comparison.defender_total.clone();work_b=r.comparison.challenger_total.clone()
+  vf=r.local_finality.vf;vff=r.local_finality.vff;last=r.local_finality.last_known
+ }
+ // No trust/status boolean appears in durable bytes. Every hash, row and
+ // numerical coordinate is reissued from verified input on each cold open.
+ let b=cp(b"KBLGEN01");le(mut b,rev)
+ for x in [pin_source(),pin_authority(),pin_def_smt_context(),pin_cand_smt_context(),pin_defender_file(),pin_candidate_file()]{b.push_bytes(x)}
+ b.push_bytes(prev);b.push_bytes(hr.seal);b.push_bytes(hr.predecessor);b.push_bytes(transition)
+ le(mut b,p.row);le(mut b,p.relay);le(mut b,p.rows)
+ for x in [p.id,p.relay_id,p.root,p.sequence,p.state,p.smt_root,p.compact_wire,p.geometry,p.layout,p.snapshot]{if x.len()!=32{return .None};b.push_bytes(x)}
+ nums(mut b,p.history);b.push_bytes(work_a);b.push_bytes(work_b);le(mut b,vf);le(mut b,vff);le(mut b,last)
+ let expected=if rev==0{expected_base_bytes()}else{expected_next_bytes()}
+ let pin=if rev==0{pin_base_generation()}else{pin_next_generation()}
+ if b.len()!=expected||sha(b)!=pin{return .None};.Some(b)
+}
+priv fn base(a:Anchor)->Result<Generation,Error>{
+ let .Some(b)=serialize(0,zero(),a.base,.None) else{return .Err(.Pin)}
+ .Ok(Generation{rev:0,bytes:move b,digest:pin_base_generation(),head:a.base.clone()})
+}
+priv fn pair(a:Anchor)->Result<Pair,Error>{
+ let old=base(a)?
+ let .Ok(c)=kaspa.archive_pruning_transition.candidate(a.ctx,a.candidate_bytes) else{return .Err(.Source)}
+ let .Ok(t)=kaspa.archive_pruning_transition.propose(a.ctx,.Some(old.head.clone()),c) else{return .Err(.Source)}
+ let .Ok(h)=kaspa.archive_pruning_transition.advance_archive_head(old.head,t) else{return .Err(.Source)}
+ let r=kaspa.archive_pruning_transition.report(t)
+ let .Some(b)=serialize(1,old.digest,h,.Some(r)) else{return .Err(.Pin)}
+ .Ok(Pair{base:old,next:Generation{rev:1,bytes:move b,digest:pin_next_generation(),head:move h}})
+}
+priv fn marker(g:Generation)->Vec<u8>{
+ let b=cp(b"KBLHEAD1");le(mut b,g.rev);b.push_bytes(g.digest);b.push_bytes(if g.rev==0{zero()}else{pin_base_marker()})
+ b.push_bytes(kaspa.archive_pruning_transition.head_report(g.head).seal);let checksum=sha(b);b.push_bytes(checksum);b
+}
+pub fn expected_marker(next:bool)->Vec<u8>{if next{pin_next_marker()}else{pin_base_marker()}}
+pub fn expected_generation(next:bool)->Vec<u8>{if next{pin_next_generation()}else{pin_base_generation()}}
+priv fn path(prefix:str,suffix:str)->Option<str>{
+ if prefix.len()==0||prefix.len()>1800{return .None}
+ let b=std.bytes.Bytes.new()
+ for j in 0..prefix.len(){let c=prefix.byte(j);if c==0{return .None};b.push_byte(c)}
+ b.push_byte(45);for j in 0..suffix.len(){b.push_byte(suffix.byte(j))}
+ try{.Some(b.to_str()?)}catch{std.Malformed{..}=>.None}
+}
+priv fn read(p:str,n:u64)->Result<Vec<u8>,Error> needs {std.sys.Fs}{
+ let .Ok(b)=try std.sys.Fs.read_regular_bounded_nofollow(p,n) else{return .Err(.Missing)};.Ok(cp(b.view_of()))
+}
+priv fn exists(p:str)->Result<bool,Error> needs {std.sys.Fs}{
+ let r=try std.sys.Fs.lstat(p);if r is .Ok{return .Ok(true)}
+ if r is .Err(e){if e.kind is .NotFound{return .Ok(false)}};.Err(.Path)
+}
+priv fn stable(p:str,b:[u8])->Result<(),Error> needs {std.sys.Fs}{
+ if (try std.sys.Fs.write_durable(p,cp(b),std.os.SyncMode.Stable)) is .Err{return .Err(.CommitUnknown)}
+ let .Ok(x)=read(p,b.len()) else{return .Err(.CommitUnknown)}
+ if x!=cp(b){return .Err(.CommitUnknown)};.Ok(())
+}
+priv fn immutable(p:str,b:[u8])->Result<(),Error> needs {std.sys.Fs}{
+ if exists(p)?{let .Ok(x)=read(p,b.len()) else{return .Err(.Existing)};if x!=cp(b){return .Err(.Existing)}}
+ // Previously interrupted exact staging is rewritten with the same stable
+ // primitive, never overwriting a divergent immutable generation.
+ stable(p,b)
+}
+priv fn check_gen(prefix:str,g:Generation)->Result<(),Error> needs {std.sys.Fs}{
+ let .Some(p)=path(prefix,if g.rev==0{"base.bin"}else{"next.bin"}) else{return .Err(.Path)}
+ let b=read(p,g.bytes.len())?;if sha(b)!=g.digest||b!=g.bytes{return .Err(.Corrupt)};.Ok(())
+}
+priv fn check_marker(prefix:str,expected:[u8])->Result<Vec<u8>,Error> needs {std.sys.Fs}{
+ if expected!=pin_base_marker()&&expected!=pin_next_marker(){return .Err(.Pin)}
+ let .Some(p)=path(prefix,"head.bin") else{return .Err(.Path)}
+ let b=read(p,expected_marker_bytes())?
+ if b.len()!=expected_marker_bytes()||b[0..8]!=b"KBLHEAD1"||sha(b[0..112])!=b[112..144]{return .Err(.Corrupt)}
+ let got=sha(b)
+ if got!=pin_base_marker()&&got!=pin_next_marker(){return .Err(.Corrupt)}
+ if got!=expected{return .Err(.Stale)};.Ok(b)
+}
+pub struct View{priv g:Generation,priv marker:Vec<u8>,priv active:bool}
+pub struct Report{
+ pub revision:u64,pub generation:Vec<u8>,pub selected_marker:Vec<u8>,pub head:kaspa.archive_pruning_transition.HeadReport,
+ pub active_archival_selection:bool,pub cold_reauthenticated:bool,pub persistent_state_write_allowed:bool,pub current_activation:bool
+}
+pub fn report(v:View)->Report{Report{revision:v.g.rev,generation:v.g.digest.clone(),selected_marker:sha(v.marker),head:kaspa.archive_pruning_transition.head_report(v.g.head),
+ active_archival_selection:v.active,cold_reauthenticated:true,persistent_state_write_allowed:false,current_activation:false}}
+pub fn active_head(v:View)->Result<kaspa.archive_pruning_transition.Head,Error>{
+ if !v.active{return .Err(.Historical)};.Ok(v.g.head.clone())
+}
+pub fn request_current_activation(_v:View)->Result<(),Error>{.Err(.Scope)}
+// expected marker must be an independently known current archive selection
+// pin. This deliberately does not infer current selection from an orphan
+// generation or allow a caller-chosen checksum to authorize a new head.
+pub fn reopen(prefix:str,a:Anchor,expected:[u8])->Result<View,Error> needs {std.sys.Fs}{
+ let m=check_marker(prefix,expected)?
+ let g=if expected==pin_base_marker(){
+   let old=base(a)?;check_gen(prefix,old)?;old
+ }else{
+   let p=pair(a)?;check_gen(prefix,p.base)?;check_gen(prefix,p.next)?;p.next
+ }
+ if marker(g)!=m||sha(m)!=expected||check_marker(prefix,expected)?!=m{return .Err(.Stale)}
+ .Ok(View{g:move g,marker:move m,active:true})
+}
+// Historical read only if immutable generation is on the currently
+// selected archive lineage. Orphans are never recognized as history.
+pub fn reopen_generation(prefix:str,a:Anchor,expected:[u8],generation:[u8])->Result<View,Error> needs {std.sys.Fs}{
+ let current=reopen(prefix,a,expected)?
+ if generation==current.g.digest{return .Ok(View{g:current.g.clone(),marker:current.marker.clone(),active:false})}
+ if current.g.rev!=1||generation!=pin_base_generation(){return .Err(.Historical)}
+ let old=base(a)?;check_gen(prefix,old)?
+ if check_marker(prefix,expected)?!=current.marker{return .Err(.Stale)}
+ .Ok(View{g:move old,marker:current.marker.clone(),active:false})
+}
+pub fn initialize(prefix:str,a:Anchor)->Result<View,Error> needs {std.sys.Fs}{
+ let .Some(h)=path(prefix,"head.bin") else{return .Err(.Path)}
+ if exists(h)?{return reopen(prefix,a,pin_base_marker())}
+ // Missing marker plus an already present successor is ambiguous; do NOT
+ // recover to base silently if a successor marker was lost.
+ let .Some(n)=path(prefix,"next.bin") else{return .Err(.Path)}
+ if exists(n)?{return .Err(.Existing)}
+ let old=base(a)?;let .Some(p)=path(prefix,"base.bin") else{return .Err(.Path)}
+ immutable(p,old.bytes)?
+ let m=marker(old);if sha(m)!=pin_base_marker()||exists(h)?{return .Err(.Stale)}
+ stable(h,m)?;reopen(prefix,a,pin_base_marker())
+}
+priv fn plan(prefix:str,a:Anchor,expected:[u8])->Result<Pair,Error> needs {std.sys.Fs}{
+ if expected!=pin_base_marker(){return .Err(.Stale)}
+ let v=reopen(prefix,a,expected)?;if v.g.rev!=0||v.g.digest!=pin_base_generation(){return .Err(.Stale)}
+ let p=pair(a)?;if p.base.bytes!=v.g.bytes{return .Err(.Pin)};.Ok(p)
+}
+pub fn stage_next(prefix:str,a:Anchor,expected:[u8])->Result<Vec<u8>,Error> needs {std.sys.Fs}{
+ let p=plan(prefix,a,expected)?;let .Some(f)=path(prefix,"next.bin") else{return .Err(.Path)}
+ immutable(f,p.next.bytes)?;check_gen(prefix,p.next)?
+ let m=check_marker(prefix,expected)?;if m!=marker(p.base){return .Err(.Stale)}
+ // Return digest only. No active Head or Review can be issued from a
+ // staged orphan; selection remains the prior marker until explicit commit.
+ .Ok(p.next.digest.clone())
+}
+priv fn commit_existing(prefix:str,a:Anchor,expected:[u8],p:Pair)->Result<View,Error> needs {std.sys.Fs}{
+ check_gen(prefix,p.base)?;check_gen(prefix,p.next)?
+ if check_marker(prefix,expected)?!=marker(p.base){return .Err(.Stale)}
+ let m=marker(p.next);if sha(m)!=pin_next_marker(){return .Err(.Pin)}
+ let .Some(f)=path(prefix,"head.bin") else{return .Err(.Path)}
+ stable(f,m)?;reopen(prefix,a,pin_next_marker())
+}
+// Explicit recovery MUST rederive exact full prior/candidate evidence in
+// this fresh invocation. Missing/divergent immutable successor refuses.
+pub fn recover_next(prefix:str,a:Anchor,expected:[u8])->Result<View,Error> needs {std.sys.Fs}{
+ let p=plan(prefix,a,expected)?;commit_existing(prefix,a,expected,p)
+}
+pub fn advance(prefix:str,a:Anchor,expected:[u8])->Result<View,Error> needs {std.sys.Fs}{
+ let p=plan(prefix,a,expected)?;let .Some(f)=path(prefix,"next.bin") else{return .Err(.Path)}
+ immutable(f,p.next.bytes)?;commit_existing(prefix,a,expected,p)
+}

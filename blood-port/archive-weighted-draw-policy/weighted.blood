@@ -1,0 +1,187 @@
+// Offline controlled weighted selection arithmetic. Rust SearchTree uses
+// 64-key leaves. Restrict to one leaf; never simulate production RNG,
+// produce a block/template, nonce, current admission or network.
+namespace kaspa.mempool_validation
+pub const DRAW_DEN:u64=9007199254740992
+pub const DRAW_CAP:u64=4096
+pub const WEIGHT_LEAF_CAP:u64=64
+@derive(Copy,Eq)
+pub enum WeightError{Bounds,Duplicate,ZeroWeight,BadDraw,DrawExhausted,Invariant,NotSelected,AlreadyRejected}
+pub struct WeightedEntry{pub key:PriorityKey,pub lane:[u8;20],pub gas:u64}
+pub struct WeightedFrontier{priv scope:PriorityScope,priv row:Option<u64>,priv root:Vec<u8>,priv entries:Vec<WeightedEntry>}
+@derive(Copy,Eq)
+pub enum DrawDisposition{Picked,DeferredMass,SkippedLane,Collision,NarrowedCollision,FrozenSpill}
+@derive(Copy)
+pub struct DrawEvent{pub id:[u8;32],pub total_bits:u64,pub query_bits:u64,pub prefix_items:u64,pub disposition:DrawDisposition}
+pub fn source_weight(k:PriorityKey)->Option<f64>{
+ if k.fee==0||k.fee>kaspa.mass.max_sompi()||k.mass==0||k.mass>COMPUTE_LIMIT{return .None}
+ let v=k.fee.to_f64()/k.mass.to_f64()
+ let w=v*v*v
+ if !(w>0.0){return .None}
+ .Some(w)
+}
+priv fn make_weighted(v:[WeightedEntry],scope:PriorityScope,row:Option<u64>,root:[u8])->Result<WeightedFrontier,WeightError>{
+ if v.len()==0||v.len()>WEIGHT_LEAF_CAP{return .Err(.Bounds)}
+ let items:Vec<WeightedEntry>=[];let seen:Vec<[u8;32]>=[]
+ for e in v{
+  if source_weight(e.key).is_none(){return .Err(.ZeroWeight)}
+  if e.gas>GAS_LIMIT{return .Err(.Bounds)}
+  if seen.contains(e.key.id){return .Err(.Duplicate)};seen.push(e.key.id);items.push(e.clone())
+ }
+ items.sort_by{a,b=>reference_weight_order(a.key,b.key).unwrap_or(.Equal)}
+ .Ok(WeightedFrontier{scope:scope,row:row,root:vb(root),entries:move items})
+}
+pub fn weighted_control(v:[WeightedEntry])->Result<WeightedFrontier,WeightError>{make_weighted(v,.Control,.None,[])}
+pub fn weighted_archive(p:ArchivePriority)->Result<WeightedFrontier,WeightError>{
+ let a:Vec<WeightedEntry>=[];for x in p.items{a.push(WeightedEntry{key:x.key,lane:x.lane,gas:x.gas})}
+ make_weighted(a,.Archived,.Some(p.row),p.root)
+}
+priv fn draw_valid(a:[u64])->bool{
+ if a.len()>DRAW_CAP{return false}
+ for x in a{if x>=DRAW_DEN{return false}}
+ true
+}
+@derive(Copy)
+priv struct Choice{index:u64,total_bits:u64,query_bits:u64}
+priv fn lookup_draw(a:[WeightedEntry],prefix:u64,d:u64)->Result<Choice,WeightError>{
+ if prefix==0||prefix>a.len(){return .Err(.Bounds)}
+ if d>=DRAW_DEN{return .Err(.BadDraw)}
+ let total:f64=0.0
+ for i in 0..prefix{let .Some(w)=source_weight(a[i].key) else{return .Err(.ZeroWeight)};total+=w}
+ if !(total>0.0){return .Err(.ZeroWeight)}
+ let q=(d.to_f64()/DRAW_DEN.to_f64())*total
+ let sum:f64=0.0;let idx=a.len()-1
+ // Exact original one-leaf locate_in_leaf strict cumulative comparison;
+ // clamp on floating boundary to last leaf item. Recompute every sum.
+ for i in 0..a.len(){
+  let .Some(w)=source_weight(a[i].key) else{return .Err(.ZeroWeight)}
+  sum+=w;if q<sum{idx=i;break}
+ }
+ .Ok(Choice{index:idx,total_bits:std.f64.to_bits(total),query_bits:std.f64.to_bits(q)})
+}
+priv fn event(a:WeightedEntry,c:Choice,prefix:u64,d:DrawDisposition)->DrawEvent{
+ DrawEvent{id:a.key.id,total_bits:c.total_bits,query_bits:c.query_bits,prefix_items:prefix,disposition:d}
+}
+pub fn weighted_probe(f:WeightedFrontier,draw:u64)->Result<DrawEvent,WeightError>{
+ let k=lookup_draw(f.entries,f.entries.len(),draw)?
+ .Ok(event(f.entries[k.index],k,f.entries.len(),.Picked))
+}
+@derive(Copy)
+priv struct WLane{key:[u8;20],count:u64,gas:u64}
+priv struct WSelected{item:WeightedEntry,rejected:bool}
+pub struct MutatingWeightState{
+ priv scope:PriorityScope,priv row:Option<u64>,priv root:Vec<u8>,priv policy:SequencePolicy,
+ priv active:Vec<WeightedEntry>,priv deferred:Vec<WeightedEntry>,priv last:Vec<WSelected>,priv lanes:Vec<WLane>,
+ priv gap:u64,priv candidates:u64,priv rejects:u64,priv round:u64
+}
+pub struct WeightedRound{priv state:MutatingWeightState,priv events:Vec<DrawEvent>,priv picked:Vec<[u8;32]>,priv draws:u64,priv nulls:u64}
+pub struct WeightedReport{
+ pub scope:PriorityScope,pub row:Option<u64>,pub root:Vec<u8>,pub selected:Vec<[u8;32]>,pub selected_mass:u64,pub active:u64,pub deferred:u64,pub occupied:u64,pub rejections:u64,pub rounds:u64,pub successful:bool,pub current_admission:bool
+}
+pub fn start_mutating_weight(f:WeightedFrontier,p:SequencePolicy)->Result<MutatingWeightState,WeightError>{
+ if !valid_seq_policy(p){return .Err(.Bounds)}
+ .Ok(MutatingWeightState{scope:f.scope,row:f.row,root:f.root.clone(),policy:p,active:f.entries.clone(),deferred:[],last:[],lanes:[],gap:p.mass,candidates:f.entries.len(),rejects:0,round:0})
+}
+priv fn weight_lane_select(mut s:MutatingWeightState,x:WeightedEntry)->bool{
+ for i in 0..s.lanes.len(){
+  let l=s.lanes[i]
+  if l.key==x.lane{
+   if x.gas>s.policy.gas-l.gas{return false}
+   s.lanes[i]=WLane{key:l.key,count:l.count+1,gas:l.gas+x.gas};return true
+  }
+ }
+ if s.lanes.len()>=s.policy.lanes||x.gas>s.policy.gas{return false}
+ s.lanes.push(WLane{key:x.lane,count:1,gas:x.gas});true
+}
+pub fn weighted_round_state(r:WeightedRound)->MutatingWeightState{r.state.clone()}
+pub fn weighted_round_events(r:WeightedRound)->Vec<DrawEvent>{r.events.clone()}
+pub fn weighted_round_picked(r:WeightedRound)->Vec<[u8;32]>{r.picked.clone()}
+pub fn weighted_round_draw_count(r:WeightedRound)->u64{r.draws}
+pub fn weighted_round_null_count(r:WeightedRound)->u64{r.nulls}
+// Exact bounded single-leaf specialization of MutatingTreeSelector,
+// with caller-supplied post-RNG uniform fractions, not a PRNG seed.
+pub fn mutating_weight_round(s:MutatingWeightState,tape:[u64])->Result<WeightedRound,WeightError>{
+ if !draw_valid(tape){return .Err(.BadDraw)}
+ if s.round>=WEIGHT_LEAF_CAP+1{return .Err(.Bounds)}
+ let n=s.clone();n.last=[]
+ for x in s.deferred{if x.key.mass<=n.gap{n.active.push(x.clone())}}
+ n.deferred=[];n.active.sort_by{a,b=>reference_weight_order(a.key,b.key).unwrap_or(.Equal)}
+ let draws:u64=0;let nulls:u64=0;let ev:Vec<DrawEvent>=[];let picked:Vec<[u8;32]>=[]
+ while n.active.len()>0&&nulls<8{
+  if draws>=tape.len(){return .Err(.DrawExhausted)}
+  let len=n.active.len();let c=lookup_draw(n.active,len,tape[draws])?;draws+=1
+  let x=try{n.active.remove(c.index)?}catch{std.NotFound{..}=>return .Err(.Invariant)}
+  if x.key.mass>n.gap{
+   nulls+=1;n.deferred.push(x.clone());ev.push(event(x,c,len,.DeferredMass));continue
+  }
+  if !weight_lane_select(mut n,x){ev.push(event(x,c,len,.SkippedLane));continue}
+  n.gap-=x.key.mass;picked.push(x.key.id);n.last.push(WSelected{item:x.clone(),rejected:false});ev.push(event(x,c,len,.Picked))
+ }
+ n.round+=1
+ .Ok(WeightedRound{state:move n,events:move ev,picked:move picked,draws:draws,nulls:nulls})
+}
+pub fn mutating_weight_reject(s:MutatingWeightState,id:[u8;32])->Result<MutatingWeightState,WeightError>{
+ let n=s.clone()
+ let pos:Option<u64>=for i in 0..n.last.len(){if n.last[i].item.key.id==id{break .Some(i)}}else{.None}
+ let .Some(i)=pos else{return .Err(.NotSelected)}
+ if n.last[i].rejected{return .Err(.AlreadyRejected)}
+ let x=n.last[i].item
+ let p:Option<u64>=for j in 0..n.lanes.len(){if n.lanes[j].key==x.lane{break .Some(j)}}else{.None}
+ let .Some(j)=p else{return .Err(.Invariant)}
+ let l=n.lanes[j]
+ if l.count==0||l.gas<x.gas||x.key.mass>n.policy.mass-n.gap{return .Err(.Invariant)}
+ let a:Vec<WLane>=[]
+ for k in 0..n.lanes.len(){if k!=j{a.push(n.lanes[k])}else if l.count>1{a.push(WLane{key:l.key,count:l.count-1,gas:l.gas-x.gas})}}
+ n.lanes=move a;n.gap+=x.key.mass;n.last[i]=WSelected{item:x.clone(),rejected:true};n.rejects+=1
+ .Ok(move n)
+}
+pub fn mutating_weight_report(s:MutatingWeightState)->WeightedReport{
+ let ids:Vec<[u8;32]>=[];for x in s.last{if !x.rejected{ids.push(x.item.key.id)}}
+ let m=s.policy.mass-s.gap
+ let ok=s.rejects==0||m.to_f64()>s.policy.mass.to_f64()*0.8||s.rejects.to_f64()<s.candidates.to_f64()*0.2
+ WeightedReport{scope:s.scope,row:s.row,root:s.root.clone(),selected:move ids,selected_mass:m,active:s.active.len(),deferred:s.deferred.len(),occupied:s.lanes.len(),rejections:s.rejects,rounds:s.round,successful:ok,current_admission:false}
+}
+@derive(Copy)
+priv struct SampleMass{sampled:u64,gap:u64,desired:u64,target:u64,nulls:u64}
+priv fn sample_continue(m:SampleMass)->bool{m.sampled<=m.desired||(m.nulls<8&&m.gap>m.target)}
+priv fn sample_record(mut m:SampleMass,n:u64){m.sampled+=n;if n<=m.gap{m.gap-=n}else{m.nulls+=1}}
+pub struct InplaceSample{
+ pub scope:PriorityScope,pub row:Option<u64>,pub root:Vec<u8>,pub selected:Vec<[u8;32]>,pub events:Vec<DrawEvent>,
+ pub frozen_completion:Vec<[u8;32]>,pub frozen:bool,pub collisions:u64,pub draws:u64,pub sampled_mass:u64,pub greedy_gap:u64,pub desired:u64,pub target_gap:u64,pub nulls:u64,pub current_admission:bool
+}
+// Controlled caller post-RNG fractions mapped to each current uniform
+// weight range, exact one-leaf lookup. Rust rand Uniform's mapping from seed
+// is not claimed. Frozen-lane completion is descending best uncached key.
+pub fn inplace_weight_sample(f:WeightedFrontier,p:SequencePolicy,tape:[u64])->Result<InplaceSample,WeightError>{
+ if !valid_seq_policy(p){return .Err(.Bounds)}
+ if !draw_valid(tape){return .Err(.BadDraw)}
+ let m=SampleMass{sampled:0,gap:p.mass,desired:(p.mass.to_f64()*1.2).to_u64(),target:(p.mass.to_f64()*0.05).to_u64(),nulls:0}
+ let prefix=f.entries.len();let draws:u64=0;let collisions:u64=0
+ let seen:Vec<[u8;32]>=[];let lanes:Vec<[u8;20]>=[];let ids:Vec<[u8;32]>=[];let ev:Vec<DrawEvent>=[];let finish:Vec<[u8;32]>=[];let frozen=false
+ while seen.len()<f.entries.len()&&sample_continue(m){
+  if draws>=tape.len(){return .Err(.DrawExhausted)}
+  let c=lookup_draw(f.entries,prefix,tape[draws])?;draws+=1;let x=f.entries[c.index]
+  if seen.contains(x.key.id){
+   collisions+=1
+   let before=prefix
+   // Highest uncached at or below previous inclusive prefix key.
+   if seen.contains(f.entries[prefix-1].key.id){
+    while prefix>0&&seen.contains(f.entries[prefix-1].key.id){prefix-=1}
+    if prefix==0{break}
+   }
+   ev.push(event(x,c,before,if prefix!=before{.NarrowedCollision}else{.Collision}))
+   continue
+  }
+  seen.push(x.key.id)
+  if lanes.len()<p.lanes{if !lanes.contains(x.lane){lanes.push(x.lane)}}
+  else if !lanes.contains(x.lane){frozen=true;ev.push(event(x,c,prefix,.FrozenSpill));break}
+  ids.push(x.key.id);sample_record(mut m,x.key.mass);ev.push(event(x,c,prefix,.Picked))
+ }
+ if frozen{
+  let i=f.entries.len()
+  while i>0&&sample_continue(m){i-=1;let x=f.entries[i]
+   if lanes.contains(x.lane)&&!seen.contains(x.key.id){ids.push(x.key.id);finish.push(x.key.id);sample_record(mut m,x.key.mass)}
+  }
+ }
+ .Ok(InplaceSample{scope:f.scope,row:f.row,root:f.root.clone(),selected:move ids,events:move ev,frozen_completion:move finish,frozen:frozen,collisions:collisions,draws:draws,sampled_mass:m.sampled,greedy_gap:m.gap,desired:m.desired,target_gap:m.target,nulls:m.nulls,current_admission:false})
+}

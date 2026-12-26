@@ -1,0 +1,65 @@
+namespace kaspa.archive_pruning_lineage_cli
+priv fn read(dir:str,n:str)->Option<Vec<u8>> needs {std.sys.Fs}{
+ if dir.len()==0||dir.len()>1800{return .None}
+ let path="${dir}/${n}"
+ let .Ok(x)=try std.sys.Fs.read_regular_bounded_nofollow(path,kaspa.archive_pruning_lineage.MAX_SOURCE) else{return .None}
+ let b:Vec<u8>=[];b.push_bytes(x.view_of());.Some(b)
+}
+priv fn hex(v:[u8])->str{let b=std.text.Builder.new();for x in v{b.push_hex(x.to_u64(),2,.Lower)};b.finish()}
+priv fn mark(s:str) needs {std.sys.Stdio} fails {std.sys.IoError}{std.sys.Stdio.write_out(s)?}
+priv fn err(e:kaspa.archive_pruning_lineage.Error)->str{
+ if e==.Source{"Source"}else if e==.Pin{"Pin"}else if e==.Scope{"Scope"}else if e==.Missing{"Missing"}else if e==.Corrupt{"Corrupt"}else if e==.Existing{"Existing"}else if e==.Stale{"Stale"}else if e==.CommitUnknown{"CommitUnknown"}else if e==.Path{"Path"}else{"Historical"}
+}
+priv fn result(v:Result<kaspa.archive_pruning_lineage.View,kaspa.archive_pruning_lineage.Error>,history:bool)->u8 needs {std.sys.Stdio} fails {std.sys.IoError}{
+ let .Ok(x)=v else{
+    let .Err(e)=v else{return 1};mark("LINEAGE REFUSED ${err(e)} current=false\n")?;return 4
+ }
+ let r=kaspa.archive_pruning_lineage.report(x)
+ if r.current_activation||r.persistent_state_write_allowed||!r.cold_reauthenticated||r.active_archival_selection==history||!r.head.archival_head_only||
+    (r.head.point.current_admission||r.head.point.current_block_status)||kaspa.archive_pruning_lineage.request_current_activation(x).is_ok(){return 1}
+ let h=kaspa.archive_pruning_lineage.active_head(x)
+ if history{if h.is_ok(){return 1}}else{if h.is_err(){return 1}}
+ mark("LINEAGE VERIFIED revision=${r.revision} point=${r.head.point.row} head=${hex(r.head.seal)} generation=${hex(r.generation)} marker=${hex(r.selected_marker)} active=${r.active_archival_selection} reauthenticated=true current=false\n")?;0
+}
+priv fn hold()->u8 needs {std.sys.Stdio}{
+ // No spin and no extra work. Harness holds stdin open and sends SIGKILL
+ // after observing durable readiness; normal EOF intentionally exits 77.
+ let b=std.bytes.Bytes.new();try{std.sys.Stdio.read_in(mut b)?;77u8}catch{std.sys.IoError{..}=>6u8}
+}
+priv struct Args{cmd:str,prefix:str,dir:str,expected:str}
+priv fn run(args:Args)->u8 needs {std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError}{
+ let cmd=args.cmd;let prefix=args.prefix;let dir=args.dir;let expected=args.expected
+ let .Some(data)=read(dir,"archive.bin") else{mark("LINEAGE REFUSED Missing current=false\n")?;return 4}
+ let .Some(d)=read(dir,"def-context.bin") else{mark("LINEAGE REFUSED Missing current=false\n")?;return 4}
+ let .Some(c)=read(dir,"cand-context.bin") else{mark("LINEAGE REFUSED Missing current=false\n")?;return 4}
+ let .Some(db)=read(dir,"defender.bin") else{mark("LINEAGE REFUSED Missing current=false\n")?;return 4}
+ let .Some(cb)=read(dir,"candidate.bin") else{mark("LINEAGE REFUSED Missing current=false\n")?;return 4}
+ let a=kaspa.archive_pruning_lineage.bind(data,d,c,db,cb)
+ let .Ok(anchor)=a else{let .Err(e)=a else{return 1};mark("LINEAGE REFUSED ${err(e)} current=false\n")?;return 4}
+ if expected!="base"&&expected!="next"&&expected!="unknown"{return 3}
+ let pin=if expected=="unknown"{Vec.filled(32,7u8)}else{kaspa.archive_pruning_lineage.expected_marker(expected=="next")}
+ if cmd=="init"{if expected!="base"{return 3};return result(kaspa.archive_pruning_lineage.initialize(prefix,anchor),false)?}
+ if cmd=="inspect"{return result(kaspa.archive_pruning_lineage.reopen(prefix,anchor,pin),false)?}
+ if cmd=="history-base"{return result(kaspa.archive_pruning_lineage.reopen_generation(prefix,anchor,pin,kaspa.archive_pruning_lineage.expected_generation(false)),true)?}
+ if cmd=="history-next"{return result(kaspa.archive_pruning_lineage.reopen_generation(prefix,anchor,pin,kaspa.archive_pruning_lineage.expected_generation(true)),true)?}
+ if cmd=="advance"||cmd=="hold-commit"{
+    let v=result(kaspa.archive_pruning_lineage.advance(prefix,anchor,pin),false)?
+    if v==0&&cmd=="hold-commit"{mark("LINEAGE COMMITTED DURABLE\n")?;return hold()};return v
+ }
+ if cmd=="recover"{return result(kaspa.archive_pruning_lineage.recover_next(prefix,anchor,pin),false)?}
+ if cmd=="stage"||cmd=="hold-stage"{
+    let r=kaspa.archive_pruning_lineage.stage_next(prefix,anchor,pin)
+    if r is .Err(e){mark("LINEAGE REFUSED ${err(e)} current=false\n")?;return 4}
+    let .Ok(x)=r else{return 1}
+    if x!=kaspa.archive_pruning_lineage.expected_generation(true){return 1}
+    mark("LINEAGE STAGED DURABLE generation=${hex(x)} head_not_selected=true\n")?
+    if cmd=="hold-stage"{return hold()};return 0
+ }
+ 3
+}
+pub fn main()->u8 needs {std.sys.Env}{
+ let .Some(c)=std.sys.Env.arg(0) else{return 3};let .Some(p)=std.sys.Env.arg(1) else{return 3}
+ let .Some(d)=std.sys.Env.arg(2) else{return 3};let .Some(e)=std.sys.Env.arg(3) else{return 3}
+ if std.sys.Env.arg(4).is_some(){return 3}
+ provide {std.sys.Host}{try{run(Args{cmd:c,prefix:p,dir:d,expected:e})?}catch{e=>{std.sys.Stdio.eprintln("lineage IO: $e");1}}}
+}

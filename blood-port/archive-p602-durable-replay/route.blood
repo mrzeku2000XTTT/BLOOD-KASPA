@@ -1,0 +1,51 @@
+// Called only after exact 333 actual wire events, original source body
+// replay and both complete typed endpoint commitments, in the same native
+// process. No changes to original immutable proof receiver or other scopes.
+namespace kaspa.archive_p602_client
+priv fn q(a:[u8])->str{"\"${hex(a)}\""}
+priv fn status_json(s:kaspa.archive_shards.IbdStatus)->str{
+ let m=s.marker;let images=""
+ for i in 0..s.image_digests.len(){if i>0{images="${images},"};images="${images}${q(s.image_digests[i])}"}
+ "{\"scope\":\"archival skip-PoW p602 journal only\",\"archiveScope\":${m.scope},\"revision\":${m.revision},\"row\":${m.row},\"id\":${q(m.id)},\"root\":${q(m.root)},\"sequence\":${q(m.sequence)},\"count\":${m.count},\"previous\":${q(m.previous)},\"digest\":${q(s.digest)},\"proofReceipt\":${q(s.proof_receipt)},\"checkpointPin\":${q(s.checkpoint_pin)},\"verifiedDiskRoot\":${q(s.verified_disk_root)},\"canonicalRows\":${s.canonical_rows},\"imageDigests\":[${images}],\"archivalOnly\":true,\"currentAdmissionAllowed\":false,\"activeCurrentStateWriteAllowed\":false}"
+}
+priv fn valid_status(s:kaspa.archive_shards.IbdStatus,i:u64)->bool{
+ let rows=[602u64,657,602];let counts=[987u64,1096,987]
+ i<3&&s.marker.scope==5&&s.marker.revision==i&&s.marker.row==rows[i]&&s.marker.count==counts[i]&&s.canonical_rows==counts[i]&&s.marker.root==s.verified_disk_root&&s.archival_only&&!s.current_admission_allowed&&!s.active_current_state_write_allowed
+}
+priv fn emit_durable(line:str,z:kaspa.archive_shards.IbdStatus) needs {std.sys.Stdio} fails {std.sys.IoError}{mark("${line} ${status_json(z)}\n")?}
+priv fn durable(p:kaspa.archive_p602_ordinary.StateProof,action:str,prefix:str)->bool needs {std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError}{
+ let .Ok(r)=kaspa.archive_shards.p602_range(p) else{std.sys.Stdio.eprintln("P602 durable archive proof refused");return false}
+ if !(kaspa.archive_shards.p602_request_current(r) is .Err(.Authority)){return false}
+ let .Ok(states)=kaspa.archive_shards.p602_reopen(prefix,r) else{std.sys.Stdio.eprintln("P602 durable checkpoint refused");return false}
+ for i in 0..states.len(){if !valid_status(states[i],i){return false}}
+ if action=="status"{
+  if states.len()==0{std.sys.Stdio.eprintln("P602 durable checkpoint absent");return false}
+  emit_durable("P602 DURABLE STATE",states[states.len()-1])?;return true
+ }
+ if action=="reverse"{
+  if states.len()==3{emit_durable("P602 DURABLE STATE",states[2])?;return true}
+  if states.len()!=2{std.sys.Stdio.eprintln("P602 durable inverse stale");return false}
+  let .Ok(z)=kaspa.archive_shards.p602_commit(prefix,r,2) else{std.sys.Stdio.eprintln("P602 durable inverse refused");return false}
+  if !valid_status(z,2)||z.marker.previous!=states[1].digest{return false}
+  let .Ok(after)=kaspa.archive_shards.p602_reopen(prefix,r) else{return false}
+  if after.len()!=3||after[2].digest!=z.digest{return false};emit_durable("P602 DURABLE STATE",z)?;return true
+ }
+ if action!="run"&&action!="seed-stage"{return false}
+ if states.len()==3||(action=="seed-stage"&&states.len()>1){std.sys.Stdio.eprintln("P602 durable forward stale");return false}
+ if states.len()==0{
+  let .Ok(z)=kaspa.archive_shards.p602_seed(prefix,r) else{std.sys.Stdio.eprintln("P602 durable seed refused");return false}
+  if !valid_status(z,0){return false};states.push(z)
+ }
+ if action=="seed-stage"{
+  let .Ok(z)=kaspa.archive_shards.p602_stage(prefix,r) else{std.sys.Stdio.eprintln("P602 durable stage refused");return false}
+  if !valid_status(z,0)||z.digest!=states[0].digest{return false};emit_durable("P602 DURABLE BARRIER",z)?
+  // Supervised kill barrier. If stdin closes, fail and never publish g1.
+  let input=std.bytes.Bytes.new();std.sys.Stdio.read_in(mut input)?;return false
+ }
+ if states.len()==1{
+  let .Ok(z)=kaspa.archive_shards.p602_commit(prefix,r,1) else{std.sys.Stdio.eprintln("P602 durable advance refused");return false}
+  if !valid_status(z,1)||z.marker.previous!=states[0].digest{return false};states.push(z)
+ }
+ let .Ok(after)=kaspa.archive_shards.p602_reopen(prefix,r) else{return false}
+ if after.len()!=2||after[1].digest!=states[1].digest{return false};emit_durable("P602 DURABLE STATE",after[1])?;true
+}

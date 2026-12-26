@@ -1,0 +1,93 @@
+namespace kaspa.archive_smt_multi_server
+priv fn read(path:str)->Option<Vec<u8>> needs {std.sys.Fs}{
+    if path.len()==0||path.len()>2048{return .None}
+    let .Ok(x)=try std.sys.Fs.read_regular_bounded_nofollow(path,kaspa.archive_smt_multi.MAX_FIXTURE) else{return .None}
+    let b:Vec<u8>=[];b.push_bytes(x.view_of());.Some(move b)
+}
+priv fn mark(s:str) needs {std.sys.Stdio} fails {std.sys.IoError}{std.sys.Stdio.write_out(s)?}
+priv fn hex(v:[u8])->str{let b=std.text.Builder.new();for x in v{b.push_hex(x.to_u64(),2,.Lower)};b.finish()}
+struct Handler{
+    state:kaspa.archive_smt_multi.Producer,mode:str,protocol:u32,wall:i64,
+    started:bool=false,version_seen:bool=false,ack_seen:bool=false,ready_sent:bool=false,
+    ready:bool=false,pong:bool=false,rejected:bool=false,requests:Vec<Vec<u8>>=[],sent:u64=0
+}
+impl grpc.ServerHandler for Handler{
+    fn start(mut h:Self,mut call:grpc.ServerCall) fails {grpc.Status}{
+        if h.started||!call.path_eq(kaspa.archive_smt_multi.PATH){fail grpc.Status.unimplemented("isolated archived SMT path only")}
+        call.negotiate_response_encoding(.IdentityOnly)
+        let .Some(v)=kaspa.archive_smt_multi.version(h.protocol,true,h.wall) else{fail grpc.Status.internal("version")}
+        call.send_message(v)?;h.started=true
+    }
+    fn message(mut h:Self,mut call:grpc.ServerCall,raw:Vec<u8>) fails {grpc.Status}{
+        try{handle(mut h,mut call,raw)?}catch{e=>{h.rejected=true;fail e}}
+    }
+    fn half_close(mut h:Self,mut call:grpc.ServerCall) fails {grpc.Status}{
+        if !h.pong||!kaspa.archive_smt_multi.producer_done(h.state)||h.sent==0{
+            h.rejected=true;fail grpc.Status.failed_precondition("incomplete local SMT transfer")
+        }
+        call.finish(grpc.Status.ok())
+    }
+    fn cancel(mut h:Self,mut call:grpc.ServerCall,cause:grpc.CancelCause){h.started=true}
+}
+priv fn handle(mut h:Handler,mut call:grpc.ServerCall,raw:Vec<u8>) fails {grpc.Status}{
+    if !h.ready_sent{
+        let .Some(m)=kaspa.peerhandshake.decode_message(raw) else{fail grpc.Status.invalid_argument("expected archive lab handshake")}
+        if m is .Version(v){
+            if h.version_seen||!kaspa.archive_smt_multi.gate(v,false,h.protocol){fail grpc.Status.invalid_argument("dedicated archive SMT identity required")}
+            h.version_seen=true;call.send_message(kaspa.peerhandshake.encode_verack())?
+        }else if m is .Verack{if h.ack_seen{fail grpc.Status.invalid_argument("duplicate Verack")};h.ack_seen=true}
+        else{fail grpc.Status.invalid_argument("early Ready")}
+        if h.version_seen&&h.ack_seen{h.ready_sent=true;call.send_message(kaspa.peerhandshake.encode_ready())?};return
+    }
+    if !h.ready{
+        if !(kaspa.peerhandshake.decode_message(raw) is .Some(.Ready)){fail grpc.Status.invalid_argument("expected Ready")}
+        h.ready=true;call.send_message(kaspa.archive_smt_multi.ping(false,kaspa.archive_smt_multi.CHALLENGE))?;return
+    }
+    if !h.pong{
+        if raw!=kaspa.archive_smt_multi.ping(true,kaspa.archive_smt_multi.CHALLENGE){fail grpc.Status.failed_precondition("expected challenge Pong")}
+        h.pong=true;return
+    }
+    if h.requests.len()>=kaspa.archive_smt_multi.MAX_CHUNKS/10+2{fail grpc.Status.invalid_argument("too many SMT continuation requests")}
+    h.requests.push(raw.clone())
+    let .Some(m)=kaspa.archive_smt_multi.decode(raw) else{fail grpc.Status.invalid_argument("malformed archive request")}
+    let s=h.state.clone();let r=kaspa.archive_smt_multi.serve(mut s,m);h.state=move s
+    let .Ok(res)=r else{fail grpc.Status.invalid_argument("wrong archive point or continuation phase")}
+    if res.len()==0||res.len()>11{fail grpc.Status.internal("bounded SMT frame count")}
+    for w in res{call.send_message(w.clone())?;h.sent+=1}
+}
+priv fn wait(l:std.os.Fd)->bool needs {std.sys.Poll} fails {std.sys.IoError}{
+    let p=std.sys.Poll.open()?;let r=try{std.sys.Poll.register_fd(mut p,l.borrow(),std.sys.Token{raw:1},std.sys.Interest.of(.Readable))?;let ev:Vec<std.sys.PollEvent>=[];let n=std.sys.Poll.wait(mut p,mut ev,.Some(180000000000))?;n>0&&ev.len()>0&&ev[0].readable};std.sys.Poll.close(mut p)?;match r{.Ok(x)=>x,.Err(e)=>fail e}
+}
+struct Status{pong:bool,rejected:bool,done:bool,sent:u64,requests:Vec<Vec<u8>>}
+priv struct SourceFiles{source:str,fixture:str}
+priv fn mode_value(s:str)->Option<kaspa.archive_smt_multi.Mode>{if s=="full"||s=="wrongpoint"{return .Some(.Positive)};if s=="tamper"{return .Some(.Tamper)};if s=="duplicate"{return .Some(.Duplicate)};if s=="reorder"{return .Some(.Reorder)};.None}
+priv fn serve(p:u32,mode:str,files:SourceFiles)->u8 needs {std.sys.Fs,std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Process,std.sys.Stdio} fails {std.sys.IoError}{
+    let .Some(a)=read(files.source) else{return 1};let .Some(c)=read(files.fixture) else{return 1}
+    let .Ok(plan)=kaspa.archive_smt_multi.prepare(a) else{std.sys.Stdio.eprintln("archive SMT source refused");return 1}
+    let .Some(m)=mode_value(mode) else{return 1}
+    let .Ok(s)=kaspa.archive_smt_multi.producer(plan,c,m) else{std.sys.Stdio.eprintln("archive SMT producer refused");return 1}
+    let pp=kaspa.archive_smt_multi.prepared_report(plan)
+    let l=std.sys.Net.listen(std.sys.SocketAddr.localhost(0),std.sys.ListenOptions{backlog:1,reuse_addr:false})?;defer std.sys.Net.close_quiet(move l)
+    let port=std.sys.Net.local_port(l)?;let pid=std.sys.Process.pid()
+    mark("READY ARCHIVE SMT 127.0.0.1 ${port} PID ${pid} point=${hex(kaspa.archive_smt_multi.prepared_report(plan).point)}\n")?
+    if !wait(l)?{return 2};let fd=std.sys.Net.accept_nonblocking(l)?
+    let cfg=http.H2Config{mode:.Streaming,max_streams:1,max_body:4194304,max_send_body:4194304,max_buffered:4194304,max_send_buffered:4194304}
+    let sock:http.H2Socket=try{http.H2Socket.accept(move fd,cfg)?}catch{_=>{std.sys.Stdio.eprintln("local SMT h2 accept failed");return 1}}
+    let conn=grpc.ServerConnection.new_with_limits(move sock,Handler{state:move s,mode:mode.clone(),protocol:p,wall:std.sys.Clock.wall().ns/1000000},
+        grpc.EnvelopeLimits{max_recv_message_bytes:kaspa.archive_smt_multi.LIMIT,max_send_message_bytes:kaspa.archive_smt_multi.LIMIT})
+    let start=std.sys.Clock.now()
+    while !conn.is_closed()&&std.sys.Clock.now()-start<120000000000{conn.poll(std.sys.Clock.now()+2000000)}
+    let closed=conn.is_closed();let r=conn.dual_read<Handler,Status>(|h:Handler|{Status{pong:h.pong,rejected:h.rejected,
+        done:kaspa.archive_smt_multi.producer_done(h.state),sent:h.sent,requests:h.requests.clone()}});conn.close()
+    if !closed||!r.pong||r.requests.len()==0{return 2}
+    if mode=="wrongpoint"{if !r.rejected||r.done||r.sent!=0{return 1}}
+    else{if r.rejected||!r.done||r.sent!=pp.chunks+1||r.requests.len()!=(pp.chunks-1)/10+1{return 1}}
+    for i in 0..r.requests.len(){mark("ACTUAL REQUEST ${i} ${hex(r.requests[i])}\n")?}
+    mark("MULTI SERVER CLOSED protocol=${p} mode=${mode} matched_pong=true frames=${r.sent} rejected=${r.rejected} PID ${pid}\n")?;0
+}
+pub fn main()->u8 needs {std.sys.Env}{
+    let .Some(s)=std.sys.Env.arg(0) else{return 3};let .Some(mode)=std.sys.Env.arg(1) else{return 3}
+    let .Some(a)=std.sys.Env.arg(2) else{return 3};let .Some(c)=std.sys.Env.arg(3) else{return 3}
+    if std.sys.Env.arg(4).is_some()||s!="11"||mode_value(mode).is_none(){return 3}
+    provide{std.sys.Host}{try{serve(11,mode,SourceFiles{source:a,fixture:c})?}catch{e=>{std.sys.Stdio.eprintln("local archive SMT: $e");1}}}
+}

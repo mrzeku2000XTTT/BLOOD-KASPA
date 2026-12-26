@@ -1,0 +1,147 @@
+namespace kaspa.archive_smt_multi_client
+priv fn read(path:str)->Option<Vec<u8>> needs {std.sys.Fs}{
+    if path.len()==0||path.len()>2048{return .None}
+    let .Ok(x)=try std.sys.Fs.read_regular_bounded_nofollow(path,kaspa.archive_smt_multi.MAX_FIXTURE) else{return .None}
+    let b:Vec<u8>=[];b.push_bytes(x.view_of());.Some(move b)
+}
+priv fn mark(s:str) needs {std.sys.Stdio} fails {std.sys.IoError}{std.sys.Stdio.write_out(s)?}
+priv fn hex(v:[u8])->str{let b=std.text.Builder.new();for x in v{b.push_hex(x.to_u64(),2,.Lower)};b.finish()}
+priv fn now()->u64 needs {std.sys.Clock}{std.sys.Clock.now()/1000000}
+priv fn recv(mut ch:grpc.Channel,rx:grpc.CallReceiver)->Vec<u8> needs {std.sys.Net,std.sys.Poll,std.sys.Clock} fails {grpc.Status}{
+    let .Some(r)=grpc.Channel.recv(mut ch,rx)? else{fail grpc.Status.internal("SMT stream ended early")};move r
+}
+priv fn handshake(mut ch:grpc.Channel,tx:grpc.CallSender,rx:grpc.CallReceiver,p:u32)->bool needs {std.sys.Net,std.sys.Poll,std.sys.Clock} fails {grpc.Status}{
+    let .Some(v)=kaspa.archive_smt_multi.version(p,false,std.sys.Clock.wall().ns/1000000) else{return false};grpc.Channel.send(mut ch,tx,v)?
+    let vv=false;let aa=false
+    for i in 0..2{
+        let .Some(m)=kaspa.peerhandshake.decode_message(recv(mut ch,rx)?) else{return false}
+        if m is .Version(r){if vv||!kaspa.archive_smt_multi.gate(r,true,p){return false};vv=true;grpc.Channel.send(mut ch,tx,kaspa.peerhandshake.encode_verack())?}
+        else if m is .Verack{if aa{return false};aa=true}else{return false}
+    }
+    if !vv||!aa||!(kaspa.peerhandshake.decode_message(recv(mut ch,rx)?) is .Some(.Ready)){return false}
+    grpc.Channel.send(mut ch,tx,kaspa.peerhandshake.encode_ready())?
+    if recv(mut ch,rx)?!=kaspa.archive_smt_multi.ping(false,kaspa.archive_smt_multi.CHALLENGE){return false}
+    grpc.Channel.send(mut ch,tx,kaspa.archive_smt_multi.ping(true,kaspa.archive_smt_multi.CHALLENGE))?;true
+}
+priv fn send(mut ch:grpc.Channel,tx:grpc.CallSender,m:kaspa.peerstream.Envelope) needs {std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Stdio} fails {grpc.Status,std.sys.IoError}{
+    let .Some(w)=kaspa.archive_smt_multi.encode(m) else{fail grpc.Status.internal("archive SMT request encode")}
+    grpc.Channel.send(mut ch,tx,w)?;mark("EVENT send ${hex(w)}\n")?
+}
+priv fn failure_name(f:Option<kaspa.kip21_smt.Error>)->str{if f is .Some(.RootMismatch){"RootMismatch"}else if f is .Some(.ProofMismatch){"ProofMismatch"}else if f is .Some(.Wire){"Wire"}else{"Other"}}
+priv fn transcript(mut ch:grpc.Channel,tx:grpc.CallSender,rx:grpc.CallReceiver,plan:kaspa.archive_smt_multi.Prepared,mode:str)
+    ->bool needs {std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Stdio} fails {grpc.Status,std.sys.IoError}{
+    let .Ok(a)=kaspa.archive_smt_multi.start(plan,now()) else{return false};let state=a.state.clone()
+    if mode=="wrongpoint"{
+        let q=a.request.clone();q.payload[q.payload.len()-1]^=1;send(mut ch,tx,q)?
+        let err:Option<grpc.Status>=try{let _=grpc.Channel.recv(mut ch,rx)?;.None}catch{e=>.Some(e)}
+        grpc.Channel.release(mut ch,rx)
+        let .Some(e)=err else{return false}
+        if e.code!=.InvalidArgument||kaspa.archive_smt_multi.review(state).is_some(){return false}
+        mark("MULTI WRONG POINT REFUSED review=false\n")?;return true
+    }
+    send(mut ch,tx,a.request)?
+    let pp=kaspa.archive_smt_multi.prepared_report(plan)
+    for _ in 0..pp.chunks+1{
+        let raw=recv(mut ch,rx)?;mark("EVENT recv ${hex(raw)}\n")?
+        let res=kaspa.archive_smt_multi.consume(mut state,raw,now())
+        if res is .Err(_){
+            let f=kaspa.archive_smt_multi.failure(state)
+            if mode=="full"||kaspa.archive_smt_multi.review(state).is_some(){return false}
+            if mode=="tamper"&&!(f is .Some(.RootMismatch)||f is .Some(.ProofMismatch)){return false}
+            if (mode=="duplicate"||mode=="reorder")&&!(f is .Some(.Wire)){return false}
+            mark("MULTI NEGATIVE REFUSED mode=${mode} crypto=${failure_name(f)} review=false\n")?
+            grpc.Channel.half_close(mut ch,tx)?;let done=grpc.Channel.recv(mut ch,rx)?;grpc.Channel.release(mut ch,rx);return done.is_none()
+        }
+        if res is .Ok(.NeedNext){
+            let .Ok(n)=kaspa.archive_smt_multi.next(mut state,now()) else{return false};send(mut ch,tx,n)?
+        }
+    }
+    if mode!="full"{return false}
+    let .Some(r)=kaspa.archive_smt_multi.review(state) else{return false};let x=kaspa.archive_smt_multi.report(r)
+    if x.live_adoption_allowed||x.historical_peer_capture{return false}
+    mark("MULTI REVIEW row=${x.context.row} transcript=${hex(x.transcript)} point=${hex(x.context.point)} root=${hex(x.root)} sequence=${hex(x.sequence)} lanes=${x.lanes} samples=${x.samples} chunks=${x.chunks} acks=${x.acks} stack=${x.stack} synthetic=${x.context.synthetic} current=false\n")?
+    grpc.Channel.half_close(mut ch,tx)?;let done=grpc.Channel.recv(mut ch,rx)?;grpc.Channel.release(mut ch,rx);done.is_none()
+}
+priv fn exchange(mut ch:grpc.Channel,p:u32,mode:str,plan:kaspa.archive_smt_multi.Prepared)->bool needs {std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Stdio} fails {grpc.Status,std.sys.IoError}{
+    let pair=grpc.Channel.bidi_stream(mut ch,kaspa.archive_smt_multi.PATH,grpc.CallOptions.default().with_timeout_ms(120000))?
+    let tx=pair.0;let rx=pair.1
+    if !handshake(mut ch,tx,rx,p)?{return false};mark("ARCHIVE SMT HANDSHAKE protocol=${p} matched_pong=true\n")?
+    transcript(mut ch,tx,rx,plan,mode)?
+}
+priv fn port_arg(s:str)->Option<u16>{
+    if s.len()==0||s.len()>5{return .None};let n:u64=0;for i in 0..s.len(){let c=s.byte(i);if c<48||c>57{return .None};n=n*10+(c-48).to_u64()}
+    if n<1024||n>65535{return .None};.Some(n.to_u16())
+}
+priv fn run(port:u16,p:u32,mode:str,source:str)->u8 needs {std.sys.Fs,std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Random,http.HostLookup,std.sys.Stdio,std.sys.Process} fails {std.sys.IoError}{
+    let .Some(a)=read(source) else{return 1}
+    let .Ok(plan)=kaspa.archive_smt_multi.prepare(a) else{std.sys.Stdio.eprintln("independent archive SMT context refused");return 1}
+    let ch:grpc.Channel=try{let cfg=grpc.ChannelConfig.cleartext("127.0.0.1",port)?.with_private_ips().with_connect_timeout_ms(2000).with_default_timeout_ms(120000)
+        .with_envelope_limits(grpc.EnvelopeLimits{max_send_message_bytes:kaspa.archive_smt_multi.LIMIT,max_recv_message_bytes:kaspa.archive_smt_multi.LIMIT})
+        .with_queue_limits(16,4194304);grpc.Channel.open(move cfg)?}catch{e=>{std.sys.Stdio.eprintln("SMT channel: $e");return 1}}
+    let ok=try{exchange(mut ch,p,mode,plan)?}catch{grpc.Status{message,..}=>{std.sys.Stdio.eprintln("archive SMT exchange: ${message}");false},_=>{std.sys.Stdio.eprintln("archive SMT exchange IO failure");false}}
+    grpc.Channel.close(move ch);if !ok{return 1}
+    mark("MULTI CLIENT CLOSED protocol=${p} mode=${mode} PID ${std.sys.Process.pid()}\n")?;0
+}
+priv fn mode_value(s:str)->Option<kaspa.archive_smt_multi.Mode>{
+ if s=="full"{return .Some(.Positive)};if s=="tamper"{return .Some(.Tamper)};if s=="duplicate"{return .Some(.Duplicate)};if s=="reorder"{return .Some(.Reorder)};.None
+}
+// Native disk-backed fixture verification, deliberately not a network action.
+priv fn offline(source:str,producer:str,mode:str)->u8 needs {std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError}{
+ let .Some(a)=read(source) else{return 1};let .Some(b)=read(producer) else{return 1}
+ let bad=a.clone();bad[160]^=1
+ if kaspa.archive_smt_multi.prepare(bad).is_ok(){return 1}
+ let .Ok(p)=kaspa.archive_smt_multi.prepare(a) else{return 1}
+ let mm:Option<kaspa.archive_smt_multi.Mode>=if mode=="earlyack"||mode=="missingack"||mode=="doubleack"||mode=="interrupt"||mode=="wrongpoint"{.Some(kaspa.archive_smt_multi.Mode.Positive)}else{mode_value(mode)}
+ let .Some(m)=mm else{return 1}
+ let .Ok(s)=kaspa.archive_smt_multi.start(p,0) else{return 1}
+ let state=s.state.clone();let .Ok(pr)=kaspa.archive_smt_multi.producer(p,b,m) else{return 1}
+ if mode=="earlyack"{
+    if kaspa.archive_smt_multi.next(mut state,1).is_ok()||kaspa.archive_smt_multi.review(state).is_some(){return 1};mark("OFFLINE EARLY ACK REFUSED\n")?;return 0
+ }
+ if mode=="wrongpoint"{
+    let q=s.request.clone();q.payload[q.payload.len()-1]^=1
+    if kaspa.archive_smt_multi.serve(mut pr,q).is_ok(){return 1};mark("OFFLINE WRONG POINT REFUSED\n")?;return 0
+ }
+ let clock:u64=1;let req=s.request.clone();let pp=kaspa.archive_smt_multi.prepared_report(p)
+ for _ in 0..(pp.chunks-1)/10+1{
+    let .Ok(frames)=kaspa.archive_smt_multi.serve(mut pr,req) else{return 1}
+    for raw in frames{
+      let r=kaspa.archive_smt_multi.consume(mut state,raw,clock);clock+=1
+      if r is .Err(_){
+        let f=kaspa.archive_smt_multi.failure(state)
+        if kaspa.archive_smt_multi.review(state).is_some(){return 1}
+        if m==.Tamper&&!(f is .Some(.RootMismatch)||f is .Some(.ProofMismatch)){return 1}
+        if (m==.Duplicate||m==.Reorder)&&!(f is .Some(.Wire)){return 1}
+        if m==.Positive{return 1}
+        mark("OFFLINE NEGATIVE row=${pp.row} mode=${mode} crypto=${failure_name(f)} review=false\n")?;return 0
+      }
+      if mode=="interrupt"{kaspa.archive_smt_multi.interrupt(mut state);if kaspa.archive_smt_multi.review(state).is_some(){return 1};mark("OFFLINE INTERRUPT REFUSED\n")?;return 0}
+      if r is .Ok(.NeedNext){
+         if mode=="missingack"{
+            if kaspa.archive_smt_multi.consume(mut state,raw,clock).is_ok()||kaspa.archive_smt_multi.review(state).is_some(){return 1}
+            mark("OFFLINE MISSING ACK REFUSED\n")?;return 0
+         }
+         let .Ok(n)=kaspa.archive_smt_multi.next(mut state,clock) else{return 1};clock+=1;req=n
+         if mode=="doubleack"{
+            if kaspa.archive_smt_multi.next(mut state,clock).is_ok()||kaspa.archive_smt_multi.review(state).is_some(){return 1};mark("OFFLINE DOUBLE ACK REFUSED\n")?;return 0
+         }
+      }
+    }
+ }
+ if mode!="full"||!kaspa.archive_smt_multi.producer_done(pr){return 1}
+ let .Some(r)=kaspa.archive_smt_multi.review(state) else{return 1};let x=kaspa.archive_smt_multi.report(r)
+ mark("OFFLINE REVIEW row=${x.context.row} transcript=${hex(x.transcript)} root=${hex(x.root)} sequence=${hex(x.sequence)} lanes=${x.lanes} chunks=${x.chunks} acks=${x.acks} stack=${x.stack} synthetic=${x.context.synthetic} current=false\n")?
+ 0
+}
+pub fn main()->u8 needs {std.sys.Env}{
+    let .Some(port)=std.sys.Env.arg(0) else{return 3};let .Some(p)=std.sys.Env.arg(1) else{return 3}
+    let .Some(mode)=std.sys.Env.arg(2) else{return 3};let .Some(a)=std.sys.Env.arg(3) else{return 3}
+    if port=="offline"{
+       if std.sys.Env.arg(4).is_some(){return 3}
+       provide{std.sys.Host}{try{offline(mode,a,p)?}catch{e=>{std.sys.Stdio.eprintln("offline SMT: $e");1}}}
+    }else{
+       if std.sys.Env.arg(4).is_some()||p!="11"||(mode_value(mode).is_none()&&mode!="wrongpoint"){return 3}
+       let .Some(v)=port_arg(port) else{return 3}
+       provide{http.LiteralLookup,std.sys.Host}{try{run(v,11,mode,a)?}catch{e=>{std.sys.Stdio.eprintln("local SMT client: $e");1}}}
+    }
+}

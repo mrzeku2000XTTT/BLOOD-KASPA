@@ -1,0 +1,212 @@
+// Exact pinned archive context, bounded incremental KIP21 stream.
+// No current or live state authority; synthetic cases separately labelled.
+namespace kaspa.archive_smt_multi
+pub const LIMIT:u64=1048576
+pub const MAX_CONTEXT:u64=4194304
+pub const MAX_FIXTURE:u64=4194304
+pub const MAX_ROWS:u64=2097152
+pub const MAX_CHUNKS:u64=65536
+pub const PATH:str="/protowire.P2P/MessageStream"
+pub const CHALLENGE:u64=602
+@derive(Copy,Eq) pub enum Error{Pin,Bounds,Source,Topology,Route,Order,Crypto,Clock,Terminal}
+@derive(Copy,Eq) pub enum Phase{Metadata,Lanes,Ack,Done,Failed}
+@derive(Copy,Eq) pub enum Event{Metadata,Lanes,NeedNext,Complete}
+@derive(Copy,Eq) pub enum Mode{Positive,Tamper,Duplicate,Reorder}
+priv fn cp(v:[u8])->Vec<u8>{let b:Vec<u8>=[];b.push_bytes(v);b}
+priv fn sha(v:[u8])->Vec<u8>{cp(std.crypto.sha256(v))}
+priv fn le(mut b:Vec<u8>,n:u64){for i in 0..8{b.push(((n>>(8*i))&255).to_u8())}}
+priv fn uint(b:[u8],p:u64)->Option<u64>{
+ if p>b.len()||b.len()-p<8{return .None}
+ let n:u64=0;for j in 0..8{n|=b[p+j].to_u64()<<(8*j)};.Some(n)
+}
+priv fn take(b:[u8],mut p:u64,n:u64)->Option<Vec<u8>>{
+ if p>b.len()||n>b.len()-p{return .None};let v=cp(b[p..p+n]);p+=n;.Some(v)
+}
+priv fn blob(b:[u8],mut p:u64,max:u64)->Option<Vec<u8>>{
+ let n=uint(b,p)?;p+=8;if n==0||n>max{return .None};take(b,mut p,n)
+}
+pub fn encode(e:kaspa.peerstream.Envelope)->Option<Vec<u8>>{kaspa.peerstream.encode_envelope(e,LIMIT)}
+pub fn decode(b:[u8])->Option<kaspa.peerstream.Envelope>{
+ let e=kaspa.peerstream.decode_envelope(b,LIMIT)?
+ if e.request_id!=0||e.response_id!=0||encode(e)!=.Some(cp(b)){return .None};.Some(e)
+}
+priv fn cmp(a:[u8],b:[u8])->std.Ordering{
+ for i in 0..a.len(){if a[i]<b[i]{return .Less};if a[i]>b[i]{return .Greater}};.Equal
+}
+priv struct Node{row:u64,id:Vec<u8>,header:kaspa.header.Header}
+priv fn find(rows:[Node],id:[u8])->Option<u64>{
+ for i in 0..rows.len(){if rows[i].id==cp(id){return .Some(i)}};.None
+}
+priv fn by_row(rows:[Node],r:u64)->Option<u64>{
+ for i in 0..rows.len(){if rows[i].row==r{return .Some(i)}};.None
+}
+priv fn selected(rows:[Node],r:u64)->Option<u64>{
+ let h=rows[r].header
+ if h.level_counts.len()==0||h.level_counts[0]==0||h.level_counts[0]>64{return .None}
+ let best:u64=rows.len();let seen:Vec<u64>=[]
+ for j in 0..h.level_counts[0]{
+   let p=find(rows,h.parents[32*j..32*j+32])?
+   if rows[p].row>=rows[r].row||rows[p].header.blue_score>=h.blue_score{return .None}
+   for x in seen{if x==p{return .None}};seen.push(p)
+   if best==rows.len(){best=p;continue}
+   let a=cmp(rows[p].header.blue_work_be,rows[best].header.blue_work_be)
+   if a==.Greater||(a==.Equal&&cmp(rows[p].id,rows[best].id)==.Greater){best=p}
+ }
+ if best==rows.len()||rows[best].id!=cp(h.parents[0..32]){return .None};.Some(best)
+}
+pub struct PreparedReport{
+ pub row:u64,pub relay:u64,pub point:Vec<u8>,pub parent:Vec<u8>,pub shortcut:Vec<u8>,pub sequence:Vec<u8>,pub root:Vec<u8>,
+ pub source:Vec<u8>,pub context:Vec<u8>,pub transcript:Vec<u8>,pub lanes:u64,pub chunks:u64,pub chain_links:u64,pub context_rows:u64,
+ pub original_archive:bool,pub synthetic:bool,pub current_authority:bool
+}
+pub struct Prepared{priv report:PreparedReport,priv anchor:kaspa.kip21_smt.Anchor}
+pub fn prepared_report(p:Prepared)->PreparedReport{p.report.clone()}
+priv fn parse(data:[u8])->Option<Prepared>{
+ if data.len()<280||data.len()>MAX_CONTEXT||data[0..8]!=b"KBMSMC01"{return .None}
+ let row=uint(data,8)?;let relay=uint(data,16)?;let depth=uint(data,24)?
+ let pin=expected_pin(row)?;if sha(data)!=pin||depth!=200{return .None}
+ let point=cp(data[32..64]);let parent=cp(data[64..96]);let shortcut=cp(data[96..128]);let genesis=cp(data[128..160])
+ let root=cp(data[160..192]);let seq=cp(data[192..224]);let lanes=uint(data,224)?;let chunks=uint(data,232)?;let tx=cp(data[240..272])
+ if lanes==0||lanes>MAX_ROWS||chunks==0||chunks>MAX_CHUNKS||chunks>lanes||lanes>chunks*4096{return .None}
+ if uint(data,272)!=.Some(3){return .None};let pos:u64=280
+ let pw=blob(data,mut pos,kaspa.kip21_smt.MAX_CONTEXT_HEADER)?
+ let parw=blob(data,mut pos,kaspa.kip21_smt.MAX_CONTEXT_HEADER)?
+ let sw=blob(data,mut pos,kaspa.kip21_smt.MAX_CONTEXT_HEADER)?
+ let a=kaspa.kip21_smt.bind_context(kaspa.kip21_smt.ContextPins{point:point.clone(),parent:parent.clone(),shortcut:shortcut.clone(),genesis:genesis.clone(),finality:depth},pw,parw,sw)
+ let .Ok(anchor)=move a else{return .None}
+ if kaspa.kip21_smt.anchor_expected_seq(anchor)!=seq||kaspa.kip21_smt.anchor_authority(anchor){return .None}
+ let synthetic=relay==0;let source:Vec<u8>=[];let links:u64=0;let n:u64=0
+ if synthetic{
+   if row!=100011&&row!=104097{return .None};if pos!=data.len()||shortcut!=genesis||parent!=genesis{return .None}
+ }else{
+   if row>=relay||relay>5000{return .None}
+   source=take(data,mut pos,32)?;if source!=source_pin(){return .None}
+   let length=uint(data,pos)?;pos+=8;n=uint(data,pos)?;pos+=8
+   if length<2||length>201||n<length||n>1024{return .None}
+   let nodes:Vec<Node>=[]
+   for _ in 0..n{
+      let r=uint(data,pos)?;pos+=8
+      if r>relay||(nodes.len()>0&&r<=nodes[nodes.len()-1].row){return .None}
+      let id=take(data,mut pos,32)?;let raw=blob(data,mut pos,kaspa.kip21_smt.MAX_CONTEXT_HEADER)?
+      if !kaspa.header.matches_preimage_hash(raw,id){return .None}
+      let h=kaspa.header.parse_preimage(raw)?
+      if find(nodes,id).is_some(){return .None};nodes.push(Node{row:r,id:move id,header:move h})
+   }
+   if pos!=data.len(){return .None}
+   let gi=by_row(nodes,0)?;let ri=by_row(nodes,relay)?;let pi=by_row(nodes,row)?
+   if nodes[gi].id!=genesis||nodes[gi].header.blue_score!=0||nodes[pi].id!=point||
+      nodes[ri].header.pruning_point!=point||nodes[ri].header.blue_score<=nodes[pi].header.blue_score{return .None}
+   let p=selected(nodes,pi)?;if nodes[p].id!=parent{return .None}
+   let x=pi;let threshold=if nodes[pi].header.blue_score>depth{nodes[pi].header.blue_score-depth}else{0}
+   while nodes[x].row!=0&&nodes[x].header.blue_score>=threshold{
+      if links>=length-1{return .None};x=selected(nodes,x)?;links+=1
+   }
+   if links!=length-1||nodes[x].id!=shortcut||nodes[x].header.blue_score>=threshold{return .None}
+   // All three protobuf headers are identity-bound by canonical hash in
+   // bind_context; confirm exact canonical bytes match derived original rows.
+   let hp=kaspa.peerheader.decode_header(pw)?;let hpar=kaspa.peerheader.decode_header(parw)?;let hs=kaspa.peerheader.decode_header(sw)?
+   if kaspa.header.preimage(nodes[pi].header)!=.Some(hp.canonical)||kaspa.header.preimage(nodes[p].header)!=.Some(hpar.canonical)||kaspa.header.preimage(nodes[x].header)!=.Some(hs.canonical){return .None}
+ }
+ .Some(Prepared{anchor:move anchor,report:PreparedReport{row:row,relay:relay,point:move point,parent:move parent,shortcut:move shortcut,sequence:move seq,root:move root,
+  source:move source,context:move pin,transcript:move tx,lanes:lanes,chunks:chunks,chain_links:links,context_rows:n,original_archive:!synthetic,synthetic:synthetic,current_authority:false}})
+}
+pub fn prepare(data:[u8])->Result<Prepared,Error>{
+ let .Some(p)=parse(data) else{return .Err(.Source)};.Ok(p)
+}
+pub struct Report{
+ pub context:PreparedReport,pub root:Vec<u8>,pub sequence:Vec<u8>,pub transcript:Vec<u8>,pub lanes:u64,pub samples:u64,pub chunks:u64,pub acks:u64,pub stack:u64,
+ pub response_frames:u64,pub live_adoption_allowed:bool,pub historical_peer_capture:bool
+}
+pub struct Review{priv report:Report}
+pub struct Consumer{
+ priv prepared:Prepared,priv session:kaspa.kip21_smt.Session,priv phase:Phase,priv transcript:Vec<u8>,priv frames:u64,priv failure:Option<kaspa.kip21_smt.Error>,priv review:Option<Review>
+}
+pub struct Started{pub state:Consumer,pub request:kaspa.peerstream.Envelope}
+priv fn record(mut b:Vec<u8>,recv:bool,raw:[u8]){
+ b.push(if recv{1u8}else{0u8});le(mut b,raw.len());b.push_bytes(sha(raw))
+}
+pub fn start(p:Prepared,now:u64)->Result<Started,Error>{
+ let .Ok(q)=kaspa.kip21_smt.start(p.anchor,now) else{return .Err(.Source)}
+ let .Some(raw)=encode(q.request) else{return .Err(.Route)}
+ let log=cp(b"KBMSMW01");record(mut log,false,raw)
+ .Ok(Started{state:Consumer{prepared:p.clone(),session:q.state.clone(),phase:.Metadata,transcript:move log,frames:0,failure:.None,review:.None},request:q.request.clone()})
+}
+pub fn phase(c:Consumer)->Phase{c.phase}
+pub fn failure(c:Consumer)->Option<kaspa.kip21_smt.Error>{c.failure}
+pub fn review(c:Consumer)->Option<Review>{c.review.clone()}
+pub fn report(r:Review)->Report{r.report.clone()}
+priv fn stop(mut c:Consumer,e:Error)->Result<Event,Error>{
+ c.phase=.Failed;c.review=.None;c.transcript=[];.Err(e)
+}
+pub fn interrupt(mut c:Consumer){
+ let s=c.session.clone();kaspa.kip21_smt.interrupt(mut s);c.session=move s
+ if c.phase!=.Done{c.phase=.Failed;c.review=.None;c.transcript=[]}
+}
+pub fn consume(mut c:Consumer,raw:[u8],now:u64)->Result<Event,Error>{
+ if c.phase==.Done||c.phase==.Failed{return stop(mut c,.Terminal)}
+ if c.phase==.Ack{return stop(mut c,.Order)}
+ if raw.len()==0||raw.len()>LIMIT||c.frames>=c.prepared.report.chunks+1{return stop(mut c,.Bounds)}
+ let .Some(e)=decode(raw) else{return stop(mut c,.Route)}
+ if (c.phase==.Metadata&&e.payload_field!=60)||(c.phase==.Lanes&&e.payload_field!=61){return stop(mut c,.Order)}
+ let s=c.session.clone();let q=kaspa.kip21_smt.receive(mut s,e,now);c.session=move s
+ let .Ok(ev)=q else{if q is .Err(f){c.failure=.Some(f)};return stop(mut c,.Crypto)}
+ c.frames+=1;record(mut c.transcript,true,raw)
+ if ev is .Metadata{c.phase=.Lanes;return .Ok(.Metadata)}
+ if ev is .Lanes{c.phase=.Lanes;return .Ok(.Lanes)}
+ if ev is .NeedNext{c.phase=.Ack;return .Ok(.NeedNext)}
+ if !(ev is .Complete){return stop(mut c,.Order)}
+ let .Some(r)=kaspa.kip21_smt.review(c.session) else{return stop(mut c,.Crypto)}
+ let p=c.prepared.report;let root=kaspa.kip21_smt.review_root(r);let seq=kaspa.kip21_smt.review_seq(r)
+ let n=kaspa.kip21_smt.review_lanes(r);let samples=kaspa.kip21_smt.review_samples(r);let chunks=kaspa.kip21_smt.review_chunks(r);let acks=kaspa.kip21_smt.review_acks(r);let tx=sha(c.transcript)
+ if root!=p.root||seq!=p.sequence||kaspa.kip21_smt.review_point(r)!=p.point||n!=p.lanes||chunks!=p.chunks||
+     samples!=(n-1)/1048576+1||acks!=(chunks-1)/10||c.frames!=chunks+1||kaspa.kip21_smt.import_allowed(r){return stop(mut c,.Crypto)}
+ if tx!=p.transcript{return stop(mut c,.Pin)}
+ c.review=.Some(Review{report:Report{context:p.clone(),root:move root,sequence:move seq,transcript:move tx,lanes:n,samples:samples,chunks:chunks,acks:acks,
+    stack:kaspa.kip21_smt.review_max_stack(r),response_frames:c.frames,live_adoption_allowed:false,historical_peer_capture:false}})
+ c.phase=.Done;.Ok(.Complete)
+}
+pub fn next(mut c:Consumer,now:u64)->Result<kaspa.peerstream.Envelope,Error>{
+ if c.phase!=.Ack{return .Err(.Order)}
+ let s=c.session.clone();let q=kaspa.kip21_smt.next(mut s,now);c.session=move s
+ let .Ok(e)=q else{c.phase=.Failed;c.review=.None;return .Err(.Crypto)}
+ let .Some(raw)=encode(e) else{c.phase=.Failed;c.review=.None;return .Err(.Route)}
+ if e.payload_field!=63||e.payload.len()!=0{return .Err(.Route)}
+ record(mut c.transcript,false,raw);c.phase=.Lanes;.Ok(e)
+}
+priv fn fixture(p:Prepared,data:[u8],mode:Mode)->Option<Vec<Vec<u8>>>{
+ if data.len()<16||data.len()>MAX_FIXTURE||data[0..8]!=b"KBMSMP01"{return .None}
+ let r=p.report.row
+ let pin=if mode==.Positive{expected_producer_pin(r)}else if mode==.Tamper{expected_tamper_pin(r)}else if mode==.Duplicate{expected_duplicate_pin(r)}else{expected_reorder_pin(r)}
+ if pin!=.Some(sha(data)){return .None}
+ let count=uint(data,8)?;if count!=p.report.chunks+1{return .None}
+ let out:Vec<Vec<u8>>=[];let pos:u64=16
+ for i in 0..count{let raw=blob(data,mut pos,LIMIT)?;let e=decode(raw)?;if e.payload_field!=(if i==0{60}else{61}){return .None};out.push(raw)}
+ if pos!=data.len(){return .None};.Some(out)
+}
+pub struct Producer{priv request:Vec<u8>,priv frames:Vec<Vec<u8>>,priv index:u64,priv begun:bool,priv done:bool,priv failed:bool}
+pub fn producer(p:Prepared,data:[u8],mode:Mode)->Result<Producer,Error>{
+ let .Some(frames)=fixture(p,data,mode) else{return .Err(.Pin)}
+ let .Ok(s)=start(p,0) else{return .Err(.Source)}
+ let .Some(r)=encode(s.request) else{return .Err(.Route)}
+ .Ok(Producer{request:move r,frames:move frames,index:0,begun:false,done:false,failed:false})
+}
+pub fn producer_done(p:Producer)->bool{p.done&&!p.failed}
+pub fn serve(mut p:Producer,e:kaspa.peerstream.Envelope)->Result<Vec<Vec<u8>>,Error>{
+ if p.done||p.failed{return .Err(.Terminal)}
+ let .Some(raw)=encode(e) else{p.failed=true;return .Err(.Route)}
+ let n:u64=10
+ if !p.begun{
+   if raw!=p.request{p.failed=true;return .Err(.Route)};p.begun=true;n=11
+ }else if e.payload_field!=63||e.payload.len()!=0||e.request_id!=0||e.response_id!=0{p.failed=true;return .Err(.Order)}
+ let out:Vec<Vec<u8>>=[];let take=if p.frames.len()-p.index<n{p.frames.len()-p.index}else{n}
+ for _ in 0..take{out.push(p.frames[p.index].clone());p.index+=1}
+ p.done=p.index==p.frames.len();.Ok(out)
+}
+priv fn net()->Vec<u8>{cp(b"kaspa-devnet-archive-smt-multi-lab")}
+priv fn agent(server:bool)->Vec<u8>{if server{cp(b"/BloodArchiveSmtMultiServer:0.0.22/")}else{cp(b"/BloodArchiveSmtMultiClient:0.0.22/")}}
+priv fn peer_id(server:bool)->Vec<u8>{Vec.filled(16,if server{224u8}else{14u8})}
+pub fn version(p:u32,server:bool,wall:i64)->Option<Vec<u8>>{
+ if p!=11{return .None};kaspa.peerhandshake.encode_version(kaspa.peerhandshake.VersionInfo{protocol_version:p,services:0,timestamp_bits:std.i64.cast_unsigned(wall),address:.None,peer_id:peer_id(server),user_agent:agent(server),disable_relay_tx:true,subnetwork_id:.None,network:net()})
+}
+pub fn gate(v:kaspa.peerhandshake.VersionInfo,server:bool,p:u32)->bool{p==11&&v.protocol_version==p&&v.services==0&&v.address.is_none()&&v.subnetwork_id.is_none()&&v.disable_relay_tx&&v.peer_id==peer_id(server)&&v.user_agent==agent(server)&&v.network==net()}
+pub fn ping(pong:bool,n:u64)->Vec<u8>{kaspa.p2pcodec.encode_keepalive(kaspa.p2pcodec.Keepalive{pong:pong,nonce:n})}

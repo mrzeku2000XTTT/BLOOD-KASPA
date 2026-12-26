@@ -1,0 +1,129 @@
+// Original archive-only evidence for pruning-point metadata -> selected
+// UTXO-position batches -> retention gate. No delete or current authority.
+namespace kaspa.scalable_proof
+@derive(Copy,Eq)pub enum RecoveryMode{Archival,RetentionPending}
+@derive(Copy,Eq)pub enum RecoveryError{Source,Binding,Bounds,Corrupt,Missing,Stale,Existing,Path,Io,CommitUnknown,PendingRetention,Complete,Authority}
+@derive(Copy,Eq)pub enum RecoveryPhase{Base,PointMetadata,PositionDiff}
+@derive(Copy,Eq)pub enum RecoveryWait{None,Position,Retention}
+priv struct RecoverySpec{
+ revision:u64,phase:RecoveryPhase,point:u64,position:u64,retention:u64,checkpoint:u64,sink:u64,history:Vec<u64>,leg:u64
+}
+pub struct RecoverySource{
+ priv c:kaspa.archive_relative_anchor.Context,priv b:kaspa.archive_relative_anchor.PositionCorpus,
+ priv routes:Vec<kaspa.archive_relative_anchor.PositionRoute>,priv specs:Vec<RecoverySpec>,priv ids:Vec<Vec<u8>>,
+ priv workflow:Vec<u8>,priv mode:RecoveryMode,priv manifest:Vec<u8>,priv binding:Vec<u8>
+}
+pub struct RecoveryState{
+ priv revision:u64,priv generation:Vec<u8>,priv image:Vec<u8>,priv image_size:u64,priv marker:Vec<u8>,
+ priv position:kaspa.archive_relative_anchor.PruningPosition,priv binding:Vec<u8>,priv active:bool
+}
+pub struct RecoveryPlan{
+ priv old:Vec<u8>,priv binding:Vec<u8>,priv next:RecoveryState,priv image:Vec<u8>
+}
+pub struct RecoveryReport{
+ pub binding:Vec<u8>,pub revision:u64,pub generation:Vec<u8>,pub phase:RecoveryPhase,pub point:u64,pub point_id:Vec<u8>,pub position:u64,pub position_id:Vec<u8>,
+ pub root:Vec<u8>,pub state:Vec<u8>,pub count:u64,pub physical:Vec<u8>,pub image:Vec<u8>,
+ pub retention_root:u64,pub retention_checkpoint:u64,pub sink:u64,pub history:Vec<u64>,pub wait:RecoveryWait,
+ pub active_archive_evidence:bool,pub current_allowed:bool,pub physical_prune_allowed:bool
+}
+priv fn phase_num(p:RecoveryPhase)->u64{if p is .Base{0}else if p is .PointMetadata{1}else{2}}
+priv fn zero32()->Vec<u8>{Vec.filled(32,0u8)}
+priv fn route_wire(mut v:Vec<u8>,r:kaspa.archive_relative_anchor.PositionRouteReport){
+ le(mut v,r.start);le(mut v,r.target);le(mut v,r.sink);append(mut v,r.sink_id);nums(mut v,r.points);nums(mut v,r.path)
+}
+pub fn bind_pruning_recovery(w:PruningWorkflow,c:kaspa.archive_relative_anchor.Context,b:kaspa.archive_relative_anchor.PositionCorpus,mode:RecoveryMode)->Result<RecoverySource,RecoveryError>{
+ let initial=kaspa.archive_relative_anchor.initial_position(b);let base=kaspa.archive_relative_anchor.pruning_position_report(initial)
+ if base.row!=206||base.current_allowed||!base.actual_archive_commitment{return .Err(.Binding)}
+ let rt=if mode is .Archival{0u64}else{206u64}
+ // Derive both exact canonical archival routes. RetentionPending models
+ // original nonarchival retention root move but never completes deletion.
+ let .Some(s1)=depth_row(w.history,855) else{return .Err(.Source)}
+ let .Some(s2)=depth_row(w.history,1052) else{return .Err(.Source)}
+ let .Ok(p1)=plan_pruning_move(w,WorkflowStart{history:[0u64,206u64],position:206,retention_root:rt,checkpoint:rt,archival:mode is .Archival,retention_ms:.None},855,s1.id) else{return .Err(.Binding)}
+ let .Ok(r1)=link_position_route(c,b,p1) else{return .Err(.Binding)}
+ let prior=pruning_move_review(p1);let a1=kaspa.archive_relative_anchor.position_route_report(r1)
+ let routes:Vec<kaspa.archive_relative_anchor.PositionRoute>=[r1.clone()]
+ let specs:Vec<RecoverySpec>=[RecoverySpec{revision:0,phase:.Base,point:206,position:206,retention:rt,checkpoint:rt,sink:657,history:[0u64,206u64],leg:0}]
+ let root=prior.next_retention_root
+ specs.push(RecoverySpec{revision:specs.len(),phase:.PointMetadata,point:402,position:206,retention:root,checkpoint:rt,sink:855,history:[0u64,206u64,402u64],leg:0})
+ for x in a1.path{
+  specs.push(RecoverySpec{revision:specs.len(),phase:.PositionDiff,point:402,position:x,retention:root,checkpoint:rt,sink:855,history:[0u64,206u64,402u64],leg:0})
+ }
+ if mode is .Archival{
+  let .Ok(p2)=plan_pruning_move(w,WorkflowStart{history:[0u64,206u64,402u64],position:402,retention_root:root,checkpoint:rt,archival:true,retention_ms:.None},1052,s2.id) else{return .Err(.Binding)}
+  let .Ok(r2)=link_position_route(c,b,p2) else{return .Err(.Binding)}
+  let q=pruning_move_review(p2);let a2=kaspa.archive_relative_anchor.position_route_report(r2);routes.push(r2.clone())
+  specs.push(RecoverySpec{revision:specs.len(),phase:.PointMetadata,point:602,position:402,retention:q.next_retention_root,checkpoint:rt,sink:1052,history:[0u64,206u64,402u64,602u64],leg:1})
+  for x in a2.path{
+   specs.push(RecoverySpec{revision:specs.len(),phase:.PositionDiff,point:602,position:x,retention:q.next_retention_root,checkpoint:rt,sink:1052,history:[0u64,206u64,402u64,602u64],leg:1})
+  }
+ }
+ if specs.len()!=(if mode is .Archival{138u64}else{71u64}){return .Err(.Binding)}
+ let ids:Vec<Vec<u8>>=[];for row in 0..w.history.rows.len(){ids.push(w.history.rows[row].id.clone())}
+ let manifest=bytes(b"KBPRSRC1");append(mut manifest,w.history.source);append(mut manifest,kaspa.archive_relative_anchor.context_identity(c));append(mut manifest,kaspa.archive_relative_anchor.corpus_identity(b))
+ le(mut manifest,if mode is .Archival{0}else{1});append(mut manifest,base.id);append(mut manifest,base.root);append(mut manifest,base.state);append(mut manifest,base.physical);le(mut manifest,base.count)
+ le(mut manifest,routes.len());for r in routes{route_wire(mut manifest,kaspa.archive_relative_anchor.position_route_report(r))}
+ let binding=sha(manifest)
+ .Ok(RecoverySource{c:c.clone(),b:b.clone(),routes:move routes,specs:move specs,ids:move ids,workflow:w.history.source.clone(),mode:mode,manifest:move manifest,binding:move binding})
+}
+pub fn recovery_source_pin(a:RecoverySource)->Vec<u8>{a.binding.clone()}
+pub fn recovery_source_manifest(a:RecoverySource)->Vec<u8>{a.manifest.clone()}
+priv fn receipt_hint(a:RecoverySource,row:u64)->Result<kaspa.archive_relative_anchor.PositionIdentity,RecoveryError>{
+ let .Some(h)=kaspa.archive_relative_anchor.position_identity(a.c,a.b,row) else{return .Err(.Source)}
+ if h.id!=a.ids[row]{return .Err(.Binding)};.Ok(move h)
+}
+priv fn recovery_marker(a:RecoverySource,rev:u64,previous:[u8],image:[u8],size:u64)->Result<Vec<u8>,RecoveryError>{
+ if rev>=a.specs.len()||previous.len()!=32||image.len()!=32||size<152||size>8388608{return .Err(.Bounds)}
+ let s=a.specs[rev];let h=receipt_hint(a,s.position)?
+ let out=bytes(b"KBPPRM01");append(mut out,a.binding);le(mut out,rev);append(mut out,previous)
+ le(mut out,phase_num(s.phase));le(mut out,s.point);le(mut out,s.position);le(mut out,s.retention);le(mut out,s.checkpoint);le(mut out,s.sink)
+ append(mut out,a.ids[s.point]);append(mut out,h.id);append(mut out,h.root);append(mut out,h.state);append(mut out,h.physical);append(mut out,image);le(mut out,h.count);le(mut out,size);nums(mut out,s.history)
+ let check=sha(out);append(mut out,check);.Ok(move out)
+}
+priv struct RecoveryDecoded{revision:u64,previous:Vec<u8>,image:Vec<u8>,size:u64}
+priv fn decode_recovery(a:RecoverySource,v:[u8])->Result<RecoveryDecoded,RecoveryError>{
+ if v.len()<368||v.len()>512||v[0..8]!=b"KBPPRM01"||v[8..40]!=a.binding{return .Err(.Corrupt)}
+ let .Some(rev)=uint(v,40,8) else{return .Err(.Corrupt)}
+ let previous=bytes(v[48..80]);let image=bytes(v[288..320]);let .Some(size)=uint(v,328,8) else{return .Err(.Corrupt)}
+ if recovery_marker(a,rev,previous,image,size)!=.Ok(bytes(v)){return .Err(.Binding)}
+ .Ok(RecoveryDecoded{revision:rev,previous:move previous,image:move image,size:size})
+}
+priv fn state_from(a:RecoverySource,rev:u64,old:[u8],p:kaspa.archive_relative_anchor.PruningPosition)->Result<RecoveryState,RecoveryError>{
+ if rev>=a.specs.len(){return .Err(.Bounds)}
+ let r=kaspa.archive_relative_anchor.pruning_position_report(p);let spec=a.specs[rev];let h=receipt_hint(a,spec.position)?
+ if r.row!=spec.position||r.id!=h.id||r.root!=h.root||r.state!=h.state||r.physical!=h.physical||r.count!=h.count||r.current_allowed||r.physical_write{return .Err(.Binding)}
+ let raw=kaspa.archive_relative_anchor.position_image(p);let image=sha(raw);let marker=recovery_marker(a,rev,old,image,raw.len())?
+ .Ok(RecoveryState{revision:rev,generation:sha(marker),image:move image,image_size:raw.len(),marker:move marker,position:p.clone(),binding:a.binding.clone(),active:false})
+}
+pub fn initial_recovery(a:RecoverySource)->Result<RecoveryState,RecoveryError>{state_from(a,0,zero32(),kaspa.archive_relative_anchor.initial_position(a.b))}
+pub fn recovery_report(a:RecoverySource,v:RecoveryState)->Result<RecoveryReport,RecoveryError>{
+ if v.binding!=a.binding||v.revision>=a.specs.len(){return .Err(.Binding)}
+ let s=a.specs[v.revision];let r=kaspa.archive_relative_anchor.pruning_position_report(v.position)
+ .Ok(RecoveryReport{binding:a.binding.clone(),revision:s.revision,generation:v.generation.clone(),phase:s.phase,point:s.point,point_id:a.ids[s.point].clone(),position:s.position,position_id:r.id.clone(),root:r.root.clone(),state:r.state.clone(),count:r.count,physical:r.physical.clone(),image:v.image.clone(),retention_root:s.retention,retention_checkpoint:s.checkpoint,sink:s.sink,history:s.history.clone(),wait:if s.point!=s.position{.Position}else if s.retention!=s.checkpoint{.Retention}else{.None},active_archive_evidence:v.active,current_allowed:false,physical_prune_allowed:false})
+}
+pub fn prepare_recovery(a:RecoverySource,v:RecoveryState)->Result<RecoveryPlan,RecoveryError>{
+ if v.binding!=a.binding||v.revision>=a.specs.len()||sha(v.marker)!=v.generation{return .Err(.Binding)}
+ if v.revision+1>=a.specs.len(){let rep=recovery_report(a,v)?;return .Err(if rep.wait is .Retention{.PendingRetention}else{.Complete})}
+ let next=a.specs[v.revision+1];let prior=a.specs[v.revision]
+ let p=if next.phase is .PointMetadata{
+  if prior.point!=prior.position||prior.retention!=prior.checkpoint||next.position!=prior.position{return .Err(.PendingRetention)}
+  v.position.clone()
+ }else{
+  let r=a.routes[next.leg]
+  let .Ok(.Some(plan))=kaspa.archive_relative_anchor.prepare_position_step(a.c,a.b,r,v.position) else{return .Err(.Binding)}
+  let .Ok(p)=kaspa.archive_relative_anchor.review_position_step(v.position,plan,false) else{return .Err(.Binding)};move p
+ }
+ let result=state_from(a,v.revision+1,v.generation,p)?
+ let raw=kaspa.archive_relative_anchor.position_image(result.position)
+ if sha(raw)!=result.image{return .Err(.Binding)}
+ .Ok(RecoveryPlan{old:v.generation.clone(),binding:a.binding.clone(),next:move result,image:move raw})
+}
+pub fn recovery_plan_generation(p:RecoveryPlan)->Vec<u8>{p.next.generation.clone()}
+pub fn review_recovery_plan(a:RecoverySource,old:RecoveryState,p:RecoveryPlan)->Result<RecoveryState,RecoveryError>{
+ if p.binding!=a.binding||old.binding!=a.binding||p.old!=old.generation||p.next.revision!=old.revision+1{return .Err(.Stale)}
+ .Ok(p.next.clone())
+}
+// Never exposes retention deletion or current/live authority. A marker
+// mismatch or even a fully caught-up archival diagnostic cannot authorize GC.
+pub fn authorize_pruning_discard(_a:RecoverySource,_v:RecoveryState)->Result<(),RecoveryError>{.Err(.Authority)}
+pub fn request_current_recovery(_a:RecoverySource,_v:RecoveryState)->Result<(),RecoveryError>{.Err(.Authority)}

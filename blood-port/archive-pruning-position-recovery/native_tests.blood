@@ -1,0 +1,102 @@
+namespace kaspa.scalable_proof
+priv fn recovery_good(a:RecoverySource,v:RecoveryState,pins:[Vec<u8>],images:[Vec<u8>],i:u64)->bool{
+ let .Ok(r)=recovery_report(a,v) else{return false}
+ r.revision==i&&r.generation==pins[i]&&r.image==images[i]&&!r.current_allowed&&!r.physical_prune_allowed
+}
+test "actual archival pruning metadata/position recovery all 138 marker generations with no delete authority"{
+ provide {std.sys.Host}{
+  let .Ok(raw)=try std.sys.Fs.read_regular_bounded_nofollow("archive-source.bin",MAX_SOURCE) else{assert false;return}
+  let pin=unhex(b"27a1673fe21f4bb2a01d1c04745a28d48737b0291a0ce3f47992eadd532c70a2")
+  let .Ok(w)=open_pruning_workflow(raw.view_of(),pin) else{assert false;return}
+  let .Ok(header)=try std.sys.Fs.read_regular_bounded_nofollow("headers.bin",8388608) else{assert false;return}
+  let .Ok(c)=kaspa.archive_relative_anchor.open(header.view_of()) else{assert false;return}
+  let .Ok(wire)=try std.sys.Fs.read_regular_bounded_nofollow("advance.bin",8388608) else{assert false;return}
+  let .Ok(b)=kaspa.archive_relative_anchor.open_position_corpus(c,wire,sha(wire)) else{assert false;return}
+  let .Ok(a)=bind_pruning_recovery(w,c,b,.Archival) else{assert false;return}
+  let .Ok(ret)=bind_pruning_recovery(w,c,b,.RetentionPending) else{assert false;return}
+  assert recovery_source_pin(a)==recovery_archive_binding()&&recovery_source_pin(ret)==recovery_retention_binding()
+  let pins=recovery_archive_markers();let images=recovery_archive_images();let rpins=recovery_retention_markers();let rimgs=recovery_retention_images()
+  assert pins.len()==138&&images.len()==138&&rpins.len()==71&&rimgs.len()==71
+  let dir=std.test.TempDir.new()?;defer std.test.TempDir.close_quiet(move dir)
+  let path=dir.join("pruning-evidence")?;let pointer=dir.join("pruning-evidence-active")?
+  let .Ok(v)=initialize_pruning_recovery(path,a) else{assert false;return}
+  assert recovery_good(a,v,pins,images,0)&&v.active
+  let .Ok(idem)=initialize_pruning_recovery(path,a) else{assert false;return};assert idem.generation==v.generation
+  let .Ok(pure)=initial_recovery(ret) else{assert false;return};assert recovery_good(ret,pure,rpins,rimgs,0)
+  let .Ok(v0)=reopen_pruning_recovery(path,a,pins[0]) else{assert false;return};assert recovery_good(a,v0,pins,images,0)
+  let .Ok(stale)=prepare_recovery(a,v0) else{assert false;return}
+  let old_marker=rec_file(path,"manifest-",pins[0])?;let old_image=rec_file(path,"position-",images[0])?
+  let old_m=rec_read(old_marker,512)?;let old_i=rec_read(old_image,8388608)?
+  for i in 1..138{
+   let .Ok(plan)=prepare_recovery(a,v) else{assert false;return}
+   assert recovery_plan_generation(plan)==pins[i]&&plan.next.image==images[i]
+   // Explicit actual stable stage before publication at six critical
+   // metadata/position transitions. Old pointer remains selected,
+   // staged orphan is not an active generation.
+   if i==1||i==2||i==70||i==71||i==72||i==137{
+    let .Ok(before)=stage_pending_pruning_recovery(path,a,plan) else{assert false;return}
+    assert recovery_good(a,before,pins,images,i-1)&&before.active
+    assert reopen_pruning_recovery(path,a,pins[i]) is .Err(.Stale)
+    assert authorize_pruning_discard(a,before) is .Err(.Authority)
+   }
+   let .Ok(after)=commit_pruning_recovery(path,a,plan) else{assert false;return}
+   assert recovery_good(a,after,pins,images,i)&&after.active
+   if i==1||i==2||i==70||i==71||i==72||i==137{
+    let .Ok(cold)=reopen_pruning_recovery(path,a,pins[i]) else{assert false;return}
+    assert recovery_good(a,cold,pins,images,i)&&cold.active
+    let .Ok(report)=recovery_report(a,cold) else{assert false;return}
+    if i==1{assert report.point==402&&report.position==206&&report.wait is .Position}
+    if i==70{assert report.point==402&&report.position==402&&report.wait is .None&&report.count==587}
+    if i==71{assert report.point==602&&report.position==402&&report.wait is .Position}
+    if i==137{assert report.point==602&&report.position==602&&report.count==987&&report.wait is .None}
+    assert authorize_pruning_discard(a,cold) is .Err(.Authority)
+    assert reopen_pruning_recovery(path,a,pins[i-1]) is .Err(.Stale)
+   }
+   if i==2{
+    let check=rec_read(pointer,72)?
+    assert commit_pruning_recovery(path,a,stale) is .Err(.Stale)
+    assert stage_pending_pruning_recovery(path,a,stale) is .Err(.Stale)
+    assert rec_read(pointer,72)?==check
+   }
+   if i<71{
+    let .Ok(q)=prepare_recovery(ret,pure) else{assert false;return};let .Ok(n)=review_recovery_plan(ret,pure,q) else{assert false;return}
+    pure=move n;assert recovery_good(ret,pure,rpins,rimgs,i)
+   }
+   v=move after
+  }
+  let .Ok(pending)=recovery_report(ret,pure) else{assert false;return}
+  assert pending.point==402&&pending.position==402&&pending.retention_root==402&&pending.retention_checkpoint==206&&pending.wait is .Retention
+  assert prepare_recovery(ret,pure) is .Err(.PendingRetention)&&authorize_pruning_discard(ret,pure) is .Err(.Authority)
+  assert prepare_recovery(a,v) is .Err(.Complete)&&request_current_recovery(a,v) is .Err(.Authority)&&authorize_pruning_discard(a,v) is .Err(.Authority)
+  assert rec_read(old_marker,512)?==old_m&&rec_read(old_image,8388608)?==old_i
+  // Pointed old/current marker mismatch and correctly rechecksummed
+  // position forgery cannot authorize recovery or any deletion.
+  let goodpointer=rec_read(pointer,72)?
+  assert rec_stable(pointer,rec_pointer(pins[0])).is_ok()
+  assert reopen_pruning_recovery(path,a,pins[137]) is .Err(.Stale)
+  assert rec_stable(pointer,goodpointer).is_ok()
+  let forge=v.marker.clone();forge[96]^=1u8
+  let checksum=sha(forge[0..forge.len()-32]);for k in 0..32{forge[forge.len()-32+k]=checksum[k]}
+  let badpin=sha(forge);let badpath=rec_file(path,"manifest-",badpin)?
+  assert rec_immutable(badpath,forge).is_ok();assert rec_stable(pointer,rec_pointer(badpin)).is_ok()
+  assert reopen_pruning_recovery(path,a,badpin) is .Err(.Binding)
+  assert rec_stable(pointer,goodpointer).is_ok()
+  // A corrupt historical predecessor prevents cold recovery even when
+  // the current marker, image, and exact expected current pin are valid.
+  let bad=old_m.clone();bad[10]^=1u8;assert rec_stable(old_marker,bad).is_ok()
+  assert reopen_pruning_recovery(path,a,pins[137]) is .Err(.Corrupt)
+  assert rec_read(pointer,72)?==goodpointer;assert rec_stable(old_marker,old_m).is_ok()
+  let sourcefile=rec_file(path,"source-",a.binding)?;let original=rec_read(sourcefile,a.manifest.len())?
+  let damaged=original.clone();damaged[12]^=1u8;assert rec_stable(sourcefile,damaged).is_ok()
+  assert reopen_pruning_recovery(path,a,pins[137]) is .Err(.Binding)
+  assert rec_stable(sourcefile,original).is_ok()
+  assert reopen_pruning_recovery(path,ret,pins[137]) is .Err(.Missing)
+  // Pointer absent but staged source surviving: initialization refuses,
+  // rather than guessing which prior marker to activate.
+  let orphan=dir.join("orphan")?;let sf=rec_file(orphan,"source-",a.binding)?
+  assert rec_immutable(sf,a.manifest).is_ok();assert initialize_pruning_recovery(orphan,a) is .Err(.Existing)
+  let .Ok(last)=reopen_pruning_recovery(path,a,pins[137]) else{assert false;return}
+  assert recovery_good(a,last,pins,images,137)&&last.active
+  assert rec_read(old_marker,512)?==old_m&&rec_read(old_image,8388608)?==old_i&&rec_read(pointer,72)?==goodpointer
+ }
+}

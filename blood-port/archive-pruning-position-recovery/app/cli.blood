@@ -1,0 +1,56 @@
+namespace kaspa.archive_pruning_recovery_cli
+priv fn read(dir:str,n:str)->Option<Vec<u8>> needs {std.sys.Fs}{
+ if dir.len()==0||dir.len()>1800{return .None}
+ let .Ok(x)=try std.sys.Fs.read_regular_bounded_nofollow("${dir}/${n}",16777216) else{return .None}
+ let b:Vec<u8>=[];b.push_bytes(x.view_of());.Some(move b)
+}
+priv fn hex(x:[u8])->str{let b=std.text.Builder.new();for v in x{b.push_hex(v.to_u64(),2,.Lower)};b.finish()}
+priv fn nib(x:u8)->Option<u8>{if x>=48&&x<=57{.Some(x-48)}else if x>=97&&x<=102{.Some(x-87)}else{.None}}
+priv fn parse(s:str)->Option<Vec<u8>>{if s.len()!=64{return .None};let v:Vec<u8>=[];for i in 0..32{let a=nib(s.byte(i*2))?;let b=nib(s.byte(i*2+1))?;v.push(a*16+b)};.Some(move v)}
+priv fn mark(s:str) needs {std.sys.Stdio} fails {std.sys.IoError}{std.sys.Stdio.write_out(s)?}
+priv fn err(e:kaspa.scalable_proof.RecoveryError)->str{
+ if e is .Stale{"Stale"}else if e is .Corrupt{"Corrupt"}else if e is .Missing{"Missing"}else if e is .Binding{"Binding"}else if e is .Existing{"Existing"}else if e is .Source{"Source"}else if e is .CommitUnknown{"CommitUnknown"}else if e is .PendingRetention{"PendingRetention"}else if e is .Complete{"Complete"}else{"Other"}
+}
+priv fn refuse(e:kaspa.scalable_proof.RecoveryError)->u8 needs {std.sys.Stdio} fails {std.sys.IoError}{mark("RECOVERY REFUSED ${err(e)} current=false prune=false\n")?;4}
+priv fn result(a:kaspa.scalable_proof.RecoverySource,v:Result<kaspa.scalable_proof.RecoveryState,kaspa.scalable_proof.RecoveryError>)->u8 needs {std.sys.Stdio} fails {std.sys.IoError}{
+ let .Ok(x)=v else{let .Err(e)=v else{return 1};return refuse(e)?}
+ let .Ok(r)=kaspa.scalable_proof.recovery_report(a,x) else{return 1}
+ if !r.active_archive_evidence||r.current_allowed||r.physical_prune_allowed||kaspa.scalable_proof.authorize_pruning_discard(a,x).is_ok(){return 1}
+ let wait=if r.wait is .Position{"position"}else if r.wait is .Retention{"retention"}else{"none"}
+ mark("RECOVERY VERIFIED revision=${r.revision} point=${r.point} position=${r.position} generation=${hex(r.generation)} wait=${wait} current=false prune=false\n")?;0
+}
+priv fn hold()->u8 needs {std.sys.Stdio}{let b=std.bytes.Bytes.new();try{std.sys.Stdio.read_in(mut b)?;77u8}catch{std.sys.IoError{..}=>6u8}}
+priv fn run(cmd:str,prefix:str,dir:str,expected:[u8])->u8 needs {std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError}{
+ let .Some(data)=read(dir,"archive-source.bin") else{return refuse(.Missing)?}
+ let .Some(h)=read(dir,"headers.bin") else{return refuse(.Missing)?}
+ let .Some(corpus)=read(dir,"advance.bin") else{return refuse(.Missing)?}
+ let .Some(pos)=parse("27a1673fe21f4bb2a01d1c04745a28d48737b0291a0ce3f47992eadd532c70a2") else{return 1}
+ let .Ok(w)=kaspa.scalable_proof.open_pruning_workflow(data,pos) else{return refuse(.Source)?}
+ let .Ok(c)=kaspa.archive_relative_anchor.open(h) else{return refuse(.Source)?}
+ let bpin:Vec<u8>=[];bpin.push_bytes(std.crypto.sha256(corpus))
+ let .Ok(b)=kaspa.archive_relative_anchor.open_position_corpus(c,corpus,bpin) else{return refuse(.Source)?}
+ let .Ok(a)=kaspa.scalable_proof.bind_pruning_recovery(w,c,b,.Archival) else{return refuse(.Source)?}
+ if cmd=="init"{
+  let .Ok(base)=kaspa.scalable_proof.initial_recovery(a) else{return 1};let .Ok(r)=kaspa.scalable_proof.recovery_report(a,base) else{return 1}
+  if r.generation!=expected{return refuse(.Stale)?}
+  return result(a,kaspa.scalable_proof.initialize_pruning_recovery(prefix,a))?
+ }
+ let v=kaspa.scalable_proof.reopen_pruning_recovery(prefix,a,expected)
+ if cmd=="inspect"{return result(a,v)?}
+ let .Ok(old)=v else{let .Err(e)=v else{return 1};return refuse(e)?}
+ let p=kaspa.scalable_proof.prepare_recovery(a,old);let .Ok(plan)=p else{let .Err(e)=p else{return 1};return refuse(e)?}
+ if cmd=="hold-stage"||cmd=="stage"{
+  let r=result(a,kaspa.scalable_proof.stage_pending_pruning_recovery(prefix,a,plan))?;if r!=0{return r}
+  mark("RECOVERY STAGED DURABLE generation=${hex(kaspa.scalable_proof.recovery_plan_generation(plan))} selected=false\n")?
+  if cmd=="hold-stage"{return hold()};return 0
+ }
+ if cmd=="advance"||cmd=="hold-commit"{
+  let r=result(a,kaspa.scalable_proof.commit_pruning_recovery(prefix,a,plan))?;if r!=0{return r}
+  if cmd=="hold-commit"{mark("RECOVERY COMMITTED DURABLE\n")?;return hold()};return 0
+ };3
+}
+pub fn main()->u8 needs {std.sys.Env}{
+ let .Some(c)=std.sys.Env.arg(0) else{return 3};let .Some(p)=std.sys.Env.arg(1) else{return 3};let .Some(d)=std.sys.Env.arg(2) else{return 3};let .Some(e)=std.sys.Env.arg(3) else{return 3}
+ if std.sys.Env.arg(4).is_some(){return 3};let .Some(x)=parse(e) else{return 3}
+ provide {std.sys.Host}{try{run(c,p,d,x)?}catch{err=>{std.sys.Stdio.eprintln("archive recovery IO: $err");1}}}
+}

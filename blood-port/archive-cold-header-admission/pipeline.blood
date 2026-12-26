@@ -1,0 +1,64 @@
+// Additive same-package overlay. Read-only stage decisions, not a status issuer.
+namespace kaspa.archive_virtual_selection
+@derive(Copy,Eq) pub enum ModeledStatus{Absent,Invalid,HeaderOnly,UtxoValid,Pending,Disqualified}
+@derive(Copy,Eq) pub enum PayloadForm{HeaderOnly,BodyPresentModel}
+@derive(Copy,Eq) pub enum ArchiveProofPolicy{RequireFixedTarget,OriginalSkipPowDiagnostic}
+@derive(Copy,Eq) pub enum AdmissionGate{Dependency,KnownInvalid,KnownHeader,KnownBody,Version,Future,NoParents,TooManyParents,OriginParent,InvalidPow,MissingParents,InvalidParent,ParentRelation,MissingReachability,MissingRelativeAnchor,WrongElection,PruningViolation,Daa,Bits,BlueScore,BlueWork,TimeTooOld,MergeSize,BoundedRed,IndirectParents,ArchiveReviewOnly,Identity,MissingHistory,UnsupportedProof}
+@derive(Copy) pub struct ModelParent{pub row:u64,pub status:ModeledStatus,pub queued:bool}
+pub struct ArchiveTask{pub row:u64,pub cutoff:u64,pub processing_point:u64,pub candidate_status:ModeledStatus,pub parents:Vec<ModelParent>,pub payload:PayloadForm,pub clock_ms:u64,pub proof_policy:ArchiveProofPolicy}
+@derive(Copy) pub struct DiagnosticMutation{pub version:Option<u16>,pub daa:Option<u64>,pub bits:Option<u32>,pub score:Option<u64>}
+// Do not mistake a successful original skip-PoW model for runtime authority.
+pub struct AdmissionReview{pub id:Vec<u8>,pub gate:AdmissionGate,pub candidate_canonical:bool,pub archive_source_model:bool,pub archive_skip_pow_policy:bool,pub proof_evaluated:bool,pub fixed_pow_le:Option<Vec<u8>>,pub target_passed:bool,pub level:Option<u64>,pub missing_parents:Vec<Vec<u8>>,pub blocked_on:Option<Vec<u8>>,pub relation_checked:bool,pub ghostdag_checked:bool,pub expected_daa:Option<u64>,pub expected_bits:Option<u32>,pub daa_samples:Vec<u64>,pub daa_window_would_stage:bool,pub post:Option<PostReview>,pub would_mark_invalid_model:bool,pub body_forward_model:bool,pub body_bytes_verified:bool,pub predecessor_status_authenticated:bool,pub actual_status_write:bool,pub current_admission:bool}
+priv fn admission_base(id:[u8],canonical:bool)->AdmissionReview{AdmissionReview{id:cp(id),gate:.MissingHistory,candidate_canonical:canonical,archive_source_model:false,archive_skip_pow_policy:false,proof_evaluated:false,fixed_pow_le:.None,target_passed:false,level:.None,missing_parents:[],blocked_on:.None,relation_checked:false,ghostdag_checked:false,expected_daa:.None,expected_bits:.None,daa_samples:[],daa_window_would_stage:false,post:.None,would_mark_invalid_model:false,body_forward_model:false,body_bytes_verified:false,predecessor_status_authenticated:false,actual_status_write:false,current_admission:false}}
+priv fn has_body_status(s:ModeledStatus)->bool{s==.UtxoValid||s==.Pending||s==.Disqualified}
+priv fn known_dispatch(mut z:AdmissionReview,s:ModeledStatus,body:PayloadForm)->bool{if s==.Absent{return false};if s==.Invalid{z.gate=.KnownInvalid;return true};z.gate=if has_body_status(s){.KnownBody}else{.KnownHeader};z.body_forward_model=body==.BodyPresentModel;true}
+priv fn isolation_gate(h:kaspa.header.Header,clock:u64,tol:u64,cap:u64)->Option<AdmissionGate>{
+ if h.version!=2{return .Some(.Version)};if clock>std.u64.MAX-tol*1000{return .Some(.MissingHistory)};if h.timestamp>clock+tol*1000{return .Some(.Future)}
+ let n=if h.level_counts.len()==0{0}else{h.level_counts[0]};if n==0{return .Some(.NoParents)};if n>cap{return .Some(.TooManyParents)}
+ for j in 0..n{if h.parents[j*32..(j+1)*32]==Vec.filled(32,254u8){return .Some(.OriginParent)}};.None
+}
+// Original sampled DAA order from the *derived election*, not candidate
+// declared fields or a candidate-row cache. Same cap32, interval2, floor64
+// as the independently verified pinned Custom450 window implementation.
+priv fn elected_daa(p:PostContext,r:Report)->Option<(u64,Vec<u64>,u32)>{
+ let sp=r.sink;if sp>=p.numeric.len()||r.blues.len()==0||r.blues[0]!=sp{return .None};let f=kaspa.advance_windows.at(p.cache,sp)?;let roster:Vec<u64>=[];for j in 1..r.blues.len(){roster.push(r.blues[j])};for j in r.reds{roster.push(j)};roster.sort_by{a,b=>rank(p.c,b,a)};let desc:Vec<u64>=[sp];for j in roster{desc.push(j)};let samples=f.difficulty_samples.clone();let floor=if r.score>64{r.score-64}else{0};let i:u64=0
+ for j in desc{if j>=p.numeric.len(){return .None};if j==0||p.numeric[j].blue_score<floor{continue};i+=1;if (p.numeric[sp].daa_score+i)%2==0{if samples.contains(j){return .None};samples.push(j)}}
+ samples.sort_by{a,b=>rank(p.c,a,b)};let keep:Vec<u64>=[];let start=if samples.len()>32{samples.len()-32}else{0};for j in start..samples.len(){keep.push(samples[j])};let t=kaspa.advance_windows.sampled_target(kaspa.advance_windows.custom_1bps(),p.numeric,keep,sp)?;.Some((p.numeric[sp].daa_score+i,move keep,t.bits))
+}
+priv fn wrap_post(x:PostGate)->AdmissionGate{match x{.PostPowOnly=>.ArchiveReviewOnly,.BlueScore=>.BlueScore,.BlueWork=>.BlueWork,.TimeTooOld=>.TimeTooOld,.MergeSize=>.MergeSize,.BoundedRed=>.BoundedRed,.IndirectParents=>.IndirectParents}}
+priv fn examine_archived(p:PostContext,old:kaspa.archive_relative_anchor.Anchor,edges:[kaspa.archive_relative_anchor.Edge],t:ArchiveTask,pre:[u8],mutate_claim:Option<DiagnosticMutation>)->AdmissionReview{
+ let id=if t.row<POST_ROWS{p.c.history[t.row].id.clone()}else{[]};let z=admission_base(id,false);z.archive_source_model=true;z.archive_skip_pow_policy=t.proof_policy==.OriginalSkipPowDiagnostic
+ if t.row==0||t.row>=POST_ROWS||t.row<=t.cutoff||t.cutoff>=CACHE_ROWS||t.processing_point>t.cutoff||!kaspa.header.matches_preimage_hash(pre,id){z.gate=.Identity;return z};z.candidate_canonical=mutate_claim.is_none();let h=p.headers[t.row].clone();let ps=p.declared[t.row][0].clone()
+ if ps.len()!=t.parents.len(){z.gate=.MissingHistory;return z};for j in 0..ps.len(){if ps[j]!=t.parents[j].row||ps[j]>t.cutoff{z.gate=.MissingHistory;return z}}
+ // Original queue waits on first registered pending direct parent before
+ // process_header even sees candidate status. Model only, not real queue.
+ for j in 0..ps.len(){if t.parents[j].queued{z.gate=.Dependency;z.blocked_on=.Some(p.c.history[ps[j]].id.clone());return z}}
+ if known_dispatch(mut z,t.candidate_status,t.payload){return z}
+ // Canonical input's fixed proof is measured before parent statuses.
+ // Mutated claims independently evaluate one fixed nonce and hash;
+ // they are never canonical original source headers or live candidates.
+ if mutate_claim is .Some(m){if m.version is .Some(v){h.version=v};if m.daa is .Some(v){h.daa_score=v};if m.bits is .Some(v){h.bits=v};if m.score is .Some(v){h.blue_score=v}}
+ if isolation_gate(h,t.clock_ms,16,81) is .Some(e){z.gate=e;return z}
+ let .Some(hid)=kaspa.hash.header_hash(h) else{z.gate=.UnsupportedProof;return z};let .Some(v)=kaspa.pow_validation.check_claimed_header(h,hid) else{z.gate=.UnsupportedProof;return z};z.proof_evaluated=true;z.fixed_pow_le=.Some(v.pow_le.clone());z.target_passed=v.passed;z.level=proof_level_post(v.pow_le);if mutate_claim.is_none()&&(z.target_passed||z.level!=.Some(p.levels[t.row])){z.gate=.UnsupportedProof;return z};if !z.target_passed&&t.proof_policy==.RequireFixedTarget{z.gate=.InvalidPow;z.level=.None;return z}
+ for j in 0..ps.len(){let s=t.parents[j].status;if s==.Invalid{z.gate=.InvalidParent;z.missing_parents=[];z.blocked_on=.Some(p.c.history[ps[j]].id.clone());return z};if s==.Absent{z.missing_parents.push(p.c.history[ps[j]].id.clone())}}
+ if z.missing_parents.len()!=0{z.gate=.MissingParents;return z}
+ for a in ps{for b in ps{if a!=b&&dag(p.c.authority,a,b){z.gate=.ParentRelation;return z}}};z.relation_checked=true
+ // Complete original source relation model only (current partial history
+ // is never sent through this branch).
+ let outcome=resolve(p.c,old,t.cutoff,t.processing_point,81,64,edges);let e=match outcome{.Ok(.Ready(x))=>x,.Ok(.Blocked(b))=>{z.gate=.MissingRelativeAnchor;z.blocked_on=.Some(b.need.child_id.clone());return z},.Err(_)=>{z.gate=.WrongElection;return z}};let r=report(e);if r.parents!=ps{z.gate=.WrongElection;return z};z.ghostdag_checked=true
+ if !ancestor_of_any(p.c,t.processing_point,ps){z.gate=.PruningViolation;return z}
+ let .Some((d,ds,b))=elected_daa(p,r) else{z.gate=.MissingHistory;return z};z.expected_daa=.Some(d);if h.daa_score!=d{z.gate=.Daa;return z};z.expected_bits=.Some(b);if h.bits!=b{z.gate=.Bits;return z};z.daa_samples=ds;z.daa_window_would_stage=true
+ let v=if mutate_claim.is_none(){elected_post_pow(p,e,t.row,pre)}else{let .Ok(q)=canonical_claim(p,e,t.row) else{z.gate=.WrongElection;return z};q.score=h.blue_score;claim_diagnostic(p,e,t.row,q)}
+ let .Ok(q)=v else{z.gate=.WrongElection;return z};z.gate=wrap_post(q.gate);z.post=.Some(q);z.would_mark_invalid_model=z.gate!=.ArchiveReviewOnly;z.body_forward_model=z.gate==.ArchiveReviewOnly&&t.payload==.BodyPresentModel;z
+}
+pub fn review_archived_task(p:PostContext,old:kaspa.archive_relative_anchor.Anchor,edges:[kaspa.archive_relative_anchor.Edge],t:ArchiveTask,pre:[u8])->AdmissionReview{examine_archived(p,old,edges,t,pre,.None)}
+pub fn diagnose_archived_task(p:PostContext,old:kaspa.archive_relative_anchor.Anchor,edges:[kaspa.archive_relative_anchor.Edge],t:ArchiveTask,pre:[u8],m:DiagnosticMutation)->AdmissionReview{examine_archived(p,old,edges,t,pre,.Some(m))}
+// Real TN10 canonical fixed-PoW input. No caller-provided status or skip
+// flag. Captured bytes (including captured parent headers) never count as
+// stored valid status. A correctly verified target therefore stops at
+// actual missing authenticated direct predecessor statuses.
+pub fn review_current_candidate(pre:[u8],id:[u8],clock:u64)->AdmissionReview{
+ let z=admission_base(id,false);let .Some(h)=kaspa.header.parse_preimage(pre) else{z.gate=.Identity;return z};if !kaspa.header.matches_preimage_hash(pre,id){z.gate=.Identity;return z};z.candidate_canonical=true
+ if isolation_gate(h,clock,132,16) is .Some(e){z.gate=e;return z};let .Some(p)=kaspa.pow_validation.check_claimed_header(h,cp(id)) else{z.gate=.UnsupportedProof;return z};z.proof_evaluated=true;z.fixed_pow_le=.Some(p.pow_le.clone());z.target_passed=p.passed;if !p.passed{z.gate=.InvalidPow;return z};let .Some(l)=proof_level_post(p.pow_le) else{z.gate=.UnsupportedProof;return z};z.level=.Some(if l<4{0}else{l-4})
+ for j in 0..h.level_counts[0]{z.missing_parents.push(cp(h.parents[j*32..(j+1)*32]))};z.gate=.MissingParents;z
+}

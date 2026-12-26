@@ -1,0 +1,119 @@
+namespace kaspa.archive_script_admission
+@derive(Copy)
+pub enum AdmissionError{NoOriginalBody,SourceMismatch,Original(kaspa.historical_tx.Error),Accounting(kaspa.archive_admission_rules.Error),Static(u64,kaspa.script_budget.Error),VM(u64,Error),ReceiptMismatch,WrongVersion,Mass(kaspa.validation.Rule)}
+pub struct Review{priv report:Report}
+pub struct Report{
+    pub row:u64,pub ordinal:u64,pub id:[u8;32],pub full_hash:[u8;32],pub source_root:Vec<u8>,pub child_root:Option<Vec<u8>>,
+    pub spend:kaspa.historical_tx.Spend,pub static_budget:kaspa.script_budget.Estimate,pub runtime:Execution,
+    pub source_root_authenticated:bool,pub accepted_child_verified:bool,pub current_authority:bool
+}
+pub struct V1Diagnostic{pub fee:u64,pub storage:u64,pub compute:u64,pub transient:u64,pub static_budgets:Vec<kaspa.script_budget.Estimate>,pub runtime:Vec<Execution>,pub root_authenticated:bool,pub current_authority:bool}
+pub fn summary(r:Review)->Report{r.report.clone()}
+priv fn entry(r:kaspa.utxostate.Record)->Option<kaspa.context_validation.UtxoEntry>{
+    if r.tx_id.len()!=32||r.covenant_id.is_some(){return .None}
+    let id:[u8;32]=[0u8;32];for i in 0..32{id[i]=r.tx_id[i]}
+    .Some(kaspa.context_validation.UtxoEntry{transaction_id:id,index:r.index,unspent:true,amount:r.amount,script_version:r.script_version,
+        script:r.script.clone(),block_daa_score:r.daa_score,is_coinbase:r.coinbase,covenant_id:.None})
+}
+priv fn invoice(o:kaspa.historical_tx.OriginalBody,spent:kaspa.utxostate.Record,pov:u64)->Result<(kaspa.context_validation.UtxoEntry,kaspa.archive_admission_rules.Accounting),AdmissionError>{
+    let t=o.tx
+    if t.version!=0||t.inputs.len()!=1||t.lock_time!=0||t.subnet!=[0u8;20]||t.payload.len()!=0||t.gas!=0||!(t.inputs[0].commit is .Sigops(1)){return .Err(.WrongVersion)}
+    let .Some(v)=entry(spent) else{return .Err(.ReceiptMismatch)}
+    let r=kaspa.archive_admission_rules.ordered(t,[v.clone()],pov,kaspa.historical_tx.MATURITY,kaspa.historical_tx.STORAGE_PARAM)
+    if r is .Err(e){return .Err(.Accounting(e))}
+    let .Ok(a)=r else{return .Err(.ReceiptMismatch)}
+    .Ok((v,a))
+}
+priv fn exact_runtime(o:kaspa.historical_tx.OriginalBody,s:kaspa.historical_tx.Spend,pov:u64)->Result<(kaspa.script_budget.Estimate,Execution),AdmissionError>{
+    if o.id!=s.id||o.full_hash!=s.full_hash||o.row!=s.row||o.ordinal!=s.ordinal{return .Err(.SourceMismatch)}
+    let t=o.tx;let (v,a)=invoice(o,s.spent,pov)?
+    if v.script.len()!=34||v.script[0]!=32||v.script[33]!=0xac||v.script_version!=0||s.fee!=a.fee||s.storage!=a.storage{return .Err(.ReceiptMismatch)}
+    let input=t.inputs[0]
+    let outs:Vec<kaspa.script_crypto.Output>=[];let bindings:Vec<Option<kaspa.validation.Covenant>>=[]
+    for out in t.outputs{
+        if out.covenant.is_some()||out.script_version!=0{return .Err(.WrongVersion)}
+        outs.push(kaspa.script_crypto.Output{value:out.value,script_version:out.script_version,script:out.script.clone(),covenant:.None})
+        bindings.push(.None)
+    }
+    let dt=kaspa.script_crypto.DigestTx{version:0,inputs:[kaspa.script_crypto.PopulatedInput{txid:input.transaction_id,index:input.index,sequence:input.sequence,commit:.Sigops(1),
+        utxo_value:v.amount,utxo_script_version:v.script_version,utxo_script:v.script.clone()}],outputs:move outs,lock_time:0,subnet:t.subnet,gas:0,payload:[]}
+    let witness=input.signature_script
+    if witness.len()!=66||witness[0]!=65{return .Err(.ReceiptMismatch)}
+    let .Ok(d)=kaspa.script_crypto.schnorr_digest(dt,0,witness[65]) else{return .Err(.ReceiptMismatch)}
+    if d!=s.digest{return .Err(.ReceiptMismatch)}
+    let static=kaspa.script_budget.estimate(witness,v.script,100000)
+    if static is .Err(e){return .Err(.Static(0,e))}
+    let .Ok(est)=static else{return .Err(.ReceiptMismatch)}
+    let cov=kaspa.covenant.Context{input_ids:[.None],output_bindings:move bindings,auth_outputs:[[]],shared:[],genesis:[],
+        dtx:move dt,fee:a.fee,storage_mass:a.storage}
+    // True archive profile was already proven; do not fabricate a modern
+    // 1000-DAA maturity/spent amount or PMT. All original locktimes are zero,
+    // P2PK does not use PMT or activation/sequence commitment accessors.
+    let ctx=kaspa.v1_context.V1Context{post_toccata:false,header:kaspa.context_validation.HeaderContext{header_daa_score:o.header_daa,past_median_time_ms:0,pov_daa_score:pov}}
+    let r=run_checked(t,[v],ctx,cov,0,.None)
+    if r is .Err(e){return .Err(.VM(0,e))}
+    let .Ok(ex)=r else{return .Err(.ReceiptMismatch)}
+    if ex.used_script_units!=s.used_script_units||ex.allowed_script_units!=s.allowed_script_units||ex.used_sigops!=1{return .Err(.ReceiptMismatch)}
+    .Ok((est,ex))
+}
+pub fn review_own(b:kaspa.historical_tx.Bound,i:u64)->Result<Review,AdmissionError>{
+    let .Some(o)=kaspa.historical_tx.read_original(b,i) else{return .Err(.NoOriginalBody)}
+    if o.tx.inputs.len()!=1{return .Err(.WrongVersion)}
+    let input=o.tx.inputs[0]
+    let .Some(spent)=kaspa.utxostate.get(kaspa.historical_tx.state(b),input.transaction_id,input.index) else{return .Err(.Accounting(.Missing(0)))}
+    // Exact original ordered accounting gate before legacy historical
+    // verifier (which uses the same authenticated source and P2PK scope).
+    let _=invoice(o,spent,o.header_daa)?
+    let r=kaspa.historical_tx.verify_own_input(b,i)
+    if r is .Err(e){return .Err(.Original(e))}
+    let .Ok(s)=r else{return .Err(.ReceiptMismatch)}
+    let (est,ex)=exact_runtime(o,s,o.header_daa)?
+    .Ok(Review{report:Report{row:o.row,ordinal:o.ordinal,id:o.id,full_hash:o.full_hash,source_root:kaspa.historical_tx.root(b),child_root:.None,
+      spend:s,static_budget:est,runtime:ex,source_root_authenticated:true,accepted_child_verified:false,current_authority:false}})
+}
+pub fn review_accepted(p:kaspa.historical_tx.ChildProof,b:kaspa.historical_tx.Bound,i:u64)->Result<Review,AdmissionError>{
+    let .Some(s)=kaspa.historical_tx.accepted_spend(p,i) else{return .Err(.NoOriginalBody)}
+    if kaspa.historical_tx.at(b)!=s.row{return .Err(.SourceMismatch)}
+    let .Some(o)=kaspa.historical_tx.read_original(b,s.ordinal) else{return .Err(.SourceMismatch)}
+    let child=kaspa.historical_tx.child_bound(p)
+    let (est,ex)=exact_runtime(o,s,kaspa.historical_tx.daa(child))?
+    .Ok(Review{report:Report{row:o.row,ordinal:o.ordinal,id:o.id,full_hash:o.full_hash,source_root:kaspa.historical_tx.root(b),child_root:.Some(kaspa.historical_tx.root(child)),
+      spend:s,static_budget:est,runtime:ex,source_root_authenticated:true,accepted_child_verified:true,current_authority:false}})
+}
+// Separate synthetic/current-parameter script review, never issues root or
+// acceptance authority. Static bounds are estimates, not runtime thresholds.
+// The static Op16 reference panic is a typed *review* refusal.
+pub fn diagnose_v1(t:kaspa.validation.Tx,view:[kaspa.context_validation.UtxoEntry],ctx:kaspa.v1_context.V1Context,archive:Option<kaspa.archive_seq_accessor.Accessor>)->Result<V1Diagnostic,AdmissionError>{
+    if t.version!=1{return .Err(.WrongVersion)}
+    let r=check_general(t,view,ctx)
+    if r is .Err(e){return .Err(.VM(0,e))}
+    let .Ok(c)=r else{return .Err(.ReceiptMismatch)}
+    let estimates:Vec<kaspa.script_budget.Estimate>=[];let ordered:Vec<kaspa.context_validation.UtxoEntry>=[]
+    for i in 0..t.inputs.len(){
+        let j=actual_entry(t,view,i)
+        if j is .Err(e){return .Err(.VM(i,e))}
+        let .Ok(k)=j else{return .Err(.ReceiptMismatch)}
+        ordered.push(view[k].clone())
+    }
+    let accounting=kaspa.archive_admission_rules.ordered(t,ordered,ctx.header.pov_daa_score,1000,kaspa.mass.storage_param())
+    if accounting is .Err(e){return .Err(.Accounting(e))}
+    let .Ok(a)=accounting else{return .Err(.ReceiptMismatch)}
+    if a.fee!=c.fee||a.storage!=c.storage_mass{return .Err(.ReceiptMismatch)}
+    let n=kaspa.validation.noncontextual_masses(t,kaspa.validation.default_limits(),1,10)
+    if n is .Err(e){return .Err(.Mass(e))}
+    let .Ok(m)=n else{return .Err(.ReceiptMismatch)}
+    for i in 0..t.inputs.len(){
+        let est=kaspa.script_budget.estimate(t.inputs[i].signature_script,c.dtx.inputs[i].utxo_script,100000)
+        if est is .Err(e){return .Err(.Static(i,e))}
+        let .Ok(e)=est else{return .Err(.ReceiptMismatch)}
+        estimates.push(move e)
+    }
+    let runtime:Vec<Execution>=[]
+    for i in 0..t.inputs.len(){
+        let r=run_checked(t,view,ctx,c,i,archive)
+        if r is .Err(e){return .Err(.VM(i,e))}
+        let .Ok(x)=r else{return .Err(.ReceiptMismatch)}
+        runtime.push(move x)
+    }
+    .Ok(V1Diagnostic{fee:a.fee,storage:a.storage,compute:m.compute_mass,transient:m.transient_mass,static_budgets:move estimates,runtime:move runtime,root_authenticated:false,current_authority:false})
+}

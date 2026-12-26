@@ -1,0 +1,88 @@
+namespace kaspa.archive_script_admission
+fn hex_bytes(s:str)->Vec<u8>{
+    let b:Vec<u8>=[]
+    for i in 0..s.len()/2{let a=s.byte(2*i);let c=s.byte(2*i+1);b.push((if a>=97{a-87}else{a-48})*16+(if c>=97{c-87}else{c-48}))};move b
+}
+fn ctx()->kaspa.v1_context.V1Context{
+    kaspa.v1_context.V1Context{post_toccata:true,header:kaspa.context_validation.HeaderContext{header_daa_score:5000000000000,past_median_time_ms:5000000000000,pov_daa_score:5000000000000}}
+}
+fn fixture(spk:[u8],sig:[u8],budget:u16)->(kaspa.validation.Tx,Vec<kaspa.context_validation.UtxoEntry>){
+    let t=kaspa.validation.Tx{version:1,inputs:[kaspa.validation.Input{transaction_id:[0u8;32],index:0,signature_script:vecbytes(sig),sequence:std.u64.MAX,commit:.Budget(budget)}],
+        outputs:[kaspa.validation.Output{value:9000000000,script_version:0,script:[0x51],covenant:.None}],lock_time:0,subnet:[0u8;20],gas:0,payload:[],storage_mass:11}
+    let v:Vec<kaspa.context_validation.UtxoEntry>=[kaspa.context_validation.UtxoEntry{transaction_id:[0u8;32],index:0,unspent:true,amount:10000000000,script_version:0,
+        script:vecbytes(spk),block_daa_score:0,is_coinbase:false,covenant_id:.None}]
+    (move t,move v)
+}
+test "v1 exact fee mass budget and no authenticated state grant"{
+    let (t,v)=fixture([0x51],[],0)
+    let .Ok(r)=diagnose_v1(t,v,ctx(),.None) else{assert false;return}
+    assert r.fee==1000000000&&r.storage==11&&r.runtime.len()==1&&r.runtime[0].used_script_units==0
+    assert r.static_budgets[0].total_units==100&&!r.root_authenticated&&!r.current_authority
+}
+test "v1 static original panic typed refusal vs independent runtime and contextual order"{
+    let (t,v)=fixture([0,0x63,0x60,0xae,0x68,0x51],[],0)
+    assert diagnose_v1(t,v,ctx(),.None) is .Err(.Static(0,.OriginalOp16Panic))
+    // A bad commitment fails first, before the static diagnostic.
+    t.storage_mass=12
+    assert diagnose_v1(t,v,ctx(),.None) is .Err(.VM(0,.Covenant(.WrongMass(11,12))))
+}
+test "v1 unsupported deprecated proof, exact budget, inactive pass and mass precedence"{
+    let (t,v)=fixture([0xa6],[1,0x20],1399)
+    assert diagnose_v1(t,v,ctx(),.None) is .Err(.VM(0,.ExceededCommittedScriptUnits(14000000,13999999)))
+    t.inputs[0].commit=.Budget(1400)
+    assert diagnose_v1(t,v,ctx(),.None) is .Err(.VM(0,.ZkVerifierUnavailable(32,14000000)))
+    t.storage_mass=12
+    assert diagnose_v1(t,v,ctx(),.None) is .Err(.VM(0,.Covenant(.WrongMass(11,12))))
+    let (x,y)=fixture([0,0x63,0xa6,0x68,0x51],[],0)
+    let .Ok(r)=diagnose_v1(x,y,ctx(),.None) else{assert false;return}
+    assert r.runtime[0].used_script_units==0&&r.static_budgets[0].zk_units==25000000
+}
+test "v1 actual archive declared commitment plus contextual fee/mass, not rooted acceptance"{
+    let raw=kaspa.archive_pruning.small_source()
+    let .Ok(a)=kaspa.archive_seq_accessor.open_original(raw) else{assert false;return}
+    let .Ok(acc)=kaspa.archive_seq_accessor.for_child(a,31) else{assert false;return}
+    let .Some(h)=kaspa.header.parse_preimage(raw[27].preimage) else{assert false;return}
+    let witness:Vec<u8>=[32];for b in h.accepted_id_merkle_root{witness.push(b)};witness.push(32);for b in raw[27].id{witness.push(b)}
+    let (t,v)=fixture([0xd4,0x87],witness,0)
+    let .Ok(r)=diagnose_v1(t,v,ctx(),.Some(acc)) else{assert false;return}
+    assert r.runtime[0].used_script_units==33&&r.fee==1000000000&&r.storage==11&&!r.root_authenticated&&!r.current_authority
+    assert diagnose_v1(t,v,ctx(),.None) is .Err(.VM(0,.ChainAccessorUnavailable))
+}
+test "prior original public signed v0 remains pure Blood verified"{
+    let .Ok(r)=execute_input(upstream_legacy_schnorr_tx(),upstream_legacy_schnorr_view(),ctx(),0) else{assert false;return}
+    assert r.used_sigops==1&&r.used_script_units==100001
+}
+fn numeric_case(c:NumericCase)->bool{
+    let ins:Vec<kaspa.validation.Input>=[];let outs:Vec<kaspa.validation.Output>=[];let v:Vec<kaspa.context_validation.UtxoEntry>=[]
+    for i in 0..c.inputs.len(){
+        let a=c.inputs[i];let id:[u8;32]=[0u8;32];id[0]=i.to_u8()
+        ins.push(kaspa.validation.Input{transaction_id:id,index:0,signature_script:[],sequence:a.sequence,commit:.Budget(1)})
+        let cov:Option<[u8;32]>=if a.covenant{.Some([1u8;32])}else{.None}
+        v.push(kaspa.context_validation.UtxoEntry{transaction_id:id,index:0,unspent:true,amount:a.amount,script_version:0,script:Vec.filled(a.script_len,0x51u8),block_daa_score:a.daa,is_coinbase:a.coinbase,covenant_id:cov})
+    }
+    for o in c.outputs{
+        let cov:Option<kaspa.validation.Covenant>=if o.covenant{.Some(kaspa.validation.Covenant{authorizing_input:0,id:[1u8;32]})}else{.None}
+        outs.push(kaspa.validation.Output{value:o.amount,script_version:0,script:Vec.filled(o.script_len,0x51u8),covenant:cov})
+    }
+    let t=kaspa.validation.Tx{version:1,inputs:move ins,outputs:move outs,lock_time:0,subnet:[0u8;20],gas:0,payload:[],storage_mass:c.committed}
+    let r=kaspa.archive_admission_rules.ordered(t,v,c.pov,c.maturity,c.param)
+    if r is .Ok(a){return c.status=="OK"&&a.fee==c.a&&a.storage==c.b}
+    let .Err(e)=r else{return false}
+    match e{
+        .Immature(i)=>c.status=="IMMATURE"&&i==c.a,
+        .InputOverflow=>c.status=="INPUT_OVERFLOW",
+        .InputTooHigh=>c.status=="INPUT_TOO_HIGH",
+        .SpendTooHigh(a,b)=>c.status=="SPEND_TOO_HIGH"&&a==c.a&&b==c.b,
+        .WrongMass(a,b)=>c.status=="WRONG_MASS"&&a==c.a&&b==c.b,
+        .Sequence(i)=>c.status=="SEQUENCE"&&i==c.a,
+        _=>false
+    }
+}
+test "original populated numeric order including actual signed archive source/child arithmetic"{
+    for c in numeric_cases(){assert numeric_case(c)}
+}
+test "v1 covenant authorization error precedes static and runtime scripts"{
+    let (t,v)=fixture([0xa6],[1,0x20],1400)
+    t.outputs[0].covenant=.Some(kaspa.validation.Covenant{authorizing_input:0,id:[1u8;32]})
+    assert diagnose_v1(t,v,ctx(),.None) is .Err(.VM(0,.Covenant(.WrongGenesisCovenantId(0,_,_))))
+}

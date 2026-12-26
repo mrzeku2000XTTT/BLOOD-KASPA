@@ -1,0 +1,116 @@
+// Private archival evidence prefix; single serialized writer. Content
+// objects stable before tiny active pointer. No delete operation exists.
+namespace kaspa.scalable_proof
+priv fn rec_path(prefix:str,tag:str,id:[u8])->Option<str>{
+ if prefix.len()==0||prefix.len()>1800||(id.len()!=0&&id.len()!=32){return .None}
+ let b=std.bytes.Bytes.new();for i in 0..prefix.len(){let c=prefix.byte(i);if c==0{return .None};b.push_byte(c)}
+ b.push_byte(45);for i in 0..tag.len(){b.push_byte(tag.byte(i))}
+ let digits="0123456789abcdef";for x in id{b.push_byte(digits.byte((x>>4).to_u64()));b.push_byte(digits.byte((x&15).to_u64()))}
+ try{.Some(b.to_str()?)}catch{std.Malformed{..}=>.None}
+}
+priv fn rec_file(prefix:str,tag:str,id:[u8])->Result<str,RecoveryError>{
+ let .Some(p)=rec_path(prefix,tag,id) else{return .Err(.Path)};.Ok(move p)
+}
+priv fn rec_read(p:str,n:u64)->Result<Vec<u8>,RecoveryError> needs {std.sys.Fs}{
+ let .Ok(x)=try std.sys.Fs.read_regular_bounded_nofollow(p,n) else{return .Err(.Missing)};.Ok(bytes(x.view_of()))
+}
+priv fn rec_exists(p:str)->Result<bool,RecoveryError> needs {std.sys.Fs}{
+ let r=try std.sys.Fs.lstat(p);if r is .Ok{return .Ok(true)};if r is .Err(e){if e.kind is .NotFound{return .Ok(false)}};.Err(.Path)
+}
+priv fn rec_stable(p:str,b:[u8])->Result<(),RecoveryError> needs {std.sys.Fs}{
+ if (try std.sys.Fs.write_durable(p,bytes(b),std.os.SyncMode.Stable)) is .Err{return .Err(.CommitUnknown)}
+ let .Ok(x)=rec_read(p,b.len()) else{return .Err(.CommitUnknown)};if x!=b{return .Err(.CommitUnknown)};.Ok(())
+}
+priv fn rec_immutable(p:str,b:[u8])->Result<(),RecoveryError> needs {std.sys.Fs}{
+ if rec_exists(p)?{let .Ok(x)=rec_read(p,b.len()) else{return .Err(.Existing)};if x!=b{return .Err(.Existing)}}
+ rec_stable(p,b)
+}
+priv fn rec_pointer(id:[u8])->Vec<u8>{
+ let b=bytes(b"KBPPRP01");append(mut b,id);let check=sha(b);append(mut b,check);move b
+}
+priv fn rec_active(prefix:str)->Result<Option<Vec<u8>>,RecoveryError> needs {std.sys.Fs}{
+ let p=rec_file(prefix,"active",[])?;if !rec_exists(p)?{return .Ok(.None)}
+ let v=rec_read(p,72)?;if v.len()!=72||v[0..8]!=b"KBPPRP01"||sha(v[0..40])!=v[40..72]{return .Err(.Corrupt)}
+ .Ok(.Some(bytes(v[8..40])))
+}
+priv fn check_recovery_source(prefix:str,a:RecoverySource)->Result<(),RecoveryError> needs {std.sys.Fs}{
+ let p=rec_file(prefix,"source-",a.binding)?;let v=rec_read(p,a.manifest.len())?
+ if v!=a.manifest||sha(v)!=a.binding{return .Err(.Binding)};.Ok(())
+}
+priv struct RecoveryObject{marker:Vec<u8>,decoded:RecoveryDecoded,image:Vec<u8>}
+priv fn rec_object(prefix:str,a:RecoverySource,id:[u8])->Result<RecoveryObject,RecoveryError> needs {std.sys.Fs}{
+ if id.len()!=32{return .Err(.Bounds)}
+ let p=rec_file(prefix,"manifest-",id)?;let m=rec_read(p,512)?
+ if sha(m)!=id{return .Err(.Corrupt)}
+ let d=decode_recovery(a,m)?;let f=rec_file(prefix,"position-",d.image)?;let raw=rec_read(f,d.size)?
+ if raw.len()!=d.size||sha(raw)!=d.image||!kaspa.archive_relative_anchor.check_position_image(a.c,a.b,a.specs[d.revision].position,raw){return .Err(.Corrupt)}
+ .Ok(RecoveryObject{marker:move m,decoded:move d,image:move raw})
+}
+// Walk every ancestor marker and independently verified canonical state
+// image, not just the active pointer. Old image state payloads are pinned
+// by the complete source corpus. Active image gets full native MuHash
+// and physical reconstruction when reopened; not read from trusted flag.
+priv fn recovery_lineage(prefix:str,a:RecoverySource,id:[u8])->Result<RecoveryObject,RecoveryError> needs {std.sys.Fs}{
+ check_recovery_source(prefix,a)?
+ let cur=rec_object(prefix,a,id)?;let w=cur.decoded.clone()
+ for _ in 0..cur.decoded.revision{
+  let old=rec_object(prefix,a,w.previous)?
+  if old.decoded.revision+1!=w.revision{return .Err(.Binding)}
+  if a.specs[w.revision].phase is .PointMetadata{
+   if old.decoded.image!=w.image||old.decoded.size!=w.size{return .Err(.Binding)}
+  }
+  w=old.decoded.clone()
+ }
+ if w.revision!=0||w.previous!=zero32(){return .Err(.Binding)}
+ .Ok(move cur)
+}
+pub fn reopen_pruning_recovery(prefix:str,a:RecoverySource,expected:[u8])->Result<RecoveryState,RecoveryError> needs {std.sys.Fs}{
+ let .Some(id)=rec_active(prefix)? else{return .Err(.Missing)}
+ if id!=expected{return .Err(.Stale)}
+ let o=recovery_lineage(prefix,a,id)?
+ let .Ok(pos)=kaspa.archive_relative_anchor.restore_position(a.c,a.b,o.image) else{return .Err(.Corrupt)}
+ let v=state_from(a,o.decoded.revision,o.decoded.previous,pos)?
+ if v.marker!=o.marker||v.generation!=id||rec_active(prefix)?!=.Some(id){return .Err(.Stale)}
+ v.active=true;.Ok(move v)
+}
+pub fn initialize_pruning_recovery(prefix:str,a:RecoverySource)->Result<RecoveryState,RecoveryError> needs {std.sys.Fs}{
+ let base=initial_recovery(a)?;let raw=kaspa.archive_relative_anchor.position_image(base.position)
+ if rec_active(prefix)? is .Some(d){if d!=base.generation{return .Err(.Existing)};return reopen_pruning_recovery(prefix,a,d)}
+ let sp=rec_file(prefix,"source-",a.binding)?;let ip=rec_file(prefix,"position-",base.image)?;let mp=rec_file(prefix,"manifest-",base.generation)?
+ // Missing active pointer with surviving staged files is not permission to
+ // guess the old generation; fail closed and leave all evidence untouched.
+ if rec_exists(sp)?||rec_exists(ip)?||rec_exists(mp)?{return .Err(.Existing)}
+ rec_immutable(sp,a.manifest)?;rec_immutable(ip,raw)?;rec_immutable(mp,base.marker)?
+ let o=recovery_lineage(prefix,a,base.generation)?;if o.marker!=base.marker{return .Err(.Binding)}
+ rec_stable(rec_file(prefix,"active",[])?,rec_pointer(base.generation))?
+ reopen_pruning_recovery(prefix,a,base.generation)
+}
+priv fn stage_recovery_objects(prefix:str,a:RecoverySource,p:RecoveryPlan)->Result<(),RecoveryError> needs {std.sys.Fs}{
+ if p.binding!=a.binding||p.next.binding!=a.binding||p.next.revision==0||sha(p.image)!=p.next.image||p.image.len()!=p.next.image_size{return .Err(.Binding)}
+ if rec_active(prefix)?!=.Some(p.old.clone()){return .Err(.Stale)}
+ // Re-verify required complete old source and immutable lineage before
+ // publishing any successor. A stale pending plan writes nothing.
+ let old=recovery_lineage(prefix,a,p.old)?
+ if old.decoded.revision+1!=p.next.revision{return .Err(.Stale)}
+ let next=decode_recovery(a,p.next.marker)?
+ if next.previous!=p.old||next.revision!=p.next.revision||next.image!=p.next.image{return .Err(.Binding)}
+ if a.specs[next.revision].phase is .PointMetadata&&next.image!=old.decoded.image{return .Err(.Binding)}
+ rec_immutable(rec_file(prefix,"position-",next.image)?,p.image)?
+ rec_immutable(rec_file(prefix,"manifest-",p.next.generation)?,p.next.marker)?
+ let check=rec_object(prefix,a,p.next.generation)?
+ if check.marker!=p.next.marker||check.image!=p.image||rec_active(prefix)?!=.Some(p.old.clone()){return .Err(.Stale)}
+ .Ok(())
+}
+pub fn stage_pending_pruning_recovery(prefix:str,a:RecoverySource,p:RecoveryPlan)->Result<RecoveryState,RecoveryError> needs {std.sys.Fs}{
+ stage_recovery_objects(prefix,a,p)?
+ // The orphan's generation is not selected and must not grant status.
+ reopen_pruning_recovery(prefix,a,p.old)
+}
+pub fn commit_pruning_recovery(prefix:str,a:RecoverySource,p:RecoveryPlan)->Result<RecoveryState,RecoveryError> needs {std.sys.Fs}{
+ if rec_active(prefix)?==.Some(p.next.generation.clone()){return reopen_pruning_recovery(prefix,a,p.next.generation)}
+ stage_recovery_objects(prefix,a,p)?
+ if rec_active(prefix)?!=.Some(p.old.clone()){return .Err(.Stale)}
+ rec_stable(rec_file(prefix,"active",[])?,rec_pointer(p.next.generation))?
+ if rec_active(prefix)?!=.Some(p.next.generation.clone()){return .Err(.CommitUnknown)}
+ let v=p.next.clone();v.active=true;.Ok(move v)
+}

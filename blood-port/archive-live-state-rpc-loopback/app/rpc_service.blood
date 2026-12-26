@@ -1,0 +1,53 @@
+namespace kaspa.archive_live_smt_client
+priv const ARCHIVE_STATE_PATH:str="/blood.archive.v1.StateArchive/QueryBatch"
+priv const RPC_CONNECTIONS:u64=8
+priv struct ReadHandler{reader:kaspa.archive_complete.ArchiveReader,started:bool=false,called:bool=false,pending:Option<Vec<u8>>=.None}
+impl grpc.ServerHandler for ReadHandler{
+ fn start(mut h:Self,mut call:grpc.ServerCall) fails {grpc.Status}{
+  if h.started||!call.path_eq(ARCHIVE_STATE_PATH){fail grpc.Status.unimplemented("historical StateArchive only; not Kaspa current RPC")}
+  call.negotiate_response_encoding(.IdentityOnly);h.started=true
+ }
+ fn message(mut h:Self,mut call:grpc.ServerCall,payload:Vec<u8>) fails {grpc.Status}{
+  if h.called{h.pending=.None;fail grpc.Status.invalid_argument("one complete query tape per call")};h.called=true
+  match kaspa.archive_live_state_reader.rpc_query(h.reader,payload){
+   .Ok(b)=>{h.pending=.Some(b.clone())},
+   .Err(.Malformed)=>{fail grpc.Status.invalid_argument("malformed bounded archive query tape")},
+   .Err(.Generation)=>{fail grpc.Status.failed_precondition("wrong exact archived proof/state generation")},
+   .Err(.Query)=>{fail grpc.Status.invalid_argument("invalid archived page or lookup")},
+   .Err(.TooLarge)=>{fail grpc.Status.resource_exhausted("archive reply bound")}
+  }
+ }
+ fn half_close(mut h:Self,mut call:grpc.ServerCall) fails {grpc.Status}{
+  let .Some(r)=h.pending else{fail grpc.Status.invalid_argument("missing complete archive query tape")}
+  call.send_message(r.clone())?;h.pending=.None;call.finish(grpc.Status.ok())
+ }
+ fn cancel(mut h:Self,mut call:grpc.ServerCall,cause:grpc.CancelCause){h.pending=.None;h.started=true}
+}
+priv fn rpc_config()->http.H2Config{http.H2Config{mode:.Streaming,max_streams:1,max_body:65536,max_send_body:524288,max_buffered:65536,max_send_buffered:524288}}
+priv fn wait_rpc(listener:std.os.Fd,ns:u64)->bool needs {std.sys.Poll} fails {std.sys.IoError}{
+ let p=std.sys.Poll.open()?
+ let result=try{std.sys.Poll.register_fd(mut p,listener.borrow(),std.sys.Token{raw:1},std.sys.Interest.of(.Readable))?;let ev:Vec<std.sys.PollEvent>=[];let n=std.sys.Poll.wait(mut p,mut ev,.Some(ns))?;n>0&&ev.len()>0&&ev[0].readable}
+ std.sys.Poll.close(mut p)?;match result{.Ok(x)=>x,.Err(e)=>fail e}
+}
+priv fn serve_archive_state(s:kaspa.archive_complete.LiveArchiveService)->u8 needs {std.sys.Fs,std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Process,std.sys.Stdio} fails {std.sys.IoError}{
+ if kaspa.archive_complete.archive_service_still_active(s).is_err(){return 2}
+ let reader=kaspa.archive_complete.archive_service_reader(s)
+ let st=kaspa.archive_complete.archive_reader_status(reader)
+ let l=std.sys.Net.listen(std.sys.SocketAddr.localhost(0),std.sys.ListenOptions{backlog:1,reuse_addr:false})?
+ defer std.sys.Net.close_quiet(move l)
+ let port=std.sys.Net.local_port(l)?;let pid=std.sys.Process.pid()
+ if port<1024{return 2}
+ mark("ARCHIVE STATE RPC READY 127.0.0.1 ${port} PID ${pid} ROW 320 COUNT ${st.state.canonical_rows} ROOT ${hex(st.state.marker.root)} PROOF ${hex(st.proof.proof_generation)} STATE ${hex(st.state.digest)} historicalOnly=true currentAdmission=false\n")?
+ for k in 0..RPC_CONNECTIONS{
+  if !wait_rpc(l,20000000000)?{std.sys.Stdio.eprintln("archive RPC connection timeout");return 2}
+  let fd=std.sys.Net.accept_nonblocking(l)?
+  // Serialized private reader, proof and state still bound before each call.
+  if kaspa.archive_complete.archive_service_still_active(s).is_err(){std.sys.Net.close_quiet(move fd);return 2}
+  let sock:http.H2Socket=try{http.H2Socket.accept(move fd,rpc_config())?}catch{_=>{std.sys.Stdio.eprintln("archive state RPC h2 accept refused");return 2}}
+  let conn=grpc.ServerConnection.new_with_limits(move sock,ReadHandler{reader:reader.clone()},grpc.EnvelopeLimits{max_recv_message_bytes:kaspa.archive_live_state_reader.MAX_TAPE,max_send_message_bytes:kaspa.archive_live_state_reader.RPC_RESPONSE_LIMIT})
+  let start=std.sys.Clock.now();while !conn.is_closed()&&std.sys.Clock.now()-start<15000000000{conn.poll(std.sys.Clock.now()+2000000)}
+  let closed=conn.is_closed();conn.close();if !closed||kaspa.archive_complete.archive_service_still_active(s).is_err(){return 2}
+  mark("ARCHIVE STATE RPC CONNECTION ${k+1} CLOSED PID ${pid}\n")?
+ }
+ mark("ARCHIVE STATE RPC CLOSED PID ${pid} historicalOnly=true currentAdmission=false\n")?;0
+}

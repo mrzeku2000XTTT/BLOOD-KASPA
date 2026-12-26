@@ -1,0 +1,183 @@
+// One immutable original Custom450 archived pruning point; actual compact
+// proof wire -> trusted data -> UTXO root. No ordinary current authority.
+namespace kaspa.archive_pruning_bundle
+pub const LIMIT:u64=262144
+pub const MAX_SOURCE:u64=4194304
+pub const MAX_TOTAL:u64=2097152
+pub const PATH:str="/protowire.P2P/MessageStream"
+pub const CHALLENGE:u64=271
+pub const ROUTE:u32=91
+@derive(Copy,Eq) pub enum Error{Pin,Scope,Bounds,Malformed,Clock,Order,Proof,Trusted,Utxo,Commitment,Terminal}
+@derive(Copy,Eq) pub enum Phase{Proof,Trusted,Utxo,Done,Failed}
+priv fn cp(a:[u8])->Vec<u8>{let v:Vec<u8>=[];v.push_bytes(a);move v}
+priv fn sha(a:[u8])->Vec<u8>{cp(std.crypto.sha256(a))}
+priv fn le(mut v:Vec<u8>,n:u64){for i in 0..8{v.push(((n>>(8*i))&255).to_u8())}}
+priv fn uint(a:[u8],p:u64,n:u64)->Option<u64>{if p>a.len()||n>a.len()-p||n>8{return .None};let x:u64=0;for j in 0..n{x|=a[p+j].to_u64()<<(8*j)};.Some(x)}
+pub fn encode(m:kaspa.peerstream.Envelope)->Option<Vec<u8>>{kaspa.peerstream.encode_envelope(m,LIMIT)}
+pub fn decode(raw:[u8])->Option<kaspa.peerstream.Envelope>{kaspa.peerstream.decode_envelope(raw,LIMIT)}
+pub fn proof_request()->kaspa.peerstream.Envelope{kaspa.peerstream.Envelope{payload_field:48,request_id:ROUTE,response_id:0,payload:[]}}
+pub fn trusted_request()->kaspa.peerstream.Envelope{kaspa.archive_trusted_wire.request(40)}
+pub fn wrong_point_request()->kaspa.peerstream.Envelope{let b:Vec<u8>=[10,34,10,32];b.push_bytes(Vec.filled(32,1u8));kaspa.peerstream.Envelope{payload_field:44,request_id:0,response_id:0,payload:move b}}
+priv fn same(a:kaspa.peerstream.Envelope,b:kaspa.peerstream.Envelope)->bool{a.payload_field==b.payload_field&&a.request_id==b.request_id&&a.response_id==b.response_id&&a.payload==b.payload}
+pub struct AnchorReport{pub source:Vec<u8>,pub trust_plan:Vec<u8>,pub point:Vec<u8>,pub root:Vec<u8>,pub sequence:Vec<u8>,pub descriptor:Vec<u8>,pub cover:Vec<u8>,pub compact_wire:Vec<u8>}
+pub struct Prepared{priv source:kaspa.scalable_proof.Source,priv descriptor:kaspa.scalable_proof.ArchiveDescriptor,priv trusted:kaspa.archive_trusted_wire.Prepared,priv anchor:AnchorReport}
+pub fn anchor(p:Prepared)->AnchorReport{p.anchor.clone()}
+priv fn point_header(raw:[u8])->Option<kaspa.header.Header>{
+    if raw.len()<16||raw.len()>MAX_SOURCE||raw[0..8]!=b"KBSPS001"||sha(raw)!=source_pin(){return .None}
+    let at:u64=16
+    for i in 0..207{
+        if at>raw.len()||raw.len()-at<37{return .None};let n=uint(raw,at+33,4)?;if n==0||n>16384||n>raw.len()-at-37{return .None}
+        if i==206{let h=kaspa.header.parse_preimage(raw[at+37..at+37+n])?;let id=kaspa.hash.header_hash(h)?;if id!=point_pin()||id!=raw[at..at+32]||h.utxo_commitment!=root_pin()||h.accepted_id_merkle_root!=sequence_pin(){return .None};return .Some(move h)}
+        at+=37+n
+    };.None
+}
+pub fn prepare(source:[u8],trust_plan:[u8])->Result<Prepared,Error>{
+    if sha(source)!=source_pin()||sha(trust_plan)!=trust_plan_pin(){return .Err(.Pin)}
+    let .Some(h)=point_header(source) else{return .Err(.Pin)}
+    let .Ok(s)=kaspa.scalable_proof.open_archive(source,source_pin()) else{return .Err(.Scope)}
+    let .Ok(d)=kaspa.scalable_proof.build_archive_descriptor(s,206,657,.None) else{return .Err(.Proof)}
+    let r=kaspa.scalable_proof.descriptor_report(d)
+    if r.source!=source_pin()||r.point!=206||r.relay!=657||r.digest!=descriptor_pin()||r.levels!=255||r.references!=471||r.unique!=175||!r.archived_skip_pow||r.live_store_descriptor||r.adoption_allowed{return .Err(.Scope)}
+    let .Ok(t)=kaspa.archive_trusted_wire.prepare(source,trust_plan,11) else{return .Err(.Trusted)}
+    if kaspa.archive_trusted_wire.plan_digest(t)!=trust_plan_pin(){return .Err(.Pin)}
+    .Ok(Prepared{source:move s,descriptor:move d,trusted:move t,anchor:AnchorReport{source:source_pin(),trust_plan:trust_plan_pin(),point:point_pin(),root:h.utxo_commitment.clone(),sequence:h.accepted_id_merkle_root.clone(),descriptor:r.digest.clone(),cover:cover_pin(),compact_wire:proof_pin()}})
+}
+pub fn bundle_digest(_p:Prepared)->Vec<u8>{bundle_pin()}
+pub struct Report{
+    pub source:Vec<u8>,pub trust_plan:Vec<u8>,pub point:Vec<u8>,pub root:Vec<u8>,pub sequence:Vec<u8>,pub descriptor:Vec<u8>,pub cover:Vec<u8>,pub compact_wire:Vec<u8>,pub state_digest:Vec<u8>,pub transcript_pin:Vec<u8>,
+    pub proof_frames:u64,pub metadata_rows:u64,pub full_blocks:u64,pub header_only_tail:u64,pub utxo_rows:u64,pub utxo_chunks:u64,pub app_events:u64,
+    pub current_admission:bool,pub pmt_complete:bool
+}
+pub struct Review{priv report:Report,priv proof:Vec<Vec<u8>>,priv trusted:Vec<Vec<u8>>,priv utxo:Vec<Vec<u8>>}
+pub fn report(r:Review)->Report{r.report.clone()}
+pub fn proof_frames(r:Review)->Vec<Vec<u8>>{r.proof.clone()}
+pub fn trusted_frames(r:Review)->Vec<Vec<u8>>{r.trusted.clone()}
+pub fn utxo_frames(r:Review)->Vec<Vec<u8>>{r.utxo.clone()}
+pub struct Consumer{priv p:Prepared,priv phase:Phase,priv last:u64,priv total:u64,priv proof:Vec<Vec<u8>>,priv trusted:Vec<Vec<u8>>,priv utxo:Vec<Vec<u8>>,priv compact:Option<kaspa.scalable_proof.CompactReview>,priv trust:Option<kaspa.archive_trusted_wire.Consumer>,priv state:Option<kaspa.pruningwire.UtxoSession>,priv typed:Option<Vec<u8>>,priv review:Option<Review>,priv transcript:Vec<u8>,priv event_count:u64}
+pub struct Started{pub state:Consumer,pub request:kaspa.peerstream.Envelope}
+priv fn record(mut s:Consumer,recv:bool,raw:[u8])->bool{
+    if s.event_count>=317||raw.len()==0||raw.len()>LIMIT||raw.len()>=MAX_TOTAL-s.total{return false}
+    s.transcript.push(if recv{1}else{0});le(mut s.transcript,raw.len());s.transcript.push_bytes(sha(raw));s.total+=raw.len();s.event_count+=1;true
+}
+pub fn start(p:Prepared,now:u64)->Started{
+    let b=cp(b"KBPBUN01");b.push_bytes(p.anchor.source);b.push_bytes(p.anchor.trust_plan);b.push_bytes(p.anchor.point);le(mut b,317)
+    let q=proof_request();let raw=encode(q) ?? []
+    let s=Consumer{p:p.clone(),phase:.Proof,last:now,total:0,proof:[],trusted:[],utxo:[],compact:.None,trust:.None,state:.None,typed:.None,review:.None,transcript:move b,event_count:0}
+    let _=record(mut s,false,raw)
+    Started{state:move s,request:move q}
+}
+pub fn phase(s:Consumer)->Phase{s.phase}
+pub fn review(s:Consumer)->Option<Review>{s.review.clone()}
+priv fn fail_review(mut s:Consumer,e:Error)->Result<Option<kaspa.peerstream.Envelope>,Error>{s.phase=.Failed;s.proof=[];s.trusted=[];s.utxo=[];s.compact=.None;s.trust=.None;s.state=.None;s.typed=.None;s.review=.None;.Err(e)}
+priv fn issue(mut s:Consumer,q:kaspa.peerstream.Envelope)->Result<Option<kaspa.peerstream.Envelope>,Error>{
+    let .Some(raw)=encode(q) else{return fail_review(mut s,.Malformed)}
+    if !record(mut s,false,raw){return fail_review(mut s,.Bounds)};.Ok(.Some(q.clone()))
+}
+priv fn fixed_key(a:kaspa.utxostate.Record,b:kaspa.utxostate.Record)->std.Ordering{
+    for i in 0..32{if a.tx_id[i]<b.tx_id[i]{return .Less};if a.tx_id[i]>b.tx_id[i]{return .Greater}}
+    for i in 0..4{let x=(a.index.to_u64()>>(8*i))&255;let y=(b.index.to_u64()>>(8*i))&255;if x<y{return .Less};if x>y{return .Greater}};.Equal
+}
+priv fn checked_typed(raw:[u8])->Option<Vec<u8>>{
+    if raw.len()!=18361||sha(raw)!=utxo_chunk_pin(){return .None}
+    let rows=kaspa.pruningimport.decode_chunk(raw)?;if rows.len()!=198{return .None}
+    let e=kaspa.pruningimport.encode_chunk(rows)?;if e!=raw{return .None}
+    rows.sort_by(fixed_key);let out:Vec<u8>=[];le(mut out,rows.len())
+    for i in 0..rows.len(){if i>0&&fixed_key(rows[i-1],rows[i]) is .Equal{return .None};let b=kaspa.utxocommitment.utxo_bytes(rows[i])?;le(mut out,b.len());out.push_bytes(b)}
+    let pin=sha(out);if pin!=state_pin(){return .None};.Some(move pin)
+}
+priv fn checked_compact(p:Prepared,frames:[Vec<u8>])->Option<kaspa.scalable_proof.CompactReview>{
+    if frames.len()!=256{return .None}
+    let .Ok(r)=kaspa.scalable_proof.receive_archive_compact_wire(p.source,p.descriptor,frames,ROUTE,p.anchor.compact_wire) else{return .None}
+    let v=kaspa.scalable_proof.compact_review_report(r)
+    if v.produced.source!=p.anchor.source||v.produced.point_id!=p.anchor.point||v.produced.descriptor!=p.anchor.descriptor||v.produced.wire_pin!=p.anchor.compact_wire||v.geometry.digest!=geometry_pin()||v.produced.refs!=471||v.produced.unique!=175||v.point_root!=p.anchor.root||v.point_sequence!=p.anchor.sequence||!v.archived_skip_pow||!v.independent_wire_receive||!v.canonical_codec_roundtrip||v.current_admission_allowed||v.trusted_history_authenticated{return .None}
+    .Some(move r)
+}
+priv fn trusted_ok(p:Prepared,t:kaspa.archive_trusted_wire.Review)->bool{
+    kaspa.archive_trusted_wire.review_cover(t)==p.anchor.cover&&kaspa.archive_trusted_wire.review_descriptor(t)==p.anchor.descriptor&&kaspa.archive_trusted_wire.review_metadata(t)==77&&kaspa.archive_trusted_wire.review_bodies(t)==7&&kaspa.archive_trusted_wire.review_tail(t)==43&&kaspa.archive_trusted_wire.review_entries(t)==50&&!kaspa.archive_trusted_wire.current_admission(t)&&!kaspa.archive_trusted_wire.pmt_complete(t)
+}
+priv fn snapshot_ok(p:Prepared,r:kaspa.pruningwire.UtxoReview)->bool{kaspa.pruningwire.utxo_point(r)==p.anchor.point&&kaspa.pruningwire.utxo_root(r)==p.anchor.root&&kaspa.pruningwire.utxo_rows(r)==198&&kaspa.pruningwire.utxo_chunks(r)==1&&kaspa.pruningwire.utxo_acks(r)==0&&!kaspa.pruningwire.utxo_import_allowed(r)}
+pub fn consume(mut s:Consumer,raw:[u8],now:u64)->Result<Option<kaspa.peerstream.Envelope>,Error>{
+    if s.phase is .Done||s.phase is .Failed{return fail_review(mut s,.Terminal)}
+    if now<s.last||now-s.last>=120000{return fail_review(mut s,.Clock)}
+    if !record(mut s,true,raw){return fail_review(mut s,.Bounds)};s.last=now
+    let .Some(e)=decode(raw) else{return fail_review(mut s,.Malformed)}
+    if s.phase is .Proof{
+        if e.request_id!=0||e.response_id!=ROUTE||s.proof.len()>=256{return fail_review(mut s,.Order)}
+        if s.proof.len()<255&&e.payload_field!=64||s.proof.len()==255&&(e.payload_field!=65||e.payload.len()!=0){return fail_review(mut s,.Order)}
+        s.proof.push(cp(raw))
+        if e.payload_field==64{return .Ok(.None)}
+        let .Some(c)=checked_compact(s.p,s.proof) else{return fail_review(mut s,.Proof)}
+        s.compact=.Some(move c);s.trust=.Some(kaspa.archive_trusted_wire.start(s.p.trusted,now));s.phase=.Trusted;return issue(mut s,trusted_request())
+    }
+    if s.phase is .Trusted{
+        let .Some(t)=s.trust.clone() else{return fail_review(mut s,.Order)}
+        if s.trusted.len()>=56{return fail_review(mut s,.Bounds)}
+        let .Ok(next)=kaspa.archive_trusted_wire.consume(mut t,raw,now) else{return fail_review(mut s,.Trusted)}
+        // This real fixture has 50 entries and cannot cross ACK99.
+        if next.is_some(){return fail_review(mut s,.Order)}
+        s.trusted.push(cp(raw));s.trust=.Some(t.clone())
+        if !(kaspa.archive_trusted_wire.phase(t) is .Done){return .Ok(.None)}
+        let .Some(r)=kaspa.archive_trusted_wire.review(t) else{return fail_review(mut s,.Trusted)}
+        if s.compact.is_none()||s.trusted.len()!=56||!trusted_ok(s.p,r){return fail_review(mut s,.Trusted)}
+        let .Ok(u)=kaspa.pruningwire.start_utxo(s.p.anchor.point,s.p.anchor.root,now) else{return fail_review(mut s,.Utxo)}
+        s.state=.Some(u.state.clone());s.phase=.Utxo;return issue(mut s,u.request)
+    }
+    if s.phase is .Utxo{
+        let .Some(u)=s.state.clone() else{return fail_review(mut s,.Order)}
+        if s.utxo.len()>=2||e.request_id!=0||e.response_id!=0{return fail_review(mut s,.Order)}
+        if s.utxo.len()==0{
+            if e.payload_field!=25{return fail_review(mut s,.Order)}
+            let .Some(pin)=checked_typed(e.payload) else{return fail_review(mut s,.Utxo)}
+            if !(kaspa.pruningwire.receive_utxo(mut u,e,now) is .Ok(.Data)){return fail_review(mut s,.Utxo)}
+            s.typed=.Some(move pin);s.utxo.push(cp(raw));s.state=.Some(move u);return .Ok(.None)
+        }
+        if e.payload_field!=34||e.payload.len()!=0||!(kaspa.pruningwire.receive_utxo(mut u,e,now) is .Ok(.Done)){return fail_review(mut s,.Commitment)}
+        let .Some(r)=kaspa.pruningwire.utxo_review(u) else{return fail_review(mut s,.Commitment)}
+        let .Some(pin)=s.typed.clone() else{return fail_review(mut s,.Commitment)}
+        if !snapshot_ok(s.p,r)||s.compact.is_none()||s.trust.is_none()||s.event_count!=317||sha(s.transcript)!=bundle_pin(){return fail_review(mut s,.Commitment)}
+        s.utxo.push(cp(raw));s.state=.Some(move u);s.phase=.Done
+        let a=s.p.anchor.clone()
+        s.review=.Some(Review{report:Report{source:a.source.clone(),trust_plan:a.trust_plan.clone(),point:a.point.clone(),root:a.root.clone(),sequence:a.sequence.clone(),descriptor:a.descriptor.clone(),cover:a.cover.clone(),compact_wire:a.compact_wire.clone(),state_digest:move pin,transcript_pin:bundle_pin(),proof_frames:256,metadata_rows:77,full_blocks:7,header_only_tail:43,utxo_rows:198,utxo_chunks:1,app_events:317,current_admission:false,pmt_complete:false},proof:s.proof.clone(),trusted:s.trusted.clone(),utxo:s.utxo.clone()})
+        return .Ok(.None)
+    }
+    fail_review(mut s,.Order)
+}
+@derive(Copy,Eq) priv enum ServePhase{ProofRequest,TrustedRequest,UtxoRequest,Done,Failed}
+pub struct Producer{priv p:Prepared,priv phase:ServePhase,priv proof:Vec<Vec<u8>>,priv trusted:kaspa.archive_trusted_wire.Producer,priv utxo:Vec<Vec<u8>>,priv utxo_request:kaspa.peerstream.Envelope,priv proof_sent:u64,priv trust_sent:u64,priv utxo_sent:u64}
+pub fn new_server(p:Prepared,source:[u8],trust:[u8],utxo:[u8])->Result<Producer,Error>{
+    let .Ok(c)=kaspa.scalable_proof.encode_archive_compact_wire(p.source,p.descriptor,source,ROUTE) else{return .Err(.Proof)}
+    let cr=kaspa.scalable_proof.compact_wire_report(c)
+    if cr.wire_pin!=p.anchor.compact_wire||cr.point_id!=p.anchor.point||cr.descriptor!=p.anchor.descriptor||cr.frames!=256||cr.refs!=471||cr.live_adoption_allowed{return .Err(.Proof)}
+    let .Ok(t)=kaspa.archive_trusted_wire.new_server(p.trusted,trust) else{return .Err(.Trusted)}
+    let .Some(_)=checked_typed(utxo) else{return .Err(.Utxo)}
+    let .Ok(u)=kaspa.pruningwire.start_utxo(p.anchor.point,p.anchor.root,0) else{return .Err(.Utxo)}
+    let st=u.state;let data=kaspa.peerstream.Envelope{payload_field:25,request_id:0,response_id:0,payload:cp(utxo)};let done=kaspa.peerstream.Envelope{payload_field:34,request_id:0,response_id:0,payload:[]}
+    if !(kaspa.pruningwire.receive_utxo(mut st,data,1) is .Ok(.Data))||!(kaspa.pruningwire.receive_utxo(mut st,done,2) is .Ok(.Done)){return .Err(.Commitment)}
+    let .Some(r)=kaspa.pruningwire.utxo_review(st) else{return .Err(.Commitment)};if !snapshot_ok(p,r){return .Err(.Commitment)}
+    let .Some(a)=encode(data) else{return .Err(.Malformed)};let .Some(b)=encode(done) else{return .Err(.Malformed)}
+    .Ok(Producer{p:p.clone(),phase:.ProofRequest,proof:kaspa.scalable_proof.compact_wire_frames(c),trusted:move t,utxo:[a,b],utxo_request:u.request.clone(),proof_sent:0,trust_sent:0,utxo_sent:0})
+}
+pub fn serve_request(mut s:Producer,m:kaspa.peerstream.Envelope)->Result<Vec<Vec<u8>>,Error>{
+    if s.phase is .ProofRequest&&same(m,proof_request()){s.phase=.TrustedRequest;s.proof_sent=s.proof.len();return .Ok(s.proof.clone())}
+    if s.phase is .TrustedRequest&&same(m,trusted_request()){
+        let t=s.trusted.clone();let r=kaspa.archive_trusted_wire.serve_request(mut t,m);s.trusted=move t
+        let .Ok(v)=r else{s.phase=.Failed;return .Err(.Trusted)}
+        if !kaspa.archive_trusted_wire.server_done(s.trusted)||v.len()!=56{s.phase=.Failed;return .Err(.Trusted)}
+        s.trust_sent=v.len();s.phase=.UtxoRequest;return .Ok(move v)
+    }
+    if s.phase is .UtxoRequest&&same(m,s.utxo_request){s.phase=.Done;s.utxo_sent=2;return .Ok(s.utxo.clone())}
+    s.phase=.Failed;.Err(.Order)
+}
+pub fn server_done(s:Producer)->bool{s.phase is .Done}
+pub fn server_proof(s:Producer)->u64{s.proof_sent}
+pub fn server_trusted(s:Producer)->u64{s.trust_sent}
+pub fn server_utxo(s:Producer)->u64{s.utxo_sent}
+priv fn net()->Vec<u8>{cp(b"kaspa-devnet-archive-pruning-bundle-lab")}
+priv fn agent(server:bool)->Vec<u8>{if server{cp(b"/BloodArchivePruningBundleServer:0.0.22/")}else{cp(b"/BloodArchivePruningBundleClient:0.0.22/")}}
+priv fn peer_id(server:bool)->Vec<u8>{Vec.filled(16,if server{226u8}else{11u8})}
+pub fn version(p:u32,server:bool,wall:i64)->Option<Vec<u8>>{
+    if p!=11{return .None}
+    kaspa.peerhandshake.encode_version(kaspa.peerhandshake.VersionInfo{protocol_version:p,services:0,timestamp_bits:std.i64.cast_unsigned(wall),address:.None,peer_id:peer_id(server),user_agent:agent(server),disable_relay_tx:true,subnetwork_id:.None,network:net()})
+}
+pub fn gate(v:kaspa.peerhandshake.VersionInfo,server:bool,p:u32)->bool{p==11&&v.protocol_version==p&&v.services==0&&v.address.is_none()&&v.subnetwork_id.is_none()&&v.disable_relay_tx&&v.peer_id==peer_id(server)&&v.user_agent==agent(server)&&v.network==net()}
+pub fn ping(pong:bool,n:u64)->Vec<u8>{kaspa.p2pcodec.encode_keepalive(kaspa.p2pcodec.Keepalive{pong:pong,nonce:n})}

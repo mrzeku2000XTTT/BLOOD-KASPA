@@ -1,0 +1,72 @@
+namespace kaspa.diff_versioned_batch
+priv fn same_rows(a:[Physical],b:[Physical])->bool{
+ if a.len()!=b.len(){return false};for i in 0..a.len(){if a[i].key!=b[i].key||a[i].raw!=b[i].raw{return false}};true
+}
+priv fn ops_equal(a:[Op],b:[Op])->bool{
+ if a.len()!=b.len(){return false};for i in 0..a.len(){if a[i].key!=b[i].key||a[i].value!=b[i].value{return false}};true
+}
+priv fn raw_legacy()->Vec<u8>{hex(b"0200000000000000111111111111111111111111111111111111111111111111111111111111111100000000efcdab89674523010000060000000000000076a9140102032a0000000000000001333333333333333333333333333333333333333333333333333333333333333304000000f40100000000000000000200000000000000aabb640000000000000000020000000000000044444444444444444444444444444444444444444444444444444444444444440b000000090300000000000000000400000000000000deadbeef0c000000000000000122222222222222222222222222222222222222222222222222222222222222220700000080841e0000000000000002000000000000005152630000000000000000")}
+test "original legacy read remains lazy; explicit version migration requires exact single-row provenance"{
+ let h=Vec.filled(32,1u8);let .Ok(k)=known_keys(h) else{assert false;return}
+ let raw=raw_legacy();let .Ok(cur)=kaspa.utxo_diff_value.migrate_to_current(raw) else{assert false;return}
+ let .Ok(base)=image(7,[Physical{key:k[1].clone(),raw:raw.clone()}]) else{assert false;return}
+ let prev=generation_pin(base)
+ let .Ok(old)=read_diff(base,h) else{assert false;return}
+ assert old.diff.add.len()==2&&old.diff.remove.len()==2&&!old.canonical_order
+ assert generation_pin(base)==prev&&rows(base)[0].raw==raw
+ let .Ok(p)=prepare(base,[Request{kind:2,hash:h.clone(),diff:.None}]) else{assert false;return}
+ let .Ok(after)=commit(base,p,.None) else{assert false;return}
+ let .Ok(now)=read_diff(after,h) else{assert false;return}
+ assert now.canonical_order&&rows(after).len()==1&&rows(after)[0].key==k[0]&&rows(after)[0].raw==cur
+ assert prepare(after,[Request{kind:2,hash:h.clone(),diff:.None}]) is .Err(.NotLegacy)
+ let .Ok(restored)=rollback(after,p,.None) else{assert false;return}
+ assert rows(restored)[0].raw==raw&&content_pin(restored)==content_pin(base)&&generation_pin(restored)!=prev
+ let .Ok(dual)=image(0,[Physical{key:k[0].clone(),raw:cur.clone()},Physical{key:k[1].clone(),raw:raw.clone()}]) else{assert false;return}
+ assert read_diff(dual,h) is .Err(.Layout)&&prepare(dual,[Request{kind:2,hash:h.clone(),diff:.None}]) is .Err(.Layout)
+ let unknown=k[1].clone();unknown.push(2u8)
+ let .Ok(un)=image(0,[Physical{key:k[1].clone(),raw:raw.clone()},Physical{key:move unknown,raw:[1u8]}]) else{assert false;return}
+ assert prepare(un,[Request{kind:2,hash:h.clone(),diff:.None}]) is .Err(.Layout)
+ let .Ok(bad)=image(0,[Physical{key:k[1].clone(),raw:[1u8]}]) else{assert false;return}
+ assert read_diff(bad,h) is .Err(.Codec)&&prepare(bad,[Request{kind:2,hash:h.clone(),diff:.None}]) is .Err(.Codec)
+ let .Ok(empty)=image(0,[]) else{assert false;return}
+ assert read_diff(empty,h) is .Err(.Missing)&&prepare(empty,[Request{kind:2,hash:h.clone(),diff:.None}]) is .Err(.Missing)
+}
+test "original same queued-key hazard, unknown suffix, all-or-none multi-request"{
+ let h=Vec.filled(32,1u8);let h2=Vec.filled(32,2u8);let .Ok(k)=known_keys(h) else{assert false;return}
+ let raw=raw_legacy();let .Ok(old)=kaspa.utxo_diff_value.decode_diff(raw,.Legacy) else{assert false;return}
+ let .Ok(base)=image(10,[Physical{key:k[1].clone(),raw:raw.clone()}]) else{assert false;return}
+ let insert=Request{kind:0,hash:h.clone(),diff:.Some(old.diff.clone())}
+ let del=Request{kind:1,hash:h.clone(),diff:.None}
+ assert prepare(base,[insert.clone()]) is .Err(.Exists)
+ assert prepare(base,[del.clone(),insert.clone()]) is .Err(.DuplicateRequest)
+ let before=generation_pin(base)
+ let first=Request{kind:0,hash:h2.clone(),diff:.Some(old.diff.clone())}
+ assert prepare(base,[first,insert.clone()]) is .Err(.Exists)
+ assert generation_pin(base)==before&&rows(base).len()==1&&rows(base)[0].raw==raw
+ let unknown=k[1].clone();unknown.push(9u8)
+ let .Ok(un)=image(0,[Physical{key:unknown.clone(),raw:[99u8]}]) else{assert false;return}
+ assert prepare(un,[insert.clone()]) is .Err(.Exists)
+ let .Ok(p)=prepare(un,[del.clone()]) else{assert false;return}
+ let q=report(p);assert q.ops.len()==2&&q.ops[0].key==k[0]&&q.ops[1].key==k[1]&&q.inverse.len()==0
+ let .Ok(after)=commit(un,p,.None) else{assert false;return}
+ assert rows(after).len()==1&&rows(after)[0].key==unknown&&rows(after)[0].raw==[99u8]
+ assert generation_pin(after)!=generation_pin(un)&&content_pin(after)==content_pin(un)
+ assert commit(un,p,.Some(3u64)) is .Err(.Bounds)
+ assert rollback(after,p,.Some(1u64)) is .Err(.Bounds)
+}
+test "bounded snapshots and request shapes"{
+ let h=Vec.filled(32,1u8);let .Ok(k)=known_keys(h) else{assert false;return}
+ let a=Physical{key:k[0].clone(),raw:[]}
+ assert image(0,[a.clone(),a.clone()]) is .Err(.DuplicatePhysical)
+ assert image(0,Vec.filled(MAX_ROWS+1,a.clone())) is .Err(.Bounds)
+ assert image(0,[Physical{key:[],raw:[]}]) is .Err(.Bounds)
+ let .Ok(base)=image(0,[]) else{assert false;return}
+ assert prepare(base,[]) is .Err(.Bounds)
+ let q=Request{kind:1,hash:h.clone(),diff:.None}
+ assert prepare(base,Vec.filled(MAX_BATCH+1,move q)) is .Err(.Bounds)
+ assert prepare(base,[Request{kind:1,hash:[1u8],diff:.None}]) is .Err(.Malformed)
+ assert prepare(base,[Request{kind:7,hash:h.clone(),diff:.None}]) is .Err(.Malformed)
+ assert prepare(base,[Request{kind:0,hash:h.clone(),diff:.None}]) is .Err(.Malformed)
+ let .Ok(old)=kaspa.utxo_diff_value.decode_diff(raw_legacy(),.Legacy) else{assert false;return}
+ assert prepare(base,[Request{kind:1,hash:h.clone(),diff:.Some(old.diff.clone())}]) is .Err(.Malformed)
+}

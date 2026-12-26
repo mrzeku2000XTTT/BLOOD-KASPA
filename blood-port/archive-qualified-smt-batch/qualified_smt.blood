@@ -1,0 +1,92 @@
+// Additive to the original opaque archive qualified/processed owner. Only
+// actual source-pinned accepted-state branches can produce this archive plan.
+// The standalone incremental SMT can compute arbitrary pure trees, but it
+// cannot independently mint this plan or authorize current chain state.
+namespace kaspa.archive_virtual_selection
+@derive(Copy,Eq) pub enum QualifiedSmtGate{Scope,Identity,Malformed,Root,State,Sequence,Receipt,Batch,ArchiveOnly,PhysicalCommitUnavailable}
+pub struct SmtClaim{pub parent_id:Vec<u8>,pub parent_root:Vec<u8>,pub qualified_id:Vec<u8>,pub qualified_root:Vec<u8>,pub qualified_sequence:Vec<u8>,pub child_id:Vec<u8>,pub child_root:Vec<u8>,pub child_sequence:Vec<u8>}
+pub struct SmtStepReport{pub row:u64,pub parent_row:u64,pub id:Vec<u8>,pub parent_id:Vec<u8>,pub before_root:Vec<u8>,pub after_root:Vec<u8>,pub sequence:Vec<u8>,pub utxo_root:Vec<u8>,pub utxo_count:u64,pub accepted_activity_count:u64,pub ordinary_accepted_count:u64,pub active_lanes:u64,pub blue:u64,pub payload_context:Vec<u8>,pub shortcut:Vec<u8>,pub branches:u64,pub lane_updates:u64,pub structural:u64,pub max_depth:u64,pub row_count:u64,pub batch_bytes:u64,pub batch_digest:Vec<u8>}
+pub struct QualifiedSmtPlan{priv source:Vec<u8>,priv chain:Vec<kaspa.smt_incremental.Row>,priv child:Vec<kaspa.smt_incremental.Row>,priv chain_report:SmtStepReport,priv child_report:SmtStepReport}
+pub struct QualifiedSmtReport{pub gate:QualifiedSmtGate,pub chain:SmtStepReport,pub child:SmtStepReport,pub physical_branch_batch_constructed:bool,pub chain_status_written:bool,pub current_admission:bool,pub actual_database_write:bool}
+priv fn valid_smt_claim(c:SmtClaim)->bool{
+ c.parent_id.len()==32&&c.parent_root.len()==32&&c.qualified_id.len()==32&&c.qualified_root.len()==32&&c.qualified_sequence.len()==32&&c.child_id.len()==32&&c.child_root.len()==32&&c.child_sequence.len()==32
+}
+priv fn smt_lanes(b:kaspa.active_sequence.Branch)->Vec<kaspa.smt_incremental.Lane>{
+ let v:Vec<kaspa.smt_incremental.Lane>=[];for l in kaspa.active_sequence.lanes(b){v.push(kaspa.smt_incremental.Lane{key:l.key.clone(),tip:l.tip.clone(),score:l.last_blue})};v
+}
+priv fn same_qualified_branch(a:kaspa.active_sequence.Branch,b:kaspa.active_sequence.Branch)->bool{
+ let x=kaspa.active_sequence.tip(a);let y=kaspa.active_sequence.tip(b)
+ if x.id!=y.id||x.blue!=y.blue||x.sequence!=y.sequence||kaspa.active_sequence.root(a)!=kaspa.active_sequence.root(b){return false}
+ let aa=kaspa.active_sequence.lanes(a);let bb=kaspa.active_sequence.lanes(b)
+ if aa.len()!=bb.len(){return false};for l in aa{let ok=false;for z in bb{if l.id==z.id&&l.key==z.key&&l.tip==z.tip&&l.last_blue==z.last_blue{ok=true}};if !ok{return false}};true
+}
+priv fn smt_receipt_check(before:kaspa.active_sequence.Branch,after:kaspa.active_sequence.Branch,r:kaspa.active_sequence.Receipt,b:kaspa.smt_incremental.Build)->bool{
+ let old=kaspa.active_sequence.tip(before);let tip=kaspa.active_sequence.tip(after)
+ if r.block.selected!=old.id||r.parent_sequence!=old.sequence||r.block.id!=tip.id||r.block.blue!=tip.blue||r.sequence!=tip.sequence||r.lanes_root!=kaspa.active_sequence.root(after)||r.lanes_root!=kaspa.smt_incremental.tree_root(kaspa.smt_incremental.next(b)){return false}
+ let u=kaspa.smt_incremental.updated(b);let l=kaspa.active_sequence.lanes(after)
+ if u.len()!=r.updates.len()||l.len()!=r.active_after||kaspa.active_sequence.lanes(before).len()!=r.active_before{return false}
+ // Bidirectional equality against actual accepted activity-derived updates,
+ // not simply a count or externally supplied lane delta.
+ for x in r.updates{
+  if !u.contains(x.key){return false};let matched=false
+  for k in l{if k.id==x.lane_id&&k.key==x.key&&k.tip==x.new_tip&&k.last_blue==tip.blue{matched=true}}
+  if !matched{return false}
+ }
+ for k in u{let matched=false;for x in r.updates{if x.key==k{matched=true}};if !matched{return false}}
+ true
+}
+priv fn smt_batch_wire(a:[kaspa.smt_incremental.Row])->Vec<u8>{let b:Vec<u8>=[];little_next(mut b,a.len());for x in a{little_next(mut b,x.key.len());b.push_bytes(x.key);little_next(mut b,x.value.len());b.push_bytes(x.value)};b}
+priv fn exact_smt_step(row:u64,parent_row:u64,b:kaspa.smt_incremental.Build,before:kaspa.active_sequence.Branch,after:kaspa.active_sequence.Branch,r:kaspa.active_sequence.Receipt,utxo:kaspa.sibling_transactions.ChildProof)->Option<(SmtStepReport,Vec<kaspa.smt_incremental.Row>)>{
+ if !smt_receipt_check(before,after,r,b){return .None};let rr=kaspa.smt_incremental.rows(b);let m=kaspa.smt_incremental.metadata_row(r.block.id,r.payload_context,r.active_after,r.shortcut.id)?;rr.push(m)
+ let raw=smt_batch_wire(rr);let digest=sha(raw);let bound=kaspa.sibling_transactions.child_bound(utxo)
+ if kaspa.sibling_transactions.block_id(bound)!=r.block.id{return .None}
+ // Original extracted build/flush full-byte digest for each actual block.
+ let p=qualified_smt_pin(row)?;if p.parent_row!=parent_row||p.block!=r.block.id||p.root!=r.lanes_root||p.rows_digest!=digest||p.bytes!=raw.len()||p.rows!=rr.len()||p.blue!=r.block.blue||p.branches!=kaspa.smt_incremental.changes(b).len()||p.max_depth!=kaspa.smt_incremental.max_depth(b)||p.payload!=r.payload_context||p.shortcut!=r.shortcut.id||p.count!=r.active_after{return .None}
+ .Some((SmtStepReport{row:row,parent_row:parent_row,id:r.block.id.clone(),parent_id:r.block.selected.clone(),before_root:kaspa.active_sequence.root(before),after_root:r.lanes_root.clone(),sequence:r.sequence.clone(),utxo_root:kaspa.sibling_transactions.root(bound),utxo_count:kaspa.sibling_transactions.count(bound),ordinary_accepted_count:kaspa.sibling_transactions.accepted_count(utxo),accepted_activity_count:r.accepted_count,active_lanes:r.active_after,blue:r.block.blue,payload_context:r.payload_context.clone(),shortcut:r.shortcut.id.clone(),branches:kaspa.smt_incremental.changes(b).len(),lane_updates:kaspa.smt_incremental.updated(b).len(),structural:kaspa.smt_incremental.structural(b).len(),max_depth:kaspa.smt_incremental.max_depth(b),row_count:rr.len(),batch_bytes:raw.len(),batch_digest:move digest},move rr))
+}
+priv fn derive_smt_sequence(n:NarrowVirtual,e:kaspa.active_sequence.Engine,parent:kaspa.active_sequence.Branch,row:u64,p:kaspa.sibling_transactions.ChildProof)->Option<kaspa.active_sequence.Transition>{
+ let h=small(n,row)?;let sp=n.p.c.history[row].selected
+ let (ss,_)=checked_sources_small(n,row,p)?
+ let .Ok(t)=kaspa.active_sequence.advance(e,parent,kaspa.active_sequence.Block{id:h.id.clone(),selected:n.p.c.history[sp].id.clone(),timestamp:h.header.timestamp,daa:h.header.daa_score,blue:h.header.blue_score},ss) else{return .None}
+ if !(kaspa.active_sequence.require_commit(t,h.header.accepted_id_merkle_root) is .Ok(_)){return .None};.Some(t.clone())
+}
+// Existing private Qualified and VirtualCommit must both come from the
+// exact original source. Claim is merely an additional compare target;
+// neither a caller claim nor an independently computed generic tree can
+// mint the archive plan. Reauthenticate both native accepted source sets.
+pub fn prepare_qualified_smt(n:NarrowVirtual,q:Qualified,v:VirtualCommit,claim:SmtClaim)->Result<QualifiedSmtPlan,QualifiedSmtGate>{
+ if !valid_smt_claim(claim){return .Err(.Malformed)}
+ if n.source!=narrow_virtual_wire_pin()||q.source!=n.source||v.source!=n.source||q.pruning_sample!=n.p.c.history[657].sample||q.processed.predecessor.row!=657||v.projection.row!=657||v.projection.actual_child!=660{return .Err(.Scope)}
+ let pm=kaspa.active_sequence.tip(n.seed);let qm=kaspa.active_sequence.tip(q.processed.seq)
+ let .Some(p655)=small(n,655) else{return .Err(.Scope)};let .Some(p657)=small(n,657) else{return .Err(.Scope)};let .Some(p660)=small(n,660) else{return .Err(.Scope)}
+ if pm.id!=p655.id||qm.id!=p657.id||claim.parent_id!=pm.id||claim.qualified_id!=qm.id||claim.child_id!=p660.id||n.p.c.history[657].selected!=655||n.p.c.history[660].selected!=657{return .Err(.Identity)}
+ if claim.parent_root!=kaspa.active_sequence.root(n.seed)||claim.qualified_root!=kaspa.active_sequence.root(q.processed.seq){return .Err(.Root)}
+ if claim.qualified_sequence!=qm.sequence||claim.qualified_sequence!=p657.header.accepted_id_merkle_root||claim.child_sequence!=v.projection.sequence||claim.child_sequence!=p660.header.accepted_id_merkle_root{return .Err(.Sequence)}
+ let qualification=qualification(n,q.processed,.None);if qualification.gate!=.ArchivePlanOnly||qualification.asserted_sample!=.Some(q.pruning_sample)||!qualification.own_transactions_checked||!qualification.root_checked{return .Err(.State)}
+ let .Some(e)=kaspa.active_sequence.engine(200) else{return .Err(.Sequence)}
+ let .Some(t)=derive_smt_sequence(n,e,n.seed,657,q.processed.proof) else{return .Err(.Sequence)}
+ let r=kaspa.active_sequence.receipt(t);let a=kaspa.active_sequence.branch(t)
+ if !same_qualified_branch(a,q.processed.seq)||r.lanes_root!=claim.qualified_root{return .Err(.Sequence)}
+ let .Ok(tree)=kaspa.smt_incremental.from_lanes(pm.blue,smt_lanes(n.seed),claim.parent_root) else{return .Err(.Root)}
+ let .Ok(b)=kaspa.smt_incremental.from_transition(tree,r.block.blue,r.block.id,smt_lanes(a),claim.qualified_root) else{return .Err(.Batch)}
+ let .Some((report,rows))=exact_smt_step(657,655,b,n.seed,a,r,q.processed.proof) else{return .Err(.Batch)}
+ if report.utxo_root!=p657.header.utxo_commitment||report.utxo_count!=kaspa.sibling_transactions.count(q.processed.predecessor.bound){return .Err(.State)}
+ // The virtual candidate's actual 660 canonical child is compared with
+ // the sealed existing virtual projection on every state/sequence field.
+ let .Ok(child)=kaspa.sibling_transactions.accept_child(q.processed.predecessor.bound,[],small_archive(p660)) else{return .Err(.State)}
+ let bnd=kaspa.sibling_transactions.child_bound(child);let z=v.projection
+ if kaspa.sibling_transactions.root(bnd)!=z.root||kaspa.sibling_transactions.root(bnd)!=p660.header.utxo_commitment||kaspa.sibling_transactions.count(bnd)!=z.count||state_digest_next(kaspa.sibling_transactions.rows(bnd))!=.Some(z.state_digest.clone())||kaspa.sibling_transactions.accepted_count(child)!=z.accepted||kaspa.sibling_transactions.fees(child)!=z.fees||kaspa.sibling_transactions.masses(child)!=z.masses{return .Err(.State)}
+ if z.daa!=p660.header.daa_score||z.bits!=p660.header.bits||z.blue!=p660.header.blue_score{return .Err(.State)}
+ if !(kaspa.archive_relative_anchor.current_commit(v.plan) is .Err(.Authority)){return .Err(.Scope)}
+ let .Some(nt)=derive_smt_sequence(n,e,a,660,child) else{return .Err(.Sequence)}
+ let nr=kaspa.active_sequence.receipt(nt);let na=kaspa.active_sequence.branch(nt)
+ if nr.sequence!=z.sequence||nr.sequence!=claim.child_sequence{return .Err(.Sequence)}
+ if nr.lanes_root!=claim.child_root{return .Err(.Root)}
+ let .Ok(nb)=kaspa.smt_incremental.from_transition(kaspa.smt_incremental.next(b),nr.block.blue,nr.block.id,smt_lanes(na),claim.child_root) else{return .Err(.Batch)}
+ let .Some((cr,cb))=exact_smt_step(660,657,nb,a,na,nr,child) else{return .Err(.Batch)}
+ .Ok(QualifiedSmtPlan{source:n.source.clone(),chain:rows,child:cb,chain_report:report,child_report:cr})
+}
+pub fn qualified_smt_report(p:QualifiedSmtPlan)->QualifiedSmtReport{QualifiedSmtReport{gate:.ArchiveOnly,chain:p.chain_report.clone(),child:p.child_report.clone(),physical_branch_batch_constructed:true,chain_status_written:false,current_admission:false,actual_database_write:false}}
+pub fn qualified_smt_chain_rows(p:QualifiedSmtPlan)->Vec<kaspa.smt_incremental.Row>{p.chain.clone()}
+pub fn qualified_smt_child_rows(p:QualifiedSmtPlan)->Vec<kaspa.smt_incremental.Row>{p.child.clone()}
+pub fn request_qualified_smt_write(_p:QualifiedSmtPlan)->Result<(),QualifiedSmtGate>{.Err(.PhysicalCommitUnavailable)}

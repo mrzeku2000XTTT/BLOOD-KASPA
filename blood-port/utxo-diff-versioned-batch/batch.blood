@@ -1,0 +1,154 @@
+// Immutable physical-row batch model for original versioned UTXO-diff
+// storage. Exact key and outer value codecs are dependencies. No DB,
+// physical persistence, signing or state authority.
+namespace kaspa.diff_versioned_batch
+pub const MAX_ROWS:u64=64
+pub const MAX_BATCH:u64=16
+pub const MAX_PAYLOAD:u64=8388608
+@derive(Copy,Eq)pub enum Error{Bounds,DuplicatePhysical,DuplicateRequest,Malformed,Exists,Missing,NotLegacy,Layout,Codec,Stale,Interrupted,Binding}
+pub struct Physical{pub key:Vec<u8>,pub raw:Vec<u8>}
+pub struct Image{priv revision:u64,priv content:Vec<u8>,priv generation:Vec<u8>,priv rows:Vec<Physical>}
+// kind0 insert current, kind1 delete both known versions, kind2
+// explicit legacy-only migration; no other operations admitted.
+pub struct Request{pub kind:u8,pub hash:Vec<u8>,pub diff:Option<kaspa.utxo_diff_value.Diff>}
+pub struct Op{pub key:Vec<u8>,pub value:Option<Vec<u8>>}
+pub struct Report{
+ pub base_revision:u64,pub base_generation:Vec<u8>,pub base_content:Vec<u8>,pub next_generation:Vec<u8>,pub next_content:Vec<u8>,
+ pub ops:Vec<Op>,pub inverse:Vec<Op>,pub requests:u64,pub migrations:u64,pub physical_write_allowed:bool,pub current_admission_allowed:bool
+}
+pub struct Plan{priv report:Report}
+priv fn cp(b:[u8])->Vec<u8>{let x:Vec<u8>=[];x.push_bytes(b);move x}
+priv fn le(mut b:Vec<u8>,x:u64,n:u64){for i in 0..n{b.push(((x>>(8*i))&255).to_u8())}}
+priv fn sha(b:[u8])->Vec<u8>{cp(std.crypto.sha256(b))}
+priv fn less(a:[u8],b:[u8])->bool{
+ let n=if a.len()<b.len(){a.len()}else{b.len()}
+ for i in 0..n{if a[i]!=b[i]{return a[i]<b[i]}};a.len()<b.len()
+}
+priv fn sort(rows:[Physical])->Result<Vec<Physical>,Error>{
+ if rows.len()>MAX_ROWS{return .Err(.Bounds)}
+ let seen:Vec<Vec<u8>>=[];let total:u64=0
+ for r in rows{
+  if r.key.len()==0||r.key.len()>256||r.raw.len()>kaspa.utxo_diff_value.MAX_DIFF_BYTES{return .Err(.Bounds)}
+  if seen.contains(r.key){return .Err(.DuplicatePhysical)}
+  seen.push(r.key.clone())
+  let n=r.key.len()+r.raw.len()+6;if n>MAX_PAYLOAD-total{return .Err(.Bounds)};total+=n
+ }
+ let used=Vec.filled(rows.len(),false);let out:Vec<Physical>=[]
+ for _ in 0..rows.len(){
+  let best:Option<u64>=.None
+  for j in 0..rows.len(){
+   if used[j]{continue}
+   if best is .Some(i){if less(rows[j].key,rows[i].key){best=.Some(j)}}else{best=.Some(j)}
+  }
+  if best is .Some(i){used[i]=true;out.push(rows[i].clone())}
+ };.Ok(move out)
+}
+priv fn content(rows:[Physical])->Vec<u8>{
+ let b=cp(b"KBDIFROW");le(mut b,rows.len(),2)
+ for r in rows{le(mut b,r.key.len(),2);b.push_bytes(r.key);le(mut b,r.raw.len(),4);b.push_bytes(r.raw)};sha(b)
+}
+priv fn generation(rev:u64,c:[u8])->Vec<u8>{let b=cp(b"KBDIFGEN");le(mut b,rev,8);b.push_bytes(c);sha(b)}
+pub fn image(revision:u64,rows:[Physical])->Result<Image,Error>{
+ let sorted=sort(rows)?;let c=content(sorted);let g=generation(revision,c)
+ .Ok(Image{revision,content:move c,generation:move g,rows:move sorted})
+}
+pub fn rows(x:Image)->Vec<Physical>{x.rows.clone()}
+pub fn revision(x:Image)->u64{x.revision}
+pub fn content_pin(x:Image)->Vec<u8>{x.content.clone()}
+pub fn generation_pin(x:Image)->Vec<u8>{x.generation.clone()}
+priv fn get(rows:[Physical],key:[u8])->Option<Vec<u8>>{for r in rows{if r.key==key{return .Some(r.raw.clone())}};.None}
+priv fn keys(rows:[Physical])->Vec<Vec<u8>>{let out:Vec<Vec<u8>>=[];for r in rows{out.push(r.key.clone())};move out}
+priv fn known_keys(hash:[u8])->Result<Vec<Vec<u8>>,Error>{
+ if hash.len()!=32{return .Err(.Malformed)}
+ let .Ok(k)=kaspa.versioned_keys.delete_keys(kaspa.versioned_keys.utxo_diffs_layout(),hash) else{return .Err(.Layout)}
+ if k.len()!=2{return .Err(.Binding)};.Ok(move k)
+}
+pub fn read_diff(x:Image,hash:[u8])->Result<kaspa.utxo_diff_value.Decoded,Error>{
+ let k=known_keys(hash)?;let .Ok(mode)=kaspa.versioned_keys.classify(kaspa.versioned_keys.utxo_diffs_layout(),hash,keys(x.rows)) else{
+  if kaspa.versioned_keys.has(kaspa.versioned_keys.utxo_diffs_layout(),hash,keys(x.rows))==.Ok(false){return .Err(.Missing)}
+  return .Err(.Layout)
+ }
+ let i=if mode==.Legacy{1u64}else{0u64}
+ let .Some(raw)=get(x.rows,k[i]) else{return .Err(.Binding)}
+ let fmt:kaspa.utxo_diff_value.Layout=if i==1{.Legacy}else{.Current}
+ let .Ok(d)=kaspa.utxo_diff_value.decode_diff(raw,fmt) else{return .Err(.Codec)}
+ .Ok(move d)
+}
+priv fn apply_op(rows:[Physical],op:Op)->Result<Vec<Physical>,Error>{
+ let out:Vec<Physical>=[]
+ for x in rows{if x.key!=op.key{out.push(x.clone())}}
+ if op.value is .Some(raw){out.push(Physical{key:op.key.clone(),raw:raw.clone()})}
+ sort(out)
+}
+priv fn append(mut rows:Vec<Physical>,mut ops:Vec<Op>,mut inverse:Vec<Op>,op:Op)->Result<(),Error>{
+ // Preserve original exact bytes, including noncanonical map order.
+ if get(rows,op.key) is .Some(old){inverse.push(Op{key:op.key.clone(),value:.Some(old.clone())})}
+ else if op.value.is_some(){inverse.push(Op{key:op.key.clone(),value:.None})}
+ let next=apply_op(rows,op)?;rows=move next;ops.push(op.clone());.Ok(())
+}
+priv fn del(k:[u8])->Op{Op{key:cp(k),value:.None}}
+priv fn put(k:[u8],v:[u8])->Op{Op{key:cp(k),value:.Some(cp(v))}}
+// Each request controls a distinct logical hash; this avoids the original
+// batch's cache/physical visibility hazard on a second same-key insert.
+// An explicit migration is one lower-level batch, not an upstream
+// delete_batch+insert_batch claimed to already work on unchanged DB.
+pub fn prepare(base:Image,requests:[Request])->Result<Plan,Error>{
+ if base.revision>=0xfffffffffffffffeu64||requests.len()==0||requests.len()>MAX_BATCH{return .Err(.Bounds)}
+ let seen:Vec<Vec<u8>>=[];let ops:Vec<Op>=[];let inv:Vec<Op>=[];let working=base.rows.clone();let migrations:u64=0
+ for r in requests{
+  if r.hash.len()!=32||r.kind>2{return .Err(.Malformed)}
+  if seen.contains(r.hash){return .Err(.DuplicateRequest)};seen.push(r.hash.clone())
+  let k=known_keys(r.hash)?
+  if r.kind==0{
+   let .Some(d)=r.diff else{return .Err(.Malformed)}
+   let .Ok(w)=kaspa.versioned_keys.insert_key(kaspa.versioned_keys.utxo_diffs_layout(),r.hash,keys(working)) else{return .Err(.Exists)}
+   let .Ok(v)=kaspa.utxo_diff_value.encode_diff(d,.Current) else{return .Err(.Codec)}
+   append(mut working,mut ops,mut inv,put(kaspa.versioned_keys.bytes(w),v))?
+  }else{
+   if r.diff.is_some(){return .Err(.Malformed)}
+   if r.kind==1{
+    // Exact original delete_both_layouts order, even on absent rows.
+    for a in k{append(mut working,mut ops,mut inv,del(a))?}
+   }else{
+    let z=kaspa.versioned_keys.classify(kaspa.versioned_keys.utxo_diffs_layout(),r.hash,keys(working))
+    if z is .Err(.Missing){return .Err(.Missing)}
+    if z is .Ok(.Current){return .Err(.NotLegacy)}
+    if !(z is .Ok(.Legacy)){return .Err(.Layout)}
+    let .Some(old)=get(working,k[1]) else{return .Err(.Binding)}
+    let .Ok(v)=kaspa.utxo_diff_value.migrate_to_current(old) else{return .Err(.Codec)}
+    for a in k{append(mut working,mut ops,mut inv,del(a))?}
+    append(mut working,mut ops,mut inv,put(k[0],v))?;migrations+=1
+   }
+  }
+ }
+ let reverse:Vec<Op>=[];for i in 0..inv.len(){reverse.push(inv[inv.len()-1-i].clone())}
+ let c=content(working);let g=generation(base.revision+1,c)
+ .Ok(Plan{report:Report{base_revision:base.revision,base_generation:base.generation.clone(),base_content:base.content.clone(),next_generation:move g,next_content:move c,ops:move ops,inverse:move reverse,requests:requests.len(),migrations,physical_write_allowed:false,current_admission_allowed:false}})
+}
+pub fn report(p:Plan)->Report{p.report.clone()}
+// Simulate staged steps in a private vector; interruption exposes no
+// successor image. No physical side effect. fail_after 0..ops.len()
+// includes failure after all private steps but before publication.
+pub fn commit(base:Image,p:Plan,fail_after:Option<u64>)->Result<Image,Error>{
+ let q=p.report
+ if base.revision!=q.base_revision||base.generation!=q.base_generation||base.content!=q.base_content{return .Err(.Stale)}
+ if fail_after is .Some(n){if n>q.ops.len(){return .Err(.Bounds)};if n==0{return .Err(.Interrupted)}}
+ let working=base.rows.clone();let count:u64=0
+ for op in q.ops{working=apply_op(working,op)?;count+=1;if fail_after==.Some(count){return .Err(.Interrupted)}}
+ let after=image(base.revision+1,working)?
+ if after.content!=q.next_content||after.generation!=q.next_generation{return .Err(.Binding)}
+ .Ok(move after)
+}
+// Reversal retains an advancing generation even when content is exactly
+// old, so stale pre-inverse plans cannot apply via equal-root ABA.
+pub fn rollback(after:Image,p:Plan,fail_after:Option<u64>)->Result<Image,Error>{
+ let q=p.report
+ if after.revision!=q.base_revision+1||after.generation!=q.next_generation||after.content!=q.next_content{return .Err(.Stale)}
+ if fail_after is .Some(n){if n>q.inverse.len(){return .Err(.Bounds)};if n==0{return .Err(.Interrupted)}}
+ let working=after.rows.clone();let count:u64=0
+ for op in q.inverse{working=apply_op(working,op)?;count+=1;if fail_after==.Some(count){return .Err(.Interrupted)}}
+ let restored=image(after.revision+1,working)?
+ if restored.content!=q.base_content{return .Err(.Binding)}
+ .Ok(move restored)
+}
+priv fn hex(b:[u8])->Vec<u8>{let out:Vec<u8>=[];for i in 0..b.len()/2{let a=b[2*i];let z=b[2*i+1];let q=if a<=57{a-48}else{a-87};let r=if z<=57{z-48}else{z-87};out.push((q<<4)|r)};move out}

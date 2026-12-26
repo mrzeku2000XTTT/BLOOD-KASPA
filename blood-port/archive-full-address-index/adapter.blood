@@ -1,0 +1,72 @@
+// Staged with the existing single address-query implementation; only the
+// source-binding entry changes. All address index rows are restored from
+// native 64-shard storage and compared to sealed full original proof.
+// No current-state rights, mutable index writer, keys or live calls.
+namespace kaspa.archive_address_index
+pub struct FullIndex{
+    priv index:Index,priv source:Vec<u8>,priv sequence:Vec<u8>,priv state_digest:Vec<u8>,
+    priv generation:Vec<u8>,priv revision:u64,priv active_pointer_checked:bool
+}
+pub struct FullSummary{
+    pub index:Summary,pub source:Vec<u8>,pub sequence:Vec<u8>,pub state_digest:Vec<u8>,
+    pub generation:Vec<u8>,pub revision:u64,pub active_pointer_checked:bool,
+    pub archive_only:bool,pub current_authority:bool,pub live_adoption_allowed:bool
+}
+// full_report is public diagnostics only, never a standalone issuer. The
+// opaque FullActive is reopened by our read-only path, and the matching
+// opaque Proof supplies the exact header DAA and full typed-state seal.
+priv fn bind_full(p:kaspa.archive_full.Proof,a:kaspa.archive_indexed_disk.FullActive,active:bool)->Result<FullIndex,Error>{
+    let r=kaspa.archive_indexed_disk.full_report(a);let s=r.state
+    let .Some(f)=kaspa.archive_full.state_receipt(p,s.row) else{return .Err(.WrongAnchor)}
+    let .Some(c)=kaspa.archive_full.context_at(p,s.row) else{return .Err(.WrongAnchor)}
+    if r.source!=kaspa.archive_full.source(p)||!r.archive_only||r.current_admission_allowed||r.live_adoption_allowed||
+       !s.skip_pow||s.live_adoption_allowed||s.row!=f.row||s.id!=f.id||s.root!=f.root||s.sequence!=f.sequence||s.digest!=f.digest||s.count!=f.count||
+       s.id!=c.id||s.root!=c.declared_utxo_root||s.sequence!=c.declared_sequence_root||
+       r.marker.row!=s.row||r.marker.id!=s.id||r.marker.root!=s.root||r.marker.sequence!=s.sequence||r.marker.count!=s.count||
+       r.generation.len()!=32||s.root.len()!=32||s.digest.len()!=32||s.sequence.len()!=32{return .Err(.WrongAnchor)}
+    let .Some(id)=as32(s.id) else{return .Err(.WrongAnchor)}
+    let .Ok(restored)=kaspa.archive_indexed_disk.full_restore_rows(a) else{return .Err(.WrongAnchor)}
+    // The underlying disk engine independently replays native shard objects
+    // and recomputes MuHash. Recompute the additional full typed order digest
+    // as well, using EXACT ORIGINAL accepted-state row serialization order.
+    let wire:Vec<u8>=[];wire.push_u64_le(restored.len())
+    for rec in restored{
+        let .Some(v)=kaspa.utxocommitment.utxo_bytes(rec) else{return .Err(.MalformedRow)}
+        wire.push_u64_le(v.len());wire.push_bytes(v)
+    }
+    if restored.len()!=s.count||std.crypto.sha256(wire)!=s.digest{return .Err(.WrongAnchor)}
+    let i=assemble(s.row,s.root,id,c.window.daa_score,s.count,restored)?
+    .Ok(FullIndex{index:move i,source:r.source.clone(),sequence:s.sequence.clone(),state_digest:s.digest.clone(),generation:r.generation.clone(),
+        revision:r.marker.revision,active_pointer_checked:active})
+}
+pub fn open_full(dir:str,p:kaspa.archive_full.Proof,row:u64)->Result<FullIndex,Error> needs {std.sys.Fs}{
+    let .Ok(w)=kaspa.archive_indexed_disk.bind_full(p,row) else{return .Err(.WrongAnchor)}
+    let .Ok(a)=kaspa.archive_indexed_disk.reopen_full(dir,w) else{return .Err(.File)}
+    bind_full(p,a,true)
+}
+pub fn open_generation(dir:str,p:kaspa.archive_full.Proof,row:u64,generation:[u8])->Result<FullIndex,Error> needs {std.sys.Fs}{
+    if generation.len()!=32{return .Err(.WrongAnchor)}
+    let .Ok(w)=kaspa.archive_indexed_disk.bind_full(p,row) else{return .Err(.WrongAnchor)}
+    let .Ok(a)=kaspa.archive_indexed_disk.reopen_full_generation(dir,generation,w) else{return .Err(.File)}
+    let .Ok(i)=bind_full(p,a,false) else{return .Err(.WrongAnchor)}
+    if i.generation!=generation{return .Err(.WrongAnchor)}
+    .Ok(move i)
+}
+pub fn full_summary(i:FullIndex)->FullSummary{
+    FullSummary{index:summary(i.index),source:i.source.clone(),sequence:i.sequence.clone(),state_digest:i.state_digest.clone(),generation:i.generation.clone(),
+        revision:i.revision,active_pointer_checked:i.active_pointer_checked,archive_only:true,current_authority:false,live_adoption_allowed:false}
+}
+pub fn full_balances(i:FullIndex,addresses:[str])->Result<Vec<Balance>,Error>{balances(i.index,addresses)}
+pub fn full_page(i:FullIndex,addresses:[str],from:u64,to:u64,limit:u64,cursor:Option<str>)->Result<Page,Error>{
+    page(i.index,addresses,from,to,limit,cursor)
+}
+pub fn request_current(i:FullIndex)->Result<(),Error>{.Err(.UnavailableCurrent)}
+// Exact deterministic independent comparison digest for all ordered index
+// records, not used as a proof or cursor credential.
+pub fn ordered_digest(i:FullIndex)->Vec<u8>{
+    let out:Vec<u8>=[]
+    for r in i.index.rows{
+        out.push_bytes(r.key);out.push_u64_le(r.record.amount);out.push(if r.record.coinbase{1u8}else{0u8})
+    }
+    let v:Vec<u8>=[];v.push_bytes(std.crypto.sha256(out));move v
+}

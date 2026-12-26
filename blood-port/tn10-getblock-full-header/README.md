@@ -27,7 +27,17 @@ python verify.py --engine vm
 python verify.py --engine native
 ```
 
-Native release needs the Visual C++ x64 environment and `BLOOD_CC` pointed
-at clang. `verify.py` uses `BLOOD_EXE` when set, otherwise `blood` on `PATH`.
-The native run also builds the service and exchanges the reference bytes on
-a local socket.
+Use an LF checkout for the byte checks (on Windows, clone with
+`git -c core.autocrlf=false clone <url>`). The source manifest uses
+case-sensitive ordering of relative paths with forward slashes.
+Run `python -B test_verify.py` for the verifier regression tests.
+
+The first command only needs Python. For both engines put Blood 0.0.22 on
+`PATH` or set `BLOOD_EXE` to its absolute path. Native verification requires
+Clang on `PATH` or an explicit `BLOOD_CC`. On Windows use an x64 Visual C++
+developer prompt. The runner can also initialize the default VS 2022 Build
+Tools installation. The native service check uses only loopback.
+
+The adapter check pins the SHA-256 of the manifest from the commit above
+and recomputes its entire file list, excluding Python bytecode caches.
+No Git history or separate fetch of PR #7 is required.

@@ -17,11 +17,11 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 PORT = HERE.parent
-REPO = PORT.parent
 HEADER = PORT / "header-parser"
 ADAPTER = PORT / "tn10-rpc-header-adapter"
 GRPC = PORT / "peer-grpc-transport" / "pkg"
 COMMIT = "c0634924948e38f2552450d5f92eb64ac3408e6a"
+ADAPTER_LEDGER_SHA256 = "9565a845314d05f2b3f04afc52f86f132da007c118586d060e313e6bffaf97eb"
 CONTROL_ID = "395c91a24e3c8257fc0486093d3e79df60ccb7d52d61857723fc24791b140687"
 CORPUS_ID = "8fd74661768b785833da64364a6091a2415d3c925c97a544f0c88ee9e0a33860"
 POINT_ID = "640d362f902a8e47d751f41114261adf63347495ca829e9324a64de54d7177a5"
@@ -296,24 +296,24 @@ def records_text():
 
 
 def adapter_exact():
-    for path in ADAPTER.rglob("*"):
-        if not path.is_file():
-            continue
-        rel = path.relative_to(REPO).as_posix()
-        blob = subprocess.check_output(["git", "-C", str(REPO), "show", "%s:%s" % (COMMIT, rel)])
-        if blob != path.read_bytes():
-            raise SystemExit("adapter bytes differ from %s: %s" % (COMMIT, rel))
+    # Pin the manifest from COMMIT even in an export without the PR #7 Git object.
+    ledger = ADAPTER / "SOURCE-SHA256.txt"
+    if not ledger.is_file() or hashlib.sha256(ledger.read_bytes()).hexdigest() != ADAPTER_LEDGER_SHA256:
+        raise SystemExit("adapter ledger differs from %s" % COMMIT)
+    if ledger.read_bytes() != source_ledger(ADAPTER):
+        raise SystemExit("adapter files differ from %s" % COMMIT)
     print("PASS adapter byte-identical", COMMIT[:12])
 
 
-def source_ledger():
+def source_ledger(root=HERE):
     rows = []
-    for path in sorted(HERE.rglob("*")):
-        if not path.is_file() or path.name == "SOURCE-SHA256.txt" or "__pycache__" in path.parts:
+    for path in root.rglob("*"):
+        relative = path.relative_to(root)
+        if not path.is_file() or relative.as_posix() == "SOURCE-SHA256.txt" or "__pycache__" in relative.parts:
             continue
-        rel = path.relative_to(HERE).as_posix()
-        rows.append("%s  %s" % (hashlib.sha256(path.read_bytes()).hexdigest(), rel))
-    return ("\n".join(rows) + "\n").encode("ascii")
+        rows.append((relative.as_posix(), hashlib.sha256(path.read_bytes()).hexdigest()))
+    # Sort strings, since WindowsPath compares case-insensitively.
+    return "".join("%s  %s\n" % (digest, name) for name, digest in sorted(rows)).encode("ascii")
 
 
 def prove():
@@ -336,9 +336,6 @@ def blood_executable():
     found = shutil.which("blood")
     if found:
         return found
-    default = r"C:\Users\mrzek\.blood-0.0.22\bin\blood.exe"
-    if Path(default).exists():
-        return default
     raise SystemExit("blood executable not found; set BLOOD_EXE")
 
 
@@ -389,31 +386,22 @@ def base_env():
 
 
 def native_env():
-    out = Path(tempfile.gettempdir()) / "bk006-vcenv.json"
-    helper = Path(tempfile.gettempdir()) / "bk006-vcenv-dump.py"
-    helper.write_bytes(
-        ("import json, os, pathlib\npathlib.Path(%r).write_bytes(json.dumps(dict(os.environ)).encode())\n" % str(out)).encode("ascii")
-    )
-    script = Path(tempfile.gettempdir()) / "bk006-vcenv.cmd"
-    script.write_bytes(
-        (
-            "@echo off\r\n"
-            'call "%s" >nul\r\n'
-            'set "BLOOD_CC=%s"\r\n'
-            'set "PATH=%s;%%PATH%%"\r\n'
-            "set BLOOD_TOOLCHAIN_AUTO=0\r\n"
-            "set BLOOD_OFFLINE=1\r\n"
-            "set BLOOD_NO_VERDICT_CACHE=1\r\n"
-            '"%s" "%s"\r\n'
-            % (VCVARS, CLANG, str(Path(CLANG).parent), sys.executable, helper)
-        ).encode("ascii")
-    )
-    subprocess.run(["cmd", "/c", str(script)], check=True)
-    env = json.loads(out.read_bytes())
-    env["BLOOD_TOOLCHAIN_AUTO"] = "0"
-    env["BLOOD_OFFLINE"] = "1"
-    env["BLOOD_NO_VERDICT_CACHE"] = "1"
-    env["BLOOD_CC"] = CLANG
+    env = base_env()
+    if os.name != "nt":
+        return env
+    if not env.get("VSCMD_VER") and Path(VCVARS).is_file():
+        # Capture in memory. The environment may contain private values.
+        result = subprocess.run(
+            'cmd.exe /d /u /c call "%s" >nul && set' % VCVARS,
+            env=env, stdout=subprocess.PIPE, check=True,
+        )
+        for line in result.stdout.decode("utf-16-le").splitlines():
+            name, sep, value = line.partition("=")
+            if name and sep:
+                env[name.upper()] = value
+    if not env.get("BLOOD_CC") and Path(CLANG).is_file():
+        env["BLOOD_CC"] = CLANG
+        env["PATH"] = str(Path(CLANG).parent) + os.pathsep + env.get("PATH", "")
     return env
 
 
@@ -495,8 +483,8 @@ def socket_roundtrip(exe, env):
 
 def run_engine(engine):
     prove()
-    dest = stage_workspace()
     env = native_env() if engine == "native" else base_env()
+    dest = stage_workspace()
     try:
         run_blood(dest, ["check", "getblock"], env)
         lint = subprocess.run(

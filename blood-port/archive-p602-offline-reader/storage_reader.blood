@@ -1,0 +1,126 @@
+// Cold archive-only scope5 reader. All values come from the native WAL
+// decode, not a caller-authored status or supplied UTXO rows.
+namespace kaspa.archive_shards
+pub const P602_READ_LIMIT:u64=128
+pub struct P602Generation{pub status:IbdStatus,pub ordered_digest:Vec<u8>,pub removed:u64,pub added:u64}
+pub struct P602ReaderStatus{pub active_generation:Vec<u8>,pub requested:P602Generation,pub history:Vec<P602Generation>,pub inverse_exact:bool,pub active_mode:bool}
+pub struct P602Reader{priv prefix:str,priv active_bytes:Vec<u8>,priv requested:Active,priv rows:Vec<Vec<u8>>,priv status:P602ReaderStatus}
+pub struct P602Page{pub generation:Vec<u8>,pub offset:u64,pub total:u64,pub next:Option<u64>,pub rows:Vec<Vec<u8>>}
+priv fn p602_key_order(a:Vec<u8>,b:Vec<u8>)->std.Ordering{
+ for i in 0..36{if a[i]<b[i]{return .Less};if a[i]>b[i]{return .Greater}}
+ .Equal
+}
+priv fn p602_collect(a:Active,w:Witness)->Result<Vec<Vec<u8>>,Error>{
+ let rows:Vec<Vec<u8>>=[]
+ for slot in 0..SHARDS{
+  let g=w.groups[slot];if kaspa.persist.count(a.states[slot])!=g.len(){return .Err(.Corrupt)}
+  for k in g{
+   let .Some(value)=kaspa.persist.get(a.states[slot],k.key) else{return .Err(.Corrupt)}
+   if value!=k.value{return .Err(.Identity)}
+   let .Some(v)=logical(kaspa.persist.Row{key:k.key.clone(),value:move value}) else{return .Err(.Row)}
+   let .Some(raw)=kaspa.utxocommitment.utxo_bytes(v) else{return .Err(.Row)}
+   if raw.len()<63{return .Err(.Row)};rows.push(move raw)
+  }
+ }
+ if rows.len()!=a.marker.count{return .Err(.Root)}
+ rows.sort_by(p602_key_order)
+ for i in 1..rows.len(){if p602_key_order(rows[i-1],rows[i])!=.Less{return .Err(.Row)}}
+ .Ok(move rows)
+}
+priv fn p602_row_pins(rows:[Vec<u8>])->(Vec<u8>,Vec<u8>){
+ let payload:Vec<u8>=[];for x in rows{le(mut payload,x.len(),8);put(mut payload,x)}
+ let whole:Vec<u8>=[];le(mut whole,rows.len(),8);put(mut whole,payload)
+ (sha(whole),sha(payload))
+}
+priv fn p602_changes(old:[Vec<u8>],next:[Vec<u8>])->(u64,u64){
+ let a:u64=0;let b:u64=0;let removed:u64=0;let added:u64=0
+ while a<old.len()&&b<next.len(){
+  let c=p602_key_order(old[a],next[b])
+  if c==.Less{a+=1;removed+=1}else if c==.Greater{b+=1;added+=1}else{
+   if old[a]!=next[b]{removed+=1;added+=1};a+=1;b+=1
+  }
+ }
+ (removed+old.len()-a,added+next.len()-b)
+}
+priv fn p602_guard(v:P602Reader,pin:[u8])->Result<(),Error> needs {std.sys.Fs}{
+ let s=v.status.requested.status;let .Some(f)=pointer(v.prefix) else{return .Err(.Path)}
+ if pin.len()!=32||pin!=s.digest||sha(v.requested.bytes)!=pin||sha(v.active_bytes)!=v.status.active_generation{return .Err(.Stale)}
+ if read(f,MANIFEST_LEN)?!=v.active_bytes{return .Err(.Stale)}
+ // Every immutable manifest in the previously opened active ancestry.
+ for g in v.status.history{
+  let d=g.status.digest;let .Some(p)=path(v.prefix,"manifest-",d) else{return .Err(.Path)}
+  let b=read(p,MANIFEST_LEN)?;if sha(b)!=d{return .Err(.Corrupt)}
+ }
+ .Ok(())
+}
+pub fn p602_open_reader(prefix:str,r:P602Range,active_pin:[u8],rev:u64,pin:[u8],checkpoint:[u8],active_mode:bool)->Result<P602Reader,Error> needs {std.sys.Fs}{
+ if active_pin.len()!=32||pin.len()!=32||checkpoint.len()!=32||active_pin==zero()||pin==zero()||checkpoint==zero()||rev>2{return .Err(.Bounds)}
+ let .Some(f)=pointer(prefix) else{return .Err(.Path)}
+ let active=read(f,MANIFEST_LEN)?;let .Some(m)=parse(active) else{return .Err(.Corrupt)}
+ if m.scope!=5||m.revision>2||sha(active)!=active_pin||active!=r.plans[m.revision].manifest||rev>m.revision||(active_mode&&rev!=m.revision){return .Err(.Stale)}
+ let frames:Vec<P602Generation>=[];let all:Vec<Vec<Vec<u8>>>=[];let selected:Option<Active>=.None
+ for i in 0..m.revision+1{
+  let w=p602_witness(r,i);let a=load(prefix,r.plans[i].manifest,w)?
+  // Existing implementation reconstructs the full MuHash from every
+  // persisted value and validates base snapshots + canonical redo bytes.
+  let s=p602_disk(r,a,i)?;let rows=p602_collect(a,w)?;let (cpin,d)=p602_row_pins(rows)
+  if cpin!=s.checkpoint_pin||!s.archival_only||s.current_admission_allowed||s.active_current_state_write_allowed||s.verified_disk_root!=s.marker.root{return .Err(.Authority)}
+  let (rm,ad)=if i==0{(0u64,0u64)}else{p602_changes(all[i-1],rows)}
+  frames.push(P602Generation{status:s,ordered_digest:move d,removed:rm,added:ad});all.push(move rows)
+  if i==rev{selected=.Some(a.clone())}
+ }
+ let .Some(a)=selected else{return .Err(.Missing)}
+ let g=frames[rev];if g.status.digest!=pin||g.status.checkpoint_pin!=checkpoint{return .Err(.Stale)}
+ let inverse=frames.len()==3
+ if inverse&&(all[0]!=all[2]||frames[0].ordered_digest!=frames[2].ordered_digest||
+  frames[0].status.marker.root!=frames[2].status.marker.root||frames[0].status.digest==frames[2].status.digest||
+  frames[1].removed!=frames[2].added||frames[1].added!=frames[2].removed){return .Err(.Identity)}
+ let z=P602Reader{prefix:prefix.clone(),active_bytes:move active,requested:move a,rows:all[rev].clone(),status:P602ReaderStatus{active_generation:cp(active_pin),requested:g.clone(),history:move frames,inverse_exact:inverse,active_mode:active_mode}}
+ p602_guard(z,pin)?;.Ok(move z)
+}
+pub fn p602_reader_check(v:P602Reader,pin:[u8])->Result<(),Error> needs {std.sys.Fs}{p602_guard(v,pin)}
+pub fn p602_reader_status(v:P602Reader,pin:[u8])->Result<P602ReaderStatus,Error> needs {std.sys.Fs}{p602_guard(v,pin)?;.Ok(v.status.clone())}
+priv fn p602_read_slot(v:P602Reader,slot:u64)->Result<kaspa.persist.Snapshot,Error> needs {std.sys.Fs}{
+ if slot>=SHARDS{return .Err(.Bounds)}
+ let e=v.requested.marker.entries[slot];let rev=v.requested.marker.revision
+ let .Some(f)=path(v.prefix,"shard-",e.digest) else{return .Err(.Path)}
+ let raw=read(f,MAX_OBJECT)?
+ if raw.len()!=e.length||sha(raw)!=e.digest{return .Err(.Corrupt)}
+ let .Some(s)=recover(raw,rev) else{return .Err(.Journal)}
+ let img=kaspa.persist.encode(s)
+ if kaspa.persist.count(s)!=e.count||sha(img)!=v.status.requested.status.image_digests[slot]||img!=kaspa.persist.encode(v.requested.states[slot]){return .Err(.Corrupt)}
+ .Ok(move s)
+}
+priv fn p602_value(s:kaspa.persist.Snapshot,id:[u8],ix:u32)->Result<Option<Vec<u8>>,Error>{
+ let .Some(k)=kaspa.utxokey.encode_key(id,ix) else{return .Err(.Bounds)};let key:Vec<u8>=[27];put(mut key,k)
+ let .Some(value)=kaspa.persist.get(s,key) else{return .Ok(.None)}
+ let .Some(row)=logical(kaspa.persist.Row{key:move key,value:move value}) else{return .Err(.Corrupt)}
+ if row.tx_id!=id||row.index!=ix{return .Err(.Identity)}
+ let .Some(raw)=kaspa.utxocommitment.utxo_bytes(row) else{return .Err(.Row)}
+ .Ok(.Some(move raw))
+}
+pub fn p602_reader_lookup(v:P602Reader,pin:[u8],id:[u8],ix:u32)->Result<Option<Vec<u8>>,Error> needs {std.sys.Fs}{
+ p602_guard(v,pin)?;if id.len()!=32{return .Err(.Bounds)}
+ let s=p602_read_slot(v,(id[0]>>4).to_u64())?;let val=p602_value(s,id,ix)?
+ p602_guard(v,pin)?;.Ok(move val)
+}
+pub fn p602_reader_page(v:P602Reader,pin:[u8],offset:u64,limit:u64)->Result<P602Page,Error> needs {std.sys.Fs}{
+ p602_guard(v,pin)?;let total=v.rows.len()
+ if offset>total||limit==0||limit>P602_READ_LIMIT{return .Err(.Bounds)}
+ let end=offset+(if limit>total-offset{total-offset}else{limit})
+ let slot:u64=SHARDS;let snapshot:Option<kaspa.persist.Snapshot>=.None;let values:Vec<Vec<u8>>=[]
+ for i in offset..end{
+  let raw=v.rows[i];let n=(raw[0]>>4).to_u64()
+  if n!=slot{snapshot=.Some(p602_read_slot(v,n)?);slot=n}
+  let .Some(s)=snapshot else{return .Err(.Corrupt)}
+  let .Some(row)=p602_value(s,raw[0..32],get(raw,32,4).to_u32())? else{return .Err(.Corrupt)}
+  if row!=raw{return .Err(.Identity)};values.push(move row)
+ }
+ p602_guard(v,pin)?;.Ok(P602Page{generation:cp(pin),offset:offset,total:total,next:if end==total{.None}else{.Some(end)},rows:move values})
+}
+test "p602 reader exact same-key changes and inverse"{
+ let a=Vec.filled(63,0u8);let b=a.clone();b[36]=3;let c=a.clone();c[31]=5
+ assert p602_changes([a.clone()],[b.clone(),c.clone()])==(1u64,2u64)
+ assert p602_changes([b,c],[a.clone()])==(2u64,1u64)
+ let (x,y)=p602_row_pins([a]);assert x!=y
+}

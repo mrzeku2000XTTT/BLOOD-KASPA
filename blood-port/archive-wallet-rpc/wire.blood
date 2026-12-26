@@ -1,0 +1,77 @@
+// Strict bounded custom archival protobuf envelope; the root pin is
+// mandatory in every request. Never implements the current protowire RPC.
+namespace kaspa.archive_address_index
+const MAX_ARCHIVE_REQUEST:u64=4096
+const MAX_ARCHIVE_REPLY:u64=65536
+priv struct PageWire{addresses:Vec<str>,from:u64,to:u64,limit:u64,cursor:Option<str>}
+priv enum QueryWire{Summary,Balances(Vec<str>),Page(PageWire)}
+priv struct ArchiveRequest{id:u64,row:u64,root:Vec<u8>,query:QueryWire}
+priv enum ArchiveOutcome{Message(Vec<u8>),Malformed,WrongRoot,InvalidQuery,TooLarge}
+priv fn read_addresses(f:[Field])->Result<Vec<str>,WireError>{
+    let a:Vec<str>=[]
+    for x in f{if x.number==1{a.push(str_value(x.data)?)}}
+    .Ok(move a)
+}
+priv fn read_query(data:[u8])->Result<ArchiveRequest,WireError>{
+    let f=fields(data)?;shape(f,[r(1,0,false),r(2,0,false),r(3,2,false),r(4,2,false),r(5,2,false),r(6,2,false)])?
+    let id=uint_or(f,1,0);let .Some(row)=scalar(f,2) else{return .Err(.Malformed)}
+    let .Some(root)=field(f,3) else{return .Err(.Malformed)}
+    if root.data.len()!=32{return .Err(.Malformed)}
+    let count:u64=0;let q:Option<QueryWire>=.None
+    for x in f{
+        if x.number>=4{
+            count+=1
+            let n=fields(x.data)?
+            if x.number==4{shape(n,[])?;q=.Some(.Summary)}
+            else if x.number==5{shape(n,[r(1,2,true)])?;q=.Some(.Balances(read_addresses(n)?))}
+            else{
+                shape(n,[r(1,2,true),r(2,0,false),r(3,0,false),r(4,0,false),r(5,2,false)])?
+                let cur:Option<str>=.None
+                if field(n,5) is .Some(t){cur=.Some(str_value(t.data)?)}
+                q=.Some(.Page(PageWire{addresses:read_addresses(n)?,from:uint_or(n,2,0),to:uint_or(n,3,std.u64.MAX),limit:uint_or(n,4,0),cursor:cur}))
+            }
+        }
+    }
+    if count!=1{return .Err(.Malformed)}
+    let .Some(query)=q else{return .Err(.Malformed)}
+    .Ok(ArchiveRequest{id:id,row:row,root:root.data.clone(),query:move query})
+}
+priv fn num(mut o:Vec<u8>,field:u64,value:u64){if value!=0{put(mut o,field*8);put(mut o,value)}}
+priv fn txt(mut o:Vec<u8>,field:u64,value:str){if value.len()>0{message(mut o,field,std.bytes.of_str(value))}}
+priv fn raw(mut o:Vec<u8>,field:u64,value:[u8]){if value.len()>0{message(mut o,field,value)}}
+priv fn reply_head(i:Index,id:u64)->Vec<u8>{
+    let s=summary(i);let o:Vec<u8>=[]
+    num(mut o,1,id);num(mut o,2,s.row);raw(mut o,3,s.root);raw(mut o,4,s.block)
+    num(mut o,5,s.daa);num(mut o,6,s.count);num(mut o,7,s.total_utxo_sompi);num(mut o,8,1)
+    // current_balance_available and current_authority are canonical false.
+    move o
+}
+priv fn balance_message(b:Balance)->Vec<u8>{
+    let v:Vec<u8>=[];txt(mut v,1,b.address);num(mut v,2,b.balance);num(mut v,3,b.utxo_count);move v
+}
+priv fn utxo_message(e:Entry)->Vec<u8>{
+    let r=e.record;let v:Vec<u8>=[];txt(mut v,1,e.address);raw(mut v,2,r.tx_id);num(mut v,3,r.index.to_u64())
+    num(mut v,4,r.amount);num(mut v,5,r.daa_score);num(mut v,6,if r.coinbase{1}else{0})
+    num(mut v,7,r.script_version.to_u64());raw(mut v,8,r.script)
+    if r.covenant_id is .Some(id){message(mut v,9,id)}
+    move v
+}
+priv fn result_page(p:Page)->Vec<u8>{
+    let v:Vec<u8>=[];for e in p.entries{message(mut v,1,utxo_message(e))}
+    if p.next_token is .Some(t){txt(mut v,2,t)}
+    if p.next_entry is .Some(e){let c:Vec<u8>=[];txt(mut c,1,e.address);num(mut c,2,e.record.daa_score);raw(mut c,3,e.record.tx_id);num(mut c,4,e.record.index.to_u64());message(mut v,3,c)}
+    move v
+}
+priv fn dispatch(i:Index,data:[u8])->ArchiveOutcome{
+    let .Ok(q)=read_query(data) else{return .Malformed}
+    let s=summary(i)
+    if q.row!=s.row||q.root!=s.root||!s.historical_only||s.live_state{return .WrongRoot}
+    let o=reply_head(i,q.id)
+    match q.query{
+        .Summary=>message(mut o,11,[]),
+        .Balances(a)=>{let .Ok(values)=balances(i,a) else{return .InvalidQuery};let p:Vec<u8>=[];for b in values{message(mut p,1,balance_message(b))};message(mut o,12,p)},
+        .Page(a)=>{let .Ok(p)=page(i,a.addresses,a.from,a.to,a.limit,a.cursor) else{return .InvalidQuery};message(mut o,13,result_page(p))}
+    }
+    if o.len()>MAX_ARCHIVE_REPLY{return .TooLarge}
+    .Message(move o)
+}

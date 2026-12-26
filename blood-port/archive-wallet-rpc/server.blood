@@ -1,0 +1,83 @@
+// Owned localhost-only historical service. Every connection reopens the
+// exact original root and does not create, mutate or publish a checkpoint.
+namespace kaspa.archive_address_index
+const ARCHIVE_PATH:str="/blood.archive.v1.WalletArchive/Query"
+priv struct ArchiveHandler{index:Index,started:bool=false,calls:u64=0}
+impl grpc.ServerHandler for ArchiveHandler{
+    fn start(mut h:Self,mut call:grpc.ServerCall) fails {grpc.Status}{
+        if h.started||!call.path_eq(ARCHIVE_PATH){fail grpc.Status.unimplemented("historical archive service only")}
+        call.negotiate_response_encoding(.IdentityOnly);h.started=true
+    }
+    fn message(mut h:Self,mut call:grpc.ServerCall,payload:Vec<u8>) fails {grpc.Status}{
+        if h.calls>=8{fail grpc.Status.resource_exhausted("archive query request cap")};h.calls+=1
+        match dispatch(h.index,payload){
+            .Message(b)=>{call.send_message(b)?},
+            .Malformed=>{fail grpc.Status.invalid_argument("malformed historical archive request")},
+            .WrongRoot=>{fail grpc.Status.failed_precondition("wrong pinned original archive row/root")},
+            .InvalidQuery=>{fail grpc.Status.invalid_argument("invalid historical address, bounds or cursor")},
+            .TooLarge=>{fail grpc.Status.resource_exhausted("archive response cap")}
+        }
+    }
+    fn half_close(mut h:Self,mut call:grpc.ServerCall) fails {grpc.Status}{
+        if h.calls==0{fail grpc.Status.invalid_argument("empty historical stream")};call.finish(grpc.Status.ok())
+    }
+    fn cancel(mut h:Self,mut call:grpc.ServerCall,cause:grpc.CancelCause){h.started=true}
+}
+priv fn archive_config()->http.H2Config{
+    http.H2Config{mode:.Streaming,max_streams:1,max_body:65536,max_send_body:524288,max_buffered:65536,max_send_buffered:131072}
+}
+priv fn wait_archive(listener:std.os.Fd,ns:u64)->bool needs {std.sys.Poll} fails {std.sys.IoError}{
+    let p=std.sys.Poll.open()?
+    let result=try {
+        std.sys.Poll.register_fd(mut p,listener.borrow(),std.sys.Token{raw:1},std.sys.Interest.of(.Readable))?
+        let ev:Vec<std.sys.PollEvent>=[];let n=std.sys.Poll.wait(mut p,mut ev,.Some(ns))?
+        n>0&&ev.len()>0&&ev[0].readable
+    }
+    std.sys.Poll.close(mut p)?
+    match result{.Ok(x)=>x,.Err(e)=>fail e}
+}
+priv fn pinned_index(prefix:str,row:u64,root:[u8])->Result<Index,Error> needs {std.sys.Fs}{
+    let a=rooted_archive(prefix,row)?
+    let i=bind(a.bound,a.state)?
+    let x=summary(i)
+    if x.row!=row||x.root!=root||!x.historical_only||x.live_state{return .Err(.WrongAnchor)}
+    .Ok(move i)
+}
+priv fn archive_server(prefix:str,row:u64,root:[u8],count:u64)->u8 needs {std.sys.Fs,std.sys.Net,std.sys.Clock,std.sys.Poll,std.sys.Process,std.sys.Stdio} fails {std.sys.IoError}{
+    if count==0||count>6{return 2}
+    let .Ok(i)=pinned_index(prefix,row,root) else{std.sys.Stdio.eprintln("original archive row/root unavailable");return 2}
+    let l=std.sys.Net.listen(std.sys.SocketAddr.localhost(0),std.sys.ListenOptions{backlog:1,reuse_addr:false})?
+    defer std.sys.Net.close_quiet(move l)
+    let port=std.sys.Net.local_port(l)?;let pid=std.sys.Process.pid()
+    if port<1024{return 2}
+    let rt=hex(root);std.sys.Stdio.write_out("READY 127.0.0.1 ${port} PID ${pid} ROW ${row} ROOT ${rt} historicalOnly=true\n")?
+    for k in 0..count{
+        if !wait_archive(l,10000000000)?{return 2}
+        let fd=std.sys.Net.accept_nonblocking(l)?
+        // Reopen actual persisted root before handling each new connection;
+        // refuse changed/unavailable state rather than fall back to memory.
+        let reopened=pinned_index(prefix,row,root)
+        let .Ok(fresh)=reopened else{std.sys.Net.close_quiet(move fd);std.sys.Stdio.eprintln("original archive changed");return 2}
+        if summary(fresh).count!=summary(i).count{std.sys.Net.close_quiet(move fd);return 2}
+        let sock:http.H2Socket=try{http.H2Socket.accept(move fd,archive_config())?}catch{_=>{std.sys.Stdio.eprintln("archive h2 accept failed");return 2}}
+        let c=grpc.ServerConnection.new_with_limits(move sock,ArchiveHandler{index:move fresh},grpc.EnvelopeLimits{max_recv_message_bytes:MAX_ARCHIVE_REQUEST,max_send_message_bytes:MAX_ARCHIVE_REPLY})
+        let start=std.sys.Clock.now();while !c.is_closed()&&std.sys.Clock.now()-start<10000000000{c.poll(std.sys.Clock.now()+2000000)}
+        let closed=c.is_closed();c.close();if !closed{return 2}
+        std.sys.Stdio.write_out("ARCHIVE CONNECTION ${k+1} CLOSED PID ${pid}\n")?
+    }
+    let .Ok(final)=pinned_index(prefix,row,root) else{return 2}
+    if summary(final).count!=summary(i).count{return 2}
+    std.sys.Stdio.write_out("ARCHIVE CLOSED PID ${pid} historicalOnly=true\n")?;0
+}
+priv fn archive_command()->u8 needs {std.sys.Env,std.sys.Fs,std.sys.Net,std.sys.Clock,std.sys.Poll,std.sys.Process,std.sys.Stdio} fails {std.sys.IoError}{
+    if std.sys.Env.arg(5).is_some(){return 2}
+    if std.sys.Env.arg(0)!=.Some("serve-archive"){std.sys.Stdio.eprintln("serve-archive PREFIX ROW ROOT_HEX CONNECTIONS (historical only)");return 2}
+    let .Some(prefix)=std.sys.Env.arg(1) else{return 2}
+    let .Some(row_text)=std.sys.Env.arg(2) else{return 2};let .Some(row)=decimal(row_text) else{return 2}
+    let .Some(root_text)=std.sys.Env.arg(3) else{return 2};let .Some(root)=unhex(root_text,32) else{return 2}
+    let .Some(n)=std.sys.Env.arg(4) else{return 2};let .Some(count)=decimal(n) else{return 2}
+    archive_server(prefix,row,root,count)?
+}
+pub fn main()->u8{
+    provide{std.sys.Host,http.LiteralLookup}{try{archive_command()?}catch{_=>{std.sys.Stdio.eprintln("archive service I/O failed");2}}}
+}

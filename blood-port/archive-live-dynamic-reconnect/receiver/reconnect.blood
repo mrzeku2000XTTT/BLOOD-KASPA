@@ -1,0 +1,66 @@
+namespace kaspa.archive_dynamic
+priv fn fresh_handshake(mut ch:grpc.Channel,tx:grpc.CallSender,rx:grpc.CallReceiver,mut c:Transient)->bool needs {std.sys.Net,std.sys.Poll,std.sys.Clock} fails {grpc.Status}{
+ let .Some(v)=kaspa.archive_on_demand.version(false,std.sys.Clock.wall().ns/1000000) else{return false};grpc.Channel.send(mut ch,tx,v)?;let vv=false;let aa=false
+ for i in 0..2{let .Some(m)=kaspa.peerhandshake.decode_message(recv(mut ch,rx)?) else{return false};if m is .Version(r){if vv||!kaspa.archive_on_demand.gate(r,true){return false};vv=true;grpc.Channel.send(mut ch,tx,kaspa.peerhandshake.encode_verack())?}else if m is .Verack{if aa{return false};aa=true}else{return false}}
+ if !vv||!aa||!(kaspa.peerhandshake.decode_message(recv(mut ch,rx)?) is .Some(.Ready)){return false};grpc.Channel.send(mut ch,tx,kaspa.peerhandshake.encode_ready())?
+ let .Some(q)=kaspa.p2pcodec.decode_keepalive(recv(mut ch,rx)?) else{return false};if q.pong||!accept_challenge(mut c,q.nonce){return false}
+ grpc.Channel.send(mut ch,tx,kaspa.archive_on_demand.ping(true,q.nonce))?;true
+}
+priv fn score_fresh(mut ch:grpc.Channel,tx:grpc.CallSender,rx:grpc.CallReceiver,l:Local,n:Negotiated,r:u32)->Result<Score,Error> needs {std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Stdio} fails {grpc.Status,std.sys.IoError}{
+ let b:Vec<u8>=[];hash_field(mut b,1,n.high);send(mut ch,tx,46,r,b)?;let .Some(m)=receive(mut ch,rx)? else{return .Err(.Malformed)}
+ if m.payload_field!=5||m.request_id!=0||m.response_id!=r{return .Err(.ScoreRoute)}
+ let .Some(v)=kaspa.archive_on_demand.decode_locator(m.payload) else{return .Err(.Malformed)};if v.len()==0||v.len()>64||v[0]!=n.high||v[v.len()-1]!=n.point{return .Err(.ScoreAnchor)}
+ for i in 0..v.len(){let x=v[v.len()-1-i];if all_known(l,x){return .Ok(Score{anchor:x.clone(),count:v.len()})}};.Err(.UnknownIntersection)
+}
+@derive(Copy,Eq)
+priv enum Attempt{Complete,Interrupted,Refused(Error)}
+// Only an actual Unavailable while fetching a body is retryable. No retry
+// on malformed, duplicate, stale routes, graph mismatch or premature OK.
+priv fn try_fetch(mut ch:grpc.Channel,tx:grpc.CallSender,rx:grpc.CallReceiver,l:Local,mut c:Transient)->Attempt needs {std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Stdio,std.sys.Process} fails {grpc.Status,std.sys.IoError}{
+ if !fresh_handshake(mut ch,tx,rx,mut c)?{return .Refused(.Terminal)}
+ let ordinal=c.challenges.len();mark("RECONNECT HANDSHAKE attempt=${ordinal} nonce=${c.challenges[ordinal-1]} retained=${c.blocks.len()} PID ${std.sys.Process.pid()}\n")?
+ let n=match negotiate(mut ch,tx,rx,l)?{.Ok(x)=>x,.Err(e)=>{return .Refused(e)}}
+ let .Some(sr)=route(mut c) else{return .Refused(.Bounds)}
+ let s=match score_fresh(mut ch,tx,rx,l,n,sr)?{.Ok(x)=>x,.Err(e)=>{return .Refused(e)}}
+ let g=match headers(mut ch,tx,rx,l,n)?{.Ok(x)=>x,.Err(e)=>{return .Refused(e)}}
+ if !rebind(mut c,n,s,g){return .Refused(.Graph)}
+ mark("RECONNECT GRAPH attempt=${ordinal} retained=${c.blocks.len()} graph=${hex(g.graph_pin)}\n")?
+ while c.blocks.len()<g.missing.len(){
+  if c.batches>=16{return .Refused(.Bounds)};let pos=c.blocks.len();let end=if g.missing.len()-pos>8{pos+8}else{g.missing.len()}
+  let payload:Vec<u8>=[];let .Some(r)=route(mut c) else{return .Refused(.Bounds)};for k in pos..end{hash_field(mut payload,1,g.missing[k].id)}
+  send(mut ch,tx,10,r,payload)?;c.batches+=1
+  for _ in pos..end{
+   let frame=try{grpc.Channel.recv(mut ch,rx)?}catch{e=>{if e.code==.Unavailable{return .Interrupted};fail e}}
+   let .Some(raw)=frame else{return .Refused(.Terminal)};mark("EVENT recv ${hex(raw)}\n")?
+   let .Some(m)=kaspa.archive_on_demand.decode(raw) else{return .Refused(.Malformed)}
+   if cache_body(mut c,g,r,m) is .Err(e){return .Refused(e)}
+  }
+ }
+ grpc.Channel.half_close(mut ch,tx)?;if grpc.Channel.recv(mut ch,rx)?.is_some(){return .Refused(.Terminal)};.Complete
+}
+priv fn reconnect_exchange(mut ch:grpc.Channel,l:Local,mut c:Transient)->Attempt needs {std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Stdio,std.sys.Process} fails {grpc.Status,std.sys.IoError}{
+ let pair=grpc.Channel.bidi_stream(mut ch,kaspa.archive_on_demand.PATH,grpc.CallOptions.default().with_timeout_ms(60000))?;let tx=pair.0;let rx=pair.1
+ let r=try_fetch(mut ch,tx,rx,l,mut c)?;grpc.Channel.release(mut ch,rx);r
+}
+priv fn reconnect_run(p:u16,path:str,mode:str)->u8 needs {std.sys.Fs,std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Random,http.HostLookup,std.sys.Stdio,std.sys.Process} fails {std.sys.IoError}{
+ let .Ok(raw)=try std.sys.Fs.read_regular_bounded_nofollow(path,MAX_SOURCE) else{return 2};let .Ok(l)=open_local(raw.view_of()) else{return 2};let z=local_report(l)
+ mark("LOCAL PREFIX count=${z.count} point=${hex(z.point)} tip=${hex(z.tip)} root=${hex(z.root)} sequence=${hex(z.sequence)} source=${hex(z.source)} archivalOnly=true currentAdmission=false\n")?
+ let c=Transient{}
+ for i in 0..MAX_ATTEMPTS{
+  let ch:grpc.Channel=try{let cfg=grpc.ChannelConfig.cleartext("127.0.0.1",p)?.with_private_ips().with_connect_timeout_ms(3000).with_default_timeout_ms(60000).with_envelope_limits(grpc.EnvelopeLimits{max_send_message_bytes:kaspa.archive_on_demand.LIMIT,max_recv_message_bytes:kaspa.archive_on_demand.LIMIT}).with_queue_limits(128,4194304);grpc.Channel.open(move cfg)?}catch{e=>{std.sys.Stdio.eprintln("reconnect open: $e");return 2}}
+  let result=try{reconnect_exchange(mut ch,l,mut c)?}catch{grpc.Status{message,..}=>{std.sys.Stdio.eprintln("reconnect transport: ${message}");.Refused(.Terminal)},_=>{std.sys.Stdio.eprintln("reconnect local I/O failure");.Refused(.Terminal)}};grpc.Channel.close(move ch)
+  if result is .Interrupted{
+   mark("RECONNECT INTERRUPTED attempt=${i+1} retained=${c.blocks.len()} nextRoute=${c.next_route} currentAdmission=false\n")?
+   if i+1==MAX_ATTEMPTS{if mode!="exhausted"{return 1};mark("RECONNECT REFUSED mode=exhausted retained=${c.blocks.len()} candidate=false currentAdmission=false PID ${std.sys.Process.pid()}\n")?;return 0}
+   continue
+  }
+  if result is .Refused(e){let ok=(mode=="stale-route"&&e==.BodyRoute)||(mode=="duplicate-body"&&e==.Body);if !ok{return 1};mark("RECONNECT REFUSED mode=${mode} retained=${c.blocks.len()} candidate=false currentAdmission=false PID ${std.sys.Process.pid()}\n")?;return 0}
+  if result is .Complete{
+   if mode!="full"||i!=1{return 1};let .Ok(a)=finish_transient(c) else{return 1};let r=report(a)
+   mark("RECONNECT ACQUIRED point=${hex(r.point)} known=${hex(r.known)} high=${hex(r.high)} scoreAnchor=${hex(r.score_anchor)} zoom=${r.zoom} scoreHashes=${r.score_hashes} headers=${r.headers} localEcho=${r.local_echo} missing=${r.missing} bodies=${r.bodies} transactions=${r.transactions} batches=${r.batches} graph=${hex(r.graph_pin)} body=${hex(r.body_pin)} currentAdmission=false archiveStateApplied=false PID ${std.sys.Process.pid()}\n")?;return 0
+  }
+ };1
+}
+pub fn main()->u8 needs {std.sys.Env}{
+ let .Some(p)=std.sys.Env.arg(0) else{return 3};let .Some(path)=std.sys.Env.arg(1) else{return 3};let .Some(mode)=std.sys.Env.arg(2) else{return 3};if std.sys.Env.arg(3).is_some()||(mode!="full"&&mode!="stale-route"&&mode!="duplicate-body"&&mode!="exhausted"){return 3};let .Some(n)=port(p) else{return 3};provide{http.LiteralLookup,std.sys.Host}{try{reconnect_run(n,path,mode)?}catch{e=>{std.sys.Stdio.eprintln("reconnect run: $e");1}}}
+}

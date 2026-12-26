@@ -1,0 +1,49 @@
+// No durable or public authority: transient evidence retained only by the
+// running authenticated lab requester. Each retry must rediscover and compare
+// the complete original canonical header graph before any cached body is used.
+namespace kaspa.archive_dynamic
+priv const MAX_CACHE_BYTES:u64=4194304
+priv const MAX_ATTEMPTS:u64=2
+priv struct Transient{
+ graph:Option<Graph>=.None,point:Vec<u8>=[],anchor:Vec<u8>=[],zooms:u64=0,score_count:u64=0,
+ blocks:Vec<Vec<u8>>=[],bytes:u64=0,transactions:u64=0,batches:u64=0,next_route:u32=801,challenges:Vec<u64>=[]
+}
+priv fn same_nodes(a:[Node],b:[Node])->bool{
+ if a.len()!=b.len(){return false};for i in 0..a.len(){if a[i].id!=b[i].id||a[i].canonical!=b[i].canonical||a[i].parents!=b[i].parents{return false}};true
+}
+priv fn same_graph(a:Graph,b:Graph)->bool{
+ a.graph_pin==b.graph_pin&&a.low==b.low&&a.high==b.high&&a.header_count==b.header_count&&a.known_echo==b.known_echo&&same_nodes(a.received,b.received)&&same_nodes(a.missing,b.missing)
+}
+priv fn route(mut c:Transient)->Option<u32>{if c.next_route<801||c.next_route>=900{return .None};let r=c.next_route;c.next_route+=1;.Some(r)}
+priv fn accept_challenge(mut c:Transient,n:u64)->bool{if n==0||c.challenges.contains(n)||c.challenges.len()>=MAX_ATTEMPTS{return false};c.challenges.push(n);true}
+priv struct CheckedBody{count:u64,committed:Vec<u8>}
+priv fn checked_cached_body(expected:Node,payload:[u8])->Option<CheckedBody>{
+ let w=kaspa.peerblockbody.decode_block(payload)?
+ if w.header.hash!=expected.id||w.header.canonical!=expected.canonical||w.body.hash_merkle_root!=w.header.header.hash_merkle_root||w.body.transactions.len()==0{return .None}
+ let b=expected.id.clone();for t in w.body.transactions{b.push_bytes(t.id);b.push_bytes(t.full_hash)}
+ .Some(CheckedBody{count:w.body.transactions.len(),committed:move b})
+}
+priv fn revalidate(c:Transient,g:Graph)->bool{
+ if c.blocks.len()>g.missing.len(){return false};let n:u64=0;let size:u64=0
+ for i in 0..c.blocks.len(){if c.blocks[i].len()>MAX_CACHE_BYTES-size{return false};size+=c.blocks[i].len();let .Some(b)=checked_cached_body(g.missing[i],c.blocks[i]) else{return false};n+=b.count}
+ n==c.transactions&&size==c.bytes
+}
+priv fn rebind(mut c:Transient,n:Negotiated,s:Score,g:Graph)->bool{
+ if c.graph is .Some(old){return c.point==n.point&&c.anchor==s.anchor&&c.zooms==n.zooms&&c.score_count==s.count&&same_graph(old,g)&&revalidate(c,g)}
+ if c.blocks.len()!=0||c.bytes!=0||c.transactions!=0{return false}
+ c.graph=.Some(g.clone());c.point=n.point.clone();c.anchor=s.anchor.clone();c.zooms=n.zooms;c.score_count=s.count;true
+}
+priv fn cache_body(mut c:Transient,g:Graph,expected_route:u32,raw:kaspa.peerstream.Envelope)->Result<(),Error>{
+ if raw.payload_field!=2||raw.request_id!=0||raw.response_id!=expected_route{return .Err(.BodyRoute)}
+ let i=c.blocks.len();if i>=g.missing.len()||raw.payload.len()>MAX_CACHE_BYTES-c.bytes{return .Err(.Bounds)}
+ let .Some(b)=checked_cached_body(g.missing[i],raw.payload) else{return .Err(.Body)}
+ c.transactions+=b.count;c.bytes+=raw.payload.len();c.blocks.push(raw.payload.clone());.Ok(())
+}
+// The constructor remains private and is called only after the fresh
+// transport's OK trailers. Existing public Acquired is still evidence-only.
+priv fn finish_transient(c:Transient)->Result<Acquired,Error>{
+ let .Some(g)=c.graph else{return .Err(.Graph)};if c.blocks.len()!=g.missing.len()||!revalidate(c,g){return .Err(.Body)}
+ let body=cp(b"KBDBODY1");body.push_bytes(g.graph_pin);put64(mut body,g.missing.len())
+ for i in 0..c.blocks.len(){let .Some(b)=checked_cached_body(g.missing[i],c.blocks[i]) else{return .Err(.Body)};body.push_bytes(b.committed)}
+ .Ok(Acquired{graph:g.clone(),point:c.point.clone(),score_anchor:c.anchor.clone(),zoom:c.zooms,score_hashes:c.score_count,bodies:c.blocks.len(),transactions:c.transactions,batches:c.batches,body_pin:sha(body),blocks:c.blocks.clone()})
+}

@@ -1,0 +1,223 @@
+// Offline lifecycle review of exact pinned policy. Never changes original
+// Pool, authenticated UTXOs, acceptance, disk, or current mempool.
+namespace kaspa.mempool_validation
+@derive(Copy,Eq)
+pub enum LifeError{Bounds,Duplicate,Missing,Conflict,Cycle,InvalidPoint,WrongRoot,WrongRoster,WrongScope,Unsupported,Invariant}
+@derive(Copy,Eq)
+pub enum LifePriority{Low,High}
+@derive(Copy,Eq)
+pub struct LifePoint{pub id:[u8;32],pub index:u32}
+pub struct LifeEntry{pub id:[u8;32],pub inputs:Vec<LifePoint>,pub output_count:u64,pub added:u64,pub priority:LifePriority,pub fee:u64,pub mass:u64,pub bytes:u64}
+@derive(Copy)
+pub struct LifeMark{pub id:[u8;32],pub added:u64,pub priority:LifePriority}
+@derive(Copy)
+pub struct CacheEntry{pub id:[u8;32],pub added:u64}
+@derive(Copy)
+pub struct LifeClock{pub main_daa:u64,pub main_ms:u64,pub orphan_daa:u64,pub cache_daa:u64,pub cache_ms:u64}
+@derive(Copy)
+pub struct LifeConfig{pub main_age:u64,pub main_scan:u64,pub main_scan_ms:u64,pub orphan_age:u64,pub orphan_scan:u64,pub cache_age:u64,pub cache_scan:u64,pub cache_scan_ms:u64}
+pub struct LifecycleReview{
+ priv scope:PriorityScope,priv row:Option<u64>,priv root:Vec<u8>,priv main:Vec<LifeEntry>,priv orphans:Vec<LifeEntry>,priv cache:Vec<CacheEntry>,priv clock:LifeClock,priv config:LifeConfig
+}
+@derive(Copy,Eq)
+pub struct LifeEdge{pub parent:[u8;32],pub child:[u8;32]}
+pub struct LifeGraph{pub scope:PriorityScope,pub row:Option<u64>,pub root:Vec<u8>,pub main_ids:Vec<[u8;32]>,pub orphan_ids:Vec<[u8;32]>,pub cache_ids:Vec<[u8;32]>,pub frontier:Vec<[u8;32]>,pub main_edges:Vec<LifeEdge>,pub orphan_edges:Vec<LifeEdge>,pub orphan_waits_for_main:Vec<LifeEdge>,pub clock:LifeClock,pub current_admission:bool}
+pub struct LifeScan{priv next:LifecycleReview,pub main_scanned:bool,pub orphan_scanned:bool,pub cache_scanned:bool,pub main_expired:Vec<[u8;32]>,pub main_removed:Vec<[u8;32]>,pub orphans_removed:Vec<[u8;32]>,pub cache_removed:Vec<[u8;32]>}
+pub struct OrphanRoom{priv next:LifecycleReview,pub evicted:Vec<[u8;32]>,pub room:bool,pub disabled:bool}
+@derive(Copy,Eq)
+pub enum OrphanDecision{Inserted,Disabled,Full,Duplicate,Mass,DoubleSpend}
+pub struct OrphanInsertReview{priv next:LifecycleReview,pub decision:OrphanDecision,pub evicted:Vec<[u8;32]>}
+pub struct MainRoomReview{pub enough:bool,pub selected:Vec<[u8;32]>,pub removed:Vec<[u8;32]>,pub remaining:Vec<[u8;32]>,pub remaining_bytes:u64,pub scope:PriorityScope,pub current_admission:bool}
+pub fn life_scan_state(s:LifeScan)->LifecycleReview{s.next.clone()}
+pub fn orphan_room_state(s:OrphanRoom)->LifecycleReview{s.next.clone()}
+pub fn orphan_insert_state(s:OrphanInsertReview)->LifecycleReview{s.next.clone()}
+priv fn life_sat(x:u64,y:u64)->u64{if y>std.u64.MAX-x{std.u64.MAX}else{x+y}}
+pub fn source_life_defaults(target_ms:u64)->Option<LifeConfig>{
+ if target_ms==0||target_ms>1000{return .None}
+ .Some(LifeConfig{main_age:86400000/target_ms,main_scan:60000/target_ms,main_scan_ms:60000,orphan_age:60000/target_ms,orphan_scan:10000/target_ms,cache_age:120000/target_ms,cache_scan:10000/target_ms,cache_scan_ms:10000})
+}
+priv fn life_id_cmp(a:[u8;32],b:[u8;32])->std.Ordering{
+ for i in 0..32{if a[i]!=b[i]{return if a[i]<b[i]{.Less}else{.Greater}}};.Equal
+}
+priv fn life_ids(v:[LifeEntry])->Vec<[u8;32]>{let a:Vec<[u8;32]>=[];for x in v{a.push(x.id)};a.sort_by{a,b=>life_id_cmp(a,b)};move a}
+priv fn life_sort_ids(v:Vec<[u8;32]>)->Vec<[u8;32]>{let a=v.clone();a.sort_by{a,b=>life_id_cmp(a,b)};move a}
+priv fn life_find(v:[LifeEntry],id:[u8;32])->Option<LifeEntry>{for x in v{if x.id==id{return .Some(x.clone())}};.None}
+priv fn life_has(v:[LifeEntry],id:[u8;32])->bool{life_find(v,id).is_some()}
+priv fn life_parent(x:LifeEntry,id:[u8;32])->bool{for inpt in x.inputs{if inpt.id==id{return true}};false}
+priv fn life_edges(v:[LifeEntry],parents:[LifeEntry])->Vec<LifeEdge>{
+ let a:Vec<LifeEdge>=[];for id in life_ids(parents){for child in life_ids(v){let .Some(x)=life_find(v,child) else{continue};if life_parent(x,id){a.push(LifeEdge{parent:id,child:child})}}};move a
+}
+priv fn life_desc(v:[LifeEntry],id:[u8;32])->Vec<[u8;32]>{
+ // Original same-pool BFS starts only when the queried root is present.
+ if !life_has(v,id){return []}
+ let work:Vec<[u8;32]>=[id];let seen:Vec<[u8;32]>=[];let pos:u64=0
+ while pos<work.len(){let parent=work[pos];pos+=1;for t in v{if life_parent(t,parent)&&!seen.contains(t.id){seen.push(t.id);work.push(t.id)}}}
+ life_sort_ids(seen)
+}
+priv fn life_frontier(v:[LifeEntry])->Vec<LifeEntry>{
+ let a:Vec<LifeEntry>=[];for t in v{let chain=for x in v{if life_parent(t,x.id){break true}}else{false};if !chain{a.push(t.clone())}}
+ a.sort_by{a,b=>reference_weight_order(PriorityKey{id:a.id,fee:a.fee,mass:a.mass},PriorityKey{id:b.id,fee:b.fee,mass:b.mass}).unwrap_or(.Equal)}
+ move a
+}
+priv fn life_without(v:[LifeEntry],ids:[[u8;32]])->Vec<LifeEntry>{let a:Vec<LifeEntry>=[];for t in v{let found=for id in ids{if id==t.id{break true}}else{false};if !found{a.push(t.clone())}};move a}
+priv fn life_valid_entry(x:LifeEntry)->bool{
+ if x.inputs.len()==0||x.inputs.len()>16||x.output_count==0||x.output_count>16||x.mass==0||x.mass>1000000||x.fee>1000000000000000000u64||x.bytes>1000000000{return false}
+ let seen:Vec<LifePoint>=[];for k in x.inputs{if x.id==k.id||seen.contains(k){return false};seen.push(k)};true
+}
+priv fn life_validate(v:[LifeEntry])->Result<(),LifeError>{
+ if v.len()>65{return .Err(.Bounds)}
+ let ids:Vec<[u8;32]>=[];let spends:Vec<LifePoint>=[]
+ for t in v{
+  if !life_valid_entry(t){return .Err(.Bounds)}
+  if ids.contains(t.id){return .Err(.Duplicate)};ids.push(t.id)
+  for q in t.inputs{
+   if spends.contains(q){return .Err(.Conflict)};spends.push(q)
+   if life_find(v,q.id) is .Some(p){if q.index.to_u64()>=p.output_count{return .Err(.InvalidPoint)}}
+  }
+ }
+ for id in ids{if life_desc(v,id).contains(id){return .Err(.Cycle)}}
+ .Ok(())
+}
+priv fn life_make(scope:PriorityScope,row:Option<u64>,root:[u8],main:[LifeEntry],orphans:[LifeEntry],cache:[CacheEntry],clock:LifeClock,c:LifeConfig)->Result<LifecycleReview,LifeError>{
+ if main.len()>64||orphans.len()>64||cache.len()>64||c.main_scan==0||c.orphan_scan==0||c.cache_scan==0||c.main_scan_ms==0||c.cache_scan_ms==0{return .Err(.Bounds)}
+ life_validate(main)?;life_validate(orphans)?
+ let ids=life_ids(main);let oi=life_ids(orphans);let ci:Vec<[u8;32]>=[]
+ for x in oi{if ids.contains(x){return .Err(.Duplicate)}}
+ for x in cache{if ci.contains(x.id)||ids.contains(x.id)||oi.contains(x.id){return .Err(.Duplicate)};ci.push(x.id)}
+ for x in orphans{for q in x.inputs{if life_find(main,q.id) is .Some(p){if q.index.to_u64()>=p.output_count{return .Err(.InvalidPoint)}}}}
+ let a:Vec<LifeEntry>=[];let b:Vec<LifeEntry>=[];let k:Vec<CacheEntry>=[];for x in main{a.push(x.clone())};for x in orphans{b.push(x.clone())};for x in cache{k.push(x)}
+ .Ok(LifecycleReview{scope:scope,row:row,root:vb(root),main:move a,orphans:move b,cache:move k,clock:clock,config:c})
+}
+pub fn lifecycle_control(main:[LifeEntry],orphans:[LifeEntry],cache:[CacheEntry],clock:LifeClock,c:LifeConfig)->Result<LifecycleReview,LifeError>{life_make(.Control,.None,[],main,orphans,cache,clock,c)}
+// No fabricated timing/priority or byte estimate is archived as genuine.
+// Marks are explicit review controls over fully authenticated original IDs.
+// Archive output records use bytes=0, so Rust heap-byte capacity review is
+// unavailable for archive scope. Original Pool stays unchanged.
+priv fn archive_life_entry(c:Candidate,rank:Option<Rank>,m:LifeMark)->LifeEntry{
+ let inputs:Vec<LifePoint>=[];for x in c.tx.inputs{inputs.push(LifePoint{id:x.transaction_id,index:x.index})}
+ let mass=fee_mass(c.compute,c.transient);let fee:u64=0
+ if rank is .Some(k){mass=k.mass;fee=k.fee}
+ LifeEntry{id:c.id,inputs:move inputs,output_count:c.tx.outputs.len(),added:m.added,priority:m.priority,fee:fee,mass:mass,bytes:0}
+}
+pub fn lifecycle_archive(p:Pool,b:kaspa.historical_indexed.Bound,s:kaspa.utxo_availability.FullState,marks:[LifeMark],clock:LifeClock)->Result<LifecycleReview,LifeError>{
+ if !anchor_ok(b,s)||p.root!=kaspa.historical_indexed.root(b)||p.anchor_id!=kaspa.historical_indexed.block_id(b)||p.anchor_row!=kaspa.historical_indexed.at(b){return .Err(.WrongRoot)}
+ if marks.len()!=p.ready.len()+p.orphans.len()+p.accepted.len()||marks.len()>192{return .Err(.WrongRoster)}
+ let .Ok(f)=build_archive_priority(p,b,s) else{return .Err(.Invariant)}
+ let seen:Vec<[u8;32]>=[];let a:Vec<LifeEntry>=[];let o:Vec<LifeEntry>=[];let k:Vec<CacheEntry>=[]
+ let daa=kaspa.historical_indexed.daa(b)
+ for m in marks{
+  if seen.contains(m.id){return .Err(.Duplicate)};seen.push(m.id)
+  if m.added>daa{return .Err(.Bounds)}
+  if p.ready.get_cloned(vb(m.id)) is .Some(r){
+   let check=for x in f.items{if x.key.id==m.id&&x.key.fee==r.rank.fee&&x.key.mass==r.rank.mass{break true}}else{false}
+   if !check{return .Err(.Invariant)}
+   a.push(archive_life_entry(r.candidate,.Some(r.rank),m));continue
+  }
+  if p.orphans.get_cloned(vb(m.id)) is .Some(q){
+   let .Ok(c)=prepare(q.candidate.raw) else{return .Err(.Invariant)}
+   if c.id!=m.id||c.full!=q.candidate.full{return .Err(.Invariant)}
+   let missing:Vec<kaspa.utxo_availability.Key>=[]
+   for i in c.tx.inputs{let .Ok(v)=kaspa.utxo_availability.prove_presence(s,key(i)) else{return .Err(.Invariant)};if !v.authenticated_membership{if !v.authenticated_absence{return .Err(.Invariant)};missing.push(key(i))}}
+   if missing.len()==0||missing!=q.missing{return .Err(.Invariant)}
+   o.push(archive_life_entry(c,.None,m));continue
+  }
+  if p.accepted.contains(vb(m.id)){k.push(CacheEntry{id:m.id,added:m.added});continue}
+  return .Err(.WrongRoster)
+ }
+ let .Some(c)=source_life_defaults(1000) else{return .Err(.Invariant)}
+ life_make(.Archived,.Some(p.anchor_row),p.root,a,o,k,clock,c)
+}
+pub fn lifecycle_graph(s:LifecycleReview)->LifeGraph{
+ let ready:Vec<[u8;32]>=[];for x in life_frontier(s.main){ready.push(x.id)}
+ let cache:Vec<[u8;32]>=[];for x in s.cache{cache.push(x.id)}
+ LifeGraph{scope:s.scope,row:s.row,root:s.root.clone(),main_ids:life_ids(s.main),orphan_ids:life_ids(s.orphans),cache_ids:life_sort_ids(cache),frontier:move ready,main_edges:life_edges(s.main,s.main),orphan_edges:life_edges(s.orphans,s.orphans),orphan_waits_for_main:life_edges(s.orphans,s.main),clock:s.clock,current_admission:false}
+}
+pub fn lifecycle_scan(s:LifecycleReview,daa:u64,ms:u64)->LifeScan{
+ let n=s.clone();let c=s.config;let clk=s.clock
+ let oe=daa>=life_sat(clk.orphan_daa,c.orphan_scan)
+ let me=daa>=life_sat(clk.main_daa,c.main_scan)&&ms>=life_sat(clk.main_ms,c.main_scan_ms)
+ let ce=daa>=life_sat(clk.cache_daa,c.cache_scan)&&ms>=life_sat(clk.cache_ms,c.cache_scan_ms)
+ let o:Vec<[u8;32]>=[];let direct:Vec<[u8;32]>=[];let main:Vec<[u8;32]>=[];let ca:Vec<[u8;32]>=[];let retained:Vec<CacheEntry>=[]
+ if oe{
+  for x in s.orphans{if x.priority==LifePriority.Low&&daa>life_sat(x.added,c.orphan_age){o.push(x.id)}}
+  n.orphans=life_without(s.orphans,o);n.clock.orphan_daa=daa
+ }
+ if ce{
+  for x in s.cache{if daa>life_sat(x.added,c.cache_age){ca.push(x.id)}else{retained.push(x)}}
+  n.cache=move retained;n.clock.cache_daa=daa;n.clock.cache_ms=ms
+ }
+ if me{
+  for x in s.main{if x.priority==LifePriority.Low&&daa>life_sat(x.added,c.main_age){direct.push(x.id);if !main.contains(x.id){main.push(x.id)};for id in life_desc(s.main,x.id){if !main.contains(id){main.push(id)}}}}
+  // Rust main-expiry manager calls remove_redeemers=true. In the orphan
+  // pool, same-pool BFS starts only if that id is present there; disjoint
+  // pools mean external-main-parent orphans are not cascaded here.
+  n.main=life_without(s.main,main);n.clock.main_daa=daa;n.clock.main_ms=ms
+ }
+ LifeScan{next:move n,main_scanned:me,orphan_scanned:oe,cache_scanned:ce,main_expired:life_sort_ids(direct),main_removed:life_sort_ids(main),orphans_removed:life_sort_ids(o),cache_removed:life_sort_ids(ca)}
+}
+// Explicit iterator traversal order, not deterministic production HashMap
+// or random victim identity. Exact original first-low policy in that order.
+pub fn review_orphan_room(s:LifecycleReview,cap:u64,order:[[u8;32]])->Result<OrphanRoom,LifeError>{
+ if cap>500||order.len()!=s.orphans.len(){return .Err(.WrongRoster)}
+ let seen:Vec<[u8;32]>=[];for id in order{if seen.contains(id)||!life_has(s.orphans,id){return .Err(.WrongRoster)};seen.push(id)}
+ let n=s.clone();let ev:Vec<[u8;32]>=[]
+ if cap==0{return .Ok(OrphanRoom{next:move n,evicted:[],room:false,disabled:true})}
+ while n.orphans.len()+1>cap{
+  let victim:Option<[u8;32]>=for id in order{if life_find(n.orphans,id) is .Some(x){if x.priority==LifePriority.Low{break .Some(id)}}}else{.None}
+  let .Some(id)=victim else{return .Ok(OrphanRoom{next:move n,evicted:move ev,room:false,disabled:false})}
+  ev.push(id);n.orphans=life_without(n.orphans,[id])
+ }
+ .Ok(OrphanRoom{next:move n,evicted:move ev,room:true,disabled:false})
+}
+pub fn review_control_orphan_insert(s:LifecycleReview,x:LifeEntry,cap:u64,mass_limit:u64,order:[[u8;32]])->Result<OrphanInsertReview,LifeError>{
+ if s.scope!=PriorityScope.Control{return .Err(.WrongScope)}
+ if cap>64||mass_limit>1000000{return .Err(.Bounds)}
+ if cap==0{return .Ok(OrphanInsertReview{next:s.clone(),decision:.Disabled,evicted:[]})}
+ if !life_valid_entry(x){return .Err(.Bounds)}
+ if life_has(s.main,x.id){return .Err(.Conflict)}
+ if life_has(s.orphans,x.id){return .Ok(OrphanInsertReview{next:s.clone(),decision:.Duplicate,evicted:[]})}
+ if x.mass>mass_limit{return .Ok(OrphanInsertReview{next:s.clone(),decision:.Mass,evicted:[]})}
+ for t in s.orphans{for q in x.inputs{if t.inputs.contains(q){return .Ok(OrphanInsertReview{next:s.clone(),decision:.DoubleSpend,evicted:[]})}}}
+ // Validate coherent bounded graph before projection; no consensus claim.
+ let before=s.orphans.clone();before.push(x.clone());life_validate(before)?
+ for q in x.inputs{if life_find(s.main,q.id) is .Some(p){if q.index.to_u64()>=p.output_count{return .Err(.InvalidPoint)}}}
+ for t in s.cache{if x.id==t.id{return .Err(.Conflict)}}
+ let r=review_orphan_room(s,cap,order)?;let n=orphan_room_state(r)
+ if !r.room{return .Ok(OrphanInsertReview{next:move n,decision:.Full,evicted:r.evicted.clone()})}
+ n.orphans.push(x.clone())
+ .Ok(OrphanInsertReview{next:move n,decision:.Inserted,evicted:r.evicted.clone()})
+}
+priv fn life_bytes(v:[LifeEntry])->u64{let n:u64=0;for x in v{n+=x.bytes};n}
+// Original selection accounts for root bytes/count only in the preflight.
+// Caller removes each selected root and all descendants and stops early
+// once enough capacity exists. All estimated memory bytes are synthetic
+// supplied controls, not Rust heap memory inferred from archive wire length.
+pub fn review_control_main_room(s:LifecycleReview,pending:LifeEntry,count:u64,bytes:u64)->Result<MainRoomReview,LifeError>{
+ if s.scope!=PriorityScope.Control{return .Err(.WrongScope)}
+ if !life_valid_entry(pending)||pending.bytes==0||count==0||count>64||bytes==0||bytes>64000000000u64{return .Err(.Bounds)}
+ if life_has(s.main,pending.id)||life_has(s.orphans,pending.id){return .Err(.Duplicate)}
+ for x in s.cache{if x.id==pending.id{return .Err(.Conflict)}}
+ for t in s.main{if t.bytes==0{return .Err(.Bounds)};for q in pending.inputs{if t.inputs.contains(q){return .Err(.Conflict)}}}
+ let all=s.main.clone();all.push(pending.clone());life_validate(all)?
+ let total=life_bytes(s.main);let selected:Vec<[u8;32]>=[];let removed:Vec<[u8;32]>=[];let remainder=s.main.clone()
+ let ok=s.main.len()<count&&total+pending.bytes<=bytes
+ if !ok{
+  let rate=pending.fee.to_f64()/pending.mass.to_f64();let chosen_bytes:u64=0
+  for t in life_frontier(s.main){
+   if t.priority!=LifePriority.Low{continue}
+   let redeemers=life_desc(s.main,t.id);redeemers.push(t.id)
+   let protect=for x in pending.inputs{if redeemers.contains(x.id){break true}}else{false}
+   if protect{continue}
+   if t.fee.to_f64()/t.mass.to_f64()>rate{break}
+   selected.push(t.id);chosen_bytes+=t.bytes
+   if s.main.len()+1-selected.len()<=count&&total+pending.bytes-chosen_bytes<=bytes{ok=true;break}
+  }
+ }
+ if ok{
+  for id in selected{
+   if life_has(remainder,id){let gone=life_desc(remainder,id);gone.push(id);for x in gone{if !removed.contains(x){removed.push(x)}};remainder=life_without(remainder,gone)}
+   if remainder.len()<count&&life_bytes(remainder)+pending.bytes<=bytes{break}
+  }
+ }else{selected.clear()}
+ .Ok(MainRoomReview{enough:ok,selected:move selected,removed:life_sort_ids(removed),remaining:life_ids(remainder),remaining_bytes:life_bytes(remainder),scope:.Control,current_admission:false})
+}

@@ -1,0 +1,156 @@
+// Recorded candidate evidence only. This cannot issue the actual live
+// Acquired type, ArchiveProof, consensus validity or current-state authority.
+namespace kaspa.archive_dynamic
+pub const CANDIDATE_EVENTS:u64=512
+pub const CANDIDATE_BYTES:u64=4194304
+pub const CANDIDATE_BATCH:u64=32
+@derive(Copy,Eq) pub enum CandidateError{Local,Bounds,Order,Binding,Malformed,Graph,Body,Terminal,Path,Missing,Corrupt,Stale,Existing,CommitUnknown,Authority}
+@derive(Copy,Eq) pub enum CandidatePhase{Locator,Score,Headers,Bodies,Complete}
+pub struct Observation{pub incoming:bool,pub raw:Vec<u8>}
+pub struct CandidateEdge{pub incoming:bool,pub object:Vec<u8>,pub length:u64,pub request_ordinal:u64,pub field:u32,pub route:u32}
+pub struct CandidateReport{
+ pub source:Vec<u8>,pub phase:CandidatePhase,pub events:u64,pub raw_bytes:u64,pub point:Vec<u8>,pub high:Vec<u8>,pub low:Vec<u8>,pub score_anchor:Vec<u8>,
+ pub zooms:u64,pub score_hashes:u64,pub headers:u64,pub header_frames:u64,pub echo:u64,pub missing:u64,pub graph_pin:Vec<u8>,
+ pub bodies:u64,pub transactions:u64,pub batches:u64,pub body_prefix_pin:Vec<u8>,pub batch_end:u64,pub pending_send:Option<Vec<u8>>,pub pending_route:u32,pub last_request:Option<u64>,
+ pub transcript_pin:Vec<u8>,pub report_pin:Vec<u8>,pub structural_ancestry_complete:bool,pub actual_live_receive_claim:bool,pub archival_only:bool,pub current_admission:bool,pub archival_state_applied:bool
+}
+pub struct CandidatePrefix{
+ priv local:Local,priv phase:CandidatePhase,priv pending:Option<Vec<u8>>,priv last:Option<u64>,priv route:u32,
+ priv point:Vec<u8>,priv high:Vec<u8>,priv low:Vec<u8>,priv score_anchor:Vec<u8>,priv zooms:u64,priv zoom_cap:u64,priv zoom_known:Vec<u8>,priv zoom_unknown:Vec<u8>,priv zoom_seen:Vec<Vec<u8>>,priv score_hashes:u64,
+ priv headers:Vec<Node>,priv header_frames:u64,priv graph:Option<Graph>,priv blocks:Vec<Vec<u8>>,priv transactions:u64,priv batches:u64,priv batch_end:u64,priv body_commit:Vec<u8>,
+ priv edges:Vec<CandidateEdge>,priv raw_bytes:u64
+}
+priv fn c_zero()->Vec<u8>{Vec.filled(32,0u8)}
+priv fn c_le(mut b:Vec<u8>,n:u64,w:u64){for i in 0..w{b.push(((n>>(8*i))&255).to_u8())}}
+priv fn c_phase(x:CandidatePhase)->u8{match x{.Locator=>0,.Score=>1,.Headers=>2,.Bodies=>3,.Complete=>4}}
+priv fn c_object(b:[u8])->Vec<u8>{let a=cp(b"KBDOB001");c_le(mut a,b.len(),4);a.push_bytes(b);move a}
+priv fn c_edge(e:CandidateEdge)->Vec<u8>{
+ let a:Vec<u8>=[if e.incoming{1}else{0}];a.push_bytes(e.object);c_le(mut a,e.length,4);put64(mut a,e.request_ordinal);c_le(mut a,e.field.to_u64(),4);c_le(mut a,e.route.to_u64(),4);move a
+}
+priv fn c_transcript(s:CandidatePrefix)->Vec<u8>{let a=cp(b"KBDTR001");a.push_bytes(s.local.source);for e in s.edges{a.push_bytes(c_edge(e))};sha(a)}
+priv fn c_set_request(mut s:CandidatePrefix,f:u32,route:u32,payload:[u8])->Result<(),CandidateError>{
+ let .Some(raw)=kaspa.archive_on_demand.encode(f,route,0,payload) else{return .Err(.Malformed)}
+ s.pending=.Some(move raw);s.route=route;.Ok(())
+}
+pub fn candidate_begin(l:Local)->Result<CandidatePrefix,CandidateError>{
+ let z=c_zero()
+ let s=CandidatePrefix{local:l.clone(),phase:.Locator,pending:.None,last:.None,route:0,point:z.clone(),high:z.clone(),low:z.clone(),score_anchor:z.clone(),zooms:0,zoom_cap:0,zoom_known:z.clone(),zoom_unknown:z.clone(),zoom_seen:[],score_hashes:0,headers:[],header_frames:0,graph:.None,blocks:[],transactions:0,batches:0,batch_end:0,body_commit:[],edges:[],raw_bytes:0}
+ c_set_request(mut s,53,0,[])?;.Ok(move s)
+}
+priv fn c_zoom(mut s:CandidatePrefix,h:[Vec<u8>])->Result<(),CandidateError>{
+ if s.zooms>=s.zoom_cap{return .Err(.Bounds)}
+ let .Ok(x)=intersection(s.local,h) else{return .Err(.Graph)}
+ let .Some(u)=x.unknown else{return .Err(.Graph)};let req=hash_pair(x.known,u)
+ if s.zoom_seen.contains(req){return .Err(.Order)}
+ s.zoom_seen.push(req.clone());s.zoom_known=x.known.clone();s.zoom_unknown=u.clone()
+ c_set_request(mut s,53,0,req)
+}
+priv fn c_locator(mut s:CandidatePrefix,m:kaspa.peerstream.Envelope)->Result<(),CandidateError>{
+ if m.payload_field!=54||m.request_id!=0||m.response_id!=0{return .Err(.Order)}
+ let .Some(h)=kaspa.archive_on_demand.decode_locator(m.payload) else{return .Err(.Malformed)}
+ if h.len()<2||h.len()>64{return .Err(.Bounds)}
+ if s.high==c_zero(){
+  let high=h[0].clone();let point=h[h.len()-1].clone()
+  if point!=s.local.point||!all_known(s.local,point)||all_known(s.local,high){return .Err(.Graph)}
+  s.high=move high;s.point=move point;s.zoom_cap=h.len()*2
+  return c_zoom(mut s,h)
+ }
+ if h[0]!=s.zoom_unknown||h[h.len()-1]!=s.zoom_known{return .Err(.Binding)}
+ let .Ok(y)=intersection(s.local,h) else{return .Err(.Graph)}
+ s.zooms+=1
+ if h.len()==2{
+  if y.known!=s.zoom_known||y.unknown!=.Some(s.zoom_unknown.clone()){return .Err(.Binding)}
+  s.low=s.zoom_known.clone();s.phase=.Score
+  let b:Vec<u8>=[];hash_field(mut b,1,s.high);return c_set_request(mut s,46,801,b)
+ }
+ c_zoom(mut s,h)
+}
+priv fn c_score(mut s:CandidatePrefix,m:kaspa.peerstream.Envelope)->Result<(),CandidateError>{
+ if m.payload_field!=5||m.request_id!=0||m.response_id!=801{return .Err(.Order)}
+ let .Some(v)=kaspa.archive_on_demand.decode_locator(m.payload) else{return .Err(.Malformed)}
+ if v.len()==0||v.len()>64||v[0]!=s.high||v[v.len()-1]!=s.point{return .Err(.Binding)}
+ let anchor:Option<Vec<u8>>=.None
+ for i in 0..v.len(){let x=v[v.len()-1-i];if all_known(s.local,x){anchor=.Some(x.clone());break}}
+ let .Some(a)=anchor else{return .Err(.Graph)}
+ s.score_anchor=move a;s.score_hashes=v.len();s.phase=.Headers;c_set_request(mut s,45,0,hash_pair(s.low,s.high))
+}
+priv fn c_next_body(mut s:CandidatePrefix)->Result<(),CandidateError>{
+ let .Some(g)=s.graph else{return .Err(.Graph)}
+ let p=s.blocks.len()
+ if p==g.missing.len(){s.phase=.Complete;s.route=0;s.pending=.None;return .Ok(())}
+ if s.batches>=16||p>g.missing.len(){return .Err(.Bounds)}
+ s.batch_end=if g.missing.len()-p>8{p+8}else{g.missing.len()}
+ let b:Vec<u8>=[];for i in p..s.batch_end{hash_field(mut b,1,g.missing[i].id)}
+ c_set_request(mut s,10,802u32+s.batches.to_u32(),b)
+}
+priv fn c_headers(mut s:CandidatePrefix,m:kaspa.peerstream.Envelope)->Result<(),CandidateError>{
+ if m.request_id!=0||m.response_id!=0||s.header_frames>=12{return .Err(.Order)}
+ s.header_frames+=1
+ if m.payload_field==43{
+  if m.payload.len()!=0{return .Err(.Malformed)}
+  let .Ok(g)=build_graph(s.local,s.headers,s.low,s.high) else{return .Err(.Graph)}
+  s.body_commit=cp(b"KBDBODY1");s.body_commit.push_bytes(g.graph_pin);put64(mut s.body_commit,g.missing.len())
+  s.graph=.Some(g);s.phase=.Bodies;return c_next_body(mut s)
+ }
+ if m.payload_field!=41{return .Err(.Order)}
+ let .Some(w)=kaspa.peerheader.decode_headers_chunk(m.payload) else{return .Err(.Malformed)}
+ if w.len()==0||w.len()>24||w.len()>MAX_HEADERS-s.headers.len(){return .Err(.Bounds)}
+ for h in w{
+  let .Some(v)=node(h.hash,h.canonical) else{return .Err(.Graph)}
+  if known_index(s.headers,v.id).is_some(){return .Err(.Graph)}
+  if known_index(s.local.nodes,v.id) is .Some(i){if v.canonical!=s.local.nodes[i].canonical||v.parents!=s.local.nodes[i].parents{return .Err(.Graph)}}
+  s.headers.push(v)
+ }
+ c_set_request(mut s,42,0,[])
+}
+priv fn c_body(mut s:CandidatePrefix,m:kaspa.peerstream.Envelope)->Result<(),CandidateError>{
+ if s.batches==0||m.payload_field!=2||m.request_id!=0||m.response_id!=801u32+s.batches.to_u32()||s.blocks.len()>=s.batch_end{return .Err(.Order)}
+ let .Some(g)=s.graph else{return .Err(.Graph)};let at=s.blocks.len()
+ if at>=g.missing.len(){return .Err(.Bounds)}
+ let .Some(w)=kaspa.peerblockbody.decode_block(m.payload) else{return .Err(.Body)};let e=g.missing[at]
+ if w.header.hash!=e.id||w.header.canonical!=e.canonical||w.body.hash_merkle_root!=w.header.header.hash_merkle_root||w.body.transactions.len()==0{return .Err(.Body)}
+ if w.body.transactions.len()>CANDIDATE_EVENTS*128-s.transactions{return .Err(.Bounds)}
+ s.transactions+=w.body.transactions.len();s.body_commit.push_bytes(e.id)
+ for t in w.body.transactions{s.body_commit.push_bytes(t.id);s.body_commit.push_bytes(t.full_hash)}
+ s.blocks.push(m.payload.clone())
+ if s.blocks.len()==s.batch_end{return c_next_body(mut s)}
+ .Ok(())
+}
+// Transactional in-memory append: original sealed prefix remains unchanged
+// upon any malformed observation. No caller-supplied state/route/authority.
+pub fn candidate_observe(v:CandidatePrefix,o:Observation)->Result<CandidatePrefix,CandidateError>{
+ let s=v.clone()
+ if s.phase==.Complete{return .Err(.Terminal)}
+ if s.edges.len()>=CANDIDATE_EVENTS||o.raw.len()==0||o.raw.len()>kaspa.archive_on_demand.LIMIT||o.raw.len()>CANDIDATE_BYTES-s.raw_bytes{return .Err(.Bounds)}
+ let .Some(m)=kaspa.archive_on_demand.decode(o.raw) else{return .Err(.Malformed)}
+ if kaspa.archive_on_demand.encode(m.payload_field,m.request_id,m.response_id,m.payload)!=.Some(o.raw.clone()){return .Err(.Malformed)}
+ let ordinal=s.edges.len();let request:u64=0
+ if !o.incoming{
+  if s.pending!=.Some(o.raw.clone())||m.response_id!=0||m.request_id!=s.route{return .Err(.Order)}
+  request=ordinal;s.last=.Some(ordinal);s.pending=.None
+  if s.phase==.Bodies{if m.payload_field!=10||s.batches>=16{return .Err(.Order)};s.batches+=1}
+ }else{
+  if s.pending.is_some()||m.request_id!=0||m.response_id!=s.route{return .Err(.Order)}
+  let .Some(r)=s.last else{return .Err(.Order)};request=r
+  let result:Result<(),CandidateError>=match s.phase{.Locator=>c_locator(mut s,m),.Score=>c_score(mut s,m),.Headers=>c_headers(mut s,m),.Bodies=>c_body(mut s,m),.Complete=>.Err(.Terminal)}
+  result?
+ }
+ s.edges.push(CandidateEdge{incoming:o.incoming,object:sha(c_object(o.raw)),length:o.raw.len(),request_ordinal:request,field:m.payload_field,route:if o.incoming{m.response_id}else{m.request_id}})
+ s.raw_bytes+=o.raw.len();.Ok(move s)
+}
+pub fn candidate_report(s:CandidatePrefix)->CandidateReport{
+ let g=s.graph;let closed=g.is_some()
+ let (echo,missing,pin)=if g is .Some(x){(x.known_echo,x.missing.len(),x.graph_pin.clone())}else{(0u64,0u64,c_zero())}
+ let body=if closed{sha(s.body_commit)}else{c_zero()};let transcript=c_transcript(s)
+ let a=cp(b"KBDSUM01");a.push(c_phase(s.phase));a.push_bytes(s.local.source);a.push_bytes(transcript)
+ for x in [s.point.clone(),s.high.clone(),s.low.clone(),s.score_anchor.clone(),pin.clone(),body.clone()]{a.push_bytes(x)}
+ for x in [s.edges.len(),s.raw_bytes,s.zooms,s.score_hashes,s.headers.len(),s.header_frames,echo,missing,s.blocks.len(),s.transactions,s.batches,s.batch_end,s.route.to_u64()]{put64(mut a,x)}
+ a.push(if s.pending.is_some(){1}else{0});if s.pending is .Some(raw){a.push_bytes(sha(raw))}else{a.push_bytes(c_zero())}
+ put64(mut a,if s.last is .Some(x){x}else{std.u64.MAX})
+ CandidateReport{source:s.local.source.clone(),phase:s.phase,events:s.edges.len(),raw_bytes:s.raw_bytes,point:s.point.clone(),high:s.high.clone(),low:s.low.clone(),score_anchor:s.score_anchor.clone(),zooms:s.zooms,score_hashes:s.score_hashes,headers:s.headers.len(),header_frames:s.header_frames,echo:echo,missing:missing,graph_pin:move pin,bodies:s.blocks.len(),transactions:s.transactions,batches:s.batches,body_prefix_pin:move body,batch_end:s.batch_end,pending_send:s.pending.clone(),pending_route:s.route,last_request:s.last,transcript_pin:move transcript,report_pin:sha(a),structural_ancestry_complete:closed,actual_live_receive_claim:false,archival_only:true,current_admission:false,archival_state_applied:false}
+}
+pub fn candidate_edges(s:CandidatePrefix)->Vec<CandidateEdge>{s.edges.clone()}
+pub fn candidate_header(s:CandidatePrefix,i:u64)->Option<Vec<u8>>{if i>=s.headers.len(){return .None};.Some(s.headers[i].canonical.clone())}
+pub fn candidate_block(s:CandidatePrefix,i:u64)->Option<Vec<u8>>{if i>=s.blocks.len(){return .None};.Some(s.blocks[i].clone())}
+pub struct CandidateCurrent{priv impossible:Vec<u8>}
+pub fn candidate_request_current(_s:CandidatePrefix)->Result<CandidateCurrent,CandidateError>{.Err(.Authority)}

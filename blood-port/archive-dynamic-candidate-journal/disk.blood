@@ -1,0 +1,165 @@
+// Immutable event objects + bounded delta manifests + one stable active
+// pointer. Same Fs stable/write and nofollow primitives as prior compact
+// evidence store, with no alternate UTXO/active consensus database.
+namespace kaspa.archive_dynamic
+pub const CANDIDATE_GENERATIONS:u64=64
+pub const CANDIDATE_MANIFEST:u64=1898
+priv struct CManifest{revision:u64,source:Vec<u8>,previous:Vec<u8>,start:u64,end:u64,raw_bytes:u64,transcript:Vec<u8>,summary:Vec<u8>,edges:Vec<CandidateEdge>}
+pub struct CandidateGeneration{pub revision:u64,pub digest:Vec<u8>,pub previous:Vec<u8>,pub report:CandidateReport}
+pub struct CandidateView{priv prefix:str,priv state:CandidatePrefix,priv generation:CandidateGeneration,priv history:Vec<CandidateGeneration>}
+pub struct CandidatePlan{priv manifest:CManifest,priv bytes:Vec<u8>,priv observations:Vec<Observation>,priv old:Vec<u8>}
+priv fn c_path(prefix:str,tag:str,id:[u8])->Option<str>{
+ if prefix.len()==0||prefix.len()>1800||(id.len()!=0&&id.len()!=32){return .None}
+ let b=std.bytes.Bytes.new();for i in 0..prefix.len(){let c=prefix.byte(i);if c==0{return .None};b.push_byte(c)}
+ b.push_byte(45);for i in 0..tag.len(){b.push_byte(tag.byte(i))}
+ let digits="0123456789abcdef";for x in id{b.push_byte(digits.byte((x>>4).to_u64()));b.push_byte(digits.byte((x&15).to_u64()))}
+ try{.Some(b.to_str()?)}catch{std.Malformed{..}=>.None}
+}
+priv fn c_read(p:str,n:u64)->Result<Vec<u8>,CandidateError> needs {std.sys.Fs}{
+ let .Ok(v)=try std.sys.Fs.read_regular_bounded_nofollow(p,n) else{return .Err(.Missing)};.Ok(cp(v.view_of()))
+}
+priv fn c_exists(p:str)->Result<bool,CandidateError> needs {std.sys.Fs}{
+ let s=try std.sys.Fs.lstat(p);if s is .Ok{return .Ok(true)};if s is .Err(e){if e.kind is .NotFound{return .Ok(false)}};.Err(.Path)
+}
+priv fn c_stable(p:str,b:[u8])->Result<(),CandidateError> needs {std.sys.Fs}{
+ if (try std.sys.Fs.write_durable(p,cp(b),std.os.SyncMode.Stable)) is .Err{return .Err(.CommitUnknown)}
+ let x=c_read(p,b.len())?;if x!=b{return .Err(.CommitUnknown)};.Ok(())
+}
+priv fn c_immutable(p:str,b:[u8])->Result<(),CandidateError> needs {std.sys.Fs}{
+ if c_exists(p)?{let x=c_read(p,b.len())?;if x!=b{return .Err(.Existing)};return .Ok(())}
+ c_stable(p,b)
+}
+priv fn c_pointer(d:[u8])->Vec<u8>{let a=cp(b"KBDPTR01");a.push_bytes(d);a.push_bytes(sha(a));move a}
+priv fn c_active(prefix:str)->Result<Option<Vec<u8>>,CandidateError> needs {std.sys.Fs}{
+ let .Some(p)=c_path(prefix,"candidate-active",[]) else{return .Err(.Path)}
+ if !c_exists(p)?{return .Ok(.None)}
+ let b=c_read(p,72)?;if b.len()!=72||b[0..8]!=b"KBDPTR01"||sha(b[0..40])!=b[40..72]||b[8..40]==c_zero(){return .Err(.Corrupt)}
+ .Ok(.Some(cp(b[8..40])))
+}
+priv fn c_manifest(m:CManifest)->Vec<u8>{
+ let b=cp(b"KBDGEN01");put64(mut b,m.revision);b.push_bytes(m.source);b.push_bytes(m.previous)
+ for n in [m.start,m.end,m.raw_bytes]{put64(mut b,n)};b.push_bytes(m.transcript);b.push_bytes(m.summary);c_le(mut b,m.edges.len(),2)
+ for e in m.edges{b.push_bytes(c_edge(e))}
+ b.push_bytes(sha(b));move b
+}
+priv fn c_parse(b:[u8])->Option<CManifest>{
+ if b.len()<202||b.len()>CANDIDATE_MANIFEST||b[0..8]!=b"KBDGEN01"||sha(b[0..b.len()-32])!=b[b.len()-32..b.len()]{return .None}
+ let rev=num(b,8,8)?;let begin=num(b,80,8)?;let end=num(b,88,8)?;let size=num(b,96,8)?;let n=num(b,168,2)?
+ let source=cp(b[16..48]);let prev=cp(b[48..80])
+ if rev>=CANDIDATE_GENERATIONS||source==c_zero()||end>CANDIDATE_EVENTS||begin>end||size>CANDIDATE_BYTES||n>CANDIDATE_BATCH||end-begin!=n||b.len()!=202+53*n{return .None}
+ if rev==0{if prev!=c_zero()||begin!=0||end!=0||n!=0||size!=0{return .None}}else if prev==c_zero()||n==0{return .None}
+ let edges:Vec<CandidateEdge>=[]
+ for i in 0..n{
+  let p=170+i*53;let d=b[p];let obj=cp(b[p+1..p+33]);let len=num(b,p+33,4)?;let req=num(b,p+37,8)?;let f=num(b,p+45,4)?;let route=num(b,p+49,4)?
+  if d>1||obj==c_zero()||len==0||len>kaspa.archive_on_demand.LIMIT||req>begin+i||(d==0&&req!=begin+i)||(d==1&&req==begin+i)||f==0{return .None}
+  edges.push(CandidateEdge{incoming:d==1,object:move obj,length:len,request_ordinal:req,field:f.to_u32(),route:route.to_u32()})
+ }
+ .Some(CManifest{revision:rev,source:move source,previous:move prev,start:begin,end:end,raw_bytes:size,transcript:cp(b[104..136]),summary:cp(b[136..168]),edges:move edges})
+}
+priv fn c_generation(prefix:str,d:[u8])->Result<CManifest,CandidateError> needs {std.sys.Fs}{
+ if d.len()!=32||d==c_zero(){return .Err(.Binding)}
+ let .Some(p)=c_path(prefix,"candidate-manifest-",d) else{return .Err(.Path)}
+ let b=c_read(p,CANDIDATE_MANIFEST)?;if sha(b)!=d{return .Err(.Corrupt)}
+ let .Some(m)=c_parse(b) else{return .Err(.Corrupt)};if c_manifest(m)!=b{return .Err(.Corrupt)};.Ok(move m)
+}
+priv fn c_event(prefix:str,e:CandidateEdge)->Result<Observation,CandidateError> needs {std.sys.Fs}{
+ let .Some(p)=c_path(prefix,"candidate-object-",e.object) else{return .Err(.Path)}
+ let b=c_read(p,e.length+12)?
+ if b.len()!=e.length+12||sha(b)!=e.object||b[0..8]!=b"KBDOB001"||num(b,8,4)!=.Some(e.length){return .Err(.Corrupt)}
+ .Ok(Observation{incoming:e.incoming,raw:cp(b[12..b.len()])})
+}
+priv fn c_load(prefix:str,l:Local,d:[u8])->Result<CandidateView,CandidateError> needs {std.sys.Fs}{
+ let digest=cp(d);let gens:Vec<CManifest>=[];let pins:Vec<Vec<u8>>=[]
+ for _ in 0..CANDIDATE_GENERATIONS{
+  let m=c_generation(prefix,digest)?
+  if m.source!=l.source{return .Err(.Binding)}
+  if gens.len()>0{let child=gens[gens.len()-1];if child.revision!=m.revision+1||child.start!=m.end||child.raw_bytes<m.raw_bytes{return .Err(.Corrupt)}}
+  pins.push(digest.clone());gens.push(m.clone())
+  if m.revision==0{break};digest=m.previous.clone()
+ }
+ if gens.len()==0||gens[gens.len()-1].revision!=0{return .Err(.Corrupt)}
+ let s=candidate_begin(l)?;let history:Vec<CandidateGeneration>=[]
+ for i in 0..gens.len(){
+  let at=gens.len()-1-i;let m=gens[at];let p=pins[at]
+  if m.start!=s.edges.len()||m.revision!=i{return .Err(.Corrupt)}
+  for e in m.edges{
+   let obs=c_event(prefix,e)?;s=candidate_observe(s,obs)?
+   if c_edge(e)!=c_edge(s.edges[s.edges.len()-1]){return .Err(.Binding)}
+  }
+  let r=candidate_report(s)
+  if r.events!=m.end||r.raw_bytes!=m.raw_bytes||r.transcript_pin!=m.transcript||r.report_pin!=m.summary||r.source!=m.source{return .Err(.Binding)}
+  history.push(CandidateGeneration{revision:m.revision,digest:p.clone(),previous:m.previous.clone(),report:move r})
+ }
+ .Ok(CandidateView{prefix:prefix.clone(),state:move s,generation:history[history.len()-1].clone(),history:move history})
+}
+pub fn candidate_reopen(prefix:str,l:Local,expected:[u8])->Result<CandidateView,CandidateError> needs {std.sys.Fs}{
+ let .Some(d)=c_active(prefix)? else{return .Err(.Missing)}
+ if d!=expected{return .Err(.Stale)}
+ let v=c_load(prefix,l,d)?
+ if c_active(prefix)?!=.Some(d){return .Err(.Stale)};.Ok(move v)
+}
+pub fn candidate_view_generation(v:CandidateView)->CandidateGeneration{v.generation.clone()}
+pub fn candidate_view_history(v:CandidateView)->Vec<CandidateGeneration>{v.history.clone()}
+pub fn candidate_view_prefix(v:CandidateView)->CandidatePrefix{v.state.clone()}
+priv fn c_plan(v:CandidatePrefix,rev:u64,previous:[u8],obs:[Observation])->Result<CandidatePlan,CandidateError>{
+ if rev>=CANDIDATE_GENERATIONS||obs.len()>CANDIDATE_BATCH||(rev==0)!=(obs.len()==0){return .Err(.Bounds)}
+ let s=v.clone();let start=s.edges.len();let observations:Vec<Observation>=[]
+ for x in obs{s=candidate_observe(s,x)?;observations.push(x.clone())}
+ let r=candidate_report(s);let refs:Vec<CandidateEdge>=[];for i in start..s.edges.len(){refs.push(s.edges[i].clone())}
+ let m=CManifest{revision:rev,source:r.source,previous:cp(previous),start:start,end:r.events,raw_bytes:r.raw_bytes,transcript:r.transcript_pin,summary:r.report_pin,edges:move refs}
+ let b=c_manifest(m)
+ if c_parse(b).is_none(){return .Err(.Binding)}
+ .Ok(CandidatePlan{manifest:move m,bytes:move b,observations:move observations,old:cp(previous)})
+}
+pub fn candidate_plan_digest(p:CandidatePlan)->Vec<u8>{sha(p.bytes)}
+pub fn candidate_prepare(prefix:str,l:Local,previous:[u8],obs:[Observation])->Result<CandidatePlan,CandidateError> needs {std.sys.Fs}{
+ if previous.len()!=32||obs.len()==0{return .Err(.Bounds)}
+ let .Some(d)=c_active(prefix)? else{return .Err(.Missing)}
+ let active=c_load(prefix,l,d)?
+ if d==previous{return c_plan(active.state,active.generation.revision+1,previous,obs)}
+ // Exact one-generation idempotent retry. No replacement of older history.
+ if active.generation.previous!=previous||active.generation.revision==0{return .Err(.Stale)}
+ let old=c_load(prefix,l,previous)?;let p=c_plan(old.state,old.generation.revision+1,previous,obs)?
+ if sha(p.bytes)!=d{return .Err(.Stale)};.Ok(move p)
+}
+priv fn c_stage(prefix:str,p:CandidatePlan,n:u64,complete:bool)->Result<(),CandidateError> needs {std.sys.Fs}{
+ if n>p.observations.len()||(complete&&n!=p.observations.len()){return .Err(.Bounds)}
+ for i in 0..n{
+  let b=c_object(p.observations[i].raw);let e=p.manifest.edges[i]
+  if sha(b)!=e.object{return .Err(.Binding)}
+  let .Some(f)=c_path(prefix,"candidate-object-",e.object) else{return .Err(.Path)}
+  c_immutable(f,b)?
+ }
+ if complete{
+  let .Some(f)=c_path(prefix,"candidate-manifest-",sha(p.bytes)) else{return .Err(.Path)}
+  c_immutable(f,p.bytes)?
+ }
+ .Ok(())
+}
+pub fn candidate_stage(prefix:str,p:CandidatePlan,n:u64,complete:bool)->Result<(),CandidateError> needs {std.sys.Fs}{
+ if p.manifest.revision==0||c_active(prefix)?!=.Some(p.old.clone()){return .Err(.Stale)}
+ c_stage(prefix,p,n,complete)
+}
+priv fn c_publish(prefix:str,l:Local,p:CandidatePlan)->Result<CandidateView,CandidateError> needs {std.sys.Fs}{
+ c_stage(prefix,p,p.observations.len(),true)?
+ let d=sha(p.bytes);let v=c_load(prefix,l,d)?
+ if v.generation.digest!=d||v.generation.report.report_pin!=p.manifest.summary{return .Err(.Binding)}
+ let actual=c_active(prefix)?
+ if (p.manifest.revision==0&&actual.is_some())||(p.manifest.revision>0&&actual!=.Some(p.old.clone())){return .Err(.Stale)}
+ let .Some(f)=c_path(prefix,"candidate-active",[]) else{return .Err(.Path)}
+ c_stable(f,c_pointer(d))?;candidate_reopen(prefix,l,d)
+}
+pub fn candidate_initialize(prefix:str,l:Local)->Result<CandidateView,CandidateError> needs {std.sys.Fs}{
+ let s=candidate_begin(l)?;let p=c_plan(s,0,c_zero(),[])?
+ if c_active(prefix)? is .Some(d){if d!=sha(p.bytes){return .Err(.Existing)};return candidate_reopen(prefix,l,d)}
+ c_publish(prefix,l,p)
+}
+pub fn candidate_commit(prefix:str,l:Local,p:CandidatePlan)->Result<CandidateView,CandidateError> needs {std.sys.Fs}{
+ if p.manifest.revision==0||p.manifest.source!=l.source{return .Err(.Authority)}
+ let d=sha(p.bytes);let .Some(old)=c_active(prefix)? else{return .Err(.Missing)}
+ if old==d{return candidate_reopen(prefix,l,d)}
+ if old!=p.old{return .Err(.Stale)}
+ let v=candidate_reopen(prefix,l,old)?;let check=c_plan(v.state,v.generation.revision+1,old,p.observations)?
+ if check.bytes!=p.bytes{return .Err(.Binding)}
+ c_publish(prefix,l,p)
+}

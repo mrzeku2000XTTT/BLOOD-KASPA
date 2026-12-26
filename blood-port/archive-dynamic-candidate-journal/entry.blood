@@ -1,0 +1,63 @@
+// Local recorded candidate journal CLI. No sockets, state or live admission.
+namespace kaspa.archive_dynamic
+priv fn c_hex(x:[u8])->str{let b=std.text.Builder.new();for v in x{b.push_hex(v.to_u64(),2,.Lower)};b.finish()}
+priv fn c_q(x:[u8])->str{"\"${c_hex(x)}\""}
+priv fn c_unhex(x:str)->Option<Vec<u8>>{
+ if x.len()!=64{return .None};let b:Vec<u8>=[]
+ for i in 0..32{let a=x.byte(i*2);let c=x.byte(i*2+1);let n=if a>=48&&a<=57{a-48}else if a>=97&&a<=102{a-87}else{return .None};let m=if c>=48&&c<=57{c-48}else if c>=97&&c<=102{c-87}else{return .None};b.push(n*16+m)}
+ .Some(move b)
+}
+priv fn c_obs(raw:[u8])->Option<Vec<Observation>>{
+ if raw.len()<16||raw.len()>CANDIDATE_BYTES+CANDIDATE_BATCH*5+10||raw[0..8]!=b"KBDOBS01"{return .None}
+ let n=num(raw,8,2)?;if n==0||n>CANDIDATE_BATCH{return .None};let at:u64=10;let a:Vec<Observation>=[]
+ for _ in 0..n{if at>raw.len()||raw.len()-at<5{return .None};let d=raw[at];let len=num(raw,at+1,4)?;at+=5
+  if d>1||len==0||len>kaspa.archive_on_demand.LIMIT||len>raw.len()-at{return .None};a.push(Observation{incoming:d==1,raw:cp(raw[at..at+len])});at+=len}
+ if at!=raw.len(){return .None};.Some(move a)
+}
+priv fn c_report_json(g:CandidateGeneration)->str{
+ let x=g.report;let pending=if x.pending_send is .Some(raw){c_q(raw)}else{"null"};let last=if x.last_request is .Some(i){"${i}"}else{"null"}
+ "{\"revision\":${g.revision},\"digest\":${c_q(g.digest)},\"previous\":${c_q(g.previous)},\"source\":${c_q(x.source)},\"phase\":${c_phase(x.phase)},\"events\":${x.events},\"rawBytes\":${x.raw_bytes},\"point\":${c_q(x.point)},\"high\":${c_q(x.high)},\"low\":${c_q(x.low)},\"scoreAnchor\":${c_q(x.score_anchor)},\"zooms\":${x.zooms},\"scoreHashes\":${x.score_hashes},\"headers\":${x.headers},\"headerFrames\":${x.header_frames},\"echo\":${x.echo},\"missing\":${x.missing},\"graphPin\":${c_q(x.graph_pin)},\"bodies\":${x.bodies},\"transactions\":${x.transactions},\"batches\":${x.batches},\"bodyPrefixPin\":${c_q(x.body_prefix_pin)},\"batchEnd\":${x.batch_end},\"pendingSend\":${pending},\"pendingRoute\":${x.pending_route},\"lastRequest\":${last},\"transcriptPin\":${c_q(x.transcript_pin)},\"reportPin\":${c_q(x.report_pin)},\"structuralAncestryComplete\":${x.structural_ancestry_complete},\"actualLiveReceiveClaim\":false,\"archivalOnly\":true,\"currentAdmission\":false,\"archivalStateApplied\":false}"
+}
+priv fn c_label(e:CandidateError)->str{match e{.Local=>"Local",.Bounds=>"Bounds",.Order=>"Order",.Binding=>"Binding",.Malformed=>"Malformed",.Graph=>"Graph",.Body=>"Body",.Terminal=>"Terminal",.Path=>"Path",.Missing=>"Missing",.Corrupt=>"Corrupt",.Stale=>"Stale",.Existing=>"Existing",.CommitUnknown=>"CommitUnknown",.Authority=>"Authority"}}
+priv fn c_err(s:str)->u8 needs {std.sys.Stdio}{std.sys.Stdio.eprintln(s);2}
+priv fn c_emit(v:CandidateView)->u8 needs {std.sys.Stdio}{
+ let g=candidate_view_generation(v);let history=candidate_view_history(v);let state=candidate_view_prefix(v)
+ if !(candidate_request_current(state)is .Err(.Authority)){return c_err("Authority")}
+ let h="";for i in 0..history.len(){if i>0{h="${h},"};h="${h}${c_report_json(history[i])}"}
+ let e="";let edges=candidate_edges(state)
+ for i in 0..edges.len(){if i>0{e="${e},"};let p=edges[i];e="${e}{\"ordinal\":${i},\"incoming\":${p.incoming},\"object\":${c_q(p.object)},\"length\":${p.length},\"requestOrdinal\":${p.request_ordinal},\"field\":${p.field},\"route\":${p.route}}"}
+ let r="{\"generation\":${c_report_json(g)},\"history\":[${h}],\"edges\":[${e}]}\n"
+ let out=std.bytes.Bytes.new();out.push_str(r)
+ try{std.sys.Stdio.write_out(out.view_of())?;0}catch{std.sys.IoError{..}=>1}
+}
+priv fn c_run()->u8 needs {std.sys.Fs,std.sys.Stdio,std.sys.Env}{
+ let .Some(action)=std.sys.Env.arg(0) else{return 3};let .Some(prefix)=std.sys.Env.arg(1) else{return 3};let .Some(local)=std.sys.Env.arg(2) else{return 3}
+ if action!="init"&&action!="status"&&action!="advance"&&action!="stage-two"&&action!="stage-all"{return 3}
+ let b=c_read(local,MAX_SOURCE);let .Ok(raw)=b else{return c_err("Local")}
+ let .Ok(l)=open_local(raw) else{return c_err("Local")}
+ if action=="init"{
+  if std.sys.Env.arg(3)!=.Some("--archive-candidate-only")||std.sys.Env.arg(4).is_some(){return 3}
+  let v=candidate_initialize(prefix,l);if v is .Err(e){return c_err(c_label(e))};let .Ok(z)=v else{return 2};return c_emit(z)
+ }
+ let .Some(pin)=std.sys.Env.arg(3) else{return 3};let .Some(d)=c_unhex(pin) else{return 3}
+ if action=="status"{
+  if std.sys.Env.arg(4)!=.Some("--archive-candidate-only")||std.sys.Env.arg(5).is_some(){return 3}
+  let v=candidate_reopen(prefix,l,d);if v is .Err(e){return c_err(c_label(e))};let .Ok(z)=v else{return 2};return c_emit(z)
+ }
+ let .Some(tape)=std.sys.Env.arg(4) else{return 3}
+ if std.sys.Env.arg(5)!=.Some("--archive-candidate-only")||std.sys.Env.arg(6).is_some(){return 3}
+ let .Ok(raw)=c_read(tape,CANDIDATE_BYTES+CANDIDATE_BATCH*5+10) else{return c_err("Input")}
+ let .Some(obs)=c_obs(raw) else{return c_err("Input")}
+ let prep=candidate_prepare(prefix,l,d,obs);if prep is .Err(e){return c_err(c_label(e))};let .Ok(p)=prep else{return 2}
+ if action=="stage-two"||action=="stage-all"{
+  let n=if action=="stage-two"{if obs.len()>2{2}else{obs.len()}}else{obs.len()}
+  let staged=candidate_stage(prefix,p,n,action=="stage-all");if staged is .Err(e){return c_err(c_label(e))}
+  let old=candidate_reopen(prefix,l,d);if old is .Err(e){return c_err(c_label(e))}
+  let .Ok(v)=old else{return 2}
+  let m="CANDIDATE BARRIER ${action} ${c_hex(candidate_plan_digest(p))} ${c_report_json(candidate_view_generation(v))}\n"
+  let message=std.bytes.Bytes.new();message.push_str(m)
+  return try{std.sys.Stdio.write_out(message.view_of())?;let input=std.bytes.Bytes.new();std.sys.Stdio.read_in(mut input)?;1}catch{std.sys.IoError{..}=>1}
+ }
+ let z=candidate_commit(prefix,l,p);if z is .Err(e){return c_err(c_label(e))};let .Ok(v)=z else{return 2};c_emit(v)
+}
+pub fn main()->u8{provide{std.sys.Host}{c_run()}}

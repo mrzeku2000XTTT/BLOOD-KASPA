@@ -1,0 +1,60 @@
+// Complete RPC consensus-field body projection from sealed original archival
+// body material only. Public original signatures are opaque bytes; no new
+// signatures, current-chain, admission or spendability authority.
+namespace kaspa.archive_dynamic
+@derive(Copy,Eq)
+priv enum QBodyError{Missing,Identity,Bounds,Unsupported}
+priv fn qhex_optional(mut out:Vec<u8>,field:u64,raw:[u8]){if raw.len()!=0{qtext(mut out,field,hex(raw))}}
+// Pinned Rusty Kaspa grpc/core/src/convert/tx.rs RpcTransaction mapping.
+// No verbose RPC data: it depends on node/status/address context not claimed.
+priv fn qtransaction(w:kaspa.peerblockbody.TxWitness)->Result<Vec<u8>,QBodyError>{
+ let tx=w.tx
+ if tx.version>1||tx.subnet.len()!=20||w.id.len()!=32||w.full_hash.len()!=32||tx.inputs.len()>128||tx.outputs.len()>128{return .Err(.Unsupported)}
+ let out:Vec<u8>=[];qnum(mut out,1,tx.version.to_u64())
+ for i in tx.inputs{
+  if i.transaction_id.len()!=32||i.signature_script.len()>8192||(tx.version==0&&i.budget!=0)||(tx.version==1&&i.sigops!=0){return .Err(.Unsupported)}
+  let point:Vec<u8>=[];qtext(mut point,1,hex(i.transaction_id));qnum(mut point,2,i.index.to_u64())
+  let item:Vec<u8>=[];qbytes(mut item,1,point);qhex_optional(mut item,2,i.signature_script);qnum(mut item,3,i.sequence);qnum(mut item,5,i.sigops.to_u64());qnum(mut item,6,i.budget.to_u64());qbytes(mut out,2,item)
+ }
+ for o in tx.outputs{
+  if o.has_covenant||o.script.len()>8192{return .Err(.Unsupported)}
+  let key:Vec<u8>=[];qnum(mut key,1,o.script_version.to_u64());qhex_optional(mut key,2,o.script)
+  let item:Vec<u8>=[];qnum(mut item,1,o.value);qbytes(mut item,2,key);qbytes(mut out,3,item)
+ }
+ qnum(mut out,4,tx.lock_time);qtext(mut out,5,hex(tx.subnet));qnum(mut out,6,tx.gas);qhex_optional(mut out,8,tx.payload);qnum(mut out,10,tx.storage_mass)
+ if out.len()>QUERY_LIMIT/2{return .Err(.Bounds)};.Ok(move out)
+}
+priv fn qbody_block(b:kaspa.archive_history.Block,wire:[u8])->Result<Vec<Vec<u8>>,QBodyError>{
+ if wire.len()==0{return .Err(.Missing)}
+ if wire.len()>kaspa.peerblockbody.MAX_BODY_WIRE{return .Err(.Bounds)}
+ // The sealed History already bound every transaction to its original
+ // acquired or independently local body. Re-decode the original wire and
+ // independently recheck all canonical preimages, IDs, full hashes/merkle.
+ let .Some(w)=kaspa.peerblockbody.decode_body(wire) else{return .Err(.Identity)}
+ if w.hash_merkle_root!=b.body_merkle_root||w.transactions.len()==0||w.transactions.len()!=b.canonical_transactions.len()||w.transactions.len()!=b.transaction_ids.len()||w.transactions.len()!=b.full_hashes.len(){return .Err(.Identity)}
+ let .Some(h)=kaspa.header.parse_preimage(b.header_preimage) else{return .Err(.Identity)}
+ if !kaspa.header.matches_preimage_hash(b.header_preimage,b.id)||h.hash_merkle_root!=w.hash_merkle_root{return .Err(.Identity)}
+ let out:Vec<Vec<u8>>=[];let total:u64=0
+ for k in 0..w.transactions.len(){
+  let t=w.transactions[k];if t.canonical!=b.canonical_transactions[k]||t.id!=b.transaction_ids[k]||t.full_hash!=b.full_hashes[k]{return .Err(.Identity)}
+  let item=qtransaction(t)?;if item.len()>QUERY_LIMIT-total{return .Err(.Bounds)};total+=item.len();out.push(item)
+ }
+ .Ok(move out)
+}
+// Positive + actual source-field failure checks on already sealed active
+// block, before binding the local query socket. Never forge an ArchiveProof.
+priv fn qbody_control(v:QView,row:u64)->bool{
+ let .Some(b)=kaspa.archive_history.block(v.history,row) else{return false}
+ if b.body_wire.len()<2{return false}
+ let .Ok(body)=qbody_block(b,b.body_wire) else{return false}
+ if body.len()!=b.transaction_ids.len()||body.len()==0{return false}
+ if !(qbody_block(b,[]) is .Err(.Missing)){return false}
+ let bad=b.body_wire.clone();bad[0]^=1;if !(qbody_block(b,bad) is .Err(.Identity)){return false}
+ let .Some(other)=kaspa.archive_history.block(v.history,0) else{return false}
+ if other.row==b.row||other.body_merkle_root==b.body_merkle_root{return false}
+ qbody_block(b,other.body_wire) is .Err(.Identity)
+}
+test "archive RPC body optional bytes canonical and no unavailable body projection"{
+ let bytes:Vec<u8>=[];qhex_optional(mut bytes,2,[]);assert bytes.len()==0
+ qhex_optional(mut bytes,2,[0,1,255]);assert bytes==[18,6,48,48,48,49,102,102]
+}

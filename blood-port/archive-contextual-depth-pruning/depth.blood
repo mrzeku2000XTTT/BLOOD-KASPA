@@ -1,0 +1,214 @@
+// Contextual merge depth / finality / pruning under exact original Custom450
+// archive. Header-declared pruning point is NOT the local processing point.
+// Processing policy here is a named original-header reference model, not
+// observed historical local pruning/status DB or current authority.
+namespace kaspa.scalable_proof
+pub const DEPTH_MERGE:u64=128
+pub const DEPTH_FINALITY:u64=200
+pub const DEPTH_PRUNE:u64=450
+pub const DEPTH_MERGESET:u64=64
+@derive(Copy,Eq)
+pub enum DepthError{Scope,Pin,Source,Graph,Ghostdag,Sampling,Pruning,PruningViolation,DepthCache,BoundedMerge,Bounds,Binding,MissingStatusAuthority,CurrentUnavailable}
+pub struct DepthRow{
+ pub row:u64,pub id:Vec<u8>,pub selected:u64,pub score:u64,pub work:Vec<u8>,
+ pub direct:Vec<u64>,pub blues:Vec<u64>,pub reds:Vec<u64>,
+ pub sample:u64,pub declared_point:u64,pub modeled_processing_point:u64,
+ pub merge_root:u64,pub finality:u64
+}
+pub struct DepthHistory{
+ priv source:Vec<u8>,priv rows:Vec<DepthRow>,priv past:Vec<u64>,priv words:u64,priv report:DepthSummary
+}
+pub struct DepthSummary{
+ pub source:Vec<u8>,pub digest:Vec<u8>,pub rows:u64,pub original_pruning_refs:u64,
+ pub original_pruning_advances:u64,pub merge_roots:u64,pub finality_points:u64,pub red_blocks:u64,
+ pub cache_crosschecked:u64,pub actual_original_skip_pow:bool,pub modeled_processing_reference:bool,
+ pub observed_local_pruning_db:bool,pub authenticated_block_status:bool,pub current_admission:bool
+}
+pub struct ProcessingAnchor{
+ priv source:Vec<u8>,priv digest:Vec<u8>,priv tip:u64,priv point:u64,priv cutoff:u64
+}
+pub struct CandidateDepth{
+ pub row:u64,pub id:Vec<u8>,pub local_tip:u64,pub processing_point:u64,pub declared_point:u64,
+ pub known_parent_future:u64,pub selected_chain_contains_point:bool,pub merge_root:u64,pub finality:u64,
+ pub bounded_merge_ok:bool,pub modeled_archive_only:bool,pub current_admission:bool
+}
+@derive(Copy)
+pub struct FinalityDiagnostic{
+ pub local_tip:u64,pub processing_point:u64,pub virtual_finality:u64,pub double_finality:u64,
+ pub last_header_known:u64,pub header_prefix_finality_violation:bool,pub no_known_point:bool,
+ pub actual_block_status_authenticated:bool,pub live_finality_decision:bool
+}
+pub struct DepthCurrent{priv impossible:Vec<u8>}
+priv fn gd_ancestor(past:[u64],words:u64,a:u64,b:u64,n:u64)->bool{
+ if b>=n{return false};if a==n{return true};if a>=n{return false}
+ past[b*words+a/64]&(1u64<<(a%64))!=0
+}
+priv fn depth_chain(rows:[DepthRow],a:u64,b:u64,n:u64)->bool{
+ if b>=n{return false};if a==n{return true};if a>=n{return false}
+ let j=b
+ for _ in 0..rows.len(){
+  if j==a{return true};if j>=rows.len(){return false};j=rows[j].selected
+ };false
+}
+priv fn sampling(rows:[DepthRow],sp:u64,score:u64)->Option<(u64,u64)>{
+ if sp>=rows.len(){return .None}
+ let sr=rows[sp];if score<=sr.score||sr.sample>sp||sr.declared_point>sp{return .None}
+ let prior=rows[sr.sample].score
+ let sample=if sp==0{0}else if sr.score/DEPTH_FINALITY>prior/DEPTH_FINALITY{sp}else{sr.sample}
+ let self_sample=score/DEPTH_FINALITY>sr.score/DEPTH_FINALITY
+ let steps:u64=1;let p=sample
+ for _ in 0..rows.len(){
+  if p>=rows.len()||rows[p].score>score{return .None}
+  if p==0||score-rows[p].score>=DEPTH_PRUNE||
+     (self_sample&&steps==(DEPTH_PRUNE+DEPTH_FINALITY-1)/DEPTH_FINALITY)||p==sr.declared_point{return .Some((sample,p))}
+  let next=rows[p].sample;if next>=p{return .None};p=next;steps+=1
+ };.None
+}
+// Pinned Rust calculate_block_at_depth: honor origin, genesis threshold,
+// local processing point distance and selected-chain condition, then use
+// cached ancestor depth and forward selected-chain walk, strict >= stop.
+// Full known original DAG lets us also independently validate using a
+// backwards strict-score floor. n is the synthetic ORIGIN sentinel.
+priv fn direct_depth(rows:[DepthRow],sp:u64,score:u64,point:u64,depth:u64,n:u64)->Option<u64>{
+ if sp==n{return .Some(n)}
+ if point>=rows.len()||sp>=rows.len()||depth==0{return .None}
+ if score<depth{return .Some(0u64)}
+ if rows[point].score>score||score-rows[point].score<depth||!depth_chain(rows,point,sp,n){return .Some(n)}
+ let req=score-depth;let cur=sp
+ for _ in 0..rows.len(){
+  if cur==point||rows[cur].score<req{return .Some(cur)}
+  let next=rows[cur].selected;if next>=cur{return .None};cur=next
+ };.None
+}
+priv fn cached_depth(rows:[DepthRow],sp:u64,score:u64,point:u64,depth:u64,merge:bool,n:u64)->Result<u64,DepthError>{
+ if sp==n{return .Ok(n)}
+ if point>=rows.len()||sp>=rows.len()||depth==0{return .Err(.Bounds)}
+ if score<depth{return .Ok(0)}
+ if rows[point].score>score||score-rows[point].score<depth||!depth_chain(rows,point,sp,n){return .Ok(n)}
+ let cache=if merge{rows[sp].merge_root}else{rows[sp].finality}
+ let current=if cache==n{point}else{cache}
+ // Real pruned DB cache could be missing. Never substitute the unobserved
+ // original full history as a valid cached entry if the modeled store
+ // starts below current pruning point; report unsupported.
+ if current>=rows.len()||!depth_chain(rows,point,current,n)||!depth_chain(rows,current,sp,n){return .Err(.DepthCache)}
+ let chain:Vec<u64>=[];let j=sp
+ for _ in 0..rows.len(){
+  chain.push(j);if j==current{break}
+  let p=rows[j].selected;if p>=j{return .Err(.DepthCache)};j=p
+ }
+ if chain.len()==0||chain[chain.len()-1]!=current{return .Err(.DepthCache)}
+ let req=score-depth
+ for i in 0..chain.len(){
+  let q=chain[chain.len()-1-i]
+  if rows[q].score>=req{break};current=q
+ }
+ if direct_depth(rows,sp,score,point,depth,n)!=.Some(current){return .Err(.DepthCache)}
+ .Ok(current)
+}
+// Exact post_pow_validation red test, original source includes no reds;
+// separate pure exercises cover direct, kosher-only and rejected reds.
+priv fn bounded(rows:[DepthRow],past:[u64],words:u64,blues:[u64],reds:[u64],root:u64,n:u64)->bool{
+ for r in reds{
+  if gd_ancestor(past,words,root,r,n){continue}
+  let kosher=for b in blues{if depth_chain(rows,root,b,n)&&gd_ancestor(past,words,r,b,n){break true}}else{false}
+  if !kosher{return false}
+ };true
+}
+priv fn record_row(mut v:Vec<u8>,r:DepthRow){
+ le(mut v,r.row);append(mut v,r.id);le(mut v,r.selected);le(mut v,r.score);append(mut v,r.work)
+ le(mut v,r.sample);le(mut v,r.declared_point);le(mut v,r.modeled_processing_point);le(mut v,r.merge_root);le(mut v,r.finality)
+ nums(mut v,r.direct);nums(mut v,r.blues);nums(mut v,r.reds)
+}
+pub fn open_depth_history(s:Source,expected:[u8])->Result<DepthHistory,DepthError>{
+ if !(s.scope is .OriginalCustom450SkipPow){return .Err(.Scope)}
+ if s.pin!=expected||s.pin!=unhex(b"27a1673fe21f4bb2a01d1c04745a28d48737b0291a0ce3f47992eadd532c70a2"){return .Err(.Pin)}
+ let n=s.rows.len();if n!=3056||s.genesis!=0{return .Err(.Source)}
+ let words=(n+63)/64;let past=Vec.filled(n*words,0u64)
+ let keys:Vec<kaspa.fullarchive_ghostdag.BlockKey>=[];let edges:Vec<u64>=[];let offsets:Vec<u64>=[0]
+ for i in 0..n{
+  let v=s.rows[i];keys.push(kaspa.fullarchive_ghostdag.BlockKey{hash:v.id.clone(),own_work_le:rev(v.own)})
+  past[i*words+i/64]|=1u64<<(i%64)
+  for p in parents(s,i,0){if p>=i{return .Err(.Graph)};edges.push(p);for w in 0..words{past[i*words+w]|=past[p*words+w]}}
+  offsets.push(edges.len())
+ }
+ let .Some(c)=kaspa.fullarchive_ghostdag.color_dag(keys,offsets,edges,20) else{return .Err(.Ghostdag)}
+ let rows:Vec<DepthRow>=[];let receipt=bytes(b"KBADPT01");append(mut receipt,s.pin);le(mut receipt,n)
+ let non_gen_prune:u64=0;let advances:Vec<u64>=[];let mr_count:u64=0;let fp_count:u64=0;let reds:u64=0
+ for i in 0..n{
+  let v=s.rows[i];let g=c[i];let sp=g.selected_parent
+  if g.blue_score!=v.score||rev(g.blue_work_le)!=v.work||g.blues.len()+g.reds.len()>DEPTH_MERGESET{return .Err(.Ghostdag)}
+  let sample:u64=0;let point:u64=0;let process:u64=0;let mr=n;let fp=n
+  let direct=parents(s,i,0)
+  if i==0{
+   if sp!=n||v.pruning!=v.id&&v.pruning!=Vec.filled(32,0u8){return .Err(.Pruning)}
+  }else{
+   if sp>=i||!direct.contains(sp)||direct[0]!=sp{return .Err(.Ghostdag)}
+   // This explicitly models processing point as the selected predecessor's
+   // previously checked declared point. It is NOT historical live DB state.
+   process=rows[sp].declared_point
+   if !depth_chain(rows,process,sp,n){return .Err(.Pruning)}
+   let eligible=for p in direct{if gd_ancestor(past,words,process,p,n){break true}}else{false}
+   if !eligible{return .Err(.PruningViolation)}
+   let .Some((x,y))=sampling(rows,sp,v.score) else{return .Err(.Sampling)}
+   sample=x;point=y
+   if point>=i||v.pruning!=rows[point].id||!depth_chain(rows,point,sp,n){return .Err(.Pruning)}
+   mr=cached_depth(rows,sp,v.score,process,DEPTH_MERGE,true,n)?
+   fp=cached_depth(rows,sp,v.score,process,DEPTH_FINALITY,false,n)?
+   if direct_depth(rows,sp,v.score,process,DEPTH_MERGE,n)!=.Some(mr)||direct_depth(rows,sp,v.score,process,DEPTH_FINALITY,n)!=.Some(fp){return .Err(.DepthCache)}
+   if !bounded(rows,past,words,g.blues,g.reds,mr,n){return .Err(.BoundedMerge)}
+   if point!=0{non_gen_prune+=1;if !advances.contains(point){advances.push(point)}}
+   if mr!=0&&mr!=n{mr_count+=1}
+   if fp!=0&&fp!=n{fp_count+=1}
+   reds+=g.reds.len()
+  }
+  let r=DepthRow{row:i,id:v.id.clone(),selected:sp,score:v.score,work:v.work.clone(),direct:move direct,blues:g.blues.clone(),reds:g.reds.clone(),sample:sample,declared_point:point,modeled_processing_point:process,merge_root:mr,finality:fp}
+  record_row(mut receipt,r);rows.push(move r)
+ }
+ .Ok(DepthHistory{source:s.pin.clone(),rows:move rows,past:move past,words:words,report:DepthSummary{source:s.pin.clone(),digest:sha(receipt),rows:n,original_pruning_refs:non_gen_prune,original_pruning_advances:advances.len(),merge_roots:mr_count,finality_points:fp_count,red_blocks:reds,cache_crosschecked:n-1,actual_original_skip_pow:true,modeled_processing_reference:true,observed_local_pruning_db:false,authenticated_block_status:false,current_admission:false}})
+}
+pub fn depth_summary(h:DepthHistory)->DepthSummary{h.report.clone()}
+pub fn depth_row(h:DepthHistory,row:u64)->Option<DepthRow>{if row>=h.rows.len(){return .None};.Some(h.rows[row].clone())}
+pub fn reference_anchor(h:DepthHistory,tip:u64,expected_source:[u8])->Result<ProcessingAnchor,DepthError>{
+ if expected_source!=h.source||tip>=h.rows.len(){return .Err(.Binding)}
+ let p=h.rows[tip].declared_point;let n=h.rows.len()
+ if !depth_chain(h.rows,p,tip,n){return .Err(.Pruning)}
+ let v=bytes(b"KBDANC01");append(mut v,h.source);le(mut v,tip);le(mut v,p);append(mut v,h.rows[tip].id);append(mut v,h.rows[p].id)
+ .Ok(ProcessingAnchor{source:h.source.clone(),digest:sha(v),tip:tip,point:p,cutoff:tip+1})
+}
+pub fn contextual_candidate(h:DepthHistory,a:ProcessingAnchor,row:u64,id:[u8])->Result<CandidateDepth,DepthError>{
+ let n=h.rows.len()
+ if a.source!=h.source||row==0||row>=n||id!=h.rows[row].id{return .Err(.Binding)}
+ // Candidate always authentic original hash. Known parent means present in
+ // complete local reference prefix cutoff, not historical valid block status.
+ let r=h.rows[row];let known:u64=0
+ for p in r.direct{if p>=a.cutoff{return .Err(.Graph)};if gd_ancestor(h.past,h.words,a.point,p,n){known+=1}}
+ if known==0{return .Err(.PruningViolation)}
+ let mr=cached_depth(h.rows,r.selected,r.score,a.point,DEPTH_MERGE,true,n)?
+ let fp=cached_depth(h.rows,r.selected,r.score,a.point,DEPTH_FINALITY,false,n)?
+ if !bounded(h.rows,h.past,h.words,r.blues,r.reds,mr,n){return .Err(.BoundedMerge)}
+ .Ok(CandidateDepth{row:row,id:r.id.clone(),local_tip:a.tip,processing_point:a.point,declared_point:r.declared_point,known_parent_future:known,
+ selected_chain_contains_point:depth_chain(h.rows,a.point,r.selected,n),merge_root:mr,finality:fp,bounded_merge_ok:true,modeled_archive_only:true,current_admission:false})
+}
+// Explicitly header-prefix proxy only, not Rust status.is_valid(). Real
+// current-network finality authority stays unavailable, even on a matching
+// archive pruning history. Virtual model is singleton selected tip+1.
+pub fn reference_finality(h:DepthHistory,a:ProcessingAnchor,history:[u64])->Result<FinalityDiagnostic,DepthError>{
+ let n=h.rows.len()
+ if a.source!=h.source||history.len()==0||history.len()>n{return .Err(.Binding)}
+ let p=a.point;let tip=a.tip
+ let virt=cached_depth(h.rows,tip,h.rows[tip].score+1,p,DEPTH_FINALITY,false,n)?
+ let vf=if virt==n||!depth_chain(h.rows,p,virt,n){p}else{virt}
+ let v=h.rows[vf]
+ let vff=cached_depth(h.rows,v.selected,v.score,p,DEPTH_FINALITY,false,n)?
+ let last=n;let prev:Option<u64>=.None
+ for r in history{
+  if r>=n||prev.is_some()&&!depth_chain(h.rows,prev ?? n,r,n)||prev==.Some(r){return .Err(.Pruning)}
+  if r!=0{let seen=for x in h.rows{if x.declared_point==r{break true}}else{false};if !seen{return .Err(.Pruning)}}
+  if r<a.cutoff{last=r};prev=.Some(r)
+ }
+ .Ok(FinalityDiagnostic{local_tip:tip,processing_point:p,virtual_finality:vf,double_finality:vff,last_header_known:last,
+ header_prefix_finality_violation:last==n||!depth_chain(h.rows,vff,last,n),no_known_point:last==n,
+ actual_block_status_authenticated:false,live_finality_decision:false})
+}
+pub fn runtime_finality_authority(_h:DepthHistory,_a:ProcessingAnchor)->Result<(),DepthError>{.Err(.MissingStatusAuthority)}
+pub fn promote_depth_current(_h:DepthHistory)->Result<DepthCurrent,DepthError>{.Err(.CurrentUnavailable)}

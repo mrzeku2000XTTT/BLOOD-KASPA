@@ -1,0 +1,88 @@
+// Archive-only received wire -> actual local rooted mempool validation.
+// No current admission, relay-forward or public network authority.
+namespace kaspa.mempool_validation
+@derive(Copy)
+pub enum ReceiveError{Stale,Protocol(RelayError),Completed,EmptyRequest,Limit,Invariant}
+@derive(Copy)
+pub enum ReceiveDisposition{ReadyFixture,PeerNotFound,AlreadyAccepted,Duplicate,MissingInput,Rejected(Rule)}
+pub struct ReceiveEvent{
+ pub id:[u8;32],pub full:Option<[u8;32]>,pub disposition:ReceiveDisposition,
+ pub rank:Option<Rank>,pub current_admission:bool
+}
+pub struct ReceiveTransition{priv session:ArchiveMemSession,priv event:ReceiveEvent}
+pub fn receiver_event(t:ReceiveTransition)->ReceiveEvent{t.event.clone()}
+pub fn receiver_session(t:ReceiveTransition)->ArchiveMemSession{t.session.clone()}
+priv fn receiver_head(s:ArchiveMemSession)->bool{invariant(s)}
+priv fn no_receive(s:ArchiveMemSession,id:[u8;32],f:Option<[u8;32]>,d:ReceiveDisposition)->ReceiveTransition{
+ ReceiveTransition{session:s.clone(),event:ReceiveEvent{id:id,full:f,disposition:d,rank:.None,current_admission:false}}
+}
+// A peer response is never evidence of confirmed UTXOs. The previous
+// availability proof and full contextual validator are the authority.
+// Refused/missing/NotFound responses return the same immutable session.
+pub fn receive_archive_transaction(s:ArchiveMemSession,id:[u8;32],wire:[u8])->Result<ReceiveTransition,ReceiveError> needs {std.sys.Fs}{
+ if !(check_head(s) is .Ok)||!receiver_head(s){return .Err(.Stale)}
+ let r=match decode_relay_response(wire,id){.Ok(v)=>v,.Err(e)=>return .Err(.Protocol(e))}
+ if r is .NotFound(k){return .Ok(no_receive(s,k,.None,.PeerNotFound))}
+ let .Found(t)=r else{return .Err(.Invariant)}
+ let .Ok(c)=prepare(t.canonical) else{return .Err(.Invariant)}
+ if c.id!=id||c.full!=t.full_hash{return .Err(.Invariant)}
+ if s.pool.accepted.contains(vb(id)){return .Ok(no_receive(s,id,.Some(c.full),.AlreadyAccepted))}
+ if s.pool.ready.contains(vb(id))||s.pool.orphans.contains(vb(id)){return .Ok(no_receive(s,id,.Some(c.full),.Duplicate))}
+ for entry in s.tracked{if entry.candidate.id==id{return .Ok(no_receive(s,id,.Some(c.full),.Duplicate))}}
+ if s.tracked.len()>=TRACKED_LIMIT{return .Err(.Limit)}
+ let result=submit_fixture(s.pool,s.bound,s.full,c,Options{allow_orphan:false,rbf:.Forbidden})
+ let transition=match result{
+ .Ok(v)=>v,
+ .Err(.RejectDisallowedOrphan)=>return .Ok(no_receive(s,id,.Some(c.full),.MissingInput)),
+ .Err(e)=>return .Ok(no_receive(s,id,.Some(c.full),.Rejected(e)))
+ }
+ let o=outcome(transition)
+ let .Some(rank)=o.rank else{return .Err(.Invariant)}
+ if o.disposition!=Disposition.ReadyFixture||o.live_admission_allowed||o.missing.len()!=0||o.replaced.len()!=0{return .Err(.Invariant)}
+ let n=s.clone();n.pool=next_pool(transition)
+ n.tracked.push(Tracked{candidate:c.clone(),view:from_outcome(c,o)})
+ if !invariant(n)||!(check_head(n) is .Ok){return .Err(.Stale)}
+ .Ok(ReceiveTransition{session:move n,event:ReceiveEvent{id:id,full:.Some(c.full),disposition:.ReadyFixture,rank:.Some(rank),current_admission:false}})
+}
+// Batch request authority is carried in a sealed receiver state. Requests
+// selected from the original peer inventory after excluding known local IDs.
+pub struct ArchiveReceiveBatch{
+ priv session:ArchiveMemSession,priv ids:Vec<[u8;32]>,priv next:u64,priv skipped:u64,priv events:Vec<ReceiveEvent>
+}
+pub struct ReceiveBatchReport{
+ pub root:Vec<u8>,pub generation:Vec<u8>,pub row:u64,pub requested:u64,pub examined:u64,pub skipped:u64,
+ pub events:Vec<ReceiveEvent>,pub ready:u64,pub orphan:u64,pub archive_only:bool,pub current_admission:bool
+}
+pub fn begin_archive_receive(s:ArchiveMemSession,inv:[u8])->Result<ArchiveReceiveBatch,ReceiveError> needs {std.sys.Fs}{
+ if !(check_head(s) is .Ok)||!invariant(s){return .Err(.Stale)}
+ let raw=match decode_relay_ids(inv,15){.Ok(v)=>v,.Err(e)=>return .Err(.Protocol(e))}
+ let want:Vec<[u8;32]>=[];let skipped:u64=0
+ for id in raw{
+  let k=vb(id)
+  let known=s.pool.ready.contains(k)||s.pool.orphans.contains(k)||s.pool.accepted.contains(k)
+  for t in s.tracked{if t.candidate.id==id{known=true}}
+  if known{skipped+=1}else{want.push(id)}
+ }
+ .Ok(ArchiveReceiveBatch{session:s.clone(),ids:move want,next:0,skipped:skipped,events:[]})
+}
+pub fn archive_receive_request(b:ArchiveReceiveBatch)->Option<Vec<u8>>{
+ if b.ids.len()==0||b.next!=0{return .None}
+ let .Ok(w)=encode_relay_ids(12,b.ids) else{return .None}
+ .Some(move w)
+}
+pub fn archive_receive_ids(b:ArchiveReceiveBatch)->Vec<[u8;32]>{b.ids.clone()}
+pub fn consume_archive_receive(b:ArchiveReceiveBatch,wire:[u8])->Result<ArchiveReceiveBatch,ReceiveError> needs {std.sys.Fs}{
+ if b.next>=b.ids.len(){return .Err(.Completed)}
+ let v=receive_archive_transaction(b.session,b.ids[b.next],wire)?
+ let n=b.clone();n.session=receiver_session(v);n.events.push(receiver_event(v));n.next+=1
+ .Ok(move n)
+}
+pub fn archive_receive_report(b:ArchiveReceiveBatch)->ReceiveBatchReport{
+ ReceiveBatchReport{root:kaspa.historical_indexed.root(b.session.bound),generation:b.session.generation.clone(),row:kaspa.historical_indexed.at(b.session.bound),
+ requested:b.ids.len(),examined:b.next,skipped:b.skipped,events:b.events.clone(),ready:b.session.pool.ready.len(),orphan:b.session.pool.orphans.len(),archive_only:true,current_admission:false}
+}
+pub fn finish_archive_receive(b:ArchiveReceiveBatch)->Result<ArchiveMemSession,ReceiveError> needs {std.sys.Fs}{
+ if b.next!=b.ids.len(){return .Err(.Invariant)}
+ if !(check_head(b.session) is .Ok)||!invariant(b.session){return .Err(.Stale)}
+ .Ok(b.session.clone())
+}

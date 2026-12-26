@@ -1,0 +1,27 @@
+# Native archived transaction relay recipient
+
+Builds on the exact previous source-only archive-transaction-relay-loopback service and root-pinned archive mempool. Adds the independent recipient validation path, not a second transport stack. Current production TN10 remains unauthenticated and unable to admit/forward transactions. No signing, keys, production funds, external peers, mining or public broadcast.
+
+## API and security boundary
+
+- **begin_archive_receive**: checks fresh actual archival disk generation and opaque local Session invariant; parses bounded canonical relay inventory; filters independently known tracked, ready, orphan and actually accepted IDs before constructing a sealed ordered request batch. The visible inventory is not UTXO evidence. A peer may advertise a nonready ID; the recipient only requests after local known-ID filtering, and then authenticates the actual received body against its own current fixture root.
+- **receive_archive_transaction**: exact response ID/structure and full canonical hash first. A NotFound reply is only peer-declared absence and has no state mutation. For received signed body, prepare canonical Candidate from wire, use existing complete root-backed actual UTXO availability, coinbase maturity, lock/sequence, exact storage/transient/compute mass, P2PK Schnorr/ECDSA verification and permitted local fee/rank rules. Actual selected acceptance IDs are refused; duplicates refused. RBF forbidden; missing inputs explicitly refused with **no** orphan insertion. Unsupported context/signature fails closed. The only successful transition changes a sealed **local archived** Session to include a ready candidate. No current admission or forwarding exists.
+- **consume_archive_receive / finish_archive_receive**: process each requested response in order; reject wrong ID, missing/malformed protocol, stale root/generation, incomplete or extra response; only fully processed fresh batch can return Session. Accepted/invalid/duplicate/missing responses never change local state. Local root/generation can change only through the previous verified native durable archived branch transition. A new receiver batch must then be constructed.
+
+Dedicated native fixture processes initialize distinct actual disk trees with no producer files copied. Each recipient starts with zero ready/tracked/orphan candidates. The producer has its independent validated ready pool, advertises only its ready set in normal modes, then the native client requests and consumes actual official-protobuf messages over prior h2c handshake, live matching Ping/Pong and bidirectional stream. Reuse original historical reference Custom450 skip-PoW archive and exact public signed bodies, not user's personal checkpoint.
+
+Three cases:
+- v10 at row4996, 6,816 root-backed UTXOs: 3 actual ready signed bodies requested from inventory and independently verified by the recipient. Same ID duplicate, wrong returned ID and one bit mutation in original signature (unchanged txid, changed full witness hash) explicitly fail; no pool insertion on failed validation. Actual received bytes replayed after the recipient's original row5000 durable child commit: stale prior session refused, two A/C become accepted and cannot enter ready again; B remains ready, duplicate refused. Root-pinned candidate checkpoint restores the new state independently.
+- v11 at row5000, 6,820 UTXOs: only B ready, actual signed body independently accepted into local archived pool, root-pinned restart verified.
+- v11 deliberate negative isolated **nonready** fixture: peer advertises actual accepted A/C, missing-input older O, B and unknown. Recipient skips the two accepted IDs before request. Peer improperly supplies original public O (test-only application response, never a normal producer response); recipient refuses missing authenticated input without adding an orphan. B verifies locally and unknown receives NotFound, no state mutation from either refusal. Native local candidate checkpoint restores exactly one ready and zero orphan.
+
+Original signed fee/mass under previous permissive historical profile are 1/1,624 for each ready item, **not** current fee policy. No claim of actual historic mempool observation, full open-network relay, or interoperability with real Rust peer for this fixture.
+
+## Reproduce
+
+Pinned Blood 0.0.22, native LLVM/Clang19, Linux user/PID/network namespace, Python3, official protoc and exact prior public fixture source.
+
+    python3 blood-port/cli-replay/fetch_public_corpus.py
+    TMPDIR=/path/to/isolated/workspace blood-port/archive-transaction-relay-receiver/test.sh
+
+The independent official protobuf oracle derives the three variable inventory/request routes from prior pinned direct original transactions; all actual received wire events round-trip exact protoc independently. Deterministic stage verifies previous source and runtime manifests, then patches ONLY the disposable app layer to branch fixture inventory/response mode and call the new receiver after the old handshake. No previous package or vendored transport source changed. Native binary not included. Producer archive disk hashes checked unchanged, separate recipient root verified before/after, original acceptance and stale/refusal behavior checked by actual native process. Native test-only mutation is of an existing public signature, not creation of a new signature or transaction signing.

@@ -1,0 +1,123 @@
+// Staged independent recipient fixture: no use of producer disk or ready set.
+namespace kaspa.mempool_validation
+priv fn receiver_boot(path:str,mode:str)->Option<ArchiveMemSession> needs {std.sys.Fs}{
+ let .Some(f)=kaspa.archive_indexed_disk.lifecycle_test_fixture() else{return .None}
+ let .Ok(p)=kaspa.archive_indexed_disk.initial(f.w0) else{return .None}
+ let .Ok(a)=kaspa.archive_indexed_disk.initialize(path,p,f.w0) else{return .None}
+ let .Ok(s)=open_archive_mem(path,f.w0,f.old_proof,permissive_policy()) else{return .None}
+ if mode!="before"{
+  let .Ok(plan)=kaspa.archive_indexed_disk.prepare(a,f.w0,f.w1) else{return .None}
+  let .Ok(_)=kaspa.archive_indexed_disk.commit(path,plan,f.w0,f.w1) else{return .None}
+  let .Ok(n)=recheck_archive_mem(s,f.w1,f.next,f.next_proof) else{return .None};s=move n
+ }
+ let .Ok(r)=inspect_archive_mem(s) else{return .None}
+ let n:u64=if mode=="before"{0}else{1}
+ if r.root!=expected_roots()[n]||r.generation!=expected_generations()[n]||r.ready!=0||r.orphan!=0||r.tracked.len()!=0||r.current_admission||!r.archive_only{return .None}
+ .Some(move s)
+}
+priv fn receiver_valid_state(s:ArchiveMemSession,mode:str)->bool needs {std.sys.Fs}{
+ let .Ok(r)=inspect_archive_mem(s) else{return false}
+ if r.current_admission||r.orphan!=0||r.ready!=(if mode=="before"{3}else{1})||r.tracked.len()!=r.ready{return false}
+ for t in r.tracked{
+  if t.stage!=TrackedState.ReadyFixture||t.fee!=.Some(1)||t.mass!=.Some(1624){return false}
+ }
+ true
+}
+// Actual locally received positive bytes are retained in memory; replay
+// after the original child transition must not be accepted again.
+priv fn receiver_recheck_received(s:ArchiveMemSession,path:str,wire:[Vec<u8>])->bool needs {std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError}{
+ if wire.len()!=3{return false}
+ let ids=receiver_fixture_ids("before")
+ let .Ok(dupe)=receive_archive_transaction(s,ids[0],wire[0]) else{return false}
+ if !(receiver_event(dupe).disposition is .Duplicate){return false}
+ if !(receive_archive_transaction(s,ids[0],wire[1]) is .Err(.Protocol(.WrongResponse))){return false}
+ // Mutate a real incoming signature byte. Transaction ID excludes the
+ // signature; verify that real signature authority is not inferred from ID.
+ let .Ok(.Found(t))=decode_relay_response(wire[0],ids[0]) else{return false}
+ let damaged=vb(t.canonical)
+ if damaged.len()<56{return false};damaged[55]=damaged[55]^1
+ let .Ok(bad)=encode_archived_transaction(damaged) else{return false}
+ let .Ok(.Found(w))=decode_relay_response(bad,ids[0]) else{return false}
+ if w.full_hash==t.full_hash{return false}
+ let .Some(f)=kaspa.archive_indexed_disk.lifecycle_test_fixture() else{return false}
+ // Empty recipient at same actual persisted root, not previously inserted.
+ let .Ok(clean)=open_archive_mem(path,f.w0,f.old_proof,permissive_policy()) else{return false}
+ let .Ok(rejected)=receive_archive_transaction(clean,ids[0],bad) else{return false}
+ if !(receiver_event(rejected).disposition is .Rejected(.InvalidSignature(0))){return false}
+ let .Ok(q)=inspect_archive_mem(receiver_session(rejected)) else{return false}
+ if q.ready!=0||q.tracked.len()!=0{return false}
+ let .Ok(a)=kaspa.archive_indexed_disk.reopen(path,f.w0) else{return false}
+ let .Ok(p)=kaspa.archive_indexed_disk.prepare(a,f.w0,f.w1) else{return false}
+ let .Ok(_)=kaspa.archive_indexed_disk.commit(path,p,f.w0,f.w1) else{return false}
+ if !(receive_archive_transaction(s,ids[0],wire[0]) is .Err(.Stale)){return false}
+ let .Ok(n)=recheck_archive_mem(s,f.w1,f.next,f.next_proof) else{return false}
+ let .Ok(r)=inspect_archive_mem(n) else{return false}
+ if r.root!=expected_roots()[1]||r.generation!=expected_generations()[1]||r.row!=5000||r.ready!=1||r.accepted_tracked!=2||r.orphan!=0{return false}
+ for i in 0..3{
+  let .Ok(v)=receive_archive_transaction(n,ids[i],wire[i]) else{return false}
+  let d=receiver_event(v).disposition
+  if i<2{if !(d is .AlreadyAccepted){return false}}else{if !(d is .Duplicate){return false}}
+ }
+ let .Ok(saved)=save_archive_mem_checkpoint(n) else{return false}
+ let .Ok(restored)=restore_archive_mem_checkpoint(path,f.w1,[f.old_proof.clone(),f.next_proof.clone()],permissive_policy(),saved.digest) else{return false}
+ let .Ok(end)=inspect_archive_mem(restored) else{return false}
+ if end.ready!=1||end.accepted_tracked!=2||end.generation!=r.generation||end.root!=r.root{return false}
+ relay_mark("RECIPIENT RECHECK oldready=3 newready=1 accepted=2 duplicate=true wrongid=true invalidsig=true stale=true restart=true current=false\n")?
+ true
+}
+priv fn receiver_transcript(mut ch:grpc.Channel,tx:grpc.CallSender,rx:grpc.CallReceiver,mode:str,local:ArchiveMemSession,path:str)->bool
+needs {std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Stdio,std.sys.Fs} fails {grpc.Status,std.sys.IoError}{
+ let inv=relay_recv(mut ch,rx)?
+ relay_require(inv==receiver_fixture_inventory(mode))?
+ let .Ok(batch)=begin_archive_receive(local,inv) else{return false}
+ let ids=archive_receive_ids(batch)
+ if ids!=receiver_fixture_ids(mode){return false}
+ let .Some(req)=archive_receive_request(batch) else{return false}
+ if req!=receiver_fixture_request(mode){return false}
+ if !(finish_archive_receive(batch) is .Err(.Invariant)){return false}
+ relay_mark("EVENT inventory ${relay_hex(inv)}\n")?
+ grpc.Channel.send(mut ch,tx,req.clone())?;relay_mark("EVENT request ${relay_hex(req)}\n")?
+ let expected=receiver_fixture_replies(mode)
+ let received:Vec<Vec<u8>>=[]
+ for i in 0..ids.len(){
+  let raw=relay_recv(mut ch,rx)?
+  if raw!=expected[i]{return false}
+  let .Ok(n)=consume_archive_receive(batch,raw) else{return false}
+  received.push(raw.clone());batch=move n
+  relay_mark("EVENT reply ${i} ${relay_hex(raw)}\n")?
+ }
+ // Only the actual wire-dispatched receiver batch can produce this status.
+ let r=archive_receive_report(batch)
+ if r.requested!=ids.len()||r.examined!=ids.len()||r.orphan!=0||r.current_admission||!r.archive_only||
+ r.skipped!=(if mode=="nonready"{2}else{0}){return false}
+ let good:u64=0;let missing:u64=0;let notfound:u64=0
+ for e in r.events{
+  if e.current_admission{return false}
+  match e.disposition{
+   .ReadyFixture=>{let .Some(rank)=e.rank else{return false};if rank.fee!=1||rank.mass!=1624{return false};good+=1},
+   .MissingInput=>{if e.rank.is_some()||e.full.is_none(){return false};missing+=1},
+   .PeerNotFound=>{if e.rank.is_some()||e.full.is_some(){return false};notfound+=1},
+   _=>return false
+  }
+ }
+ if good!=(if mode=="before"{3}else{1})||missing!=(if mode=="nonready"{1}else{0})||notfound!=(if mode=="nonready"{1}else{0}){return false}
+ if !(consume_archive_receive(batch,received[0]) is .Err(.Completed)){return false}
+ let .Ok(s)=finish_archive_receive(batch) else{return false}
+ if !receiver_valid_state(s,mode){return false}
+ // The same root/generation is still pinned. Save/restore is not a current
+ // write; the recipient's local fixture candidate object is independent.
+ let .Ok(cs)=save_archive_mem_checkpoint(s) else{return false}
+ let .Some(f)=kaspa.archive_indexed_disk.lifecycle_test_fixture() else{return false}
+ let ws=if mode=="before"{f.w0.clone()}else{f.w1.clone()}
+ let proofs:Vec<kaspa.historical_indexed.ChildProof>=[f.old_proof.clone()]
+ if mode!="before"{proofs.push(f.next_proof.clone())}
+ let .Ok(cold)=restore_archive_mem_checkpoint(path,ws,proofs,permissive_policy(),cs.digest) else{return false}
+ if !receiver_valid_state(cold,mode){return false}
+ let .Ok(v)=inspect_archive_mem(cold) else{return false}
+ relay_mark("RECIPIENT RESTORED row=${v.row} root=${relay_hex(v.root)} generation=${relay_hex(v.generation)} received=${r.examined} ready=${good} missing=${missing} notfound=${notfound} known_skipped=${r.skipped} orphan=0 current=false\n")?
+ grpc.Channel.half_close(mut ch,tx)?
+ relay_require(grpc.Channel.recv(mut ch,rx)?.is_none())?
+ grpc.Channel.release(mut ch,rx)
+ if mode=="before"{return receiver_recheck_received(cold,path,received)?}
+ true
+}

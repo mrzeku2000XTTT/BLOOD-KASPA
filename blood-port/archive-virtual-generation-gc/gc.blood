@@ -1,0 +1,182 @@
+// Physical retention for the exact original combined virtual lab only.
+// Never prune any object referenced by any committed generation. One exact
+// adjacent uncommitted stage's content is eligible, with no caller paths.
+namespace kaspa.dynamic_store
+pub const VGC_MAX_INVENTORY:u64=512
+pub const VGC_MAX_REMOVALS:u64=96
+priv struct GcSpec{priv dir:u8,priv kind:u8,priv mask:u8,priv name:str,priv length:u64,priv digest:Vec<u8>}
+priv struct GcDirId{priv dev:u64,priv inode:u64}
+pub struct VgcReport{
+ pub proof:Vec<u8>,pub candidate:Vec<u8>,pub active:Vec<u8>,pub staged:Vec<u8>,pub staged_revision:u64,pub ledger:Vec<u8>,pub plan_pin:Vec<u8>,
+ pub protected_files:u64,pub shared_with_staged:u64,pub eligible_files:u64,pub eligible_manifests:u64,pub eligible_payloads:u64,pub eligible_bytes:u64,
+ pub eligible_names:Vec<str>,pub complete_stage_verified:bool,pub archival_only:bool,pub current_admission:bool,pub current_state_write:bool
+}
+pub struct VgcPlan{
+ priv root:str,priv dirs:Vec<str>,priv ids:Vec<GcDirId>,priv joint:str,priv active_bytes:Option<Vec<u8>>,priv authorization:Vec<u8>,priv items:Vec<GcSpec>,priv report:VgcReport
+}
+pub struct VgcResult{pub before:VgcReport,pub after:VgcReport,pub removed:u64,pub removed_bytes:u64,pub active_unchanged:bool}
+priv fn vgc_begins(s:str,p:str)->bool{
+ if s.len()<p.len(){return false};for i in 0..p.len(){if s.byte(i)!=p.byte(i){return false}};true
+}
+priv fn vgc_subdir(i:u8)->str{if i==1{"block-catalog-lab-index"}else if i==2{"body-index-lab-index"}else if i==3{"accepted-index-lab-index"}else{""}}
+priv fn vgc_rel(s:GcSpec)->str{if s.dir==0{s.name.clone()}else{"${vgc_subdir(s.dir)}/${s.name}"}}
+priv fn vgc_leaf(f:str)->Option<str>{
+ let p=std.path.OsPath.from_str(f);if p.has_nul(){return .None}
+ let x=p.file_name()?;try{.Some(std.path.OsPath.from_bytes(x).to_str()?)}catch{std.Malformed{..}=>.None}
+}
+priv fn vgc_dirs(root:str,store:VirtualStore)->Result<Vec<str>,Error> needs {std.sys.Fs}{
+ let .Some(name)=vgc_leaf(root) else{return .Err(.Path)}
+ if !vgc_begins(name,"virtual-commit-lab-gc-")||name.len()<=22{return .Err(.Path)}
+ let d=vc_paths(root)?
+ if d.joint!=store.dirs.joint||d.meta!=store.dirs.meta||d.body!=store.dirs.body||d.accepted!=store.dirs.accepted{return .Err(.Path)}
+ .Ok([root.clone(),d.meta.clone(),d.body.clone(),d.accepted.clone()])
+}
+priv fn vgc_ids(dirs:[str])->Result<Vec<GcDirId>,Error> needs {std.sys.Fs}{
+ if dirs.len()!=4{return .Err(.Path)};let out:Vec<GcDirId>=[]
+ for p in dirs{
+  let .Ok(c)=try std.sys.Fs.resolve(p) else{return .Err(.Path)};let .Ok(s)=try std.sys.Fs.lstat(p) else{return .Err(.Path)}
+  if c!=p||!(s.kind is .Dir){return .Err(.Path)};out.push(GcDirId{dev:s.dev,inode:s.inode})
+ };.Ok(move out)
+}
+priv fn vgc_ledger(specs:[GcSpec])->Option<Vec<u8>>{
+ if specs.len()!=203{return .None};let b=cp(b"KBDVGL01");le(mut b,specs.len(),2);let seen:Vec<str>=[]
+ for r in specs{
+  if r.dir>3||r.kind>2||r.mask==0||r.mask>7||r.name.len()<65||r.name.len()>115||r.length==0||r.length>MAX_OBJECT||r.digest.len()!=32||r.digest==zero(){return .None}
+  let n=vgc_rel(r);if seen.contains(n){return .None};seen.push(n)
+  b.push(r.dir);b.push(r.kind);b.push(r.mask);le(mut b,r.name.len(),2)
+  for i in 0..r.name.len(){let x=r.name.byte(i);if x==0||x==47||x==92{return .None};b.push(x)}
+  le(mut b,r.length,4);put(mut b,r.digest)
+ };.Some(sha(b))
+}
+priv fn vgc_plan_pin(proof:[u8],candidate:[u8],active:[u8],staged:[u8],ledger:[u8])->Vec<u8>{
+ let b=cp(b"KBDVGCP1");for x in [proof,candidate,active,staged,ledger]{put(mut b,x)};sha(b)
+}
+priv fn vgc_auth(proof:[u8],candidate:[u8],active:[u8],staged:[u8],ledger:[u8])->Vec<u8>{
+ let b=cp(b"KBDVGC01");for x in [proof,candidate,active,staged,ledger]{put(mut b,x)}
+ put(mut b,vgc_plan_pin(proof,candidate,active,staged,ledger));put(mut b,sha(b));move b
+}
+priv fn vgc_find(s:[GcSpec],dir:u8,name:str)->Option<GcSpec>{
+ for x in s{if x.dir==dir&&x.name==name{return .Some(x.clone())}};.None
+}
+priv fn vgc_mask(m:u8,b:u64)->bool{(m.to_u64()&b)!=0}
+priv fn vgc_regular(file:str,n:u64,pin:[u8])->Result<(),Error> needs {std.sys.Fs}{
+ let .Ok(x)=try std.sys.Fs.lstat(file) else{return .Err(.Missing)}
+ // Refuse symlinks, directories, non-regular files and hardlinks, even
+ // with exact bytes; never unlink alias to another store's object.
+ if !(x.kind is .File)||x.nlink!=1||x.len!=n{return .Err(.Corrupt)}
+ let raw=read(file,n)?;if raw.len()!=n||sha(raw)!=pin{return .Err(.Corrupt)};.Ok(())
+}
+priv fn vgc_exact(file:str,raw:[u8])->Result<(),Error> needs {std.sys.Fs}{
+ vgc_regular(file,raw.len(),sha(raw))?;if read(file,raw.len())?!=raw{return .Err(.Corrupt)};.Ok(())
+}
+// Cross-check generated exact inventory against opaque original native
+// joint plan object digests, including reused forward/reverse page refs.
+priv fn vgc_check_joint(s:VirtualStore,specs:[GcSpec],rev:u64)->Result<(),Error>{
+ for r in 0..rev+1{
+  let bit=1u64<<r;let objects=vc_joint_objects(s,r)?
+  for x in objects{
+   let .Some(name)=vgc_leaf(x.file) else{return .Err(.Path)}
+   let .Some(z)=vgc_find(specs,0,name) else{return .Err(.Identity)}
+   if z.length!=x.bytes.len()||z.digest!=sha(x.bytes)||!vgc_mask(z.mask,bit){return .Err(.Identity)}
+  }
+  let j=s.plan.joint[r]
+  for e in j.marker.entries{
+   let .Some(f)=path(s.dirs.joint,"chain-page-",e.digest) else{return .Err(.Path)}
+   let .Some(name)=vgc_leaf(f) else{return .Err(.Path)}
+   let .Some(z)=vgc_find(specs,0,name) else{return .Err(.Identity)}
+   if z.length!=e.length||z.digest!=e.digest||!vgc_mask(z.mask,bit){return .Err(.Identity)}
+  }
+ };.Ok(())
+}
+priv fn vgc_guard(p:VgcPlan)->Result<(),Error> needs {std.sys.Fs}{
+ let now=vgc_ids(p.dirs)?;if now.len()!=p.ids.len(){return .Err(.Path)}
+ for i in 0..now.len(){if now[i].dev!=p.ids[i].dev||now[i].inode!=p.ids[i].inode{return .Err(.Path)}}
+ if vc_pointer(p.joint)?!=p.active_bytes{return .Err(.Stale)}
+ vgc_exact(std.path.join(p.root,"VC-GC-LAB-AUTHORIZATION"),p.authorization)?
+ .Ok(())
+}
+pub fn virtual_gc_plan(root:str,s:VirtualStore,active:[u8],staged:[u8])->Result<VgcPlan,Error> needs {std.sys.Fs}{
+ if active.len()!=32||staged.len()!=32||staged==zero(){return .Err(.Bounds)}
+ let dirs=vgc_dirs(root,s)?;let ids=vgc_ids(dirs)?
+ let old=vc_pointer(s.dirs.joint)?;if vc_pin(old)!=active{return .Err(.Stale)}
+ let rev:u64=0
+ if old is .Some(raw){let .Some(m)=vc_parse(raw) else{return .Err(.Corrupt)};rev=m.revision+1}
+ let .Some(expected)=vc_expected(rev) else{return .Err(.Authority)}
+ if staged!=expected.virtual_pin{return .Err(.Stale)}
+ let proof=kaspa.archive_dynamic.cold_archive_report(kaspa.archive_dynamic.cold_evidence_proof(s.evidence)).identity
+ let candidate=kaspa.archive_dynamic.cold_evidence_generation(s.evidence).digest
+ let specs=vgc_specs();let .Some(ledger)=vgc_ledger(specs) else{return .Err(.Corrupt)}
+ if ledger!=vgc_expected_ledger(){return .Err(.Identity)}
+ let authorization=vgc_auth(proof,candidate,active,staged,ledger)
+ vgc_exact(std.path.join(root,"VC-GC-LAB-AUTHORIZATION"),authorization)?
+ // Fully validate every previously published generation AND the original
+ // source proof. No claim of safe recovery from unreachable ancestors.
+ let hist=vc_collect(s,old)?;if hist.len()!=rev{return .Err(.Identity)}
+ vgc_check_joint(s,specs,rev)?
+ let cm=(1u64<<rev)-1;let bit=1u64<<rev
+ let seen:Vec<str>=[];let count:u64=0;let authorized=false;let pointer_seen=false;let children:u64=0
+ for i in 0..dirs.len(){
+  let .Ok(entries)=try std.sys.Fs.list(dirs[i]) else{return .Err(.Path)}
+  if entries.len()>VGC_MAX_INVENTORY-count{return .Err(.Bounds)};count+=entries.len()
+  for e in entries{
+   if i==0{
+    if e.name=="block-catalog-lab-index"||e.name=="body-index-lab-index"||e.name=="accepted-index-lab-index"{
+     if !(e.kind is .Dir){return .Err(.Path)};children+=1;continue
+    }
+    if e.name=="VC-GC-LAB-AUTHORIZATION"{if !(e.kind is .File)||authorized{return .Err(.Corrupt)};authorized=true;continue}
+    if e.name=="joint-active.manifest"{
+     let .Some(raw)=old else{return .Err(.Stale)}
+     if pointer_seen||!(e.kind is .File){return .Err(.Corrupt)};vgc_exact(std.path.join(root,e.name),raw)?;pointer_seen=true;continue
+    }
+   }
+   let .Some(r)=vgc_find(specs,i.to_u8(),e.name) else{return .Err(.Existing)}
+   if !(e.kind is .File)||(!vgc_mask(r.mask,cm)&&!vgc_mask(r.mask,bit)){return .Err(.Existing)}
+   let n=vgc_rel(r);if seen.contains(n){return .Err(.Corrupt)};vgc_regular(std.path.join(dirs[i],r.name),r.length,r.digest)?;seen.push(n)
+  }
+ }
+ if !authorized||children!=3||pointer_seen!=old.is_some(){return .Err(.Missing)}
+ let items:Vec<GcSpec>=[];let names:Vec<str>=[];let pcount:u64=0;let shared:u64=0;let bytes:u64=0;let manifests:u64=0;let complete=true
+ for r in specs{
+  let name=vgc_rel(r);let present=seen.contains(name)
+  let protect=vgc_mask(r.mask,cm);let target=vgc_mask(r.mask,bit)
+  if protect{
+   if !present{return .Err(.Missing)};pcount+=1;if target{shared+=1}
+  }else if target&&present{
+   if r.kind!=2{manifests+=1};bytes+=r.length;names.push(name);items.push(r.clone())
+  }
+  if target&&!present{complete=false}
+ }
+ if items.len()>VGC_MAX_REMOVALS{return .Err(.Bounds)}
+ // When the successor is complete, fully re-open it under the old
+ // virtual pointer guard. A partial stage may be reclaimed only by the
+ // independently pinned artifact ledger and exact original joint plan.
+ if complete{
+  let prev:Option<VcGeneration>=if rev==0{.None}else{.Some(hist[rev-1].clone())}
+  let g=vc_generation(s,rev,rev,old,prev,false)?;vc_saved(s,g)?
+  if g.report.generation!=staged{return .Err(.Identity)}
+ }
+ let p=VgcPlan{root:root.clone(),dirs:move dirs,ids:move ids,joint:s.dirs.joint.clone(),active_bytes:old,authorization:move authorization,items:move items,report:VgcReport{proof:proof.clone(),candidate:candidate.clone(),active:cp(active),staged:cp(staged),staged_revision:rev,ledger:ledger.clone(),plan_pin:vgc_plan_pin(proof,candidate,active,staged,ledger),protected_files:pcount,shared_with_staged:shared,eligible_files:names.len(),eligible_manifests:manifests,eligible_payloads:names.len()-manifests,eligible_bytes:bytes,eligible_names:move names,complete_stage_verified:complete,archival_only:true,current_admission:false,current_state_write:false}}
+ vgc_guard(p)?;.Ok(move p)
+}
+pub fn virtual_gc_report(p:VgcPlan)->VgcReport{p.report.clone()}
+pub fn virtual_gc_reclaim(root:str,s:VirtualStore,active:[u8],staged:[u8],limit:u64)->Result<VgcResult,Error> needs {std.sys.Fs}{
+ if limit==0||limit>VGC_MAX_REMOVALS{return .Err(.Bounds)}
+ let p=virtual_gc_plan(root,s,active,staged)?;let n=if p.items.len()<limit{p.items.len()}else{limit}
+ let bytes:u64=0
+ for i in 0..n{
+  vgc_guard(p)?;let r=p.items[i]
+  // All manifest entries precede payloads in the independently pinned
+  // ledger. Never remove a committed or shared content reference.
+  let cm=(1u64<<p.report.staged_revision)-1;let bit=1u64<<p.report.staged_revision
+  if vgc_mask(r.mask,cm)||!vgc_mask(r.mask,bit){return .Err(.Authority)}
+  let dir=p.dirs[r.dir.to_u64()];let file=std.path.join(dir,r.name)
+  vgc_regular(file,r.length,r.digest)?
+  if (try std.sys.Fs.remove(file)) is .Err{return .Err(.CommitUnknown)}
+  if (try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))) is .Err{return .Err(.CommitUnknown)}
+  if meta_exists(file)?{return .Err(.CommitUnknown)}
+  bytes+=r.length;vgc_guard(p)?
+ }
+ let after=virtual_gc_plan(root,s,active,staged)?
+ if after.report.plan_pin!=p.report.plan_pin||p.report.eligible_files!=after.report.eligible_files+n||p.report.eligible_bytes!=after.report.eligible_bytes+bytes||after.report.protected_files!=p.report.protected_files||after.report.shared_with_staged!=p.report.shared_with_staged{return .Err(.Identity)}
+ .Ok(VgcResult{before:p.report.clone(),after:after.report.clone(),removed:n,removed_bytes:bytes,active_unchanged:true})
+}

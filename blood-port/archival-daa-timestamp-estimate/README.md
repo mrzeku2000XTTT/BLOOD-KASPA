@@ -31,7 +31,18 @@ Every other method, including GetBlocks, is unimplemented. The listener is
 Rust is not linked.
 
 ```sh
-python verify.py --emit
+python verify.py
 python verify.py --engine vm
 python verify.py --engine native
 ```
+
+Use an LF checkout for the byte checks (on Windows, clone with
+`git -c core.autocrlf=false clone <url>`). The source manifest uses
+case-sensitive ordering of relative paths with forward slashes.
+Run `python -B test_verify.py` for the verifier regression tests.
+
+The first command only needs Python. For both engines put Blood 0.0.22 on
+`PATH` or set `BLOOD_EXE` to its absolute path. Native verification requires
+Clang on `PATH` or an explicit `BLOOD_CC`. On Windows use an x64 Visual C++
+developer prompt. The runner can also initialize the default VS 2022 Build
+Tools installation. The native service check uses only loopback.

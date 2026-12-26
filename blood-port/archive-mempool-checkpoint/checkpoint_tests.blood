@@ -1,0 +1,85 @@
+namespace kaspa.mempool_validation
+
+priv fn exact_checkpoint_receipt(r:ArchiveMemCheckpointReceipt,i:u64)->bool{
+ r.archive_only&&!r.current_admission&&!r.cached_pool_authority&&r.count==4&&r.revision==i&&r.digest==expected_pins()[i]&&
+ r.generation==expected_generations()[i]&&r.observed_path==expected_paths()[i]&&r.root==expected_roots()[i]&&r.bytes==expected_sizes()[i]&&r.row==(if i%2==0{4996}else{5000})
+}
+priv fn put_test_checkpoint(path:str,raw:[u8])->Option<Vec<u8>> needs {std.sys.Fs}{
+ let pin=chk_sha(raw);let file=checkpoint_name(path,pin)?
+ if (try std.sys.Fs.write_durable(file,vb(raw),std.os.SyncMode.Stable)) is .Err{return .None}
+ .Some(move pin)
+}
+priv fn seal_test(raw:[u8])->Vec<u8>{let a=vb(raw);a.push_bytes(chk_sha(raw));move a}
+
+test "native immutable archive mempool candidate checkpoint restart and branch pin refusal"{
+ provide {std.sys.Host}{
+  let dir=std.test.TempDir.new()?
+  defer std.test.TempDir.close_quiet(move dir)
+  let path=dir.join("archival")?
+  let .Some(f)=kaspa.archive_indexed_disk.lifecycle_test_fixture() else{assert false;return}
+  let .Ok(p)=kaspa.archive_indexed_disk.initial(f.w0) else{assert false;return}
+  let .Ok(a)=kaspa.archive_indexed_disk.initialize(path,p,f.w0) else{assert false;return}
+  let .Ok(s)=open_archive_mem(path,f.w0,f.old_proof,permissive_policy()) else{assert false;return}
+  let raws=checkpoint_raws()
+  for raw in raws{let .Ok(v)=observe_archive_mem(s,raw) else{assert false;return};s=move v}
+  let .Ok(saved)=save_archive_mem_checkpoint(s) else{assert false;return}
+  assert exact_checkpoint_receipt(saved,0)
+  let .Ok(same)=save_archive_mem_checkpoint(s) else{assert false;return}
+  assert same.digest==saved.digest
+  let proofs:Vec<kaspa.historical_indexed.ChildProof>=[f.old_proof.clone()]
+  let .Ok(restarted)=restore_archive_mem_checkpoint(path,f.w0,proofs,permissive_policy(),saved.digest) else{assert false;return}
+  let .Ok(r)=inspect_archive_mem(restarted) else{assert false;return}
+  assert expected_report(r,0)&&r.generation==saved.generation
+  let ids=checkpoint_ids()
+  let .Ok(q)=query_archive_mem_checkpoint(restarted,r.root,ids[0]) else{assert false;return}
+  assert q.is_some()
+  let .Ok(none)=query_archive_mem_checkpoint(restarted,r.root,[0u8;32]) else{assert false;return}
+  assert none.is_none()
+  assert query_archive_mem_checkpoint(restarted,expected_roots()[1],ids[0]) is .Err(.Context)
+  assert restore_archive_mem_checkpoint(path,f.w0,proofs,strict_policy(),saved.digest) is .Err(.Context)
+  assert restore_archive_mem_checkpoint(path,f.w0,proofs,permissive_policy(),[0u8;32]) is .Err(.InvalidDigest)
+  assert restore_archive_mem_checkpoint(path,f.w0,proofs,permissive_policy(),[255u8;32]) is .Err(.Missing)
+  // Attacker can supply a freshly self-consistent hash on forged bytes.
+  // It still cannot change the selected archive root or actual identities.
+  let .Some(file)=checkpoint_name(path,saved.digest) else{assert false;return}
+  let .Ok(bytes)=chk_read(file) else{assert false;return}
+  let h=vb(bytes[0..bytes.len()-32]);assert h.len()>269
+  let wrong=vb(h);wrong[56]=wrong[56]^1
+  let .Some(wrong_pin)=put_test_checkpoint(path,seal_test(wrong)) else{assert false;return}
+  assert restore_archive_mem_checkpoint(path,f.w0,proofs,permissive_policy(),wrong_pin) is .Err(.Context)
+  let bad=vb(h);bad[233]=bad[233]^1
+  let .Some(bad_pin)=put_test_checkpoint(path,seal_test(bad)) else{assert false;return}
+  assert restore_archive_mem_checkpoint(path,f.w0,proofs,permissive_policy(),bad_pin) is .Err(.Corrupt)
+  let duplicate=vb(h);duplicate[193]=5
+  let size=chk_get(h,265,4);duplicate.push_bytes(h[201..269+size])
+  let .Some(dup_pin)=put_test_checkpoint(path,seal_test(duplicate)) else{assert false;return}
+  assert restore_archive_mem_checkpoint(path,f.w0,proofs,permissive_policy(),dup_pin) is .Err(.Corrupt)
+  let corrupt=vb(bytes);corrupt[corrupt.len()-1]=corrupt[corrupt.len()-1]^1
+  let .Some(corrupt_pin)=put_test_checkpoint(path,corrupt) else{assert false;return}
+  assert restore_archive_mem_checkpoint(path,f.w0,proofs,permissive_policy(),corrupt_pin) is .Err(.Corrupt)
+  // Fresh state after independent restore; prior process memory not used.
+  s=move restarted
+  let ws=[f.w0.clone(),f.w1.clone(),f.w0.clone(),f.w1.clone()]
+  let bs=[f.old.clone(),f.next.clone(),f.old.clone(),f.next.clone()]
+  for i in 1..4{
+   let .Ok(plan)=kaspa.archive_indexed_disk.prepare(a,ws[i-1],ws[i]) else{assert false;return}
+   let .Ok(next_a)=kaspa.archive_indexed_disk.commit(path,plan,ws[i-1],ws[i]) else{assert false;return}
+   assert save_archive_mem_checkpoint(s) is .Err(.Lifecycle(.StaleHead))
+   let .Ok(next_s)=recheck_archive_mem(s,ws[i],bs[i],f.next_proof) else{assert false;return}
+   let .Ok(c)=save_archive_mem_checkpoint(next_s) else{assert false;return}
+   assert exact_checkpoint_receipt(c,i)
+   let history:Vec<kaspa.historical_indexed.ChildProof>=[f.old_proof.clone()]
+   if i%2==1{history.push(f.next_proof.clone())}
+   assert restore_archive_mem_checkpoint(path,ws[i],history,permissive_policy(),expected_pins()[i-1]) is .Err(.Context)
+   if i==2{assert restore_archive_mem_checkpoint(path,ws[i],history,permissive_policy(),saved.digest) is .Err(.Context)}
+   if i%2==1{assert restore_archive_mem_checkpoint(path,ws[i],[f.next_proof.clone()],permissive_policy(),c.digest) is .Err(.Context)}
+   let .Ok(cold)=restore_archive_mem_checkpoint(path,ws[i],history,permissive_policy(),c.digest) else{assert false;return}
+   let .Ok(status)=inspect_archive_mem(cold) else{assert false;return}
+   assert expected_report(status,i)&&status.generation==kaspa.archive_indexed_disk.active_digest(next_a)
+   a=move next_a;s=move cold
+  }
+  let .Ok(old_generation)=kaspa.archive_indexed_disk.reopen_generation(path,expected_generations()[0],f.w0) else{assert false;return}
+  assert kaspa.archive_indexed_disk.marker(old_generation).count==6816
+  let .Ok(old_bytes)=chk_read(file) else{assert false;return};assert old_bytes==bytes
+ }
+}

@@ -1,0 +1,159 @@
+// Content-addressed archival candidate checkpoint, never a current mempool
+// or cached acceptance authority. Rebuild a sealed Session from actual
+// durable UTXO generation, actual proof path, policy and raw candidates.
+namespace kaspa.mempool_validation
+
+pub const ARCHIVE_MEM_MAX_CANDIDATE:u64=65536
+pub const ARCHIVE_MEM_MAX_FILE:u64=2101248
+@derive(Copy)
+pub enum CheckpointError{
+ Lifecycle(LifecycleError),Disk,Missing,ExistingDifferent,InvalidDigest,Corrupt,Context,Bounds,CommitUnknown
+}
+pub struct ArchiveMemCheckpointReceipt{
+ pub digest:Vec<u8>,pub root:Vec<u8>,pub generation:Vec<u8>,pub revision:u64,pub row:u64,
+ pub observed_path:Vec<u8>,pub count:u64,pub bytes:u64,
+ pub archive_only:bool,pub current_admission:bool,pub cached_pool_authority:bool
+}
+priv fn chk_sha(a:[u8])->Vec<u8>{vb(std.crypto.sha256(a))}
+priv fn chk_put(mut a:Vec<u8>,n:u64,w:u64){for i in 0..w{a.push(((n>>(8*i))&255).to_u8())}}
+priv fn chk_get(a:[u8],at:u64,w:u64)->u64{let n:u64=0;for i in 0..w{n=n|(a[at+i].to_u64()<<(8*i))};n}
+priv fn chk_hex(a:[u8])->Option<str>{
+ let b=std.bytes.Bytes.new();let alpha=b"0123456789abcdef"
+ for n in a{b.push_byte(alpha[(n>>4).to_u64()]);b.push_byte(alpha[(n&15).to_u64()])}
+ try{.Some(b.to_str()?)}catch{std.Malformed{..}=>.None}
+}
+priv fn checkpoint_name(path:str,digest:[u8])->Option<str>{
+ if digest.len()!=32{return .None}
+ let h=chk_hex(digest)?
+ .Some("${path}-fixture-mempool-${h}")
+}
+// Exact observed acceptance intervals, not arbitrary accepted-ID override.
+// The path proof tokens remain mandatory at restore, and actual complete
+// state is independently revalidated before using any candidates.
+priv fn observed_path_pin(path:[kaspa.historical_indexed.ChildProof])->Option<Vec<u8>>{
+ if path.len()==0||path.len()>ARCHIVE_PATH_LIMIT{return .None}
+ let out=vb(b"KBAMHST1");chk_put(mut out,path.len(),8)
+ for p in path{
+  let b=kaspa.historical_indexed.child_bound(p);let root=kaspa.historical_indexed.root(b)
+  if root.len()!=32||kaspa.historical_indexed.source_count(p)>128{return .None}
+  chk_put(mut out,kaspa.historical_indexed.at(b),8);out.push_bytes(kaspa.historical_indexed.block_id(b));out.push_bytes(root)
+  chk_put(mut out,kaspa.historical_indexed.count(b),8);chk_put(mut out,kaspa.historical_indexed.daa(b),8)
+  chk_put(mut out,kaspa.historical_indexed.source_count(p),8)
+  for j in 0..kaspa.historical_indexed.source_count(p){
+   let q=kaspa.historical_indexed.source_receipt(p,j)?
+   chk_put(mut out,q.row,8);out.push_bytes(q.id);chk_put(mut out,q.accepted.len(),8);chk_put(mut out,q.declined.len(),8)
+   for t in q.accepted{
+    chk_put(mut out,t.row,8);chk_put(mut out,t.ordinal,8);out.push_bytes(t.id);out.push_bytes(t.full_hash)
+    chk_put(mut out,t.fee,8);chk_put(mut out,t.storage,8);chk_put(mut out,t.compute,8);chk_put(mut out,t.transient,8)
+   }
+   for t in q.declined{chk_put(mut out,t.row,8);chk_put(mut out,t.ordinal,8);out.push_bytes(t.id);out.push_bytes(t.full_hash)}
+   if out.len()>1048576{return .None}
+  }
+ }
+ .Some(chk_sha(out))
+}
+priv fn checkpoint_header(b:kaspa.historical_indexed.Bound,generation:[u8],rev:u64,policy:Policy,proofs:[kaspa.historical_indexed.ChildProof])->Option<Vec<u8>>{
+ if generation.len()!=32||!valid_policy(policy){return .None}
+ let pin=observed_path_pin(proofs)?;let root=kaspa.historical_indexed.root(b)
+ if root.len()!=32{return .None}
+ let a=vb(b"KBAMEM01");chk_put(mut a,rev,8);chk_put(mut a,kaspa.historical_indexed.at(b),8)
+ a.push_bytes(kaspa.historical_indexed.block_id(b));a.push_bytes(root);chk_put(mut a,kaspa.historical_indexed.count(b),8)
+ a.push_bytes(generation);a.push_bytes(pin)
+ a.push(if policy.accept_non_standard{1}else{0});chk_put(mut a,policy.relay_fee,8);chk_put(mut a,policy.ready_limit,8)
+ chk_put(mut a,policy.orphan_limit,8);chk_put(mut a,policy.byte_limit,8)
+ .Some(move a)
+}
+// Deliberately store candidate preimages only, not cached Ready/Orphan/
+// Accepted flags, guessed fee, missing inputs, or unauthorized root state.
+priv fn checkpoint_wire(s:ArchiveMemSession)->Option<Vec<u8>>{
+ if !invariant(s)||s.tracked.len()>TRACKED_LIMIT{return .None}
+ let out=checkpoint_header(s.bound,s.generation,s.revision,s.pool.policy,s.proof_path)?
+ chk_put(mut out,s.tracked.len(),8)
+ for v in s.tracked{
+  let c=v.candidate
+  if c.raw.len()==0||c.raw.len()>ARCHIVE_MEM_MAX_CANDIDATE{return .None}
+  out.push_bytes(c.id);out.push_bytes(c.full);chk_put(mut out,c.raw.len(),4);out.push_bytes(c.raw)
+  if out.len()>ARCHIVE_MEM_MAX_FILE-32{return .None}
+ }
+ let d=chk_sha(out);out.push_bytes(d)
+ .Some(move out)
+}
+priv fn chk_read(path:str)->Result<Vec<u8>,CheckpointError> needs {std.sys.Fs}{
+ let x=try std.sys.Fs.read_regular_bounded_nofollow(path,ARCHIVE_MEM_MAX_FILE)
+ let .Ok(v)=x else{return .Err(.Missing)}
+ .Ok(vb(v.view_of()))
+}
+pub fn save_archive_mem_checkpoint(s:ArchiveMemSession)->Result<ArchiveMemCheckpointReceipt,CheckpointError> needs {std.sys.Fs}{
+ if check_head(s) is .Err(e){return .Err(.Lifecycle(e))}
+ let .Some(data)=checkpoint_wire(s) else{return .Err(.Bounds)}
+ let digest=chk_sha(data)
+ let .Some(file)=checkpoint_name(s.path,digest) else{return .Err(.InvalidDigest)}
+ let st=try std.sys.Fs.lstat(file)
+ if st is .Ok{
+  let .Ok(old)=chk_read(file) else{return .Err(.ExistingDifferent)}
+  if old!=data{return .Err(.ExistingDifferent)}
+ }else if st is .Err(e){
+  if !(e.kind is .NotFound){return .Err(.Disk)}
+  if (try std.sys.Fs.write_durable(file,data.clone(),std.os.SyncMode.Stable)) is .Err{return .Err(.CommitUnknown)}
+ }
+ let .Ok(back)=chk_read(file) else{return .Err(.CommitUnknown)}
+ if back!=data{return .Err(.CommitUnknown)}
+ if check_head(s) is .Err(e){return .Err(.Lifecycle(e))}
+ let .Some(h)=observed_path_pin(s.proof_path) else{return .Err(.Context)}
+ .Ok(ArchiveMemCheckpointReceipt{digest:move digest,root:kaspa.historical_indexed.root(s.bound),generation:s.generation.clone(),revision:s.revision,row:kaspa.historical_indexed.at(s.bound),
+ observed_path:move h,count:s.tracked.len(),bytes:data.len(),archive_only:true,current_admission:false,cached_pool_authority:false})
+}
+pub fn restore_archive_mem_checkpoint(path:str,w:kaspa.archive_indexed_disk.Witness,proofs:[kaspa.historical_indexed.ChildProof],policy:Policy,pin:[u8])->Result<ArchiveMemSession,CheckpointError> needs {std.sys.Fs}{
+ if pin.len()!=32||pin==[0u8;32]{return .Err(.InvalidDigest)}
+ let .Some(file)=checkpoint_name(path,pin) else{return .Err(.InvalidDigest)}
+ let data=chk_read(file)?
+ if data.len()<32||chk_sha(data)!=pin{return .Err(.Corrupt)}
+ let end=data.len()-32
+ if chk_sha(data[0..end])!=data[end..data.len()]{return .Err(.Corrupt)}
+ if proofs.len()==0||proofs.len()>ARCHIVE_PATH_LIMIT{return .Err(.Context)}
+ let b=kaspa.historical_indexed.child_bound(proofs[proofs.len()-1])
+ let v=load_disk(path,w,b)
+ let disk=match v{.Ok(d)=>d,.Err(e)=>return .Err(.Lifecycle(e))}
+ let marker=kaspa.archive_indexed_disk.marker(disk.active)
+ let generation=kaspa.archive_indexed_disk.active_digest(disk.active)
+ let .Some(header)=checkpoint_header(b,generation,marker.revision,policy,proofs) else{return .Err(.Context)}
+ if end<header.len()+8||data[0..header.len()]!=header{return .Err(.Context)}
+ let pos=header.len();let count=chk_get(data,pos,8);pos+=8
+ if count>TRACKED_LIMIT{return .Err(.Bounds)}
+ let p=match fresh_pool(b,disk.state,policy,proofs){.Ok(v)=>v,.Err(e)=>return .Err(.Lifecycle(e))}
+ let tracked:Vec<Tracked>=[]
+ let seen:std.BTreeMap<Vec<u8>,bool>=std.BTreeMap.new()
+ for i in 0..count{
+  if end-pos<68{return .Err(.Corrupt)}
+  let id=vb(data[pos..pos+32]);let full=vb(data[pos+32..pos+64]);let n=chk_get(data,pos+64,4);pos+=68
+  if n==0||n>ARCHIVE_MEM_MAX_CANDIDATE||n>end-pos{return .Err(.Bounds)}
+  let raw=data[pos..pos+n];pos+=n
+  let .Ok(c)=prepare(raw) else{return .Err(.Corrupt)}
+  if vb(c.id)!=id||vb(c.full)!=full||seen.contains(id){return .Err(.Corrupt)}
+  seen.insert(id.clone(),true)
+  let view=terminal(c,.RejectedOnRecheck,.Some(.UnsupportedContext))
+  if p.accepted.contains(id){
+   view=terminal(c,.AcceptedInObservedArchive,.None);view.observed_archive_full=accepted_full(proofs,c.id)
+  }else{
+   let q=submit_fixture(p,b,disk.state,c,Options{allow_orphan:true,rbf:.Forbidden})
+   match q{.Ok(t)=>{p=next_pool(t);view=from_outcome(c,outcome(t))},.Err(e)=>{view=terminal(c,.RejectedOnRecheck,.Some(e))}}
+  }
+  tracked.push(Tracked{candidate:c.clone(),view:move view})
+ }
+ if pos!=end{return .Err(.Corrupt)}
+ let history:Vec<kaspa.historical_indexed.ChildProof>=[];for q in proofs{history.push(q.clone())}
+ let s=ArchiveMemSession{path:path.clone(),witness:w.clone(),bound:move b,full:move disk.state,pool:move p,proof_path:move history,
+ generation:move generation,revision:marker.revision,tracked:move tracked}
+ if !invariant(s)||checkpoint_wire(s)!=.Some(data.clone()){return .Err(.Corrupt)}
+ if check_head(s) is .Err(e){return .Err(.Lifecycle(e))}
+ .Ok(move s)
+}
+// Local status lookup after authenticating exact current historical marker.
+// An absent match means not in this lab tracked-candidate set, never absent
+// from an observed current network mempool.
+pub fn query_archive_mem_checkpoint(s:ArchiveMemSession,expected_root:[u8],id:[u8;32])->Result<Option<TrackedView>,CheckpointError> needs {std.sys.Fs}{
+ let q=inspect_archive_mem(s);let r=match q{.Ok(v)=>v,.Err(e)=>return .Err(.Lifecycle(e))}
+ if r.root!=expected_root{return .Err(.Context)}
+ for t in r.tracked{if t.id==id{return .Ok(.Some(t.clone()))}}
+ .Ok(.None)
+}

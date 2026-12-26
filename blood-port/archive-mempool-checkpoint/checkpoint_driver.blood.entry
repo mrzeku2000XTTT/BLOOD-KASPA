@@ -1,0 +1,63 @@
+// Separate offline process-restart lab executable, not current node RPC.
+namespace kaspa.mempool_validation
+priv fn parse_step(text:str)->Option<u64>{
+ match text{"0"=>.Some(0),"1"=>.Some(1),"2"=>.Some(2),"3"=>.Some(3),_=>.None}
+}
+priv fn nibble(text:u8)->Option<u8>{
+ if text>=48&&text<=57{.Some(text-48)}else if text>=97&&text<=102{.Some(text-87)}else{.None}
+}
+priv fn parse_pin(s:str)->Option<Vec<u8>>{
+ if s.len()!=64{return .None}
+ let a:Vec<u8>=[];for i in 0..32{let h=nibble(s.byte(2*i))?;let l=nibble(s.byte(2*i+1))?;a.push((h<<4)|l)}
+ .Some(move a)
+}
+priv fn output(s:ArchiveMemSession,i:u64,pin:[u8])->u8 needs {std.sys.Fs,std.sys.Stdio}{
+ let .Ok(r)=inspect_archive_mem(s) else{return 3}
+ if !expected_report(r,i)||pin!=expected_pins()[i]||r.generation!=expected_generations()[i]{return 3}
+ let .Ok(x)=query_archive_mem_checkpoint(s,r.root,checkpoint_ids()[0]) else{return 3}
+ let .Some(t)=x else{return 3}
+ if t.stage!=(if i%2==0{TrackedState.ReadyFixture}else{TrackedState.AcceptedInObservedArchive}){return 3}
+ let .Some(h)=chk_hex(pin) else{return 3}
+ let .Some(g)=chk_hex(r.generation) else{return 3}
+ let .Some(root)=chk_hex(r.root) else{return 3}
+ let msg="{\"row\":${r.row},\"revision\":${r.revision},\"tracked\":${r.tracked.len()},\"ready\":${r.ready},\"orphan\":${r.orphan},\"accepted\":${r.accepted_tracked},\"observedAccepted\":${r.observed_accepted_count},\"checkpoint\":\"${h}\",\"generation\":\"${g}\",\"root\":\"${root}\",\"archiveOnly\":true,\"currentAdmission\":false}\n"
+ try{std.sys.Stdio.write_out(std.bytes.of_str(msg))?;0}catch{std.sys.IoError{..}=>4}
+}
+priv fn run_lab()->u8 needs {std.sys.Fs,std.sys.Env,std.sys.Stdio}{
+ let .Some(mode)=std.sys.Env.arg(0) else{return 2}
+ let .Some(path)=std.sys.Env.arg(1) else{return 2}
+ if mode!="init"&&mode!="read"&&mode!="advance"{return 2}
+ let .Some(f)=kaspa.archive_indexed_disk.lifecycle_test_fixture() else{return 3}
+ if mode=="init"{
+  if std.sys.Env.arg(2).is_some(){return 2}
+  let .Ok(plan)=kaspa.archive_indexed_disk.initial(f.w0) else{return 3}
+  let .Ok(a)=kaspa.archive_indexed_disk.initialize(path,plan,f.w0) else{return 3}
+  if kaspa.archive_indexed_disk.active_digest(a)!=expected_generations()[0]{return 3}
+  let .Ok(s)=open_archive_mem(path,f.w0,f.old_proof,permissive_policy()) else{return 3}
+  for raw in checkpoint_raws(){let .Ok(next)=observe_archive_mem(s,raw) else{return 3};s=move next}
+  let .Ok(saved)=save_archive_mem_checkpoint(s) else{return 3}
+  if !exact_checkpoint_receipt(saved,0){return 3}
+  return output(s,0,saved.digest)
+ }
+ let .Some(arg)=std.sys.Env.arg(2) else{return 2}
+ let .Some(i)=parse_step(arg) else{return 2}
+ let .Some(p)=std.sys.Env.arg(3) else{return 2}
+ let .Some(pin)=parse_pin(p) else{return 2}
+ if std.sys.Env.arg(4).is_some(){return 2}
+ let ws=[f.w0.clone(),f.w1.clone(),f.w0.clone(),f.w1.clone()]
+ let bs=[f.old.clone(),f.next.clone(),f.old.clone(),f.next.clone()]
+ let proofs:Vec<kaspa.historical_indexed.ChildProof>=[f.old_proof.clone()]
+ if i%2==1{proofs.push(f.next_proof.clone())}
+ let .Ok(s)=restore_archive_mem_checkpoint(path,ws[i],proofs,permissive_policy(),pin) else{return 2}
+ if mode=="read"{return output(s,i,pin)}
+ if i==3{return 2}
+ let .Ok(a)=kaspa.archive_indexed_disk.reopen(path,ws[i]) else{return 3}
+ let .Ok(q)=kaspa.archive_indexed_disk.prepare(a,ws[i],ws[i+1]) else{return 3}
+ let .Ok(new)=kaspa.archive_indexed_disk.commit(path,q,ws[i],ws[i+1]) else{return 3}
+ if kaspa.archive_indexed_disk.active_digest(new)!=expected_generations()[i+1]{return 3}
+ let .Ok(next_s)=recheck_archive_mem(s,ws[i+1],bs[i+1],f.next_proof) else{return 3}
+ let .Ok(saved)=save_archive_mem_checkpoint(next_s) else{return 3}
+ if !exact_checkpoint_receipt(saved,i+1){return 3}
+ output(next_s,i+1,saved.digest)
+}
+pub fn main()->u8{provide {std.sys.Host}{run_lab()}}

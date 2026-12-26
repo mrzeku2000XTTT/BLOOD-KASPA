@@ -1,0 +1,151 @@
+// Offline deterministic controlled virtual parent candidate adapter.
+// Compares actual compiled pinned Rust processor methods with identity
+// RNG test policy. No sink/status/UTXO authority or current admission.
+namespace kaspa.scalable_proof
+pub struct ControlledCap{
+ pub parents:Vec<u64>,pub selected:u64,pub blues:Vec<u64>,pub reds:Vec<u64>,pub score:u64,pub work_le:Vec<u8>,
+ pub merge_root:u64,pub computed_finality:u64,pub virtual_finality:u64,
+ pub rejected_candidates:u64,pub initial_candidate_count:u64,pub considered_limit:u64,pub current_admission:bool
+}
+@derive(Copy)
+pub struct ControlledFinality{
+ pub computed:u64,pub virtual_point:u64,pub processing_point:u64,pub fallback:bool,pub retained_cache_below_point:bool,pub current_admission:bool
+}
+@derive(Copy)
+priv enum Increase{Accepted(u64),Rejected(u64)}
+priv fn complete_candidate(m:RedModel,parent:[u64])->Result<kaspa.fullarchive_ghostdag.Coloring,DepthError>{
+ let n=m.rows.len();if parent.len()==0||parent.len()>255||n==0||n>1024{return .Err(.Bounds)}
+ let keys=copy_keys(m.keys);let hash=Vec.filled(32,253u8)
+ for x in m.keys{if x.hash==hash{return .Err(.Binding)}}
+ keys.push(kaspa.fullarchive_ghostdag.BlockKey{hash:move hash,own_work_le:m.keys[0].own_work_le.clone()})
+ let ed=take_nums(m.edges);let o=take_nums(m.offsets)
+ for v in parent{if v>=n{return .Err(.Graph)};ed.push(v)}
+ o.push(ed.len())
+ let .Some(r)=kaspa.fullarchive_ghostdag.color_dag(keys,o,ed,m.k) else{return .Err(.Ghostdag)}
+ .Ok(r[n].clone())
+}
+priv fn is_past_of_any(m:RedModel,ancestor:u64,desc:[u64])->bool{
+ for h in desc{if gd_ancestor(m.past,m.words,ancestor,h,m.rows.len()){return true}};false
+}
+priv fn any_past_of(m:RedModel,anc:[u64],h:u64)->bool{
+ for a in anc{if gd_ancestor(m.past,m.words,a,h,m.rows.len()){return true}};false
+}
+priv fn controlled_increase(m:RedModel,chosen:[u64],candidate:u64,budget:u64)->Result<Increase,DepthError>{
+ let n=m.rows.len()
+ if candidate>=n||budget==0{return .Err(.Bounds)}
+ let queue=m.rows[candidate].direct.clone();let visited=Vec.filled(n,false)
+ for r in queue{visited[r]=true}
+ let at:u64=0;let sz:u64=1
+ while at<queue.len(){
+  let h=queue[at];at+=1
+  if is_past_of_any(m,h,chosen){continue}
+  sz+=1
+  if sz>budget{return .Ok(.Rejected(h))}
+  for p in m.rows[h].direct{
+    if !visited[p]{visited[p]=true;queue.push(p)}
+  }
+  if queue.len()>n{return .Err(.Bounds)}
+ }
+ .Ok(.Accepted(sz))
+}
+// Exact original Rust can start a depth walk at an older cached point
+// below the modeled processing point if that older history is present.
+// Earlier pruned-context helper correctly refuses this without retained
+// cache authority. This complete graph diagnostic explicitly has every
+// source row; preserve original raw result, then virtual fallback.
+priv fn known_retained_finality(m:RedModel,g:kaspa.fullarchive_ghostdag.Coloring,point:u64)->Result<(u64,bool),DepthError>{
+ let n=m.rows.len();let sp=g.selected_parent
+ let raw=cached_depth(m.rows,sp,g.blue_score,point,m.fd,false,n)
+ if raw is .Ok(x){return .Ok((x,false))}
+ if !(raw is .Err(.DepthCache))||point>=n||sp>=n||m.rows[point].score>g.blue_score||
+   g.blue_score-m.rows[point].score<m.fd||!depth_chain(m.rows,point,sp,n){return .Err(.DepthCache)}
+ let cache=m.rows[sp].finality
+ if cache>=n||cache==point||!depth_chain(m.rows,cache,point,n){return .Err(.DepthCache)}
+ // Every source index is known because RedModel contains the complete
+ // original graph and checked context. Never used for pruned/live input.
+ let rev:Vec<u64>=[];let walk=sp
+ for _ in 0..n{
+   rev.push(walk);if walk==cache{break}
+   let p=m.rows[walk].selected;if p>=walk{return .Err(.DepthCache)};walk=p
+ }
+ if rev.len()==0||rev[rev.len()-1]!=cache{return .Err(.DepthCache)}
+ let req=g.blue_score-m.fd;let current=cache
+ for i in 0..rev.len(){let q=rev[rev.len()-1-i];if m.rows[q].score>=req{break};current=q}
+ // Independent backwards floor on the actual retained chain, without
+ // falsely clamping raw point to the new processing point.
+ let back=sp
+ for _ in 0..n{if back==cache||m.rows[back].score<req{break};back=m.rows[back].selected}
+ if back!=current{return .Err(.DepthCache)}
+ .Ok((current,true))
+}
+priv fn current_finality(m:RedModel,g:kaspa.fullarchive_ghostdag.Coloring,point:u64)->Result<ControlledFinality,DepthError>{
+ let n=m.rows.len();if point>=n{return .Err(.Bounds)}
+ let (raw,below)=known_retained_finality(m,g,point)?
+ let v=if depth_chain(m.rows,point,raw,n){raw}else{point}
+ .Ok(ControlledFinality{computed:raw,virtual_point:v,processing_point:point,fallback:v!=raw,retained_cache_below_point:below,current_admission:false})
+}
+pub fn controlled_finality(m:RedModel,parents:[u64],point:u64)->Result<ControlledFinality,DepthError>{
+ let gd=complete_candidate(m,parents)?;current_finality(m,gd,point)
+}
+pub fn controlled_finality_pin(f:ControlledFinality)->Vec<u8>{let b=bytes(b"KBRFIN01");le(mut b,f.computed);le(mut b,f.virtual_point);sha(b)}
+priv fn reverse_order(m:RedModel,a:u64,b:u64)->bool{
+ let o=cmp(m.rows[a].work,m.rows[b].work)
+ o is .Greater||o is .Equal&&cmp(m.keys[a].hash,m.keys[b].hash) is .Greater
+}
+// Original virtual pick algorithm with explicitly fixed identity sampling
+// adapter. The compiled Rust reference runs same identity RNG adapter:
+// keep top half, choose remaining in input order, cap to 3*max parents.
+// This is a deterministic branch of original randomized candidate search,
+// NOT a claim of bit-identical production random sampling.
+pub fn controlled_pick(m:RedModel,selected:u64,candidates:[u64],cap:u64,budget:u64,point:u64)->Result<ControlledCap,DepthError>{
+ let n=m.rows.len()
+ if selected>=n||point>=n||cap==0||cap>255||budget==0||budget>4096||candidates.len()>n{return .Err(.Bounds)}
+ for i in 0..candidates.len(){
+  let h=candidates[i]
+  if h>=n||h==selected||!(cmp(m.rows[selected].work,m.rows[h].work) is .Greater)||
+    gd_ancestor(m.past,m.words,h,selected,n)||gd_ancestor(m.past,m.words,selected,h,n){return .Err(.Graph)}
+  if i>0&&!reverse_order(m,candidates[i-1],h){return .Err(.Graph)}
+  for j in 0..i{
+   let p=candidates[j];if p==h||gd_ancestor(m.past,m.words,p,h,n)||gd_ancestor(m.past,m.words,h,p,n){return .Err(.Graph)}
+  }
+ }
+ let limit=cap*3;let taken=if candidates.len()<limit{candidates.len()}else{limit}
+ let queue=take_nums(candidates[0..taken]);let at:u64=0
+ let kept:Vec<u64>=[selected];let size:u64=1;let rejects:u64=0;let attempts:u64=0
+ while at<queue.len(){
+  let candidate=queue[at];at+=1
+  if size>=budget||kept.len()>=cap{break}
+  attempts+=1;if attempts>n*n{return .Err(.Bounds)}
+  let delta=controlled_increase(m,kept,candidate,budget-size)?
+  if delta is .Accepted(s){size+=s;kept.push(candidate)}
+  else if delta is .Rejected(h){
+    rejects+=1
+    if h>=candidate{return .Err(.Graph)}
+    let tail=queue[at..queue.len()]
+    if any_past_of(m,tail,h){continue}
+    let pending:Vec<u64>=[]
+    for p in tail{if !gd_ancestor(m.past,m.words,h,p,n){pending.push(p)}}
+    pending.push(h);queue=move pending;at=0
+  }
+ }
+ if size>budget||kept.len()>cap{return .Err(.Bounds)}
+ let gd=complete_candidate(m,kept)?
+ if gd.selected_parent!=selected||gd.blues.len()+gd.reds.len()!=size{return .Err(.Binding)}
+ let root=cached_depth(m.rows,gd.selected_parent,gd.blue_score,point,m.md,true,n)?
+ let cls=red_classify(m.rows,m.past,m.words,gd.blues,gd.reds,root,n)
+ if bounded(m.rows,m.past,m.words,gd.blues,gd.reds,root,n)!=(cls.bad.len()==0){return .Err(.Binding)}
+ let retained:Vec<u64>=[]
+ for h in kept{if !any_past_of(m,cls.bad,h){retained.push(h)}}
+ if retained.len()==0||!retained.contains(selected)||retained.len()>cap{return .Err(.Graph)}
+ let final_gd=if cls.bad.len()>0{complete_candidate(m,retained)?}else{gd.clone()}
+ if final_gd.selected_parent!=selected||final_gd.blues.len()+final_gd.reds.len()>budget{return .Err(.Binding)}
+ let fr=current_finality(m,final_gd,point)?
+ let mr=cached_depth(m.rows,final_gd.selected_parent,final_gd.blue_score,point,m.md,true,n)?
+ .Ok(ControlledCap{parents:move retained,selected:selected,blues:final_gd.blues.clone(),reds:final_gd.reds.clone(),score:final_gd.blue_score,
+ work_le:final_gd.blue_work_le.clone(),merge_root:mr,computed_finality:fr.computed,virtual_finality:fr.virtual_point,
+ rejected_candidates:rejects,initial_candidate_count:candidates.len(),considered_limit:taken,current_admission:false})
+}
+pub fn controlled_cap_pin(r:ControlledCap)->Vec<u8>{
+ let b=bytes(b"KBRCAP01");nums(mut b,r.parents);le(mut b,r.selected);nums(mut b,r.blues);nums(mut b,r.reds);le(mut b,r.score);append(mut b,r.work_le)
+ le(mut b,r.merge_root);le(mut b,r.computed_finality);le(mut b,r.virtual_finality);sha(b)
+}

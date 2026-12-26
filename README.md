@@ -4,6 +4,10 @@ An experimental independent implementation of the Kaspa protocol in Blood, track
 
 **Experimental, not a synced node or production wallet.** The current v0.10 development code implements bounded consensus, state, storage and native protocol components in Blood. Genuine local reference-network tests are verified; public peers, full synchronization, mainnet operation, key custody and transaction signing are not enabled. The goal is the entire Kaspa implementation in Blood, with Rusty Kaspa used only as an independent reference, following [Kaspa's KIP-1 migration approach](https://github.com/kaspanet/kips/blob/master/kip-0001.md).
 
+## AI collaboration
+
+Coding agents: start with [ARCHITECT.json](ARCHITECT.json) and [AGENTS.md](AGENTS.md). Fetch the latest authoritative `main` before executing an assigned task (`ARCHITECT:SYNC`).
+
 ## Latest development checkpoint
 
 The Blood-native node now has durable startup and restart recovery, an offline read-only evidence query, and a bounded mempool policy/state implementation. The existing reference-peer handshake works in both directions on isolated loopback. No public synchronization, non-genesis current consensus admission or production wallet operation is enabled.

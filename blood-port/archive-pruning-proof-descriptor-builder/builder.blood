@@ -1,0 +1,236 @@
+// Staged extension of exact pinned scalable proof implementation.
+// Port of Rusty Kaspa build.rs descriptor search over known complete
+// retained original archive, not live/pruned storage or wire capture.
+namespace kaspa.scalable_proof
+@derive(Copy,Eq)
+pub enum BuildError{Scope,Source,Relay,Previous,Bounds,Reachability,FutureTie,Color,NoRoot}
+pub struct DescriptorLevel{
+ pub level:u64,pub tip:u64,pub root:u64,pub count:u64,pub required:u64,pub anchor:u64,
+ pub score:u64,pub work:Vec<u8>,pub attempts:u64,pub root_path:u64,pub ties:u64,
+ pub rows:Vec<u64>,pub color_digest:Vec<u8>
+}
+pub struct ArchiveDescriptor{priv source:Vec<u8>,priv point:u64,priv relay:u64,priv previous:Option<Vec<u8>>,priv levels:Vec<DescriptorLevel>,priv digest:Vec<u8>}
+pub struct DescriptorReport{
+ pub source:Vec<u8>,pub point:u64,pub relay:u64,pub previous:Option<Vec<u8>>,pub levels:u64,pub references:u64,pub unique:u64,
+ pub digest:Vec<u8>,pub complete_known_retained_archive:bool,pub archived_skip_pow:bool,pub live_store_descriptor:bool,pub adoption_allowed:bool
+}
+priv fn builder_past(s:Source)->Result<Vec<u64>,BuildError>{
+    let n=s.rows.len();if n==0||n>MAX_ROWS||s.genesis!=0{return .Err(.Bounds)}
+    let words=(n+63)/64;let out=Vec.filled(n*words,0u64)
+    for i in 0..n{
+        for p in parents(s,i,0){
+            if p>=i||!(cmp(s.rows[p].work,s.rows[i].work) is .Less){return .Err(.Reachability)}
+            for j in 0..words{out[i*words+j]|=out[p*words+j]}
+        }
+        out[i*words+i/64]|=1u64<<(i%64)
+    }
+    .Ok(out)
+}
+priv fn builder_has(past:[u64],words:u64,a:u64,b:u64)->bool{past[b*words+a/64]&(1u64<<(a%64))!=0}
+priv fn builder_rank(s:Source,a:u64,b:u64)->std.Ordering{
+    let c=cmp(s.rows[a].work,s.rows[b].work)
+    if c is .Equal{cmp(s.rows[a].id,s.rows[b].id)}else{c}
+}
+priv fn builder_rank_max(s:Source,r:[u64])->Option<u64>{
+    if r.len()==0{return .None};let b=r[0]
+    for j in r{if builder_rank(s,j,b) is .Greater{b=j}};.Some(b)
+}
+// Count using Rust's dominant-child + global reachability exclusion.
+// A hash-set iteration can pick any equal-size child; all tied choices
+// must produce the same count in this supported deterministic projection.
+priv fn builder_future(children:[Vec<u64>],future:[u64],past:[u64],words:u64,j:u64)->Result<(u64,bool),BuildError>{
+    let ps=children[j];if ps.len()==0{return .Ok((0,false))}
+    let high:u64=0
+    for p in ps{if future[p]>high{high=future[p]}}
+    let value:Option<u64>=.None;let choices:u64=0
+    for dom in ps{
+        if future[dom]!=high{continue};choices+=1
+        let count=high+1;let seen=Vec.filled(children.len(),false);seen[dom]=true
+        let todo=ps.clone();let at:u64=0
+        while at<todo.len(){
+            let x=todo[at];at+=1
+            if seen[x]{continue};seen[x]=true
+            if builder_has(past,words,dom,x){continue}
+            count+=1
+            for q in children[x]{todo.push(q)}
+            if count>=children.len(){return .Err(.Reachability)}
+        }
+        if value is .Some(v){if count!=v{return .Err(.FutureTie)}}else{value=.Some(count)}
+    }
+    .Ok((value ?? 0,choices>1))
+}
+priv fn builder_try(s:Source,children:[Vec<u64>],past:[u64],words:u64,l:u64,tip:u64,root:u64,required:u64,
+    tries:u64,path:u64,ties:u64)->Result<Option<DescriptorLevel>,BuildError>{
+    let n=s.rows.len();let seen=Vec.filled(n,false);seen[root]=true
+    let todo:Vec<u64>=[root];let i:u64=0
+    while i<todo.len(){
+        let j=todo[i];i+=1
+        for q in children[j]{
+            if !builder_has(past,words,q,tip)||seen[q]{continue}
+            seen[q]=true;todo.push(q)
+        }
+    }
+    if !seen[required]||!seen[tip]{return .Ok(.None)}
+    todo.sort_by{a,b=>builder_rank(s,a,b)}
+    if todo[0]!=root||todo[todo.len()-1]!=tip{return .Err(.Reachability)}
+    let .Ok(c)=color_level(s,todo,l) else{return .Err(.Color)}
+    let t=c[c.len()-1].clone()
+    if root!=s.genesis&&t.score<2*m(s.scope){return .Ok(.None)}
+    let .Some(a)=depth_anchor(c,n,m(s.scope)) else{return .Err(.Reachability)}
+    let d:Vec<u8>=[]
+    for x in c{
+        le(mut d,x.row);le(mut d,x.selected ?? 18446744073709551615u64);le(mut d,x.score);append(mut d,x.work)
+        nums(mut d,x.blue);nums(mut d,x.red)
+    }
+    .Ok(.Some(DescriptorLevel{level:l,tip:tip,root:root,count:todo.len(),required:required,anchor:a,
+        score:t.score,work:t.work.clone(),attempts:tries,root_path:path,ties:ties,rows:move todo,color_digest:sha(d)}))
+}
+priv fn builder_level(s:Source,past:[u64],words:u64,point:u64,l:u64,req:Option<u64>,
+    prev:Option<DescriptorLevel>)->Result<DescriptorLevel,BuildError>{
+    let n=s.rows.len();let tip=point
+    if s.rows[point].level<l{
+        let ps=parents(s,point,l);let eligible:Vec<u64>=[]
+        for p in ps{
+            if prev is .Some(old){if !builder_has(past,words,old.tip,p){continue}}
+            eligible.push(p)
+        }
+        let .Some(t)=builder_rank_max(s,eligible) else{return .Err(.NoRoot)};tip=t
+    }
+    if prev is .Some(old){if !builder_has(past,words,old.tip,tip){return .Err(.Previous)}}
+    let required=req ?? tip
+    // Above all non-genesis levels, singleton genesis is exact.
+    if tip==s.genesis{
+        if required!=tip{return .Err(.NoRoot)}
+        let rows:Vec<u64>=[tip];let .Ok(c)=color_level(s,rows,l) else{return .Err(.Color)}
+        let x=c[0];let d:Vec<u8>=[];le(mut d,x.row);le(mut d,18446744073709551615u64);le(mut d,x.score);append(mut d,x.work);nums(mut d,x.blue);nums(mut d,x.red)
+        return .Ok(DescriptorLevel{level:l,tip:tip,root:tip,count:1,required:required,anchor:tip,score:0,work:x.work.clone(),
+            attempts:1,root_path:0,ties:0,rows:move rows,color_digest:sha(d)})
+    }
+    // Reverse topological traversal is exactly descending global rank,
+    // since every reachable parent has strictly smaller header work.
+    let seen=Vec.filled(n,false);let pending:Vec<u64>=[tip];seen[tip]=true;let i:u64=0;let ordered:Vec<u64>=[]
+    while i<pending.len(){
+        let j=pending[i];i+=1
+        if prev is .Some(old){if !builder_has(past,words,old.root,j){continue}}
+        ordered.push(j)
+        for p in parents(s,j,l){
+            if p>=n||!(cmp(s.rows[p].work,s.rows[j].work) is .Less){return .Err(.Reachability)}
+            if !seen[p]{seen[p]=true;pending.push(p)}
+        }
+    }
+    ordered.sort_by{a,b=>builder_rank(s,b,a)}
+    let children:Vec<Vec<u64>>=[];for j in 0..n{children.push([])}
+    let future=Vec.filled(n,0u64);let visited=Vec.filled(n,false)
+    let threshold=2*m(s.scope);let required_depth:u64=33 // exact (16f64*2.1) as u64
+    let tries:u64=0;let ties:u64=0;let deferred:Vec<u64>=[]
+    for j in ordered{
+        visited[j]=true
+        for p in parents(s,j,l){children[p].push(j)}
+        let (size,tie)=builder_future(children,future,past,words,j)?
+        future[j]=size;if tie{ties+=1}
+        if !builder_has(past,words,j,required){continue}
+        let depth=if s.rows[tip].score>=s.rows[j].score{s.rows[tip].score-s.rows[j].score}else{0u64}
+        if j==s.genesis||(size>=threshold&&depth>=required_depth){
+            tries+=1;if tries>255{return .Err(.Bounds)}
+            let r=builder_try(s,children,past,words,l,tip,j,required,tries,0,ties)?
+            if r is .Some(x){return .Ok(x)}
+            threshold=threshold*11/10 // exact for bounded integer threshold and fixed M
+        }else if size>=2*m(s.scope){deferred.push(j)}
+    }
+    if prev is .Some(old){
+        if !visited[old.root]{return .Err(.Previous)}
+        tries+=1;if tries>255{return .Err(.Bounds)}
+        let r=builder_try(s,children,past,words,l,tip,old.root,required,tries,1,ties)?
+        if r is .Some(x){return .Ok(x)}
+    }
+    // Rust TopK((future_size,hash),8), descending final fallback.
+    deferred.sort_by{a,b=>if future[a]>future[b]{.Less}else{if future[a]<future[b]{.Greater}else{cmp(s.rows[b].id,s.rows[a].id)}}}
+    let end=if deferred.len()<8{deferred.len()}else{8u64}
+    for j in 0..end{
+        tries+=1;if tries>255{return .Err(.Bounds)}
+        let r=builder_try(s,children,past,words,l,tip,deferred[j],required,tries,2,ties)?
+        if r is .Some(x){return .Ok(x)}
+    }
+    .Err(.NoRoot)
+}
+// In known full retained archival scope, relay is an actual descendant
+// referring to this pruning point. Optional previous is itself a sealed
+// same-source earlier descriptor. No simulated current reachability state.
+pub fn build_archive_descriptor(s:Source,point:u64,relay:u64,prev:Option<ArchiveDescriptor>)->Result<ArchiveDescriptor,BuildError>{
+    if !(s.scope is .OriginalCustom450SkipPow){return .Err(.Scope)}
+    if point>=s.rows.len()||relay>=s.rows.len()||!relay_ok(s,point,relay){return .Err(.Relay)}
+    let past=builder_past(s)?;let words=(s.rows.len()+63)/64
+    if prev is .Some(old){
+        if old.source!=s.pin||old.point>=point||old.relay>=relay||old.levels.len()!=255||
+            !builder_has(past,words,old.point,point)||!builder_has(past,words,old.relay,relay){return .Err(.Previous)}
+    }
+    let revrows:Vec<DescriptorLevel>=[];let req:Option<u64>=.None
+    for i in 0..255{
+        let l=254-i;let old:Option<DescriptorLevel>=if prev is .Some(x){.Some(x.levels[l].clone())}else{.None}
+        let v=builder_level(s,past,words,point,l,req,old)?
+        req=.Some(v.anchor);revrows.push(v)
+    }
+    let levels:Vec<DescriptorLevel>=[];let d=bytes(b"KBPDES01");le(mut d,point);le(mut d,relay);le(mut d,255)
+    let refs:u64=0
+    for i in 0..255{
+        let r=revrows[254-i]
+        if r.count>MAX_REFS-refs{return .Err(.Bounds)};refs+=r.count
+        for x in [r.level,r.tip,r.root,r.count,r.required,r.anchor,r.score,r.attempts,r.root_path,r.ties]{le(mut d,x)}
+        append(mut d,r.work);nums(mut d,r.rows);append(mut d,r.color_digest);levels.push(r.clone())
+    }
+    .Ok(ArchiveDescriptor{source:s.pin.clone(),point:point,relay:relay,previous:if prev is .Some(x){.Some(x.digest.clone())}else{.None},
+        levels:move levels,digest:sha(d)})
+}
+pub fn descriptor_levels(a:ArchiveDescriptor)->Vec<DescriptorLevel>{a.levels.clone()}
+pub fn descriptor_report(a:ArchiveDescriptor)->DescriptorReport{
+    let refs:u64=0;let unique:Vec<u64>=[]
+    for l in a.levels{refs+=l.count;for r in l.rows{if !unique.contains(r){unique.push(r)}}}
+    DescriptorReport{source:a.source.clone(),point:a.point,relay:a.relay,previous:a.previous.clone(),levels:a.levels.len(),
+        references:refs,unique:unique.len(),digest:a.digest.clone(),complete_known_retained_archive:true,archived_skip_pow:true,live_store_descriptor:false,adoption_allowed:false}
+}
+pub fn descriptor_adoption(_a:ArchiveDescriptor)->Result<(),BuildError>{.Err(.Scope)}
+// Independent reconstruction of proof_from_descriptor's exact retained
+// diamond, without reusing the search-time relation table. Returns only
+// diagnostic original-source roster order (not canonical peer transport).
+pub fn reconstruct_archive_proof(s:Source,a:ArchiveDescriptor)->Result<Vec<Vec<u64>>,BuildError>{
+    let n=s.rows.len()
+    if !(s.scope is .OriginalCustom450SkipPow)||a.source!=s.pin||a.levels.len()!=255{return .Err(.Scope)}
+    let past=builder_past(s)?;let words=(n+63)/64
+    let out:Vec<Vec<u64>>=[];let refs:u64=0
+    for l in 0..255{
+        let d=a.levels[l]
+        if d.level!=l||d.root>=n||d.tip>=n||d.count==0||d.count>MAX_REFS-refs||
+            !builder_has(past,words,d.root,d.tip){return .Err(.Source)}
+        refs+=d.count
+        if d.root==d.tip{
+            let r:Vec<u64>=[d.root]
+            if d.count!=1||d.rows!=r{return .Err(.Source)}
+            out.push(r);continue
+        }
+        let children:Vec<Vec<u64>>=[];for i in 0..n{children.push([])}
+        let seen=Vec.filled(n,false);let back:Vec<u64>=[d.tip];let i:u64=0;seen[d.tip]=true
+        while i<back.len(){
+            let j=back[i];i+=1
+            if !builder_has(past,words,d.root,j){continue}
+            let ps=parents(s,j,l)
+            for p in ps{
+                if p>=n||!(cmp(s.rows[p].work,s.rows[j].work) is .Less){return .Err(.Reachability)}
+                children[p].push(j)
+                if !seen[p]{seen[p]=true;back.push(p)}
+            }
+        }
+        // Bottom-up traversal over the rebuilt relations; rank order is
+        // equivalent to reverse heap order due strict parent work.
+        let used=Vec.filled(n,false);used[d.root]=true;let rows:Vec<u64>=[d.root];let j:u64=0
+        while j<rows.len(){
+            let p=rows[j];j+=1
+            for q in children[p]{
+                if !used[q]&&builder_has(past,words,q,d.tip){used[q]=true;rows.push(q)}
+            }
+        }
+        rows.sort_by{p,q=>builder_rank(s,p,q)}
+        if rows.len()!=d.count||rows!=d.rows||rows[0]!=d.root||rows[rows.len()-1]!=d.tip{return .Err(.Source)}
+        out.push(rows)
+    }
+    .Ok(out)
+}

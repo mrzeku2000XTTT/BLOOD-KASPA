@@ -99,6 +99,7 @@ On every relevant assignment: map exact source feature and network-specific acti
 - Prepared, not scored: both staged manifests read back with the nofollow reader start with magic `KBBIDX64`. Native 81/81. The VM still refuses that host test. This is not the append commit. See `../next-tn10-nonzero-append-image/README.md`.
 - Prepared, not scored: on the staged read-back, every unchanged shard's parent descriptor count equals its child descriptor count. Native 81/81. The VM still refuses that host test. This is not the append commit. See `../next-tn10-nonzero-append-image/README.md`.
 - Prepared, not scored: the staged descriptor counts sum to each manifest's count field, 1164 at row 691 and 1172 at row 695. Native 81/81. The VM still refuses that host test. This is not the append commit. See `../next-tn10-nonzero-append-image/README.md`.
+- Prepared, not scored: the seven changed shard journals remove 4 rows and add 12. The VM journal test totals those frames, and the staged read-back totals the same. Native 81/81. The VM still refuses the host test. This is not the append commit. See `../next-tn10-nonzero-append-image/README.md`.
 - Main remains owner-controlled. No real funds or mainnet testing without separate scope.
 
 This register does not change the protocol or assign completion to Rust-backed wrappers. Read it alongside `../NORTH_STAR.md`.

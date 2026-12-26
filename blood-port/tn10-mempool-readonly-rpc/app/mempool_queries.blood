@@ -1,0 +1,59 @@
+// Read-only official GetMempoolEntry and GetMempoolEntries dispatch.
+// Loaded into previous wallet/index package, sharing its bounded parser,
+// wire writer and actual sealed native lifecycle gate. No active current
+// pool and never substitute an archived fixture or a successful empty list.
+namespace kaspa.wallet_index_rpc
+
+@derive(Copy,Eq)
+pub enum MempoolMethod{Entry,Entries}
+@derive(Copy,Eq)
+pub enum MempoolSelection{TransactionsOnly,All,OrphansOnly}
+pub struct MempoolRequest{pub method:MempoolMethod,pub transaction_id:Option<Vec<u8>>,pub selection:MempoolSelection}
+
+pub fn mempool_method(field:u64)->Option<MempoolMethod>{
+    match field{1014=>.Some(.Entry),1043=>.Some(.Entries),_=>.None}
+}
+priv fn mempool_reply_field(m:MempoolMethod)->u64{if m==MempoolMethod.Entry{1015}else{1044}}
+priv fn hex_nibble(x:u8)->u8{
+    if x>=48&&x<=57{x-48}else if x>=65&&x<=70{x-55}else{x-87}
+}
+priv fn transaction_id(w:[Field])->Result<Vec<u8>,Error>{
+    let .Some(s)=field(w,1) else{return .Err(.InvalidConversion)}
+    hex_value(s.data,64)?
+    let a:Vec<u8>=[]
+    for q in 0..32{a.push((hex_nibble(s.data[2*q])<<4)|hex_nibble(s.data[2*q+1]))}
+    .Ok(move a)
+}
+pub fn inspect_mempool(m:MempoolMethod,payload:[u8])->Result<MempoolRequest,Error>{
+    let fields=fields(payload)?
+    let rules:Vec<Rule>=if m==MempoolMethod.Entry{[r(1,2,false),r(2,0,false),r(3,0,false)]}else{[r(1,0,false),r(2,0,false)]}
+    shape(fields,rules)?
+    let id:Option<Vec<u8>>=if m==MempoolMethod.Entry{.Some(transaction_id(fields)?)}else{.None}
+    let pos:u64=if m==MempoolMethod.Entry{2}else{1}
+    let orphan=uint_or(fields,pos,0);let filter=uint_or(fields,pos+1,0)
+    if orphan>1||filter>1{return .Err(.Malformed)}
+    // Exact four pinned upstream query combinations; exclude both invalid.
+    let selection=if filter==1{if orphan==0{return .Err(.InconsistentMempool)};MempoolSelection.OrphansOnly}
+                  else if orphan==1{MempoolSelection.All}else{MempoolSelection.TransactionsOnly}
+    .Ok(MempoolRequest{method:m,transaction_id:move id,selection:selection})
+}
+priv fn mempool_error_wire(id:u64,m:MempoolMethod,text:str)->Vec<u8>{
+    let e:Vec<u8>=[];message(mut e,1,std.bytes.of_str(text))
+    let p:Vec<u8>=[];message(mut p,1000,e)
+    let out:Vec<u8>=[];if id!=0{put(mut out,808);put(mut out,id)};message(mut out,mempool_reply_field(m),p);move out
+}
+priv fn mempool_error(q:Result<MempoolRequest,Error>)->Option<str>{
+    match q{
+        .Err(.Malformed)=>.None,
+        .Err(.InconsistentMempool)=>.Some("transaction query must either not filter transactions or include orphans"),
+        .Err(_)=>.Some("Invalid mempool transaction ID"),
+        .Ok(_)=>.Some("Current mempool unavailable: no active authenticated current mempool")
+    }
+}
+pub fn handle_mempool(g:kaspa.mining_rpc.Gate,id:u64,field:u64,payload:[u8])->Outcome{
+    let .Some(m)=mempool_method(field) else{return .Unsupported}
+    let status=kaspa.mining_rpc.status(g)
+    if status.synced||status.current_virtual_state||status.marker.len()!=32{return .Unsupported}
+    let .Some(e)=mempool_error(inspect_mempool(m,payload)) else{return .Malformed}
+    .Message(mempool_error_wire(id,m,e))
+}

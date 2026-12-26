@@ -1,0 +1,130 @@
+// Offline archive evidence index, serialized single writer. Immutable bounded
+// stage objects are durable before the small active pointer. Never mutates
+// another project's consensus, virtual or pruning DB.
+namespace kaspa.archive_bundle_durable
+priv fn path(prefix:str,tag:str,id:[u8])->Option<str>{
+ if prefix.len()==0||prefix.len()>1800||(id.len()!=0&&id.len()!=32){return .None}
+ let b=std.bytes.Bytes.new();for i in 0..prefix.len(){let c=prefix.byte(i);if c==0{return .None};b.push_byte(c)}
+ b.push_byte(45);for i in 0..tag.len(){b.push_byte(tag.byte(i))}
+ let digits="0123456789abcdef";for x in id{b.push_byte(digits.byte((x>>4).to_u64()));b.push_byte(digits.byte((x&15).to_u64()))}
+ try{.Some(b.to_str()?)}catch{std.Malformed{..}=>.None}
+}
+priv fn read(p:str,n:u64)->Result<Vec<u8>,Error> needs {std.sys.Fs}{
+ let .Ok(v)=try std.sys.Fs.read_regular_bounded_nofollow(p,n) else{return .Err(.Missing)};.Ok(cp(v.view_of()))
+}
+priv fn exists(p:str)->Result<bool,Error> needs {std.sys.Fs}{
+ let r=try std.sys.Fs.lstat(p);if r is .Ok{return .Ok(true)};if r is .Err(e){if e.kind is .NotFound{return .Ok(false)}};.Err(.Path)
+}
+priv fn stable(p:str,b:[u8])->Result<(),Error> needs {std.sys.Fs}{
+ if (try std.sys.Fs.write_durable(p,cp(b),std.os.SyncMode.Stable)) is .Err{return .Err(.CommitUnknown)}
+ let .Ok(x)=read(p,b.len()) else{return .Err(.CommitUnknown)};if x!=b{return .Err(.CommitUnknown)};.Ok(())
+}
+priv fn immutable(p:str,b:[u8])->Result<(),Error> needs {std.sys.Fs}{
+ if exists(p)?{let .Ok(x)=read(p,b.len()) else{return .Err(.Existing)};if x!=b{return .Err(.Existing)}}
+ // Repeat stable write to cover an exact surviving orphan from interrupted
+ // staging. Never replace divergent bytes at a content-addressed name.
+ stable(p,b)
+}
+priv fn pointer(d:[u8])->Vec<u8>{let b=cp(b"KBPABP01");put(mut b,d);let h=sha(b);put(mut b,h);move b}
+priv fn active(prefix:str)->Result<Option<Vec<u8>>,Error> needs {std.sys.Fs}{
+ let .Some(p)=path(prefix,"active",[]) else{return .Err(.Path)}
+ if !exists(p)?{return .Ok(.None)}
+ let b=read(p,72)?;if b.len()!=72||b[0..8]!=b"KBPABP01"||sha(b[0..40])!=b[40..72]||!id_ok(b[8..40]){return .Err(.Corrupt)}
+ .Ok(.Some(cp(b[8..40])))
+}
+priv struct Frozen{m:Marker,bytes:Vec<u8>}
+priv fn frozen(prefix:str,d:[u8])->Result<Frozen,Error> needs {std.sys.Fs}{
+ if !id_ok(d){return .Err(.Binding)};let .Some(p)=path(prefix,"manifest-",d) else{return .Err(.Path)}
+ let b=read(p,MANIFEST_LEN)?;if sha(b)!=d{return .Err(.Corrupt)}
+ let .Some(m)=parse(b) else{return .Err(.Corrupt)}
+ .Ok(Frozen{m:move m,bytes:move b})
+}
+priv fn stage_bytes(prefix:str,r:Ref,stage:u8)->Result<Vec<u8>,Error> needs {std.sys.Fs}{
+ let .Some(p)=path(prefix,"stage-",r.digest) else{return .Err(.Path)}
+ let b=read(p,r.length)?;if b.len()!=r.length||sha(b)!=r.digest{return .Err(.Corrupt)}
+ let .Some(q)=from_blob(stage,b) else{return .Err(.Corrupt)}
+ if !same_ref(q,r){return .Err(.Binding)};.Ok(move b)
+}
+// Validate *all* bounded predecessor manifests and exact monotonic stage or
+// rollback links. A reappended stage must be the exact prior object (one
+// source/session, no replacement transcript). Reauthenticate longest
+// historical proof chain and then selected prefix. No arbitrary manifest
+// can displace active pointer, and orphan generations aren't historical.
+priv fn load(prefix:str,id:[u8],a:Anchor)->Result<View,Error> needs {std.sys.Fs}{
+ let cur=frozen(prefix,id)?;if !same_binding(cur.m.binding,a.binding){return .Err(.Binding)}
+ let w=cur.clone();let longest=cur.clone()
+ for _ in 0..cur.m.revision{
+  let prev=frozen(prefix,w.m.previous)?
+  if !transition(prev.m,sha(prev.bytes),w.m)||!same_binding(prev.m.binding,a.binding){return .Err(.Binding)}
+  let n=if prev.m.phase<longest.m.phase{prev.m.refs.len()}else{longest.m.refs.len()}
+  if !refs_same(prev.m.refs,longest.m.refs,n){return .Err(.Binding)}
+  if prev.m.phase>longest.m.phase{longest=prev.clone()}
+  w=move prev
+ }
+ if w.m.revision!=0||w.m.phase!=0||w.m.previous!=zero(){return .Err(.Binding)}
+ let all:Vec<Vec<u8>>=[]
+ for i in 0..longest.m.refs.len(){all.push(stage_bytes(prefix,longest.m.refs[i],(i+1).to_u8())?)}
+ if cur.m.phase!=longest.m.phase{let _=bind(a,longest.m,longest.bytes,all)?}
+ let selected:Vec<Vec<u8>>=[]
+ for i in 0..cur.m.refs.len(){selected.push(all[i].clone())}
+ bind(a,cur.m,cur.bytes,selected)
+}
+pub fn reopen(prefix:str,a:Anchor)->Result<View,Error> needs {std.sys.Fs}{
+ let .Some(d)=active(prefix)? else{return .Err(.Missing)}
+ let v=load(prefix,d,a)?
+ if active(prefix)?!=.Some(d){return .Err(.Stale)}
+ v.active=true;.Ok(move v)
+}
+pub fn reopen_generation(prefix:str,id:[u8],a:Anchor)->Result<View,Error> needs {std.sys.Fs}{
+ let current=reopen(prefix,a)?;let d=sha(current.bytes);let m=current.marker.clone()
+ let found=false
+ for _ in 0..current.marker.revision+1{
+  if d==id{found=true;break}
+  if m.revision==0{break}
+  d=m.previous.clone();let p=frozen(prefix,d)?;m=p.m.clone()
+ }
+ if !found{return .Err(.Missing)}
+ // Deliberately not an active View, even if exact retained or current ID.
+ // Historical report only: cannot append or issue active archive review.
+ load(prefix,id,a)
+}
+priv fn stage_plan(prefix:str,p:Plan)->Result<(),Error> needs {std.sys.Fs}{
+ for i in 0..p.marker.refs.len(){
+  let r=p.marker.refs[i];let b=p.blobs[i];let .Some(q)=from_blob((i+1).to_u8(),b) else{return .Err(.Corrupt)}
+  if !same_ref(q,r){return .Err(.Binding)}
+  let .Some(path)=path(prefix,"stage-",r.digest) else{return .Err(.Path)};immutable(path,b)?
+ }
+ let d=sha(p.bytes);let .Some(f)=path(prefix,"manifest-",d) else{return .Err(.Path)};immutable(f,p.bytes)
+}
+priv fn activate(prefix:str,p:Plan,a:Anchor)->Result<View,Error> needs {std.sys.Fs}{
+ stage_plan(prefix,p)?;let d=sha(p.bytes);let x=load(prefix,d,a)?
+ if x.bytes!=p.bytes{return .Err(.Binding)}
+ let .Some(f)=path(prefix,"active",[]) else{return .Err(.Path)};stable(f,pointer(d))?
+ let y=reopen(prefix,a)?;if y.bytes!=p.bytes{return .Err(.CommitUnknown)};.Ok(move y)
+}
+pub fn initialize(prefix:str,a:Anchor)->Result<View,Error> needs {std.sys.Fs}{
+ let p=initial(a)?
+ if active(prefix)? is .Some(d){if d!=sha(p.bytes){return .Err(.Existing)};return reopen(prefix,a)}
+ activate(prefix,p,a)
+}
+priv fn check_next(prefix:str,p:Plan,a:Anchor)->Result<View,Error> needs {std.sys.Fs}{
+ if p.marker.revision==0||!same_binding(p.marker.binding,a.binding){return .Err(.Authority)}
+ let old=reopen(prefix,a)?
+ if !transition(old.marker,sha(old.bytes),p.marker){return .Err(.Stale)}
+ let _=bind(a,p.marker,p.bytes,p.blobs)?
+ .Ok(move old)
+}
+pub fn commit(prefix:str,p:Plan,a:Anchor)->Result<View,Error> needs {std.sys.Fs}{
+ if p.marker.revision==0||!same_binding(p.marker.binding,a.binding){return .Err(.Authority)}
+ let .Some(d)=active(prefix)? else{return .Err(.Missing)}
+ if d==sha(p.bytes){return reopen(prefix,a)}
+ let _=check_next(prefix,p,a)?
+ activate(prefix,p,a)
+}
+// Explicit staging without publish; useful for restart testing and a
+// serialized caller that wants to inspect checkpoint before atomic pointer
+// publish. Its returned View is the *old* active generation, not the orphan.
+pub fn stage_pending(prefix:str,p:Plan,a:Anchor)->Result<View,Error> needs {std.sys.Fs}{
+ let old=check_next(prefix,p,a)?;stage_plan(prefix,p)?;let _=load(prefix,sha(p.bytes),a)?
+ let after=reopen(prefix,a)?;if after.bytes!=old.bytes{return .Err(.Stale)};.Ok(move after)
+}

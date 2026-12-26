@@ -1,0 +1,85 @@
+// Content-addressed archival evidence checkpoints, never an active UTXO DB.
+// The immutable stage objects retain the exact direction-tagged wire bytes.
+// The tiny manifest contains only independent source/point pins and refs.
+namespace kaspa.archive_bundle_durable
+pub const MAX_STAGE:u64=8388608
+pub const MAX_FRAME:u64=262144
+pub const MAX_EVENTS:u64=512
+pub const MAX_REV:u64=12
+pub const MANIFEST_LEN:u64=453
+@derive(Copy,Eq) pub enum Error{Bounds,Corrupt,Binding,Authority,Existing,Missing,Stale,CommitUnknown,Path,Replay}
+pub struct Event{pub direction:u8,pub raw:Vec<u8>}
+priv struct Ref{digest:Vec<u8>,length:u64,count:u64}
+priv struct Binding{source:Vec<u8>,plan:Vec<u8>,point:Vec<u8>,root:Vec<u8>,descriptor:Vec<u8>,sequence:Vec<u8>,cover:Vec<u8>,wire:Vec<u8>}
+priv struct Marker{revision:u64,phase:u8,previous:Vec<u8>,binding:Binding,refs:Vec<Ref>}
+priv fn cp(b:[u8])->Vec<u8>{let x:Vec<u8>=[];x.push_bytes(b);move x}
+priv fn put(mut b:Vec<u8>,a:[u8]){b.push_bytes(a)}
+priv fn le(mut b:Vec<u8>,n:u64,w:u64){for i in 0..w{b.push(((n>>(8*i))&255).to_u8())}}
+priv fn get(b:[u8],i:u64,w:u64)->u64{let n:u64=0;for j in 0..w{n|=b[i+j].to_u64()<<(8*j)};n}
+priv fn sha(b:[u8])->Vec<u8>{cp(std.crypto.sha256(b))}
+priv fn zero()->Vec<u8>{Vec.filled(32,0u8)}
+priv fn id_ok(b:[u8])->bool{b.len()==32&&b!=zero()}
+priv fn binding_ok(b:Binding)->bool{id_ok(b.source)&&id_ok(b.plan)&&id_ok(b.point)&&id_ok(b.root)&&id_ok(b.descriptor)&&id_ok(b.sequence)&&id_ok(b.cover)&&id_ok(b.wire)}
+priv fn same_binding(a:Binding,b:Binding)->bool{a.source==b.source&&a.plan==b.plan&&a.point==b.point&&a.root==b.root&&a.descriptor==b.descriptor&&a.sequence==b.sequence&&a.cover==b.cover&&a.wire==b.wire}
+priv fn same_ref(a:Ref,b:Ref)->bool{a.digest==b.digest&&a.length==b.length&&a.count==b.count}
+priv fn absent()->Ref{Ref{digest:zero(),length:0,count:0}}
+priv fn expected_events(stage:u8)->u64{match stage{1=>257,2=>57,3=>3,_=>0}}
+priv fn event_blob(stage:u8,events:[Event])->Option<Vec<u8>>{
+ let expect=expected_events(stage)
+ if expect==0||events.len()!=expect||events.len()>MAX_EVENTS{return .None}
+ let b=cp(b"KBPABEV1");b.push(stage);le(mut b,events.len(),2)
+ for e in events{
+  if e.direction>1||e.raw.len()==0||e.raw.len()>MAX_FRAME||b.len()+5+e.raw.len()+32>MAX_STAGE{return .None}
+  b.push(e.direction);le(mut b,e.raw.len(),4);put(mut b,e.raw)
+ }
+ let d=sha(b);put(mut b,d);.Some(move b)
+}
+priv fn parse_events(stage:u8,raw:[u8])->Option<Vec<Event>>{
+ if raw.len()<43||raw.len()>MAX_STAGE||raw[0..8]!=b"KBPABEV1"||raw[8]!=stage{return .None}
+ let n=get(raw,9,2);let end=raw.len()-32
+ if n==0||n!=expected_events(stage)||n>MAX_EVENTS||sha(raw[0..end])!=raw[end..raw.len()]{return .None}
+ let at:u64=11;let out:Vec<Event>=[]
+ for _ in 0..n{
+  if end-at<5{return .None};let direction=raw[at];let m=get(raw,at+1,4);at+=5
+  if direction>1||m==0||m>MAX_FRAME||m>end-at{return .None}
+  out.push(Event{direction:direction,raw:cp(raw[at..at+m])});at+=m
+ }
+ if at!=end||event_blob(stage,out)!=.Some(cp(raw)){return .None};.Some(move out)
+}
+priv fn ref_ok(stage:u8,r:Ref)->bool{id_ok(r.digest)&&r.length>=43&&r.length<=MAX_STAGE&&r.count==expected_events(stage)}
+priv fn from_blob(stage:u8,raw:[u8])->Option<Ref>{let e=parse_events(stage,raw)?;.Some(Ref{digest:sha(raw),length:raw.len(),count:e.len()})}
+priv fn refs_same(a:[Ref],b:[Ref],n:u64)->bool{
+ if n>a.len()||n>b.len(){return false};for i in 0..n{if !same_ref(a[i],b[i]){return false}};true
+}
+priv fn marker_ok(m:Marker)->bool{
+ if m.revision>MAX_REV||m.phase>3||m.phase.to_u64()>m.revision||m.refs.len()!=m.phase.to_u64()||!binding_ok(m.binding){return false}
+ if m.previous.len()!=32||(m.revision==0)!=(m.previous==zero()){return false}
+ for i in 0..m.refs.len(){if !ref_ok((i+1).to_u8(),m.refs[i]){return false}}
+ true
+}
+priv fn manifest(m:Marker)->Option<Vec<u8>>{
+ if !marker_ok(m){return .None}
+ let b=cp(b"KBPABM01");le(mut b,m.revision,8);b.push(m.phase);put(mut b,m.previous)
+ put(mut b,m.binding.source);put(mut b,m.binding.plan);put(mut b,m.binding.point);put(mut b,m.binding.root);put(mut b,m.binding.descriptor);put(mut b,m.binding.sequence);put(mut b,m.binding.cover);put(mut b,m.binding.wire)
+ for i in 0..3{
+  let r=if i<m.refs.len(){m.refs[i].clone()}else{absent()};put(mut b,r.digest);le(mut b,r.length,4);le(mut b,r.count,2)
+ }
+ b.push(1);b.push(0);let d=sha(b);put(mut b,d)
+ if b.len()!=MANIFEST_LEN{return .None};.Some(move b)
+}
+priv fn parse(raw:[u8])->Option<Marker>{
+ if raw.len()!=MANIFEST_LEN||raw[0..8]!=b"KBPABM01"||raw[419]!=1||raw[420]!=0||sha(raw[0..421])!=raw[421..453]{return .None}
+ let rev=get(raw,8,8);let phase=raw[16];if phase>3{return .None}
+ let m=Marker{revision:rev,phase:phase,previous:cp(raw[17..49]),binding:Binding{source:cp(raw[49..81]),plan:cp(raw[81..113]),point:cp(raw[113..145]),root:cp(raw[145..177]),descriptor:cp(raw[177..209]),sequence:cp(raw[209..241]),cover:cp(raw[241..273]),wire:cp(raw[273..305])},refs:[]}
+ for i in 0..3{
+  let a=305+38*i;let r=Ref{digest:cp(raw[a..a+32]),length:get(raw,a+32,4),count:get(raw,a+36,2)}
+  if i<phase.to_u64(){m.refs.push(move r)}else if !same_ref(r,absent()){return .None}
+ }
+ if !marker_ok(m)||manifest(m)!=.Some(cp(raw)){return .None};.Some(move m)
+}
+priv fn transition(old:Marker,old_digest:[u8],next:Marker)->bool{
+ if !marker_ok(old)||!marker_ok(next)||!same_binding(old.binding,next.binding)||next.revision!=old.revision+1||next.previous!=old_digest{return false}
+ if next.phase==old.phase+1{return refs_same(old.refs,next.refs,old.refs.len())}
+ if old.phase==next.phase+1{return refs_same(old.refs,next.refs,next.refs.len())}
+ false
+}

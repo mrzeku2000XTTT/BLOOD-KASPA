@@ -1,0 +1,115 @@
+// Sealed independent source binding and stage replay through the actual
+// existing native archival proof + trusted + UTXO receiver. No booleans can
+// mint authority, and no current/live state adoption method is provided.
+namespace kaspa.archive_bundle_durable
+pub struct Anchor{priv binding:Binding,priv prepared:kaspa.archive_pruning_bundle.Prepared}
+pub struct View{priv anchor:Anchor,priv marker:Marker,priv bytes:Vec<u8>,priv blobs:Vec<Vec<u8>>,priv complete:Option<kaspa.archive_pruning_bundle.Review>,priv active:bool}
+pub struct Plan{priv marker:Marker,priv bytes:Vec<u8>,priv blobs:Vec<Vec<u8>>}
+pub struct Report{
+ pub revision:u64,pub phase:u8,pub digest:Vec<u8>,pub previous:Vec<u8>,pub source:Vec<u8>,pub trust_plan:Vec<u8>,pub point:Vec<u8>,pub root:Vec<u8>,
+ pub sequence:Vec<u8>,pub descriptor:Vec<u8>,pub cover:Vec<u8>,pub compact_wire:Vec<u8>,pub stage_digests:Vec<Vec<u8>>,pub stage_lengths:Vec<u64>,pub stage_counts:Vec<u64>,
+ pub pointer_bound:bool,pub transcript_pin:Vec<u8>,pub state_digest:Vec<u8>,pub proof_complete:bool,pub trusted_complete:bool,pub utxo_complete:bool,pub archived_rows:u64,pub archival_only:bool,pub current_admission_allowed:bool,pub active_current_state_write_allowed:bool
+}
+pub struct CurrentAuthority{priv impossible:Vec<u8>}
+pub fn open_anchor(source:[u8],plan:[u8],expected_source_pin:[u8],expected_plan_pin:[u8])->Result<Anchor,Error>{
+ if expected_source_pin.len()!=32||expected_plan_pin.len()!=32||sha(source)!=expected_source_pin||sha(plan)!=expected_plan_pin{return .Err(.Binding)}
+ let .Ok(p)=kaspa.archive_pruning_bundle.prepare(source,plan) else{return .Err(.Authority)}
+ let q=kaspa.archive_pruning_bundle.anchor(p)
+ let b=Binding{source:q.source.clone(),plan:q.trust_plan.clone(),point:q.point.clone(),root:q.root.clone(),descriptor:q.descriptor.clone(),sequence:q.sequence.clone(),cover:q.cover.clone(),wire:q.compact_wire.clone()}
+ if !binding_ok(b)||b.source!=expected_source_pin||b.plan!=expected_plan_pin{return .Err(.Binding)}
+ .Ok(Anchor{binding:move b,prepared:move p})
+}
+priv fn phase_ok(s:kaspa.archive_pruning_bundle.Consumer,n:u8)->bool{
+ let q=kaspa.archive_pruning_bundle.phase(s)
+ match n{0=>q is .Proof,1=>q is .Trusted,2=>q is .Utxo,3=>q is .Done,_=>false}
+}
+priv fn replay(a:Anchor,blobs:[Vec<u8>])->Result<Option<kaspa.archive_pruning_bundle.Review>,Error>{
+ if blobs.len()>3{return .Err(.Bounds)}
+ // Offline replay uses increasing bounded logical ticks. Actual transport
+ // timeout/route evidence remains the captured native stream's own receipt.
+ let start=kaspa.archive_pruning_bundle.start(a.prepared,0)
+ let s=start.state
+ let pending:Option<kaspa.peerstream.Envelope>=.Some(start.request)
+ let now:u64=0
+ if !phase_ok(s,0){return .Err(.Replay)}
+ for i in 0..blobs.len(){
+  let stage=(i+1).to_u8()
+  let .Some(events)=parse_events(stage,blobs[i]) else{return .Err(.Corrupt)}
+  for e in events{
+   now+=1
+   if e.direction==0{
+    let .Some(q)=pending else{return .Err(.Replay)}
+    let .Some(raw)=kaspa.archive_pruning_bundle.encode(q) else{return .Err(.Replay)}
+    if raw!=e.raw{return .Err(.Binding)};pending=.None
+   }else{
+    if pending.is_some(){return .Err(.Replay)}
+    let .Ok(next)=kaspa.archive_pruning_bundle.consume(mut s,e.raw,now) else{return .Err(.Authority)}
+    pending=move next
+   }
+  }
+  if !phase_ok(s,stage)||(stage==3)!=pending.is_none(){return .Err(.Replay)}
+ }
+ let q=kaspa.archive_pruning_bundle.review(s)
+ if blobs.len()!=3{if q.is_some(){return .Err(.Authority)};return .Ok(.None)}
+ let .Some(r)=q else{return .Err(.Authority)}
+ let z=kaspa.archive_pruning_bundle.report(r)
+ if z.source!=a.binding.source||z.point!=a.binding.point||z.root!=a.binding.root||z.sequence!=a.binding.sequence||
+ z.trust_plan!=a.binding.plan||z.descriptor!=a.binding.descriptor||z.cover!=a.binding.cover||z.compact_wire!=a.binding.wire||z.current_admission||z.pmt_complete||z.utxo_rows!=198||z.utxo_chunks!=1||z.proof_frames!=256||z.metadata_rows!=77||z.full_blocks!=7||z.header_only_tail!=43||z.app_events!=317||!id_ok(z.transcript_pin)||!id_ok(z.state_digest){return .Err(.Binding)}
+ .Ok(.Some(move r))
+}
+priv fn bind(a:Anchor,m:Marker,bytes:[u8],blobs:[Vec<u8>])->Result<View,Error>{
+ if !same_binding(m.binding,a.binding)||m.refs.len()!=blobs.len()||manifest(m)!=.Some(cp(bytes)){return .Err(.Binding)}
+ for i in 0..m.refs.len(){
+  let .Some(r)=from_blob((i+1).to_u8(),blobs[i]) else{return .Err(.Corrupt)}
+  if !same_ref(r,m.refs[i]){return .Err(.Binding)}
+ }
+ let complete=replay(a,blobs)?
+ let copies:Vec<Vec<u8>>=[];for b in blobs{copies.push(b.clone())}
+ .Ok(View{anchor:a.clone(),marker:m.clone(),bytes:cp(bytes),blobs:move copies,complete:move complete,active:false})
+}
+priv fn initial(a:Anchor)->Result<Plan,Error>{
+ let m=Marker{revision:0,phase:0,previous:zero(),binding:a.binding.clone(),refs:[]}
+ let .Some(bytes)=manifest(m) else{return .Err(.Binding)}
+ let _=bind(a,m,bytes,[])?
+ .Ok(Plan{marker:move m,bytes:move bytes,blobs:[]})
+}
+pub fn prepare_append(v:View,raw:[u8])->Result<Plan,Error>{
+ if !v.active{return .Err(.Authority)};if v.marker.phase>=3||v.marker.revision>=MAX_REV{return .Err(.Bounds)}
+ let phase=v.marker.phase+1
+ let .Some(r)=from_blob(phase,raw) else{return .Err(.Corrupt)}
+ let refs=v.marker.refs.clone();refs.push(move r)
+ let blobs=v.blobs.clone();blobs.push(cp(raw))
+ let m=Marker{revision:v.marker.revision+1,phase:phase,previous:sha(v.bytes),binding:v.marker.binding.clone(),refs:move refs}
+ let .Some(bytes)=manifest(m) else{return .Err(.Binding)}
+ let _=bind(v.anchor,m,bytes,blobs)?
+ .Ok(Plan{marker:move m,bytes:move bytes,blobs:move blobs})
+}
+pub fn prepare_rollback(v:View)->Result<Plan,Error>{
+ if !v.active{return .Err(.Authority)};if v.marker.phase==0||v.marker.revision>=MAX_REV{return .Err(.Bounds)}
+ let refs:Vec<Ref>=[];let blobs:Vec<Vec<u8>>=[]
+ for i in 0..v.marker.refs.len()-1{refs.push(v.marker.refs[i].clone());blobs.push(v.blobs[i].clone())}
+ let m=Marker{revision:v.marker.revision+1,phase:v.marker.phase-1,previous:sha(v.bytes),binding:v.marker.binding.clone(),refs:move refs}
+ let .Some(bytes)=manifest(m) else{return .Err(.Binding)}
+ let _=bind(v.anchor,m,bytes,blobs)?
+ .Ok(Plan{marker:move m,bytes:move bytes,blobs:move blobs})
+}
+pub fn plan_digest(p:Plan)->Vec<u8>{sha(p.bytes)}
+pub fn digest(v:View)->Vec<u8>{sha(v.bytes)}
+pub fn report(v:View)->Report{
+ let m=v.marker;let ds:Vec<Vec<u8>>=[];let ls:Vec<u64>=[];let cs:Vec<u64>=[]
+ for r in m.refs{ds.push(r.digest.clone());ls.push(r.length);cs.push(r.count)}
+ let transcript=zero();let state=zero();let rows:u64=0
+ if v.complete is .Some(r){let z=kaspa.archive_pruning_bundle.report(r);transcript=z.transcript_pin.clone();state=z.state_digest.clone();rows=z.utxo_rows}
+ Report{revision:m.revision,phase:m.phase,digest:sha(v.bytes),previous:m.previous.clone(),source:m.binding.source.clone(),trust_plan:m.binding.plan.clone(),point:m.binding.point.clone(),root:m.binding.root.clone(),
+ sequence:m.binding.sequence.clone(),descriptor:m.binding.descriptor.clone(),cover:m.binding.cover.clone(),compact_wire:m.binding.wire.clone(),
+ stage_digests:move ds,stage_lengths:move ls,stage_counts:move cs,pointer_bound:v.active,transcript_pin:move transcript,state_digest:move state,proof_complete:m.phase>=1,trusted_complete:m.phase>=2,utxo_complete:m.phase==3&&v.complete.is_some(),archived_rows:rows,
+ archival_only:true,current_admission_allowed:false,active_current_state_write_allowed:false}
+}
+pub fn verified_complete(v:View)->Option<kaspa.archive_pruning_bundle.Review>{if !v.active||v.marker.phase!=3{return .None};v.complete.clone()}
+pub fn request_current_authority(_v:View)->Result<CurrentAuthority,Error>{.Err(.Authority)}
+// Exact immutable direction-tagged stage bytes, only from active proven view.
+// Retained historical reports cannot be used as active typed stage evidence.
+pub fn stage_raw(v:View,stage:u8)->Option<Vec<u8>>{
+ if !v.active||stage==0||stage>v.marker.phase{return .None}
+ .Some(v.blobs[stage.to_u64()-1].clone())
+}

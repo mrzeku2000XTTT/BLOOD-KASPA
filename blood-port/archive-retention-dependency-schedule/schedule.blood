@@ -1,0 +1,137 @@
+// Original complete archive source dependency/virtual transition models.
+// No actual processing status, network request, DB write or UTXO authority.
+namespace kaspa.retention_schedule
+pub const MAX:u64=1200
+pub const ORIGIN:u64=65535
+@derive(Copy,Eq) pub enum Error{Source,Scope,Bounds,Path,HeaderContext,TrustedRestoreFirst,NonMonotone,Order,MissingAuthority,MissingReverseDiff}
+@derive(Copy,Eq) pub enum Mode{Fresh,Resume,Done,DisqualifiedPrefix,GapHigh,TrustedMissing,MissingHeader}
+@derive(Copy,Eq) pub enum Gate{ModelReady,TrustedRestoreFirst,MissingHeaderContext,NonMonotone}
+priv fn cp(x:[u8])->Vec<u8>{let b:Vec<u8>=[];b.push_bytes(x);b}
+priv fn sha(x:[u8])->Vec<u8>{cp(std.crypto.sha256(x))}
+priv fn le(mut b:Vec<u8>,n:u64){for j in 0..8{b.push(((n>>(8*j))&255).to_u8())}}
+priv fn nums(mut b:Vec<u8>,v:[u64]){le(mut b,v.len());for j in v{le(mut b,j)}}
+priv fn uint(b:[u8],p:u64,w:u64)->Option<u64>{if w>8||p>b.len()||w>b.len()-p{return .None};let v:u64=0;for j in 0..w{v|=b[p+j].to_u64()<<(8*j)};.Some(v)}
+pub struct Context{priv a:kaspa.archive_pruning.Authority,priv roles:kaspa.trusted_status.Roles,priv rows:Vec<kaspa.archive_pruning.Row>,priv point:u64,priv relay:u64,priv trusted:Vec<u64>}
+pub fn open(data:[u8],headers:[u8],point:u64)->Result<Context,Error>{
+ if point!=206&&point!=602{return .Err(.Scope)};let relay=if point==206{657u64}else{1052u64}
+ if sha(data)!=source_pin()||sha(headers)!=header_pin()||data.len()<16||headers.len()<16||data[0..8]!=b"KBSPS001"||headers[0..8]!=b"KBAIBH01"||uint(data,8,8)!=.Some(3056)||uint(headers,8,8)!=.Some(1200){return .Err(.Source)}
+ let at:u64=16;let bt:u64=16;let raw:Vec<kaspa.archive_pruning.Input>=[]
+ for _ in 0..1200{if at>data.len()||bt>headers.len()||data.len()-at<37||headers.len()-bt<40{return .Err(.Source)};let n=uint(data,at+33,4)??0;let m=uint(headers,bt+32,8)??0;if n==0||n!=m||n>16384||n>data.len()-at-37||n>headers.len()-bt-40||data[at..at+32]!=headers[bt..bt+32]||data[at+37..at+37+n]!=headers[bt+40..bt+40+n]{return .Err(.Source)};raw.push(kaspa.archive_pruning.Input{id:cp(data[at..at+32]),preimage:cp(data[at+37..at+37+n])});at+=37+n;bt+=40+n}
+ if bt!=headers.len(){return .Err(.Source)};let .Ok(a)=kaspa.archive_pruning.open_original(raw) else{return .Err(.Source)}
+ if kaspa.archive_pruning.source(a)!=authority_pin()||kaspa.archive_pruning.count(a)!=1200{return .Err(.Source)}
+ let .Ok(role)=kaspa.trusted_status.open(data,point) else{return .Err(.Source)};let rep=kaspa.trusted_status.report(role);if rep.current_authority||rep.actual_status||rep.actual_retention_observed||rep.relay!=relay{return .Err(.Scope)}
+ let history:Vec<u64>=if point==206{[0,206]}else{[0,206,402,602]};if kaspa.archive_pruning.validate_history(a,point,relay,history).is_err(){return .Err(.Path)}
+ let rows:Vec<kaspa.archive_pruning.Row>=[];let trusted:Vec<u64>=[];for j in 0..relay+1{let .Some(r)=kaspa.archive_pruning.at(a,j) else{return .Err(.Source)};let .Some(t)=kaspa.trusted_status.at(role,j) else{return .Err(.Source)};if r.id!=t.id{return .Err(.Source)};rows.push(r);if t.keep_full{trusted.push(j)}}
+ if trusted.len()!=rep.full||!trusted.contains(point){return .Err(.Scope)}
+ .Ok(Context{a:move a,roles:move role,rows:move rows,point:point,relay:relay,trusted:move trusted})
+}
+priv fn chain(c:Context,low:u64,high:u64)->Option<Vec<u64>>{if high>=c.rows.len()||low>=c.rows.len(){return .None};let x=high;let rev:Vec<u64>=[];for _ in 0..c.rows.len(){rev.push(x);if x==low{let out:Vec<u64>=[];for k in 0..rev.len(){out.push(rev[rev.len()-1-k])};return .Some(out)};x=c.rows[x].selected;if x==ORIGIN{break}};.None}
+priv fn common(c:Context,a:u64,b:u64)->Option<u64>{if a>=c.rows.len()||b>=c.rows.len(){return .None};let x=a;for _ in 0..c.rows.len(){if kaspa.archive_pruning.chain_ancestor(c.a,x,b){return .Some(x)};x=c.rows[x].selected;if x==ORIGIN{break}};.None}
+// Original SyncManager antipast order, not just a sorted DAG-past set.
+// Supported original source is all-blue; each Row.merges is selected-parent
+// first then increasing work/hash, including exact original source ties.
+priv fn range(c:Context,low:u64,high:u64)->Option<Vec<u64>>{let common=common(c,low,high)?;let path=chain(c,common,high)?;let out:Vec<u64>=[]
+ for k in 1..path.len(){let j=path[k];for b in c.rows[j].merges{if !kaspa.archive_pruning.dag_ancestor(c.a,b,low){if out.contains(b){return .None};out.push(b)}}};if high!=common{out.push(high)};.Some(out)}
+// Exact BFS order of original DagTraversalManager::anticone followed by
+// posting pruning point at end in intrusive pruning catchup.
+priv fn trusted_restore(c:Context,high:u64)->Option<Vec<u64>>{
+ if high>=c.rows.len()||!kaspa.archive_pruning.chain_ancestor(c.a,c.point,high){return .None};let q:Vec<u64>=[high];let marks=Vec.filled(c.rows.len(),false);marks[high]=true;let pos:u64=0;let out:Vec<u64>=[]
+ while pos<q.len(){let j=q[pos];pos+=1;if kaspa.archive_pruning.dag_ancestor(c.a,j,c.point){continue};if !kaspa.archive_pruning.dag_ancestor(c.a,c.point,j){out.push(j)};for p in c.rows[j].direct{if !marks[p]{marks[p]=true;q.push(p)}}}
+ out.push(c.point);for j in out{if !c.trusted.contains(j){return .None}};if out.len()!=c.trusted.len(){return .None};.Some(out)
+}
+pub struct HeaderDependencies{pub point:u64,pub high:u64,pub geometry_candidates:Vec<u64>,pub external_direct_geometry:Vec<u64>,pub trusted_full:Vec<u64>,pub status_authenticated:bool,pub cache_authority:bool,pub current_admission:bool}
+// Retention roles give geometry availability only, not status/cache.
+// Derive which canonical original range rows would need level-0 context
+// reconstruction and which direct parent identities lie outside that range.
+pub fn header_dependencies(c:Context,high:u64)->Result<HeaderDependencies,Error>{
+ if high>=c.rows.len()||!kaspa.archive_pruning.chain_ancestor(c.a,c.point,high){return .Err(.Path)};let .Some(r)=range(c,c.point,high) else{return .Err(.Path)};let present=Vec.filled(c.rows.len(),false);for j in 0..present.len(){let .Some(role)=kaspa.trusted_status.at(c.roles,j) else{return .Err(.Source)};present[j]=role.affiliate==.Some(0u64)}
+ let need:Vec<u64>=[];let external:Vec<u64>=[];for j in r{if present[j]{continue};for p in c.rows[j].direct{if !present[p]{if r.contains(p){return .Err(.Order)};if !external.contains(p){external.push(p)}}};need.push(j);present[j]=true};external.sort()
+ .Ok(HeaderDependencies{point:c.point,high:high,geometry_candidates:move need,external_direct_geometry:move external,trusted_full:c.trusted.clone(),status_authenticated:false,cache_authority:false,current_admission:false})
+}
+priv fn code(m:Mode)->u64{match m{.Fresh=>0,.Resume=>1,.Done=>2,.DisqualifiedPrefix=>3,.GapHigh=>4,.TrustedMissing=>5,.MissingHeader=>6}}
+priv fn body(s:kaspa.trusted_status.Status)->bool{kaspa.trusted_status.has_body(s)}
+pub struct Plan{priv context:Context,priv high:u64,priv cut:u64,priv mode:Mode,priv original_missing:Vec<u64>,priv trusted_restore:Vec<u64>,priv gate:Gate,priv model:Vec<kaspa.trusted_status.Status>,priv model_ready:bool}
+pub struct Report{pub point:u64,pub high:u64,pub cutoff:u64,pub mode:Mode,pub gate:Gate,pub ordinary_ids:Vec<u64>,pub original_diagnostic:Vec<u64>,pub trusted_restore_ids:Vec<u64>,pub source_only:bool,pub model_ready:bool,pub actual_header_status:bool,pub actual_body_status:bool,pub actual_selected_utxo_authority:bool,pub current_admission:bool,pub transmit_allowed:bool}
+pub fn report(p:Plan)->Report{Report{point:p.context.point,high:p.high,cutoff:p.cut,mode:p.mode,gate:p.gate,ordinary_ids:if p.model_ready{p.original_missing.clone()}else{[]},original_diagnostic:p.original_missing.clone(),trusted_restore_ids:p.trusted_restore.clone(),source_only:true,model_ready:p.model_ready,actual_header_status:false,actual_body_status:false,actual_selected_utxo_authority:false,current_admission:false,transmit_allowed:false}}
+priv fn path_status(c:Context,high:u64,cut:u64,m:Mode)->Option<Vec<kaspa.trusted_status.Status>>{if chain(c,c.point,cut).is_none()||chain(c,cut,high).is_none(){return .None};let s=Vec.filled(c.rows.len(),kaspa.trusted_status.Status.Absent)
+ for j in 0..c.rows.len(){if kaspa.archive_pruning.dag_ancestor(c.a,j,high){s[j]=.HeaderOnly}}
+ if m!=.TrustedMissing{for j in 0..s.len(){if kaspa.archive_pruning.dag_ancestor(c.a,j,cut)&&!kaspa.archive_pruning.dag_ancestor(c.a,j,c.point){s[j]=if m==.DisqualifiedPrefix{.Disqualified}else{.Pending}}};for j in c.trusted{s[j]=.Pending};s[c.point]=.Valid}
+ // Explicitly invalid model holes; do not promote original diagnostic into
+ // a request roster when the historical prerequisite is not coherent.
+ if m==.GapHigh{s[high]=.Pending}
+ if m==.MissingHeader{let path=chain(c,c.point,high)?;if path.len()<2{return .None};s[path[1]]=.Absent}
+ .Some(s)
+}
+// Direct translation of get_missing_block_body_hashes' simultaneous forward
+// and reverse selected-chain search. It presupposes coherent stored body
+// ancestry. The model gate separately verifies that precondition.
+priv fn original_missing(c:Context,high:u64,s:[kaspa.trusted_status.Status])->Option<Vec<u64>>{let path=chain(c,c.point,high)?;let highest:Option<u64>=.None;let back:u64=0
+ for i in 1..path.len(){let current=path[i];if s[current]==.Absent{return .None};if s[current]==.HeaderOnly{highest=.Some(path[i-1]);break}
+  if back>=path.len(){break};let j=path[path.len()-1-back];back+=1;if s[j]==.Absent{return .None};if body(s[j]){highest=.Some(j);break}
+ };let q=highest??high;if q==high{return .Some([])};let vals=range(c,q,high)?;let out:Vec<u64>=[];for j in vals{if s[j]==.Absent{return .None};if s[j]==.HeaderOnly{out.push(j)}};.Some(out)}
+pub fn plan(c:Context,high:u64,cut:u64,m:Mode)->Result<Plan,Error>{
+ if high>c.relay||cut>high||high<=c.point{return .Err(.Bounds)};if m==.Fresh&&cut!=c.point||m==.Done&&cut!=high||m==.TrustedMissing&&cut!=c.point||m==.GapHigh&&cut==c.point{return .Err(.Scope)}
+ let .Some(s)=path_status(c,high,cut,m) else{return .Err(.Path)};let .Some(tr)=trusted_restore(c,high) else{return .Err(.Path)}
+ let ready=false;let gate=Gate.ModelReady;let observed:Vec<u64>=[];let restore:Vec<u64>=[]
+ if m==.TrustedMissing{gate=.TrustedRestoreFirst;restore=tr.clone()}
+ else{
+  let .Some(p)=chain(c,c.point,high) else{return .Err(.Path)}
+  let absent=for j in p{if !kaspa.trusted_status.valid(s[j]){break true}}else{false}
+  if absent{gate=.MissingHeaderContext}else{let .Some(vals)=original_missing(c,high,s) else{return .Err(.HeaderContext)};observed=vals
+   // Validate actual source ordinary body dependency closure. Known bodies
+   // after a missing selected-chain predecessor violate the original query
+   // invariant. A valid status alone does NOT establish historical roots.
+   let gap=false;let bad=false;for j in p{if !body(s[j]){gap=true}else if gap{bad=true}}
+   if bad{gate=.NonMonotone}else{ready=true}
+  }
+ }
+ .Ok(Plan{context:c.clone(),high:high,cut:cut,mode:m,original_missing:move observed,trusted_restore:move restore,gate:gate,model:s.clone(),model_ready:ready})
+}
+// Original task queue groups identical block hashes and delays on first
+// *pending* direct parent. This single-worker deterministic model exercises
+// original registration/dependency/requeue order, not actual concurrency,
+// parent validation or status admission.
+priv struct Group{task_ids:Vec<u64>,cursor:u64,dependents:Vec<u64>,in_flight:bool}
+@derive(Copy) pub struct Task{pub row:u64,pub serial:u64,pub trusted:bool}
+pub struct QueueReport{pub tasks:u64,pub waits:u64,pub same_hash_requeues:u64,pub finished:u64,pub trace_digest:Vec<u8>,pub original_model_only:bool,pub actual_status:bool,pub current_admission:bool}
+priv fn task_trace(c:Context,tasks:[Task])->Option<QueueReport>{
+ if tasks.len()==0||tasks.len()>2048{return .None};let groups:Vec<Option<Group>>=Vec.filled(c.rows.len(),.None);let work:Vec<u64>=[];let out=cp(b"KBDTASK1");let seen:Vec<u64>=[]
+ for i in 0..tasks.len(){let t=tasks[i];if t.row>=c.rows.len()||t.serial!=i||seen.contains(t.serial){return .None};seen.push(t.serial)
+  let old=groups[t.row].clone();if old.is_none(){groups[t.row]=.Some(Group{task_ids:[i],cursor:0,dependents:[],in_flight:false});work.push(t.row);for x in [0u64,t.row,i]{le(mut out,x)}}else{let g=old??Group{task_ids:[],cursor:0,dependents:[],in_flight:false};g.task_ids.push(i);groups[t.row]=.Some(g);for x in [1u64,t.row,i]{le(mut out,x)}}
+ }
+ let pos:u64=0;let waits:u64=0;let same:u64=0;let done:u64=0
+ while pos<work.len(){if pos>tasks.len()*82{return .None};let row=work[pos];pos+=1;let .Some(g)=groups[row].clone() else{return .None};if g.in_flight||g.cursor>=g.task_ids.len(){return .None};let serial=g.task_ids[g.cursor]
+  let wait:Option<u64>=for p in c.rows[row].direct{if groups[p].is_some(){break .Some(p)}}else{.None}
+  if wait is .Some(parent){let .Some(pg)=groups[parent].clone() else{return .None};pg.dependents.push(row);groups[parent]=.Some(pg);waits+=1;for x in [2u64,row,parent,serial]{le(mut out,x)};continue}
+  for x in [3u64,row,serial]{le(mut out,x)};g.in_flight=true;g.cursor+=1;done+=1;let next:Vec<u64>=[]
+  if g.cursor<g.task_ids.len(){same+=1;next.push(row);g.in_flight=false;groups[row]=.Some(g)}else{next=g.dependents.clone();groups[row]=.None}
+  for x in [4u64,row,serial,if tasks[serial].trusted{1u64}else{0u64}]{le(mut out,x)};nums(mut out,next);for x in next{work.push(x)}
+ }
+ if done!=tasks.len(){return .None};for g in groups{if g.is_some(){return .None}}
+ .Some(QueueReport{tasks:tasks.len(),waits:waits,same_hash_requeues:same,finished:done,trace_digest:sha(out),original_model_only:true,actual_status:false,current_admission:false})
+}
+// Use only the complete-source modeled ordinary roster. Reverse register
+// for actual parent waits and add a duplicate of the first original row,
+// so same-hash group drain is exercised before its dependents run.
+pub fn queue(p:Plan)->Result<QueueReport,Error>{if !p.model_ready||p.original_missing.len()==0{return .Err(.Order)};let t:Vec<Task>=[];let rows=p.original_missing
+ for i in 0..rows.len(){let j=rows[rows.len()-1-i];t.push(Task{row:j,serial:t.len(),trusted:false})};t.push(Task{row:rows[0],serial:t.len(),trusted:true})
+ let .Some(r)=task_trace(p.context,t) else{return .Err(.Order)};.Ok(r)
+}
+// Original relative virtual-state control model. Actual accepted UTXO
+// state is never given: paths express which independently authenticated
+// reverse/forward diff, selected-parent multiset/root and validation would
+// be needed, not a UTXO-valid transition.
+@derive(Copy,Eq) pub enum VirtualMode{Forward,KnownDisqualified,RejectFirst,ReuseFirst,MissingReverse}
+pub struct VirtualReport{pub from:u64,pub to:u64,pub split:Option<u64>,pub model_endpoint:u64,pub reverse:Vec<u64>,pub reused:Vec<u64>,pub validate:Vec<u64>,pub model_disqualified:Vec<u64>,pub missing_reverse:Option<u64>,pub requires_verified_anchor:bool,pub current_admission:bool,pub state_write:bool}
+pub fn virtual_model(c:Context,from:u64,to:u64,m:VirtualMode)->Result<VirtualReport,Error>{
+ if !kaspa.archive_pruning.chain_ancestor(c.a,c.point,from)||!kaspa.archive_pruning.chain_ancestor(c.a,c.point,to)||from>=c.rows.len()||to>=c.rows.len(){return .Err(.Path)}
+ let r=VirtualReport{from:from,to:to,split:.None,model_endpoint:from,reverse:[],reused:[],validate:[],model_disqualified:[],missing_reverse:.None,requires_verified_anchor:true,current_admission:false,state_write:false}
+ if m==.KnownDisqualified{return .Ok(r)}
+ let .Some(s)=common(c,from,to) else{return .Err(.Path)};r.split=.Some(s);let x=from
+ while x!=s{if m==.MissingReverse{r.missing_reverse=.Some(x);return .Ok(r)};r.reverse.push(x);x=c.rows[x].selected}
+ let .Some(f)=chain(c,s,to) else{return .Err(.Path)};let diff=s
+ for i in 1..f.len(){let j=f[i];let parent=f[i-1];if parent!=diff{r.model_disqualified.push(j);continue}
+  if m==.ReuseFirst&&i==1{r.reused.push(j);diff=j;continue};r.validate.push(j);if m==.RejectFirst&&i==1{r.model_disqualified.push(j)}else{diff=j}
+ };r.model_endpoint=diff;.Ok(r)
+}
+pub fn request_current(_c:Context)->Result<(),Error>{.Err(.MissingAuthority)}

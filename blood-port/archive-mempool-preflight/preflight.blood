@@ -1,0 +1,169 @@
+// Pinned original read-only pre-validation ordering. Distinct from the
+// subsequent full consensus/context gate and any live mempool insertion.
+namespace kaspa.mempool_validation
+@derive(Copy,Eq)
+pub enum PreflightScope{Control,Archive}
+@derive(Copy,Eq)
+pub enum PreflightError{Bounds,Invariant,WrongRoot,Encoding}
+@derive(Copy,Eq)
+pub enum PreflightStatus{
+ Pass,Coinbase,AlreadyAccepted,Duplicate,TooManyInputs,TooManyOutputs,SigopsInV1,BudgetInV0,
+ GasLimit,ComputeLimit,TransientLimit,ScriptVersion,ScriptClass,RbfForbidden,RbfNoOwner,RbfTooManyOwners,RbfMissingRate,ImpossibleOutpoint
+}
+@derive(Copy)
+pub struct PreflightLimits{pub inputs:u64,pub outputs:u64,pub gas:u64,pub compute:u64,pub transient:u64,pub accept_non_standard:bool}
+pub struct PreflightTx{
+ pub candidate:PopCandidate,pub coinbase:bool,pub version:u16,pub gas:u64,pub payload_bytes:u64,
+ pub signature_sizes:Vec<u64>,pub commits:Vec<kaspa.validation.Commit>
+}
+pub struct PreflightOwner{pub producer:PopCandidate,pub fee:Option<u64>,pub normalized_mass:Option<u64>}
+pub struct PreflightReview{
+ pub scope:PreflightScope,pub id:[u8;32],pub status:PreflightStatus,pub bad_index:Option<u64>,
+ pub calculated:bool,pub compute:Option<u64>,pub transient:Option<u64>,pub estimated:Option<u64>,
+ pub threshold:Option<f64>,pub failed_owner:Option<[u8;32]>,pub conflicts:Vec<RbfConflict>,
+ pub returned:Option<PopCandidate>,pub requires_consensus_validation:bool,pub current_admission:bool
+}
+pub fn source_preflight_limits(accept_nonstandard:bool)->PreflightLimits{
+ PreflightLimits{inputs:1000,outputs:1000,gas:GAS_LIMIT,compute:COMPUTE_LIMIT,transient:TRANSIENT_LIMIT,accept_non_standard:accept_nonstandard}
+}
+priv fn pf_limits_ok(l:PreflightLimits)->bool{l.inputs<=1000&&l.outputs<=1000&&l.gas<=GAS_LIMIT&&l.compute<=COMPUTE_LIMIT&&l.transient<=TRANSIENT_LIMIT}
+priv fn pf_input_ok(t:PreflightTx,scope:PreflightScope)->bool{
+ let c=t.candidate
+ if c.inputs.len()>16||c.outputs.len()>16||c.slots.len()!=c.inputs.len()||t.signature_sizes.len()!=c.inputs.len()||t.commits.len()!=c.inputs.len()||t.payload_bytes>1048576{return false}
+ for n in t.signature_sizes{if n>250000{return false}}
+ for s in c.outputs{if s.script.len()>10000{return false};if s.covenant is .Some(v){if v.len()!=32{return false}}}
+ for i in 0..c.slots.len(){if c.slots[i] is .Some(a){if a.point!=c.inputs[i]||!pop_output_ok(a.output)||a.kind!=(if scope==PreflightScope.Control{SlotKind.ControlSupplied}else{SlotKind.RootedArchive}){return false}}}
+ true
+}
+priv fn pf_find(main:[PreflightOwner],id:[u8;32])->Option<PreflightOwner>{for p in main{if p.producer.id==id{return .Some(p.clone())}};.None}
+priv fn pf_has(ids:[[u8;32]],id:[u8;32])->bool{for k in ids{if k==id{return true}};false}
+priv fn pf_rate(p:PreflightOwner)->Option<f64>{
+ let f=p.fee?;let m=p.normalized_mass?;if m==0{return .None};.Some(f.to_f64()/m.to_f64())
+}
+priv fn pf_make_review(t:PreflightTx,scope:PreflightScope)->PreflightReview{
+ PreflightReview{scope:scope,id:t.candidate.id,status:.Pass,bad_index:.None,calculated:false,compute:.None,transient:.None,estimated:.None,
+ threshold:.None,failed_owner:.None,conflicts:[],returned:.None,requires_consensus_validation:false,current_admission:false}
+}
+priv fn pf_bytes(t:PreflightTx)->u64{
+ let n:u64=94+t.payload_bytes
+ for k in t.signature_sizes{n+=52+k;if t.version>=1{n+=2}}
+ for o in t.candidate.outputs{n+=18+o.script.len();if o.covenant.is_some(){n+=34}}
+ n
+}
+priv fn pf_compute(t:PreflightTx,size:u64)->u64{
+ let n=size
+ for o in t.candidate.outputs{n+=10*(2+o.script.len())}
+ for c in t.commits{n+=match c{.Sigops(v)=>v.to_u64()*1000,.Budget(v)=>v.to_u64()*100}}
+ n
+}
+priv fn pf_run(t:PreflightTx,main:[PreflightOwner],orphans:[[u8;32]],accepted:[[u8;32]],l:PreflightLimits,rbf:Rbf,scope:PreflightScope)->Result<PreflightReview,PreflightError>{
+ if !pf_limits_ok(l)||!pf_input_ok(t,scope)||main.len()>64||orphans.len()>64||accepted.len()>128{return .Err(.Bounds)}
+ let popscope=if scope==PreflightScope.Control{PopScope.Control}else{PopScope.ArchiveComparison}
+ let a:Vec<PopCandidate>=[];let seen:Vec<[u8;32]>=[];for p in main{
+  if p.normalized_mass==.Some(0)||p.fee.unwrap_or(0)>kaspa.mass.max_sompi(){return .Err(.Bounds)}
+  a.push(p.producer.clone());seen.push(p.producer.id)
+ }
+ if pop_validate(a,popscope) is .Err{return .Err(.Invariant)}
+ let o:Vec<[u8;32]>=[];for id in orphans{if o.contains(id)||seen.contains(id){return .Err(.Invariant)};o.push(id)}
+ let seen_a:Vec<[u8;32]>=[];for id in accepted{if seen_a.contains(id){return .Err(.Invariant)};seen_a.push(id)}
+ let id=t.candidate.id;let r=pf_make_review(t,scope)
+ // Exact original gates: coinbase, accepted cache, main duplicate.
+ // A duplicate in orphan set is NOT rejected at this phase.
+ if t.coinbase{r.status=.Coinbase;return .Ok(r)}
+ if pf_has(accepted,id){r.status=.AlreadyAccepted;return .Ok(r)}
+ if pf_has(seen,id){r.status=.Duplicate;return .Ok(r)}
+ // The actual consensus mass call validates count and version-tag shape,
+ // not full tx isolation. Do not reject duplicate inputs, zero output,
+ // no input, or unsupported future version here as if original did.
+ if t.candidate.inputs.len()>l.inputs{r.status=.TooManyInputs;return .Ok(r)}
+ if t.candidate.outputs.len()>l.outputs{r.status=.TooManyOutputs;return .Ok(r)}
+ for i in 0..t.commits.len(){
+  let c=t.commits[i]
+  if t.version>=1&&c is .Sigops(_){r.status=.SigopsInV1;r.bad_index=.Some(i);return .Ok(r)}
+  if t.version==0&&c is .Budget(_){r.status=.BudgetInV0;r.bad_index=.Some(i);return .Ok(r)}
+ }
+ let size=pf_bytes(t);let compute=pf_compute(t,size);let transient=size*4
+ r.calculated=true;r.compute=.Some(compute);r.transient=.Some(transient);r.estimated=.Some(size)
+ if t.gas>l.gas{r.status=.GasLimit;return .Ok(r)}
+ if compute>l.compute{r.status=.ComputeLimit;return .Ok(r)}
+ if transient>l.transient{r.status=.TransientLimit;return .Ok(r)}
+ if !l.accept_non_standard{for i in 0..t.candidate.outputs.len(){
+  let s=t.candidate.outputs[i]
+  if s.script_version>0{r.status=.ScriptVersion;r.bad_index=.Some(i);return .Ok(r)}
+  if script_class(s.script_version,s.script)==ScriptClass.NonStandard{r.status=.ScriptClass;r.bad_index=.Some(i);return .Ok(r)}
+ }}
+ // Use original RBF owner order/unique owner semantics. Preflight does
+ // not compare candidate's eventual actual fee or execute replacements.
+ let owners_seen:Vec<[u8;32]>=[];let conflicts:Vec<RbfConflict>=[]
+ for pt in t.candidate.inputs{for p in main{if p.producer.inputs.contains(pt)&&!owners_seen.contains(p.producer.id){
+  owners_seen.push(p.producer.id);conflicts.push(RbfConflict{point:pt,owner:p.producer.id,rate:pf_rate(p)});break
+ }}}
+ r.conflicts=conflicts.clone()
+ if rbf==Rbf.Forbidden&&conflicts.len()>0{r.status=.RbfForbidden;r.failed_owner=.Some(conflicts[0].owner);return .Ok(r)}
+ if rbf==Rbf.Mandatory{
+  if conflicts.len()==0{r.status=.RbfNoOwner;return .Ok(r)}
+  if conflicts.len()>1{r.status=.RbfTooManyOwners;return .Ok(r)}
+ }
+ if conflicts.len()>0{
+  let max:f64=0.0;for c in conflicts{
+   let .Some(x)=c.rate else{r.status=.RbfMissingRate;r.failed_owner=.Some(c.owner);return .Ok(r)}
+   if x>max{max=x}
+  };r.threshold=.Some(max)
+ }
+ let .Ok(model)=pop_make(popscope,a,[],accepted) else{return .Err(.Invariant)}
+ let filled=pop_main_review(model,t.candidate)
+ if filled.impossible_input.is_some(){r.status=.ImpossibleOutpoint;r.bad_index=filled.impossible_input;return .Ok(r)}
+ r.returned=.Some(filled.candidate);r.requires_consensus_validation=true
+ .Ok(r)
+}
+pub fn review_control_preflight(t:PreflightTx,main:[PreflightOwner],orphans:[[u8;32]],accepted:[[u8;32]],l:PreflightLimits,rbf:Rbf)->Result<PreflightReview,PreflightError>{pf_run(t,main,orphans,accepted,l,rbf,.Control)}
+pub struct ArchivePreflight{
+ pub row:u64,pub root:Vec<u8>,pub full_hash:[u8;32],pub original:PreflightReview,
+ pub consensus_isolation:Option<Rule>,pub rooted_rule:Option<Rule>,pub rank:Option<Rank>,
+ pub authenticated_inputs:u64,pub signature_verified:bool,pub current_admission:bool
+}
+// Canonical raw identity first. Do not call prepare before original
+// accepted/duplicate gates; prepare is deliberately the stronger later
+// full isolation path. Only original typed public raw and sealed session.
+pub fn review_archive_preflight(s:PromotionSession,raw:[u8],rbf:Rbf)->Result<ArchivePreflight,PreflightError>{
+ if !promo_invariant(s){return .Err(.WrongRoot)}
+ let .Some(t)=kaspa.body.parse_full(raw) else{return .Err(.Encoding)}
+ let .Some(round)=kaspa.txlab.preimage(t,0) else{return .Err(.Encoding)}
+ if round!=raw{return .Err(.Encoding)}
+ let txid=if t.version==0{kaspa.txhash.txid_v0(t)}else{kaspa.txhash3.txid_v1(t)}
+ let .Some(i)=txid else{return .Err(.Encoding)};let .Some(id)=a32(i) else{return .Err(.Encoding)}
+ let .Some(full)=hash32(b"TransactionHash",raw) else{return .Err(.Encoding)}
+ let .Some(tx)=typed(t) else{return .Err(.Encoding)}
+ let p:Vec<LifePoint>=[];let slots:Vec<Option<PopSlot>>=[];let outs:Vec<PopOutput>=[];let ss:Vec<u64>=[];let cc:Vec<kaspa.validation.Commit>=[]
+ for i in tx.inputs{p.push(LifePoint{id:i.transaction_id,index:i.index});slots.push(.None);ss.push(i.signature_script.len());cc.push(i.commit)}
+ for o in tx.outputs{if o.covenant.is_some(){return .Err(.Encoding)};outs.push(PopOutput{amount:o.value,script_version:o.script_version,script:o.script.clone(),covenant:.None})}
+ let coin:[u8;20]=[0u8;20];coin[0]=1
+ let v=PreflightTx{candidate:PopCandidate{id:id,inputs:move p,outputs:move outs,slots:move slots,priority:.High},coinbase:tx.subnet==coin,version:tx.version,gas:tx.gas,payload_bytes:tx.payload.len(),signature_sizes:move ss,commits:move cc}
+ let main:Vec<PreflightOwner>=[];let orph:Vec<[u8;32]>=[];let accepted:Vec<[u8;32]>=[]
+ for x in s.pool.ready.entries_cloned(){
+  let .Ok(c)=pop_from_candidate(x.1.candidate,s.full) else{return .Err(.Invariant)}
+  main.push(PreflightOwner{producer:c,fee:.Some(x.1.rank.fee),normalized_mass:.Some(x.1.rank.mass)})
+ }
+ for x in s.pool.orphans.entries_cloned(){orph.push(x.1.candidate.id)}
+ for x in s.pool.accepted.entries_cloned(){let .Some(i)=a32(x.0) else{return .Err(.Invariant)};accepted.push(i)}
+ let r=pf_run(v,main,orph,accepted,source_preflight_limits(s.pool.policy.accept_non_standard),rbf,.Archive)?
+ let out=ArchivePreflight{row:kaspa.historical_indexed.at(s.head),root:kaspa.historical_indexed.root(s.head),full_hash:full,original:r.clone(),consensus_isolation:.None,rooted_rule:.None,rank:.None,authenticated_inputs:0,signature_verified:false,current_admission:false}
+ if r.status!=PreflightStatus.Pass{return .Ok(out)}
+ let c=match prepare(raw){.Ok(x)=>x,.Err(e)=>{out.consensus_isolation=.Some(e);return .Ok(out)}}
+ if c.id!=id||c.full!=full||r.compute!=.Some(c.compute)||r.transient!=.Some(c.transient){return .Err(.Invariant)}
+ for i in c.tx.inputs{
+  let .Ok(row)=kaspa.utxo_availability.prove_presence(s.full,key(i)) else{return .Err(.Invariant)}
+  if row.authenticated_membership{out.authenticated_inputs+=1}
+  else if !row.authenticated_absence{return .Err(.Invariant)}
+ }
+ if out.authenticated_inputs!=c.tx.inputs.len(){
+  let parent=false;let .Some(populated)=r.returned else{return .Err(.Invariant)}
+  for x in populated.slots{if x is .Some(v){if v.kind==SlotKind.Provisional{parent=true}}}
+  out.rooted_rule=.Some(if parent{.AwaitingParentContext}else{.MissingAvailability});return .Ok(out)
+ }
+ match validate_fixture(c,s.head,s.full,s.pool.policy){
+  .Ok(rank)=>{out.rank=.Some(rank);out.signature_verified=true},
+  .Err(e)=>{out.rooted_rule=.Some(e)}
+ }
+ .Ok(out)
+}

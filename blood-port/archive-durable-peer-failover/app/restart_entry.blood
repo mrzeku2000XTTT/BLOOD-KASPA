@@ -1,0 +1,44 @@
+namespace kaspa.archive_dynamic
+priv fn seed_ab(seed:u16,protocol:u32,l:Local,prefix:str,hold:bool)->u8 needs {std.sys.Fs,std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Random,http.HostLookup,std.sys.Stdio,std.sys.Process} fails {grpc.Status,std.sys.IoError}{
+ let .Ok(d)=discover(seed,protocol) else{return 2};let manager=d.manager.clone();let .Some(p)=kaspa.peer_addresses.choose(mut manager) else{return 2};let mr=kaspa.peer_addresses.report(manager)
+ if mr.candidates!=2||mr.candidate_authority||kaspa.peer_addresses.choose(mut manager).is_some(){return 2}
+ mark("AB DISCOVER SELECT first port=${p} response=${hex(mr.response_pin)} nonce=${d.nonce} activeCapacity=1 metadataOnly=true\n")?
+ let ch=open_channel(p)?;let r=try{seed_transport(mut ch,prefix,l)?}catch{grpc.Status{message,..}=>{std.sys.Stdio.eprintln("seed transport: ${message}");.Err(.Terminal)},_=>{std.sys.Stdio.eprintln("seed I/O failure");.Err(.Terminal)}};grpc.Channel.close(move ch)
+ let .Ok(s)=r else{return 2};if !kaspa.peer_addresses.note(mut manager,p,.Unavailable)||!kaspa.peer_addresses.retire_failed(mut manager,p){return 2}
+ let x=Retired{seed:seed,protocol:protocol,port:p,id:s.id.clone(),archive_nonce:s.nonce,discovery_nonce:d.nonce,response:d.raw.clone()};let .Some(b)=retirement(s.generation,x) else{return 2};let .Some(path)=c_path(prefix,"resume-anchor",[]) else{return 2}
+ if c_immutable(path,b).is_err(){return 2}
+ mark("AB SEED COMMITTED generation=${hex(s.generation.digest)} anchor=${hex(sha(b))} events=${s.generation.report.events} retained=${s.generation.report.bodies} tx=${s.generation.report.transactions} route=${s.generation.report.pending_route} nonce=${s.nonce} port=${p} id=${hex(s.id)} retired=true discoveryNonce=${d.nonce} currentAdmission=false PID ${std.sys.Process.pid()}\n")?
+ if hold{let wait=std.bytes.Bytes.new();std.sys.Stdio.read_in(mut wait)?;return 1};0
+}
+priv fn resume_ab(seed:u16,protocol:u32,l:Local,prefix:str,pin:[u8],anchor_pin:[u8],mode:str)->u8 needs {std.sys.Fs,std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Random,http.HostLookup,std.sys.Stdio,std.sys.Process} fails {grpc.Status,std.sys.IoError}{
+ let .Ok(v)=candidate_reopen(prefix,l,pin) else{mark("AB LOCAL REFUSED journal candidate=false\n")?;return 2};let prior=candidate_view_generation(v);let .Some(path)=c_path(prefix,"resume-anchor",[]) else{return 2}
+ let .Ok(raw)=c_read(path,MAX_RETIREMENT) else{mark("AB LOCAL REFUSED anchor candidate=false\n")?;return 2};let .Some(old)=verify_retirement(prior,raw,anchor_pin,seed) else{mark("AB LOCAL REFUSED anchor candidate=false\n")?;return 2}
+ let .Some(c)=from_recorded(l,v,old.archive_nonce) else{mark("AB LOCAL REFUSED binding candidate=false\n")?;return 2};let peers=Registry{}
+ if register(mut peers,old.port,old.id,old.archive_nonce).is_err()||!release_peer(mut peers,old.port,true){return 2}
+ mark("AB PREFIX generation=${hex(prior.digest)} events=${prior.report.events} retained=${c.blocks.len()} nextRoute=${c.next_route} retiredPort=${old.port} retiredId=${hex(old.id)} priorNonce=${old.archive_nonce} priorDiscovery=${old.discovery_nonce} allLive=false PID ${std.sys.Process.pid()}\n")?
+ let d=discover(seed,protocol)
+ if d is .Err(e){if mode!="duplicate-address"||e!=.Duplicate{return 2};if candidate_reopen(prefix,l,pin).is_err()||c_read(path,MAX_RETIREMENT)!=.Ok(raw.clone()){return 2};mark("AB DISCOVERY REFUSED DuplicateAddress archiveDial=false candidateAuthority=false\n")?;return 0}
+ let .Ok(fresh)=d else{return 2};if mode=="duplicate-address"||fresh.nonce==old.discovery_nonce{return 2};let manager=fresh.manager.clone();let q=kaspa.peer_addresses.report(manager)
+ if q.candidates!=2||q.candidate_authority||!kaspa.peer_addresses.restore_retired(mut manager,old.port)||kaspa.peer_addresses.restore_retired(mut manager,old.port){return 2}
+ let .Some(p)=kaspa.peer_addresses.choose(mut manager) else{return 2};if p==old.port||kaspa.peer_addresses.choose(mut manager).is_some(){return 2}
+ mark("AB DISCOVER SELECT resume port=${p} response=${hex(q.response_pin)} nonce=${fresh.nonce} retiredPort=${old.port} activeCapacity=1 metadataOnly=true\n")?
+ let ch=open_channel(p)?;let r=try{reconnect_exchange(mut ch,l,mut c,mut peers,p)?}catch{grpc.Status{message,..}=>{std.sys.Stdio.eprintln("resume transport: ${message}");.Refused(.Terminal)},_=>{std.sys.Stdio.eprintln("resume I/O failure");.Refused(.Terminal)}};grpc.Channel.close(move ch)
+ if !release_peer(mut peers,p,r!=.Complete)||candidate_reopen(prefix,l,pin).is_err()||c_read(path,MAX_RETIREMENT)!=.Ok(raw.clone()){return 2}
+ let out=if r is .Complete{kaspa.peer_addresses.Outcome.Complete}else{kaspa.peer_addresses.Outcome.Rejected};if !kaspa.peer_addresses.note(mut manager,p,out){return 2};let z=kaspa.peer_addresses.report(manager)
+ mark("AB MANAGER attempts=${z.attempts} failures=${z.failures} retired=${z.retired} completed=${z.completed} registered=${peers.entries.len()} active=0 candidateAuthority=false\n")?
+ if r is .Complete{
+  if mode!="full"||peers.entries.len()!=2{return 1};let .Some(m)=finish_recorded_resume(l,prior,c) else{return 1};let q=resumed_report(m)
+  mark("AB RESUMED generation=${hex(q.recorded_generation)} recorded=${q.recorded_count} new=${q.new_count} tx=${q.transactions} batches=${q.batches} graph=${hex(q.graph)} body=${hex(q.body)} allLive=false currentAdmission=false archiveStateApplied=false PID ${std.sys.Process.pid()}\n")?;return 0
+ }
+ let ok=(mode=="wrong-network"&&r==.Refused(.Terminal))||(mode=="duplicate-identity"&&r==.Refused(.Malformed))||(mode=="stale-range"&&r==.Refused(.Graph));if !ok{return 1}
+ mark("AB REFUSED mode=${mode} retained=${c.blocks.len()} candidate=false currentAdmission=false PID ${std.sys.Process.pid()}\n")?;0
+}
+priv fn ab_main()->u8 needs {std.sys.Env,std.sys.Fs,std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Random,http.HostLookup,std.sys.Stdio,std.sys.Process} fails {grpc.Status,std.sys.IoError}{
+ let .Some(action)=std.sys.Env.arg(0) else{return 3};let .Some(port_text)=std.sys.Env.arg(1) else{return 3};let .Some(v)=std.sys.Env.arg(2) else{return 3};let .Some(local)=std.sys.Env.arg(3) else{return 3};let .Some(prefix)=std.sys.Env.arg(4) else{return 3};let .Some(seed)=port(port_text) else{return 3};let protocol:u32=if v=="10"{10}else if v=="11"{11}else{return 3}
+ let .Ok(raw)=c_read(local,MAX_SOURCE) else{return 2};let .Ok(l)=open_local(raw) else{return 2}
+ if action=="seed"||action=="seed-hold"{if std.sys.Env.arg(5)!=.Some("--archive-candidate-only")||std.sys.Env.arg(6).is_some(){return 3};return seed_ab(seed,protocol,l,prefix,action=="seed-hold")?}
+ if action!="resume"{return 3};let .Some(pin)=std.sys.Env.arg(5) else{return 3};let .Some(a)=std.sys.Env.arg(6) else{return 3};let .Some(mode)=std.sys.Env.arg(7) else{return 3}
+ if std.sys.Env.arg(8)!=.Some("--archive-candidate-only")||std.sys.Env.arg(9).is_some()||(mode!="full"&&mode!="wrong-network"&&mode!="duplicate-identity"&&mode!="stale-range"&&mode!="duplicate-address"){return 3}
+ let .Some(x)=hex_pin(pin) else{return 3};let .Some(y)=hex_pin(a) else{return 3};resume_ab(seed,protocol,l,prefix,x,y,mode)?
+}
+pub fn main()->u8 needs {std.sys.Env}{provide{http.LiteralLookup,std.sys.Host}{try{ab_main()?}catch{grpc.Status{message,..}=>{std.sys.Stdio.eprintln("ab grpc: ${message}");1},e=>{std.sys.Stdio.eprintln("ab I/O: $e");1}}}}

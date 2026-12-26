@@ -1,0 +1,82 @@
+namespace kaspa.archive_complete
+priv fn hex(v:[u8])->str{let b=std.text.Builder.new();for x in v{b.push_hex(x.to_u64(),2,.Lower)};b.finish()}
+priv fn q(v:[u8])->str{"\"${hex(v)}\""}
+priv fn get_file(path:str,cap:u64)->Option<Vec<u8>> needs {std.sys.Fs}{
+ let .Ok(v)=try std.sys.Fs.read_regular_bounded_nofollow(path,cap) else{return .None};.Some(cp(v.view_of()))
+}
+priv fn error(e:Error)->str{
+ match e{.Input=>"Input",.Bundle=>"Bundle",.Metadata=>"Metadata",.History=>"History",.TrustedBodies=>"TrustedBodies",.Snapshot=>"Snapshot",.Binding=>"Binding",.CurrentUnavailable=>"CurrentUnavailable",.Storage=>"Storage"}
+}
+priv fn proof_open(prefix:str,a:kaspa.archive_bundle_durable.Anchor)->Result<kaspa.archive_bundle_durable.View,Error> needs {std.sys.Fs}{
+ let .Ok(v)=kaspa.archive_bundle_durable.reopen(prefix,a) else{return .Err(.Bundle)};.Ok(v)
+}
+priv fn install_proofs(prefix:str,a:kaspa.archive_bundle_durable.Anchor,stages:[Vec<u8>])->Result<kaspa.archive_bundle_durable.View,Error> needs {std.sys.Fs}{
+ if stages.len()!=3{return .Err(.Input)}
+ let opened=kaspa.archive_bundle_durable.reopen(prefix,a)
+ let v=match move opened{.Ok(x)=>x.clone(),.Err(.Missing)=>{let .Ok(x)=kaspa.archive_bundle_durable.initialize(prefix,a) else{return .Err(.Bundle)};x.clone()},_=>return .Err(.Bundle)}
+ let r=kaspa.archive_bundle_durable.report(v)
+ if !r.pointer_bound||!r.archival_only||r.current_admission_allowed||r.active_current_state_write_allowed||r.phase>3{return .Err(.Bundle)}
+ // A cold resume must match every durable previously recorded actual raw
+ // stage before adding anything. Unknown alternate stage is never replaced.
+ for i in 0..r.phase.to_u64(){
+  let .Some(raw)=kaspa.archive_bundle_durable.stage_raw(v,(i+1).to_u8()) else{return .Err(.Bundle)}
+  if raw!=stages[i]||sha(raw)!=r.stage_digests[i]{return .Err(.Binding)}
+ }
+ for i in r.phase.to_u64()..3{
+  let .Ok(plan)=kaspa.archive_bundle_durable.prepare_append(v,stages[i]) else{return .Err(.Bundle)}
+  let .Ok(next)=kaspa.archive_bundle_durable.commit(prefix,plan,a) else{return .Err(.Bundle)}
+  let x=kaspa.archive_bundle_durable.report(next)
+  if !x.pointer_bound||x.phase!=(i+1).to_u8()||x.current_admission_allowed||x.active_current_state_write_allowed||
+    x.stage_digests[i]!=sha(stages[i]){return .Err(.Bundle)}
+  v=move next
+ }
+ .Ok(move v)
+}
+priv fn run_state(prefix:str,c:Complete)->Result<kaspa.archive_shards.IbdStatus,Error> needs {std.sys.Fs}{
+ // Exact same high state is idempotent. Revision2 inverse must never be
+ // treated as initial row206 even though original state rows/root match.
+ if reopen(prefix,c,1) is .Ok(s){return .Ok(s)}
+ if reopen(prefix,c,0).is_err(){let _=seed(prefix,c)?}
+ advance(prefix,c,1)
+}
+priv fn state_json(s:kaspa.archive_shards.IbdStatus)->str{
+ let m=s.marker;let images=""
+ for i in 0..s.image_digests.len(){if i>0{images="${images},"};images="${images}${q(s.image_digests[i])}"}
+ "{\"scope\":\"archival skip-PoW journal only\",\"archiveScope\":${m.scope},\"revision\":${m.revision},\"row\":${m.row},\"id\":${q(m.id)},\"root\":${q(m.root)},\"sequence\":${q(m.sequence)},\"count\":${m.count},\"previous\":${q(m.previous)},\"digest\":${q(s.digest)},\"proofReceipt\":${q(s.proof_receipt)},\"checkpointPin\":${q(s.checkpoint_pin)},\"verifiedDiskRoot\":${q(s.verified_disk_root)},\"canonicalRows\":${s.canonical_rows},\"imageDigests\":[${images}],\"archivalOnly\":true,\"currentAdmissionAllowed\":false,\"activeCurrentStateWriteAllowed\":false}"
+}
+priv fn json(c:Complete,s:kaspa.archive_shards.IbdStatus)->str{
+ let r=report(c);let sj=state_json(s)
+ "{\"scope\":\"original Custom450 archival proof, trusted, UTXO, ordinary IBD and state journal only\",\"identity\":${q(r.identity)},\"proofGeneration\":${q(r.proof_generation)},\"proofRevision\":${r.proof_revision},\"proofPhase\":3,\"bundleTranscript\":${q(r.bundle_transcript)},\"compactWire\":${q(r.compact_wire)},\"descriptor\":${q(r.descriptor)},\"cover\":${q(r.cover)},\"trustedCapture\":${q(r.trusted_capture)},\"retainedReceipt\":${q(r.retained_receipt)},\"bodyReceipt\":${q(r.body_receipt)},\"bodyTranscript\":${q(r.body_transcript)},\"point\":${q(r.point)},\"high\":${q(r.high)},\"pointRoot\":${q(r.point_root)},\"highRoot\":${q(r.high_root)},\"pointSequence\":${q(r.point_sequence)},\"highSequence\":${q(r.high_sequence)},\"trustedBodyPin\":${q(r.trusted_body_pin)},\"trustedBodies\":${r.trusted_bodies},\"trustedTransactions\":${r.trusted_transactions},\"snapshotPin\":${q(r.snapshot_pin)},\"exactSnapshotRows\":${r.exact_snapshot_rows},\"proofEvents\":${r.proof_events},\"ordinaryEvents\":${r.ordinary_events},\"ordinaryBodies\":${r.ordinary_bodies},\"metadataRows\":${r.metadata_rows},\"minimalBlocked\":${r.minimal_blocked},\"baselinePmtSamples\":${r.baseline_pmt_samples},\"supplement\":${r.supplement},\"repaired\":${r.repaired},\"verifiedArchiveOnly\":true,\"currentAdmissionAllowed\":false,\"activeCurrentStateWriteAllowed\":false,\"state\":${sj}}"
+}
+priv fn cli()->u8 needs {std.sys.Fs,std.sys.Env,std.sys.Stdio}{
+ let .Some(mode)=std.sys.Env.arg(0) else{return 3}
+ let .Some(pp)=std.sys.Env.arg(1) else{return 3};let .Some(sp)=std.sys.Env.arg(2) else{return 3}
+ let .Some(source_path)=std.sys.Env.arg(3) else{return 3};let .Some(plan_path)=std.sys.Env.arg(4) else{return 3}
+ let .Some(local_path)=std.sys.Env.arg(5) else{return 3};let .Some(wire_path)=std.sys.Env.arg(6) else{return 3}
+ if pp==sp||pp.len()==0||sp.len()==0||std.sys.Env.arg(7)!=.Some("--archive-skip-pow-only"){return 3}
+ if mode!="run"&&mode!="status-low"&&mode!="status-high"&&mode!="status-inverse"&&mode!="inverse"{return 3}
+ let .Some(source)=get_file(source_path,4194304) else{return 3};let .Some(plan)=get_file(plan_path,4194304) else{return 3}
+ let .Some(local)=get_file(local_path,4194304) else{return 3};let .Some(wire)=get_file(wire_path,4194304) else{return 3}
+ let .Ok(anchor)=kaspa.archive_bundle_durable.open_anchor(source,plan,required(b"27a1673fe21f4bb2a01d1c04745a28d48737b0291a0ce3f47992eadd532c70a2"),required(b"cd6a44347d63219116400a211b8c09119bdd65a4817c41e1e63fa53188a31928")) else{std.sys.Stdio.eprintln("BundleAnchor");return 2}
+ let view=if mode=="run"{
+  let .Some(a)=std.sys.Env.arg(8) else{return 3};let .Some(b)=std.sys.Env.arg(9) else{return 3};let .Some(c)=std.sys.Env.arg(10) else{return 3}
+  if std.sys.Env.arg(11).is_some(){return 3}
+  let .Some(first)=get_file(a,8388608) else{return 3};let .Some(second)=get_file(b,8388608) else{return 3};let .Some(third)=get_file(c,8388608) else{return 3}
+  install_proofs(pp,anchor,[first,second,third])
+ }else{
+  if std.sys.Env.arg(8).is_some(){return 3}
+  proof_open(pp,anchor)
+ }
+ if view is .Err(e){std.sys.Stdio.eprintln(error(e));return 2}
+ let .Ok(v)=view else{return 2}
+ let proof=bind(source,v,local,required(b"2b5816b78cf59d318aefc18ecdc9e1e9e7ac23b0dc3570afd5a351d164f0b9c4"),wire,required(b"bd151aa50759b29af5e7bc612bcc86d8e58b7b0a775d2a133758edad5ba761fa"))
+ if proof is .Err(e){std.sys.Stdio.eprintln(error(e));return 2}
+ let .Ok(c)=proof else{return 2}
+ if !(request_current(c) is .Err(.CurrentUnavailable)){return 2}
+ let r=match mode{
+ "run"=>run_state(sp,c),"status-low"=>reopen(sp,c,0),"status-high"=>reopen(sp,c,1),"status-inverse"=>reopen(sp,c,2),"inverse"=>advance(sp,c,2),_=>return 3}
+ if r is .Err(e){std.sys.Stdio.eprintln(error(e));return 2}
+ let .Ok(s)=r else{return 2};let line=json(c,s)
+ try {std.sys.Stdio.write_out(std.bytes.of_str("${line}\n"))?;0}catch {std.sys.IoError{..}=>1}
+}
+pub fn main()->u8{provide {std.sys.Host}{cli()}}

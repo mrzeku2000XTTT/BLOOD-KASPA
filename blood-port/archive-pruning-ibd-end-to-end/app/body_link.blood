@@ -1,0 +1,64 @@
+// Exact overlap checks, after actual compact/trusted/UTXO session and retained
+// metadata proof have independently succeeded. All inputs archival only.
+namespace kaspa.archive_complete
+priv fn cp(a:[u8])->Vec<u8>{let v:Vec<u8>=[];v.push_bytes(a);move v}
+priv fn sha(a:[u8])->Vec<u8>{cp(std.crypto.sha256(a))}
+priv fn unhex(a:[u8])->Option<Vec<u8>>{
+ if a.len()!=64{return .None};let v:Vec<u8>=[]
+ for i in 0..32{
+  let x=a[2*i];let y=a[2*i+1]
+  if !(x>=48&&x<=57||x>=97&&x<=102)||!(y>=48&&y<=57||y>=97&&y<=102){return .None}
+  v.push(((if x<=57{x-48}else{x-87})<<4)|(if y<=57{y-48}else{y-87}))
+ };.Some(v)
+}
+priv fn eqhex(x:[u8],hex:[u8])->bool{unhex(hex)==.Some(cp(x))}
+priv fn required(a:[u8])->Vec<u8>{unhex(a) ?? []}
+priv fn le(mut b:Vec<u8>,n:u64){for i in 0..8{b.push(((n>>(8*i))&255).to_u8())}}
+priv fn blob(mut b:Vec<u8>,x:[u8]){le(mut b,x.len());b.push_bytes(x)}
+@derive(Copy,Eq)
+pub enum Error{Input,Bundle,Metadata,History,TrustedBodies,Snapshot,Binding,CurrentUnavailable,Storage}
+struct BodyMatch{count:u64,transactions:u64,pin:Vec<u8>}
+struct SnapshotMatch{count:u64,root:Vec<u8>,canonical_pin:Vec<u8>}
+priv fn trusted_bodies(p:kaspa.archive_ibd_gate.Proof,frames:[Vec<u8>])->Option<BodyMatch>{
+ let h=kaspa.archive_ibd_gate.verified_history(p)
+ let rows:[u64;7]=[206,204,205,207,208,210,209];let index:u64=0;let txs:u64=0
+ let receipt=cp(b"KBATBD01")
+ for wire in frames{
+  let m=kaspa.peerstream.decode_envelope(wire,262144)?
+  if m.payload_field!=51{continue}
+  let e=kaspa.trustedwire.decode_entry(m.payload)?
+  if e.full{
+   if index>=rows.len(){return .None}
+   let b=kaspa.archive_history.block(h,rows[index])?
+   let x=kaspa.peerblockbody.decode_block(e.block_wire)?
+   if x.header.hash!=b.id||x.header.canonical!=b.header_preimage||x.body.hash_merkle_root!=b.body_merkle_root||
+      x.body.transactions.len()!=b.canonical_transactions.len(){return .None}
+   le(mut receipt,rows[index]);receipt.push_bytes(b.id);le(mut receipt,b.canonical_transactions.len())
+   for i in 0..x.body.transactions.len(){
+    let t=x.body.transactions[i]
+    if t.canonical!=b.canonical_transactions[i]||t.id!=b.transaction_ids[i]||t.full_hash!=b.full_hashes[i]{return .None}
+    blob(mut receipt,t.canonical);receipt.push_bytes(t.id);receipt.push_bytes(t.full_hash);txs+=1
+   }
+   index+=1
+  }else if index!=rows.len(){return .None}
+ }
+ if index!=rows.len(){return .None}
+ .Some(BodyMatch{count:index,transactions:txs,pin:sha(receipt)})
+}
+priv fn snapshot_exact(p:kaspa.archive_ibd_gate.Proof,frames:[Vec<u8>])->Option<SnapshotMatch>{
+ let low=kaspa.archive_ibd_gate.verified_low(p);let lowr=kaspa.archive_pruning_body.summary(low)
+ if lowr.point!=206||!lowr.skip_pow||lowr.network_adoption_allowed||lowr.count!=198||frames.len()!=2{return .None}
+ let first=kaspa.peerstream.decode_envelope(frames[0],2097152)?
+ let done=kaspa.peerstream.decode_envelope(frames[1],2097152)?
+ if first.payload_field!=25||first.request_id!=0||first.response_id!=0||done.payload_field!=34||done.request_id!=0||done.response_id!=0||done.payload.len()!=0{return .None}
+ let rows=kaspa.pruningimport.decode_chunk(first.payload)?
+ if rows.len()!=198{return .None}
+ // Both full typed state sets, not only matching commitment. The prior
+ // stream verifier also checked canonical key ordering and final MuHash.
+ let .Ok(t)=kaspa.utxocommitment.from_rows(rows) else{return .None}
+ let expected=kaspa.archive_pruning_body.committed(low)
+ if kaspa.utxocommitment.root(t)!=.Some(lowr.root.clone())||!kaspa.utxostate.equal(kaspa.utxocommitment.current(t),kaspa.utxocommitment.current(expected)){return .None}
+ let receipt=cp(b"KBATUT01");le(mut receipt,rows.len())
+ for r in rows{let raw=kaspa.utxocommitment.utxo_bytes(r)?;blob(mut receipt,raw)}
+ .Some(SnapshotMatch{count:rows.len(),root:lowr.root.clone(),canonical_pin:sha(receipt)})
+}

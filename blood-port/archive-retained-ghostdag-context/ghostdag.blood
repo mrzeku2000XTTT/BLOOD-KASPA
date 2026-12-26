@@ -1,0 +1,400 @@
+// Retained proof apply and actual sparse-GHOSTDAG reconstruction. All
+// ordinary new context is derived only from available graph/metadata.
+namespace kaspa.scalable_proof
+@derive(Copy,Eq) pub enum GdError{Source,Observed,Proof,Header,Parent,Reachability,MissingMetadata,Metadata,Context,Work,Window,Range,CurrentUnavailable}
+@derive(Copy) priv struct DeltaSize{row:u64,n:u64}
+priv struct LocalGD{sp:u64,blue:Vec<u64>,red:Vec<u64>,sizes:Vec<DeltaSize>,score:u64,work:Vec<u8>}
+priv struct LocalDag{
+    n:u64,words:u64,present:Vec<bool>,past:Vec<u64>,relations:Vec<Vec<u64>>,meta:Vec<Option<LocalGD>>
+}
+priv struct Initial{dag:LocalDag,digest:Vec<u8>,reach:u64,level0:u64,fallbacks:u64,overrides:u64}
+pub struct GdPass{
+    pub seed_reach:u64,pub seed_level0:u64,pub linked_fallbacks:u64,pub proof_score_work_overrides:u64,pub seed_digest:Vec<u8>,
+    pub known_overlap:u64,pub gd_rows:u64,pub first_parent_rows:u64,pub higher_parent_rows:u64,pub daa_rows:u64,pub pmt_rows:u64,
+    pub first_numeric_blocker:Option<u64>,pub first_gd_blocker:Option<u64>,pub reaches_high_conditionally:bool,pub all_numeric_context:bool,
+    pub digest:Vec<u8>
+}
+pub struct GdReport{
+    pub source:Vec<u8>,pub trusted_capture:Vec<u8>,pub ibd_headers:Vec<u8>,pub retained:Vec<u8>,pub descriptor:Vec<u8>,
+    pub actual_received_headers:u64,pub historical_point:u64,pub high:u64,pub supplement_rows:u64,pub baseline:GdPass,pub supplemented:GdPass,
+    pub complete_reference_header_context:bool,pub consensus_status_issued:bool,pub current_import_allowed:bool
+}
+pub struct GdReview{priv report:GdReport}
+priv fn has_row(v:[u64],j:u64)->bool{for q in v{if q==j{return true}};false}
+priv fn st_new(n:u64)->LocalDag{
+    let w=(n+63)/64
+    LocalDag{n:n,words:w,present:Vec.filled(n,false),past:Vec.filled(n*w,0u64),relations:Vec.filled(n,[]),meta:Vec.filled(n,.None)}
+}
+priv fn st_anc(st:LocalDag,a:u64,b:u64)->bool{
+    if a==st.n{return true}
+    if a>=st.n||b>=st.n||!st.present[a]||!st.present[b]{return false}
+    related(st.past,st.words,a,b)
+}
+priv fn st_add(mut st:LocalDag,j:u64,p:[u64])->Result<(),GdError>{
+    if j>=st.n||st.present[j]{return .Err(.Reachability)}
+    for a in p{
+        if a==st.n{continue}
+        if a>=st.n||!st.present[a]{return .Err(.Reachability)}
+        for w in 0..st.words{st.past[j*st.words+w]|=st.past[a*st.words+w]}
+    }
+    st.present[j]=true;st.past[j*st.words+j/64]|=1u64<<(j%64)
+    .Ok(())
+}
+priv fn st_rank(s:Source,st:LocalDag,a:u64,b:u64)->std.Ordering{
+    if a==b{return .Equal};if a==st.n{return .Less};if b==st.n{return .Greater}
+    let x=st.meta[a];let y=st.meta[b]
+    if x is .Some(g)&&y is .Some(h){
+        let ord=cmp(g.work,h.work);return if ord is .Equal{cmp(s.rows[a].id,s.rows[b].id)}else{ord}
+    }
+    // Every caller validates metadata for rankable vertices before use.
+    .Equal
+}
+priv fn size_in(z:LocalGD,row:u64)->Option<u64>{for v in z.sizes{if v.row==row{return .Some(v.n)}};.None}
+priv fn put_size(mut z:LocalGD,row:u64,n:u64){
+    for i in 0..z.sizes.len(){if z.sizes[i].row==row{z.sizes[i].n=n;return}}
+    z.sizes.push(DeltaSize{row:row,n:n})
+}
+priv fn blue_size(st:LocalDag,z:LocalGD,row:u64)->Result<u64,GdError>{
+    let cur=z.clone()
+    while true{
+        if size_in(cur,row) is .Some(v){return .Ok(v)}
+        if cur.sp==0||cur.sp>=st.n{return .Err(.MissingMetadata)}
+        let .Some(g)=st.meta[cur.sp] else{return .Err(.MissingMetadata)};cur=g.clone()
+    };.Err(.MissingMetadata)
+}
+priv fn plus_checked(a:[u8],b:[u8])->Option<Vec<u8>>{
+    if a.len()!=24||b.len()!=24{return .None}
+    let out=Vec.filled(24,0u8);let carry:u64=0
+    for i in 0..24{let j=23-i;let n=a[j].to_u64()+b[j].to_u64()+carry;out[j]=(n&255).to_u8();carry=n>>8}
+    if carry!=0{.None}else{.Some(out)}
+}
+priv fn ghost_context(s:Source,st:LocalDag,par:[u64])->Result<LocalGD,GdError>{
+    if par.len()==0{return .Err(.Parent)}
+    for a in par{
+        if a>st.n||a==st.n&&par.len()!=1||a<st.n&&st.meta[a].is_none(){return .Err(.Parent)}
+        let n:u64=0;for b in par{if b==a{n+=1}else if st_anc(st,a,b)||st_anc(st,b,a){return .Err(.Parent)}}
+        if n!=1{return .Err(.Parent)}
+    }
+    let sp=par[0]
+    for a in par{if st_rank(s,st,a,sp) is .Greater{sp=a}}
+    let z=LocalGD{sp:sp,blue:[sp],red:[],sizes:[DeltaSize{row:sp,n:0}],score:0,work:Vec.filled(24,0u8)}
+    if sp==st.n{return .Ok(z)}
+    let queue:Vec<u64>=[];let seen=Vec.filled(st.n,false)
+    for a in par{if a!=sp{queue.push(a);seen[a]=true}}
+    let pos:u64=0
+    while pos<queue.len(){
+        let a=queue[pos];pos+=1
+        if st.meta[a].is_none(){return .Err(.MissingMetadata)}
+        for p in st.relations[a]{
+            if p==st.n||st_anc(st,p,sp){continue}
+            if p>=st.n||st.meta[p].is_none()||has_row(par,p){return .Err(.Parent)}
+            if !seen[p]{seen[p]=true;queue.push(p)}
+        }
+    }
+    queue.sort_by{a,b=>st_rank(s,st,a,b)}
+    for candidate in queue{
+        if z.blue.len()>=21{z.red.push(candidate);continue}
+        let touched:Vec<DeltaSize>=[];let cur=z.clone();let chain:u64=st.n+1;let rejected=false
+        while true{
+            if chain<=st.n&&st_anc(st,chain,candidate){break}
+            for peer in cur.blue{
+                if st_anc(st,peer,candidate){continue}
+                if st_anc(st,candidate,peer){return .Err(.Reachability)}
+                for t in touched{if t.row==peer{return .Err(.MissingMetadata)}}
+                let n=blue_size(st,z,peer)?
+                touched.push(DeltaSize{row:peer,n:n})
+                if touched.len()>20||n>=20{rejected=true;break}
+            }
+            if rejected{break}
+            chain=cur.sp
+            if chain==st.n{break}
+            let .Some(g)=st.meta[chain] else{return .Err(.MissingMetadata)}
+            cur=g.clone()
+        }
+        if rejected{z.red.push(candidate);continue}
+        z.blue.push(candidate);put_size(mut z,candidate,touched.len())
+        for t in touched{put_size(mut z,t.row,t.n+1)}
+    }
+    let .Some(parent)=st.meta[sp] else{return .Err(.MissingMetadata)}
+    if parent.score>18446744073709551615u64-z.blue.len(){return .Err(.Work)}
+    z.score=parent.score+z.blue.len();z.work=parent.work.clone()
+    for j in z.blue{
+        let .Some(w)=plus_checked(z.work,s.rows[j].own) else{return .Err(.Work)};z.work=w
+    }
+    .Ok(z)
+}
+priv fn gd_bytes(mut b:Vec<u8>,z:LocalGD){
+    le(mut b,z.sp);nums(mut b,z.blue);nums(mut b,z.red)
+    let v=z.sizes.clone();v.sort_by{a,b=>if a.row<b.row{.Less}else if a.row>b.row{.Greater}else{.Equal}}
+    le(mut b,v.len());for x in v{le(mut b,x.row);le(mut b,x.n)}
+    le(mut b,z.score);append(mut b,z.work)
+}
+priv fn locate_known(s:Source,n:u64,id:[u8])->Option<u64>{
+    if id==Vec.filled(32,254u8){return .Some(n)}
+    for i in 0..n{if s.rows[i].id==id{return .Some(i)}};.None
+}
+priv fn from_raw_meta(s:Source,n:u64,g:kaspa.trustedwire.Ghostdag,allowed:[bool])->Result<LocalGD,GdError>{
+    let .Some(parent)=locate_known(s,n,g.selected) else{return .Err(.Metadata)}
+    let b:Vec<u64>=[];let r:Vec<u64>=[];let sizes:Vec<DeltaSize>=[]
+    for h in g.blues{let .Some(j)=locate_known(s,n,h) else{return .Err(.Metadata)};if j<n&&allowed[j]{b.push(j)}}
+    for h in g.reds{let .Some(j)=locate_known(s,n,h) else{return .Err(.Metadata)};if j<n&&allowed[j]{r.push(j)}}
+    for v in g.sizes{let .Some(j)=locate_known(s,n,v.hash) else{return .Err(.Metadata)};if j<n&&allowed[j]{sizes.push(DeltaSize{row:j,n:v.size.to_u64()})}}
+    .Ok(LocalGD{sp:if parent<n&&allowed[parent]{parent}else{n},blue:b,red:r,sizes:sizes,score:g.score,work:g.work.clone()})
+}
+priv fn same_local(a:LocalGD,b:LocalGD)->bool{
+    if a.sp!=b.sp||a.blue!=b.blue||a.red!=b.red||a.score!=b.score||a.work!=b.work||a.sizes.len()!=b.sizes.len(){return false}
+    for q in a.sizes{if size_in(b,q.row)!=.Some(q.n){return false}};true
+}
+// Actual linked metadata comes ONLY from actual observed chunks.
+priv fn received_meta(s:Source,frames:[Vec<u8>],n:u64)->Result<Vec<Option<kaspa.trustedwire.Ghostdag>>,GdError>{
+    let out:Vec<Option<kaspa.trustedwire.Ghostdag>>=Vec.filled(n,.None)
+    for i in 2..5{
+        let .Some(env)=kaspa.peerstream.decode_envelope(frames[i],262144) else{return .Err(.Observed)}
+        if env.payload_field!=66{return .Err(.Observed)}
+        let .Some(m)=kaspa.trustedwire.decode_metadata(env.payload,true) else{return .Err(.Observed)}
+        for d in m.daa{
+            let .Some(j)=locate_known(s,n,d.header.witness.hash) else{return .Err(.Metadata)}
+            if j>=n||out[j].is_some()||d.ghost.score!=s.rows[j].score||d.ghost.work!=s.rows[j].work{return .Err(.Metadata)}
+            out[j]=.Some(d.ghost.clone())
+        }
+    };.Ok(out)
+}
+priv fn build_seed(s:Source,rosters:[Vec<u64>],tr:[Option<kaspa.trustedwire.Ghostdag>],tail:[u64],extra:[u64],repair:bool)->Result<Initial,GdError>{
+    let n=tr.len();let state=st_new(n);let trusted=Vec.filled(n,false);let has=Vec.filled(n,false);let l0=Vec.filled(n,false)
+    for levy in rosters{for j in levy{if j>=n{return .Err(.Proof)};has[j]=true}}
+    for j in rosters[0]{l0[j]=true}
+    for j in 0..n{if tr[j].is_some(){trusted[j]=true;has[j]=true;l0[j]=true}}
+    for j in tail{if j>=n{return .Err(.Proof)};has[j]=true}
+    if repair{for j in extra{if j>=n||trusted[j]{return .Err(.Proof)};has[j]=true;l0[j]=true}}
+    let overrides=Vec.filled(n,n);let j:u64=206;let sp=parents(s,j,0)[0];let sc=s.rows[sp].score;let ocount:u64=0
+    while j!=0{
+        if s.rows[j].score+200<=sc{break}
+        let ps=parents(s,j,0)
+        if ps.len()==0||!has[j]||!has[ps[0]]||(!trusted[j]&&!has_row(tail,j)){return .Err(.Proof)}
+        overrides[j]=ps[0];ocount+=1;j=ps[0]
+    }
+    let rank_order=mark_sorted(has);rank_order.sort_by{a,b=>glob_rank(s,a,b)}
+    let level0=mark_sorted(l0)
+    let b=bytes(b"KBRGSEED");le(mut b,rank_order.len());le(mut b,level0.len());le(mut b,ocount)
+    for row in rank_order{
+        let cand:Vec<u64>=[]
+        for lev in 0..255{for p in parents(s,row,lev){if p<n&&has[p]&&!cand.contains(p){cand.push(p)}}}
+        cand.sort_by{a,b=>glob_rank(s,b,a)}
+        let maximal:Vec<u64>=[]
+        for p in cand{
+            if !state.present[p]||!(cmp(s.rows[p].work,s.rows[row].work) is .Less){return .Err(.Reachability)}
+            let remove=for q in maximal{if st_anc(state,p,q){break true}}else{false}
+            if !remove{maximal.push(p)}
+        }
+        if maximal.len()==0{maximal.push(n)}
+        if overrides[row]!=n&&!maximal.contains(overrides[row]){return .Err(.Proof)}
+        st_add(mut state,row,maximal)?
+        le(mut b,row);nums(mut b,maximal);le(mut b,if overrides[row]==n{18446744073709551615u64}else{overrides[row]})
+        let anc:Vec<u64>=[];for q in 0..n{if st_anc(state,q,row){anc.push(q)}};nums(mut b,anc)
+    }
+    let gdorder=level0.clone();gdorder.sort_by{a,b=>glob_rank(s,a,b)}
+    let fallback:u64=0;let changed:u64=0
+    for row in gdorder{
+        let ps:Vec<u64>=[];for p in parents(s,row,0){if p<n&&state.meta[p].is_some(){ps.push(p)}}
+        if ps.len()==0{ps.push(n)}
+        for a in ps{for b in ps{if a!=b&&st_anc(state,a,b){return .Err(.Parent)}}}
+        state.relations[row]=ps.clone()
+        let g=if repair{
+            if row==0{LocalGD{sp:n,blue:[],red:[],sizes:[],score:0,work:Vec.filled(24,0u8)}}else{ghost_context(s,state,ps)?}
+        }else if tr[row] is .Some(x){
+            let g=from_raw_meta(s,n,x,trusted)?;if g.sp==n{fallback+=1};g
+        }else{
+            let z=ghost_context(s,state,ps)?
+            if z.score!=s.rows[row].score||z.work!=s.rows[row].work{changed+=1}
+            z.score=s.rows[row].score;z.work=s.rows[row].work.clone();z
+        }
+        if g.score!=s.rows[row].score||g.work!=s.rows[row].work{return .Err(.Work)}
+        if repair&&tr[row] is .Some(x){
+            let want=from_raw_meta(s,n,x,l0)?;if !same_local(g,want){return .Err(.Metadata)}
+        }
+        state.meta[row]=.Some(g)
+    }
+    for q in level0{let .Some(z)=state.meta[q] else{return .Err(.Metadata)};le(mut b,q);gd_bytes(mut b,z)}
+    .Ok(Initial{dag:state,digest:sha(b),reach:rank_order.len(),level0:level0.len(),fallbacks:fallback,overrides:changed})
+}
+// Exact actual pinned parents_builder reference-block reduction. Known
+// higher parents only, and ORIGIN child references for absent rows.
+priv struct RefParent{row:u64,refs:Vec<u64>}
+priv fn dedup_push(mut v:Vec<u64>,p:u64){if !v.contains(p){v.push(p)}}
+priv fn higher_from_retained(s:Source,st:LocalDag,row:u64)->Result<Vec<Vec<u64>>,GdError>{
+    let direct=parents(s,row,0);let first=direct.len()
+    for i in 0..direct.len(){let p=direct[i];if p>=st.n||st.meta[p].is_none(){return .Err(.Parent)};if first==direct.len()&&st_anc(st,206,p){first=i}}
+    if first==direct.len(){return .Err(.Parent)}
+    let a=direct[0];direct[0]=direct[first];direct[first]=a
+    let out:Vec<Vec<u64>>=[]
+    for lev in 0..255{
+        let cand:Vec<RefParent>=[]
+        for p in direct{if s.rows[p].level>=lev{cand.push(RefParent{row:p,refs:[p]})}}
+        let gp:Vec<u64>=[];let marker:u64=0
+        if cand.len()==0{
+            for p in parents(s,direct[0],lev){dedup_push(mut gp,p)}
+            marker=gp.len()
+            for i in 1..direct.len(){for p in parents(s,direct[i],lev){dedup_push(mut gp,p)}}
+        }else{
+            for j in direct{if s.rows[j].level<lev{for p in parents(s,j,lev){dedup_push(mut gp,p)}}}
+        }
+        let result:Vec<u64>=[]
+        if cand.len()==0&&marker==gp.len(){result=gp}
+        else{
+            for i in 0..gp.len(){
+                let p=gp[i];let known=p<st.n&&st.present[p];let refs:Vec<u64>=[]
+                if known{refs.push(p)}
+                else{
+                    for j in 0..st.n{
+                        if st.meta[j].is_some()&&st.relations[j]==[st.n]&&parents(s,j,lev).contains(p){refs.push(j)}
+                    }
+                }
+                if i<marker{cand.push(RefParent{row:p,refs:refs});continue}
+                if !known{continue}
+                let retained:Vec<RefParent>=[]
+                for x in cand{
+                    let behind=for q in x.refs{if st_anc(st,q,p){break true}}else{false}
+                    if !behind{retained.push(x.clone())}
+                }
+                let removed=retained.len()<cand.len();cand=retained
+                let covered=for x in cand{if for q in x.refs{if st_anc(st,p,q){break true}}else{false}{break true}}else{false}
+                if removed||!covered{cand.push(RefParent{row:p,refs:refs})}
+            }
+            for x in cand{result.push(x.row)}
+        }
+        if lev>0&&result==[0u64]{break}
+        out.push(result)
+    }
+    .Ok(out)
+}
+priv fn parent_levels_match(a:[Vec<u64>],b:[Vec<u64>])->bool{
+    if a.len()!=b.len(){return false}
+    for i in 0..a.len(){
+        if a[i].len()!=b[i].len(){return false}
+        for j in a[i]{let x:u64=0;let y:u64=0;for q in a[i]{if q==j{x+=1}};for q in b[i]{if q==j{y+=1}};if x!=1||y!=1{return false}}
+    };true
+}
+priv fn convert_cold(st:LocalDag)->Vec<Option<LinkedCacheMeta>>{
+    let v:Vec<Option<LinkedCacheMeta>>=[]
+    for x in st.meta{if x is .Some(g){v.push(.Some(LinkedCacheMeta{sp:g.sp,blue:g.blue.clone(),red:g.red.clone()}))}else{v.push(.None)}}
+    v
+}
+priv fn observed_header_pin(frames:[Vec<u8>])->Option<Vec<u8>>{
+    if frames.len()!=5{return .None}
+    let b=bytes(b"KBRGIBD1");le(mut b,frames.len());let n:u64=0
+    for f in frames{if f.len()==0||f.len()>262144||f.len()>2097152-n{return .None};n+=f.len();le(mut b,f.len());append(mut b,f)}
+    .Some(sha(b))
+}
+priv fn header_order(s:Source,raw:[Vec<u8>],frames:[Vec<u8>],order:[u64])->Result<Vec<u64>,GdError>{
+    let pos:u64=0;let actual:Vec<u64>=[]
+    for i in 0..frames.len(){
+        let .Some(msg)=kaspa.peerstream.decode_envelope(frames[i],262144) else{return .Err(.Header)}
+        if msg.payload_field!=41||msg.request_id!=0||msg.response_id!=0{return .Err(.Header)}
+        let .Some(rows)=kaspa.peerheader.decode_headers_chunk(msg.payload) else{return .Err(.Header)}
+        if rows.len()!=if i==4{19u64}else{24u64}{return .Err(.Header)}
+        for w in rows{
+            if pos>=order.len(){return .Err(.Range)}
+            let j=order[pos]
+            if j>=raw.len()||s.rows[j].id!=w.hash||w.canonical!=raw[j]{return .Err(.Header)}
+            actual.push(j);pos+=1
+        }
+    }
+    if pos!=order.len()||pos!=115{return .Err(.Range)}
+    .Ok(actual)
+}
+priv fn cache_bytes(mut v:Vec<u8>,w:CacheWalk){
+    v.push(code_end(w.end));le(mut v,w.steps);nums(mut v,w.samples)
+}
+priv fn process_actual(s:Source,m:[kaspa.archive_windows.Meta],init:Initial,rows:[u64])->Result<GdPass,GdError>{
+    let st=init.dag.clone();let b=bytes(b"KBRGDR01");append(mut b,init.digest)
+    let gdrows:u64=0;let old:u64=0;let first:u64=0;let higher:u64=0;let daa:u64=0;let pmt:u64=0
+    let block_numeric:Option<u64>=.None;let block_gd:Option<u64>=.None
+    for j in rows{
+        if j>=st.n{return .Err(.Header)}
+        if st.meta[j].is_some(){old+=1;continue}
+        let direct=parents(s,j,0)
+        if direct.len()==0||direct.len()>81{return .Err(.Parent)}
+        let prune_future=for a in direct{if st_anc(st,206,a){break true}}else{false}
+        if !prune_future{return .Err(.Parent)}
+        let g=ghost_context(s,st,direct)
+        if g.is_err(){block_gd=.Some(j);break}
+        let .Ok(z)=g else{return .Err(.MissingMetadata)}
+        if z.score!=m[j].blue_score||z.work!=m[j].blue_work_be||z.blue.len()+z.red.len()>64{
+            block_gd=.Some(j);break
+        }
+        // Original known archive contains only all-blue new merges;
+        // general bounded-red merge depth/finality needs separate state.
+        if z.red.len()>0{return .Err(.Context)}
+        let pp=higher_from_retained(s,st,j)?
+        let eq=parent_levels_match(pp,s.rows[j].parents);if eq{higher+=1}
+        let fr=z.sp==direct[0];if fr{first+=1}
+        gdrows+=1;st.meta[j]=.Some(z.clone());st.relations[j]=direct.clone();st_add(mut st,j,direct)?
+        let cold=convert_cold(st);let gd=z.clone()
+        let eligible:u64=0;let threshold=if z.score>64{z.score-64}else{0}
+        let members=z.blue.clone();for q in z.red{members.push(q)}
+        for q in members{if q==st.n{return .Err(.Metadata)};if q!=0&&m[q].blue_score>=threshold{eligible+=1}}
+        let score=m[z.sp].daa_score+eligible
+        let .Ok(d)=walk_cache(s,m,cold,j,32,2) else{return .Err(.Window)}
+        let .Ok(p)=walk_cache(s,m,cold,j,27,10) else{return .Err(.Window)}
+        let rule=kaspa.archive_windows.custom_1bps()
+        let bits:Option<u32>=if finished(d){if kaspa.archive_windows.sampled_target(rule,m,d.samples,z.sp) is .Some(x){.Some(x.bits)}else{.None}}else{.None}
+        let pm:Option<u64>=if finished(p){kaspa.archive_windows.sampled_pmt(rule,m,p.samples,z.sp)}else{.None}
+        let dk=score==m[j].daa_score&&bits==.Some(m[j].bits);if dk{daa+=1}
+        let pk=if pm is .Some(t){m[j].timestamp>t}else{false};if pk{pmt+=1}
+        if (!dk||!pk||!eq)&&block_numeric.is_none(){block_numeric=.Some(j)}
+        // Conditional GHOSTDAG-only continuation is expressly not status
+        // admission. Exact actual fixture demonstrates where numeric data
+        // must be supplemented; no partial state can grant current trust.
+        le(mut b,j);gd_bytes(mut b,gd);le(mut b,pp.len());for v in pp{nums(mut b,v)}
+        b.push(if fr{1u8}else{0u8});b.push(if eq{1u8}else{0u8})
+        le(mut b,score);le(mut b,if bits is .Some(x){x.to_u64()}else{18446744073709551615u64})
+        le(mut b,pm ?? 18446744073709551615u64)
+        cache_bytes(mut b,d);cache_bytes(mut b,p)
+    }
+    let complete=gdrows+old==rows.len()
+    .Ok(GdPass{seed_reach:init.reach,seed_level0:init.level0,linked_fallbacks:init.fallbacks,proof_score_work_overrides:init.overrides,seed_digest:init.digest.clone(),
+        known_overlap:old,gd_rows:gdrows,first_parent_rows:first,higher_parent_rows:higher,daa_rows:daa,pmt_rows:pmt,
+        first_numeric_blocker:block_numeric,first_gd_blocker:block_gd,reaches_high_conditionally:complete,all_numeric_context:complete&&block_numeric.is_none()&&block_gd.is_none(),digest:sha(b)})
+}
+// Exact original archive-only gate. The observed trusted receipt seals
+// the actual immutable captured metadata; actual IBD response frames
+// here supply the new canonical headers. No full-original GHOSTDAG
+// oracle is called by the retained apply or new-header computation.
+pub fn review_actual_retained_ghostdag(data:[u8],pin:[u8],observed:ObservedRetained,trusted_frames:[Vec<u8>],ibd_frames:[Vec<u8>],expected_ibd:[u8])->Result<GdReview,GdError>{
+    let o=observed_report(observed);let rr=retained_report(observed_retained_receipt(observed))
+    if o.capture!=frozen_capture()||!o.raw_capture_bytes_checked||!o.linked_archival_review||o.ordinary_current_admission||o.active_state_write_allowed||
+       rr.source!=pin||rr.point!=206||rr.high!=320||rr.current_history_authenticated||rr.standalone_consensus_import_allowed||rr.supplemental_rows.len()!=134||
+       observed_capture_pin(trusted_frames)!=.Some(o.capture.clone()){return .Err(.Observed)}
+    let .Some(hpin)=observed_header_pin(ibd_frames) else{return .Err(.Observed)}
+    if hpin!=expected_ibd||hpin!=unhex(b"e37d77c565d3e041e2a4e0a0adb57d38ac526c9639385b7ef6f2de069daa8279"){return .Err(.Observed)}
+    let .Ok(s)=open_archive(data,pin) else{return .Err(.Source)}
+    let .Ok(d)=build_archive_descriptor(s,206,657,.None) else{return .Err(.Proof)}
+    if descriptor_report(d).digest!=rr.descriptor{return .Err(.Proof)}
+    let .Ok(rosters)=reconstruct_archive_proof(s,d) else{return .Err(.Proof)}
+    let n:u64=321;let tr=received_meta(s,trusted_frames,n)?;let count:u64=0
+    for x in tr{if x.is_some(){count+=1}};if count!=77{return .Err(.Metadata)}
+    let raw:Vec<Vec<u8>>=[];let m:Vec<kaspa.archive_windows.Meta>=[];let at:u64=16
+    for i in 0..n{
+        let size=uint(data,at+33,4) ?? 0;let hraw=bytes(data[at+37..at+37+size]);at+=37+size
+        let .Some(h)=kaspa.header.parse_preimage(hraw) else{return .Err(.Source)}
+        raw.push(hraw);let v=s.rows[i]
+        m.push(kaspa.archive_windows.Meta{id:v.id.clone(),bits:v.bits,timestamp:h.timestamp,blue_score:v.score,blue_work_be:v.work.clone(),daa_score:h.daa_score})
+    }
+    let order=header_order(s,raw,ibd_frames,rr.ordered_rows)?
+    // Derive actual header-only tail from this observed frame roster.
+    let tails:Vec<u64>=[]
+    for i in 13..56{
+        let .Some(env)=kaspa.peerstream.decode_envelope(trusted_frames[i],262144) else{return .Err(.Observed)}
+        let .Some(e)=kaspa.trustedwire.decode_entry(env.payload) else{return .Err(.Observed)}
+        let .Some(j)=locate_known(s,n,e.header.witness.hash) else{return .Err(.Header)}
+        if e.full||j>=n||tr[j].is_some()||tails.contains(j){return .Err(.Header)};tails.push(j)
+    }
+    let base=build_seed(s,rosters,tr,tails,[],false)?
+    let plus=build_seed(s,rosters,tr,tails,rr.supplemental_rows,true)?
+    let a=process_actual(s,m,base,order)?;let b=process_actual(s,m,plus,order)?
+    .Ok(GdReview{report:GdReport{source:bytes(pin),trusted_capture:o.capture.clone(),ibd_headers:hpin,retained:rr.report_digest.clone(),descriptor:rr.descriptor.clone(),
+        actual_received_headers:order.len(),historical_point:206,high:320,supplement_rows:rr.supplemental_rows.len(),baseline:a.clone(),supplemented:b.clone(),
+        complete_reference_header_context:b.all_numeric_context&&b.higher_parent_rows==b.gd_rows,consensus_status_issued:false,current_import_allowed:false}})
+}
+pub fn gd_report(r:GdReview)->GdReport{r.report.clone()}
+pub fn current_from_gd(_r:GdReview)->Result<(),GdError>{.Err(.CurrentUnavailable)}

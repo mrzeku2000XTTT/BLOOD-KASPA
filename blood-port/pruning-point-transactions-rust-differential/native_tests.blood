@@ -1,0 +1,75 @@
+namespace kaspa.historical_indexed
+priv fn unpack_point(name:str,expected:[u8])->Option<kaspa.peerstream.Envelope> needs {std.sys.Fs}{
+    let .Ok(w)=try std.sys.Fs.read_regular_bounded_nofollow(name,2097152) else{return .None}
+    if vec(std.crypto.sha256(w.view_of()))!=expected{return .None}
+    kaspa.peerstream.decode_envelope(w.view_of(),2097152)
+}
+priv fn point_wire_review(point:[u8],root:[u8],e:kaspa.peerstream.Envelope,d:kaspa.peerstream.Envelope,rows:[kaspa.utxostate.Record])->Option<kaspa.utxo_prefix.WireReview>{
+    let .Ok(base)=kaspa.utxo_prefix.begin(point,root) else{return .None}
+    let .Ok(p)=kaspa.utxo_prefix.append(base,point,0,rows) else{return .None}
+    let .Ok(start)=kaspa.pruningwire.start_utxo(point,root,0) else{return .None}
+    let s=start.state
+    if !(kaspa.pruningwire.receive_utxo(mut s,e,1) is .Ok(.Data)){return .None}
+    if !(kaspa.pruningwire.receive_utxo(mut s,d,2) is .Ok(.Done)){return .None}
+    let .Some(w)=kaspa.pruningwire.utxo_review(s) else{return .None}
+    let .Ok(checked)=kaspa.utxo_prefix.bind_wire(p,w) else{return .None}
+    .Some(move checked)
+}
+test "actual p206 coinbase-only original post-copy predicate is vacuous, no status"{
+    provide {std.sys.Host}{
+        let .Some(e)=unpack_point("point206-wire25.bin",point206_wire()) else{assert false;return}
+        let .Some(d)=unpack_point("point206-wire34.bin",point206_done()) else{assert false;return}
+        let .Some(rows)=kaspa.pruningimport.decode_chunk(e.payload) else{assert false;return}
+        let .Some(w)=point_wire_review(point206_id(),point206_root(),e,d,rows) else{assert false;return}
+        let b=point206_block();let .Ok(r)=review_pruning_point(b,rows,w) else{assert false;return}
+        let report=point_report(r)
+        assert report.rows==198&&report.row==206&&report.daa==203&&report.bodies==1&&report.ordinary==0&&report.fee==0
+        assert report.parent==point206_parent()&&report.root==point206_root()&&report.own_valid
+        assert !report.multiset_status_written&&!report.virtual_committed&&!report.current_allowed&&current_point_status(r) is .Err(.Authority)
+        assert review_pruning_point(point602_block(),rows,w) is .Err(.Binding)
+        let bad=b.clone();bad.body=[]
+        assert review_pruning_point(bad,rows,w) is .Err(.Body)
+    }
+}
+test "actual p602 one genuine signed own ordinary, original fee and digest, no virtual application"{
+    provide {std.sys.Host}{
+        let .Some(e)=unpack_point("point602-wire25.bin",point602_wire()) else{assert false;return}
+        let .Some(d)=unpack_point("point602-wire34.bin",point602_done()) else{assert false;return}
+        let .Some(rows)=kaspa.pruningimport.decode_chunk(e.payload) else{assert false;return}
+        let .Some(w)=point_wire_review(point602_id(),point602_root(),e,d,rows) else{assert false;return}
+        let b=point602_block();let .Ok(r)=review_pruning_point(b,rows,w) else{assert false;return}
+        let report=point_report(r)
+        assert report.rows==987&&report.row==602&&report.daa==601&&report.bodies==2&&report.ordinary==1&&report.fee==point602_fee()
+        assert report.digests.len()==1&&report.digests[0]==point602_digest()&&report.parent==point602_parent()&&report.root==point602_root()
+        assert report.own_valid&&!report.multiset_status_written&&!report.virtual_committed&&!report.current_allowed
+        // Genuine prior root cannot be paired with modified actual state.
+        let corrupt=rows.clone();corrupt[0].amount+=1
+        assert review_pruning_point(b,corrupt,w) is .Err(.State)
+        // Synthetic private predicate controls only; no root-bound proof
+        // is issued for changed rows or an edited original body.
+        let .Ok(q)=point_check(.Custom450,b) else{assert false;return}
+        let i=q.txs[1].inputs[0]
+        let .Ok(bound)=point_bind(.Custom450,b,rows) else{assert false;return}
+        let .Some(spent)=index_lookup(bound.index,i.transaction_id,i.index) else{assert false;return}
+        let .Ok(small)=index_from_rows([spent.clone()]) else{assert false;return}
+        let .Ok(v)=verify(.Custom450,q,1,small,601) else{assert false;return}
+        assert v.fee==1&&v.storage==0&&v.inputs[0].spent.amount==21484374&&v.inputs[0].spent.daa_score==597&&!v.inputs[0].spent.coinbase
+        assert v.inputs[0].digest==point602_digest()&&root(bound)==point602_root()
+        let .Ok(empty)=index_from_rows([]) else{assert false;return}
+        assert verify(.Custom450,q,1,empty,601) is .Err(.MissingInput(602,1,0))
+        let immature=spent.clone();immature.coinbase=true;immature.daa_score=402
+        let .Ok(imm)=index_from_rows([immature]) else{assert false;return}
+        assert verify(.Custom450,q,1,imm,601) is .Err(.Immature(602,1))
+        let seq=q.clone();seq.txs[1].inputs[0].sequence=5
+        assert verify(.Custom450,seq,1,small,601) is .Err(.SequenceLock(602,1))
+        let high=q.clone();high.txs[1].outputs[0].value=21484375
+        assert verify(.Custom450,high,1,small,601) is .Err(.Amount(602,1))
+        let mass=q.clone();mass.txs[1].storage_mass=1
+        assert verify(.Custom450,mass,1,small,601) is .Err(.WrongMass(602,1,0,1))
+        let sig=q.clone();sig.txs[1].inputs[0].signature_script[1]=sig.txs[1].inputs[0].signature_script[1]^1
+        assert verify(.Custom450,sig,1,small,601) is .Err(.InvalidSignature(602,1,0))
+        let mode=q.clone();mode.txs[1].inputs[0].signature_script[65]=0
+        assert verify(.Custom450,mode,1,small,601) is .Err(.InvalidSignatureEncoding(602,1,0))
+        assert current_point_status(r) is .Err(.Authority)
+    }
+}

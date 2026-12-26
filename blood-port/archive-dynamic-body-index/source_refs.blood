@@ -1,0 +1,104 @@
+// Read-only physical body provenance from already sealed recorded archive.
+// Never issues live acquisition or admission. No source body is copied to cache.
+namespace kaspa.archive_dynamic
+pub struct BodyRef{
+ pub id:Vec<u8>,pub row:u64,pub origin:u8,pub source:Vec<u8>,pub locator:u64,pub raw_length:u64,pub body_length:u64,
+ pub raw_digest:Vec<u8>,pub header_digest:Vec<u8>,pub body_digest:Vec<u8>,pub request:u64,pub route:u32,pub transactions:u64
+}
+pub struct BodySource{
+ priv evidence:ColdEvidence,priv local_path:str,priv comp_path:str,priv refs:Vec<BodyRef>
+}
+priv fn br_ref(b:kaspa.archive_history.Block,origin:u8,source:[u8],pos:u64,n:u64,raw:[u8],req:u64,route:u32)->BodyRef{
+ BodyRef{id:b.id.clone(),row:b.row,origin:origin,source:cp(source),locator:pos,raw_length:n,body_length:b.body_wire.len(),raw_digest:sha(raw),header_digest:sha(b.header_preimage),body_digest:sha(b.body_wire),request:req,route:route,transactions:b.transaction_ids.len()}
+}
+priv fn br_local_ref(h:kaspa.archive_history.History,row:u64,origin:u8,source:[u8],raw:[u8],pos:u64,count:u64)->Result<BodyRef,ArchiveError>{
+ let .Some(b)=kaspa.archive_history.block(h,row) else{return .Err(.Body)}
+ if pos>raw.len()||count>raw.len()-pos||b.body_wire!=raw[pos..pos+count]{return .Err(.Body)}
+ .Ok(br_ref(b,origin,source,pos,count,b.body_wire,65535,0))
+}
+priv fn br_collect(e:ColdEvidence,local:[u8],comp:[u8])->Result<Vec<BodyRef>,ArchiveError> needs {std.sys.Fs}{
+ let p=cold_evidence_proof(e);let h=cold_archived_history(p);let a=cold_archive_report(p)
+ if sha(local)!=a.local_source||sha(comp)!=a.complement||!a.full_original_context||a.current_admission||a.active_current_write{return .Err(.Source)}
+ let .Some(g)=kaspa.archive_history.block(h,0) else{return .Err(.Body)}
+ let gs=cp(b"KBBDGEN1");gs.push_bytes(g.header_preimage);gs.push_bytes(g.body_wire)
+ let out:Vec<BodyRef>=[br_ref(g,0,sha(gs),0,g.body_wire.len(),g.body_wire,65535,0)]
+ let pos:u64=16
+ for row in 1..212{
+  let .Some(b)=kaspa.archive_history.block(h,row) else{return .Err(.Body)}
+  if pos>local.len()||local.len()-pos<40||local[pos..pos+32]!=b.id{return .Err(.Local)};pos+=32
+  let .Some(hn)=num(local,pos,8) else{return .Err(.Local)};pos+=8
+  if hn>local.len()-pos||b.header_preimage!=local[pos..pos+hn]{return .Err(.Local)};pos+=hn
+  let .Some(bn)=num(local,pos,8) else{return .Err(.Local)};pos+=8
+  let r=br_local_ref(h,row,1,a.local_source,local,pos,bn)?;pos+=bn;out.push(move r)
+ };if pos!=local.len(){return .Err(.Local)}
+ // The only body in the independent complement, not a recorded peer body.
+ let .Some(b)=kaspa.archive_history.block(h,319) else{return .Err(.Body)}
+ let at:u64=16+321*32+8
+ let .Some(hn)=num(comp,at,8) else{return .Err(.Complement)};let start=at+8
+ if hn>comp.len()-start||b.header_preimage!=comp[start..start+hn]{return .Err(.Complement)}
+ let .Some(bn)=num(comp,start+hn,8) else{return .Err(.Complement)}
+ let r=br_local_ref(h,319,3,a.complement,comp,start+hn+8,bn)?;out.push(move r)
+ let state=candidate_view_prefix(e.candidate);let edges=candidate_edges(state);let bodies:u64=0
+ for i in 0..edges.len(){
+  let x=edges[i]
+  if x.incoming&&x.field==2{
+   if x.request_ordinal>=i||x.request_ordinal>=edges.len(){return .Err(.Acquisition)}
+   let q=edges[x.request_ordinal];if q.incoming||q.field!=10||q.route!=x.route{return .Err(.Acquisition)}
+   let .Ok(obs)=c_event(e.prefix,x) else{return .Err(.Acquisition)}
+   let .Some(m)=kaspa.archive_on_demand.decode(obs.raw) else{return .Err(.Acquisition)}
+   if m.payload_field!=2||m.request_id!=0||m.response_id!=x.route||candidate_block(state,bodies)!=.Some(m.payload.clone()){return .Err(.Acquisition)}
+   let .Some(w)=kaspa.peerblockbody.decode_block(m.payload) else{return .Err(.Body)}
+   let .Some(b)=kaspa.archive_history.by_id(h,w.header.hash) else{return .Err(.Body)}
+   if b.row<=211||b.row==319||b.header_preimage!=w.header.canonical||arc_body(m.payload,w)!=.Some(b.body_wire.clone()){return .Err(.Body)}
+   for z in out{if z.row==b.row{return .Err(.Source)}}
+   out.push(br_ref(b,2,x.object,i,x.length,obs.raw,x.request_ordinal,x.route));bodies+=1
+  }
+ }
+ if bodies!=108||out.len()!=321{return .Err(.Source)}
+ .Ok(move out)
+}
+pub fn body_source_open(e:ColdEvidence,local_path:str,comp_path:str)->Result<BodySource,ArchiveError> needs {std.sys.Fs}{
+ if local_path==comp_path||local_path.len()>1800||comp_path.len()>1800{return .Err(.Source)}
+ cold_evidence_guard(e)?
+ let .Ok(local)=c_read(local_path,MAX_SOURCE) else{return .Err(.Local)}
+ let .Ok(comp)=c_read(comp_path,MAX_SOURCE) else{return .Err(.Complement)}
+ let refs=br_collect(e,local,comp)?;cold_evidence_guard(e)?
+ .Ok(BodySource{evidence:e.clone(),local_path:local_path.clone(),comp_path:comp_path.clone(),refs:move refs})
+}
+pub fn body_source_refs(s:BodySource)->Vec<BodyRef>{s.refs.clone()}
+pub fn body_source_guard(s:BodySource)->Result<(),ArchiveError> needs {std.sys.Fs}{
+ cold_evidence_guard(s.evidence)?
+ let p=cold_archive_report(cold_evidence_proof(s.evidence))
+ let .Ok(local)=c_read(s.local_path,MAX_SOURCE) else{return .Err(.Local)}
+ let .Ok(comp)=c_read(s.comp_path,MAX_SOURCE) else{return .Err(.Complement)}
+ if sha(local)!=p.local_source||sha(comp)!=p.complement{return .Err(.Source)}
+ .Ok(())
+}
+priv fn br_equal(x:BodyRef,y:BodyRef)->bool{
+ x.id==y.id&&x.row==y.row&&x.origin==y.origin&&x.source==y.source&&x.locator==y.locator&&x.raw_length==y.raw_length&&x.body_length==y.body_length&&x.raw_digest==y.raw_digest&&x.header_digest==y.header_digest&&x.body_digest==y.body_digest&&x.request==y.request&&x.route==y.route&&x.transactions==y.transactions
+}
+pub fn body_source_read(s:BodySource,r:BodyRef)->Result<Vec<u8>,ArchiveError> needs {std.sys.Fs}{
+ let found=false
+ for z in s.refs{if z.id==r.id{if !br_equal(z,r){return .Err(.Source)};found=true;break}}
+ if !found{return .Err(.Source)}
+ body_source_guard(s)?
+ let h=cold_archived_history(cold_evidence_proof(s.evidence));let .Some(b)=kaspa.archive_history.block(h,r.row) else{return .Err(.Body)}
+ let bytes=b.body_wire.clone()
+ if r.origin==1||r.origin==3{
+  let .Ok(raw)=c_read(if r.origin==1{s.local_path}else{s.comp_path},MAX_SOURCE) else{return .Err(.Source)}
+  if sha(raw)!=r.source||r.locator>raw.len()||r.raw_length>raw.len()-r.locator{return .Err(.Source)}
+  bytes=cp(raw[r.locator..r.locator+r.raw_length])
+ }else if r.origin==2{
+  let state=candidate_view_prefix(s.evidence.candidate);let edges=candidate_edges(state)
+  if r.locator>=edges.len(){return .Err(.Source)};let x=edges[r.locator]
+  if x.object!=r.source||x.field!=2||!x.incoming||x.route!=r.route||x.request_ordinal!=r.request||x.length!=r.raw_length{return .Err(.Source)}
+  let .Ok(obs)=c_event(s.evidence.prefix,x) else{return .Err(.Source)}
+  if sha(obs.raw)!=r.raw_digest{return .Err(.Source)}
+  let .Some(m)=kaspa.archive_on_demand.decode(obs.raw) else{return .Err(.Body)}
+  let .Some(w)=kaspa.peerblockbody.decode_block(m.payload) else{return .Err(.Body)}
+  if w.header.hash!=b.id||w.header.canonical!=b.header_preimage{return .Err(.Body)}
+  let .Some(raw)=arc_body(m.payload,w) else{return .Err(.Body)};bytes=move raw
+ }else if r.origin!=0{return .Err(.Source)}
+ if bytes!=b.body_wire||sha(bytes)!=r.body_digest||bytes.len()!=r.body_length||sha(b.header_preimage)!=r.header_digest||!kaspa.peerblockbody.matches_body_root(bytes,b.body_merkle_root){return .Err(.Body)}
+ body_source_guard(s)?;.Ok(move bytes)
+}

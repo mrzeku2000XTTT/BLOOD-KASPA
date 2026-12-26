@@ -1,0 +1,83 @@
+// Exact no-peer body availability CLI. Actual metadata and joint checks stay
+// mandatory; no candidate-only or arbitrary source promotion.
+namespace kaspa.archive_dynamic
+priv enum BiQuery{Status,Lookup(Vec<u8>,bool),Page(u64,u64)}
+priv struct BiInput{candidate:Vec<u8>,active:Vec<u8>,joint:Vec<u8>,state:Vec<u8>,checkpoint:Vec<u8>,catalog:Vec<u8>,index:Vec<u8>,rev:u64,active_mode:bool,queries:Vec<BiQuery>}
+priv fn biparse(b:[u8])->Option<BiInput>{
+ if b.len()<237||b.len()>2048||b[0..8]!=b"KBDAVQR1"||b[232]>1||b[233]>2{return .None}
+ for i in 0..7{if b[8+32*i..40+32*i]==c_zero(){return .None}}
+ let count=mqnum(b,234,2);if count==0||count>32{return .None}
+ let p:u64=236;let total:u64=0;let bodies:u64=0;let queries:Vec<BiQuery>=[]
+ for _ in 0..count{
+  if p>=b.len(){return .None};let t=b[p];p+=1
+  if t==1{queries.push(.Status)}else if t==2||t==3{
+   if b.len()-p<32{return .None};if t==3{bodies+=1;if bodies>4{return .None}};queries.push(.Lookup(cp(b[p..p+32]),t==3));p+=32
+  }else if t==4{
+   if b.len()-p<10{return .None};let n=mqnum(b,p+8,2);let o=mqnum(b,p,8);p+=10
+   if n==0||n>128||n>1024-total{return .None};total+=n;queries.push(.Page(o,n))
+  }else{return .None}
+ };if p!=b.len(){return .None}
+ .Some(BiInput{candidate:cp(b[8..40]),active:cp(b[40..72]),joint:cp(b[72..104]),state:cp(b[104..136]),checkpoint:cp(b[136..168]),catalog:cp(b[168..200]),index:cp(b[200..232]),rev:b[233].to_u64(),active_mode:b[232]==0,queries:move queries})
+}
+priv fn mqnum(b:[u8],p:u64,n:u64)->u64{let v:u64=0;for i in 0..n{v|=b[p+i].to_u64()<<(8*i)};v}
+priv fn mh(a:[u8])->str{let b=std.text.Builder.new();for x in a{b.push_hex(x.to_u64(),2,.Lower)};b.finish()}
+priv fn mq(a:[u8])->str{"\"${mh(a)}\""}
+priv fn mn(x:Option<u64>)->str{if x is .Some(n){"${n}"}else{"null"}}
+priv fn merror(s:str)->u8 needs {std.sys.Stdio}{std.sys.Stdio.eprintln(s);2}
+priv fn mout(s:str)->u8 needs {std.sys.Stdio}{let b=std.bytes.Bytes.new();b.push_str(s);b.push_byte(10);try{std.sys.Stdio.write_out(b.view_of())?;0}catch{std.sys.IoError{..}=>1}}
+priv fn bi_status(r:kaspa.dynamic_store.BodyIndexReport)->str{
+ "{\"revision\":${r.revision},\"row\":${r.row},\"jointGeneration\":${mq(r.joint)},\"stateGeneration\":${mq(r.state)},\"checkpointPin\":${mq(r.checkpoint)},\"catalogPin\":${mq(r.catalog)},\"proofReceipt\":${mq(r.proof)},\"candidateGeneration\":${mq(r.candidate)},\"localSource\":${mq(r.local)},\"complementSource\":${mq(r.complement)},\"graphPin\":${mq(r.graph)},\"recordedBodyPin\":${mq(r.recorded_bodies)},\"refObject\":${mq(r.index_object)},\"total\":${r.total},\"genesis\":${r.genesis},\"localBodies\":${r.local_count},\"remoteBodies\":${r.remote},\"complementBodies\":${r.complement_count},\"referenceBytes\":${r.bytes},\"indexPin\":${mq(r.digest)},\"activeJointGeneration\":${mq(r.active)},\"activeMode\":${r.active_mode},\"archivalOnly\":true,\"currentAdmission\":false,\"currentStateWrite\":false}"
+}
+priv fn bi_json(a:kaspa.dynamic_store.BodyAvailable)->str{
+ let r=a.source;let m=a.metadata
+ let origin=if r.origin==0{"configured-devnet-genesis"}else if r.origin==1{"original-local-file"}else if r.origin==2{"recorded-peer-object"}else{"independent-local-complement"}
+ let relative=if m.relative==0{"selected-archive"}else if m.relative==1{"anchor-past-nonselected-archive"}else{"verified-archive-outside-anchor"}
+ let req=if r.request==65535{"null"}else{"${r.request}"}
+ let bytes=if a.body is .Some(b){mq(b)}else{"null"}
+ "{\"id\":${mq(r.id)},\"row\":${r.row},\"origin\":\"${origin}\",\"sourcePin\":${mq(r.source)},\"locator\":${r.locator},\"rawLength\":${r.raw_length},\"bodyLength\":${r.body_length},\"rawDigest\":${mq(r.raw_digest)},\"headerDigest\":${mq(r.header_digest)},\"bodyDigest\":${mq(r.body_digest)},\"requestOrdinal\":${req},\"route\":${r.route},\"transactions\":${r.transactions},\"relativeStatus\":\"${relative}\",\"selectedHeight\":${mn(m.selected_height)},\"bodyAvailable\":true,\"archiveContextVerified\":true,\"bodyWire\":${bytes},\"currentAdmission\":false}"
+}
+priv fn main_run()->u8 needs {std.sys.Env,std.sys.Fs,std.sys.Stdio}{
+ let .Some(action)=std.sys.Env.arg(0) else{return 3}
+ if action!="plan"&&action!="populate"&&action!="query"&&action!="stage-object-stop"&&action!="stage-manifest-stop"{return 3}
+ let .Some(candidate)=std.sys.Env.arg(1) else{return 3};let .Some(joint)=std.sys.Env.arg(2) else{return 3};let .Some(meta)=std.sys.Env.arg(3) else{return 3};let .Some(dir)=std.sys.Env.arg(4) else{return 3};let .Some(local)=std.sys.Env.arg(5) else{return 3};let .Some(comp)=std.sys.Env.arg(6) else{return 3};let .Some(tape)=std.sys.Env.arg(7) else{return 3}
+ if candidate==joint||meta==dir||candidate==dir||joint==dir||candidate==meta||joint==meta||std.sys.Env.arg(8)!=.Some("--archive-body-index-only")||std.sys.Env.arg(9).is_some(){return 3}
+ let .Ok(q)=c_read(tape,2048) else{return merror("Query")};let .Some(b)=biparse(q) else{return merror("Query")}
+ if action!="query"&&(b.queries.len()!=1||!(b.queries[0] is .Status)){return merror("Query")}
+ let .Ok(l)=c_read(local,MAX_SOURCE) else{return merror("Proof")};let .Ok(x)=c_read(comp,MAX_SOURCE) else{return merror("Proof")}
+ let .Ok(e)=open_cold_evidence(candidate,l,x,b.candidate) else{return merror("Proof")}
+ let .Ok(mp)=kaspa.dynamic_store.meta_prepare(e,joint,b.active,b.rev,b.joint,b.state,b.checkpoint,b.catalog,b.active_mode) else{return merror("JointProof")}
+ let .Ok(mv)=kaspa.dynamic_store.meta_cache_open(meta,mp) else{return merror("Metadata")}
+ let .Ok(p)=kaspa.dynamic_store.body_index_prepare(mv,local,comp,b.index) else{return merror("BodyProof")}
+ if action=="plan"{return mout(bi_status(kaspa.dynamic_store.body_index_report(p)))}
+ if action=="stage-object-stop"{
+  let .Ok(r)=kaspa.dynamic_store.body_index_stage(dir,p) else{return merror("Index")}
+  if mout("BODY REF OBJECT BARRIER ${bi_status(r)}")!=0{return 1}
+  return try{let input=std.bytes.Bytes.new();std.sys.Stdio.read_in(mut input)?;1}catch{std.sys.IoError{..}=>1}
+ }
+ let open=if action=="populate"||action=="stage-manifest-stop"{kaspa.dynamic_store.body_index_publish(dir,p)}else{kaspa.dynamic_store.body_index_open(dir,p)}
+ let .Ok(v)=open else{return merror("Index")}
+ let .Ok(r)=kaspa.dynamic_store.body_index_status(v,b.index) else{return merror("Index")}
+ if action=="populate"{return mout(bi_status(r))}
+ if action=="stage-manifest-stop"{
+  if mout("BODY REF MANIFEST BARRIER ${bi_status(r)}")!=0{return 1}
+  return try{let input=std.bytes.Bytes.new();std.sys.Stdio.read_in(mut input)?;1}catch{std.sys.IoError{..}=>1}
+ }
+ let out=std.bytes.Bytes.new()
+ for t in b.queries{
+  let line=match t{
+   .Status=>"{\"kind\":\"status\",\"report\":${bi_status(r)}}",
+   .Lookup(id,full)=>{
+    let .Ok(a)=kaspa.dynamic_store.body_index_lookup(v,b.index,id,full) else{return merror("Lookup")}
+    let z=if a is .Some(y){bi_json(y)}else{"null"};"{\"kind\":\"lookup\",\"requestedId\":${mq(id)},\"availability\":${z}}"
+   },
+   .Page(o,n)=>{
+    let .Ok(a)=kaspa.dynamic_store.body_index_page(v,b.index,o,n) else{return merror("Page")}
+    let z="";for i in 0..a.entries.len(){if i>0{z="${z},"};z="${z}${bi_json(a.entries[i])}"}
+    "{\"kind\":\"page\",\"offset\":${o},\"total\":${a.total},\"returned\":${a.entries.len()},\"nextOffset\":${mn(a.next)},\"availability\":[${z}]}"
+   }
+  };out.push_str(line);out.push_byte(10)
+ }
+ if kaspa.dynamic_store.body_index_status(v,b.index).is_err(){return merror("Generation")}
+ try{std.sys.Stdio.write_out(out.view_of())?;0}catch{std.sys.IoError{..}=>1}
+}
+pub fn main()->u8{provide{std.sys.Host}{main_run()}}

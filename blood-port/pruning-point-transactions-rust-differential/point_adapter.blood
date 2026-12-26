@@ -1,0 +1,43 @@
+namespace kaspa.historical_indexed
+// Exact staged private check/bind from pinned prior source, only two new original point IDs.
+priv fn point_expected_hash(c:Corpus,row:u64)->Option<[u8;32]>{
+    if c!=Corpus.Custom450{return .None}
+    if row==206{return .Some([126, 141, 164, 43, 143, 192, 104, 72, 105, 90, 33, 70, 130, 33, 68, 151, 138, 242, 78, 220, 60, 189, 193, 133, 84, 229, 141, 156, 96, 175, 216, 96])}
+    if row==602{return .Some([125, 218, 175, 54, 74, 251, 88, 21, 66, 94, 207, 22, 63, 214, 13, 37, 188, 111, 120, 87, 14, 56, 107, 102, 17, 12, 114, 86, 7, 213, 128, 140])}
+    .None
+}
+priv fn point_check(c:Corpus,b:ArchiveBlock)->Result<CheckedBlock,Error>{
+    let .Some(want)=point_expected_hash(c,b.row) else{return .Err(.UnknownArchiveRow(b.row))}
+    if b.header.len()>32768||b.body.len()==0||b.body.len()>128{return .Err(.Bounds)}
+    let .Some(h)=kaspa.header.parse_preimage(b.header) else{return .Err(.Header(b.row))}
+    let .Some(header_id)=hash32(b"BlockHash",b.header) else{return .Err(.Header(b.row))}
+    if header_id!=want{return .Err(.Identity(b.row))}
+    let l=kaspa.block_body_validation.default_limits();l.tx_limits=limits(c)
+    if !(kaspa.block_body_validation.validate_body(b.body,h.hash_merkle_root,l) is .Accepted(_)){return .Err(.Body(b.row))}
+    let txs:Vec<kaspa.validation.Tx>=[];let ids:Vec<[u8;32]>=[];let hashes:Vec<[u8;32]>=[];let total:u64=0
+    for p in b.body{
+        if p.len()>1048576-total{return .Err(.Bounds)}
+        total+=p.len()
+        let .Some(t)=kaspa.body.parse_full(p) else{return .Err(.Body(b.row))}
+        let id=if t.version==0{kaspa.txhash.txid_v0(t)}else{kaspa.txhash3.txid_v1(t)}
+        let .Some(i)=id else{return .Err(.Body(b.row))}
+        let .Some(a)=a32(i) else{return .Err(.Body(b.row))}
+        let .Some(f)=hash32(b"TransactionHash",p) else{return .Err(.Body(b.row))}
+        let .Some(v)=typed(t) else{return .Err(.Body(b.row))}
+        ids.push(a);hashes.push(f);txs.push(move v)
+    }
+    .Ok(CheckedBlock{row:b.row,id:header_id,header:move h,txs:move txs,ids:move ids,hashes:move hashes})
+}
+priv fn point_bind(c:Corpus,b:ArchiveBlock,rows:[kaspa.utxostate.Record])->Result<Bound,Error>{
+    let h=point_check(c,b)?
+    let indexed=index_from_rows(rows)
+    let .Ok(index)=indexed else{return .Err(.Prestate(h.row))}
+    let accumulator=kaspa.utxocommitment.empty()
+    for row in rows{
+        let .Some(next)=kaspa.utxocommitment.insert_utxo(accumulator,row) else{return .Err(.Prestate(h.row))}
+        accumulator=move next
+    }
+    let .Some(r)=kaspa.utxocommitment.finalize(accumulator) else{return .Err(.Prestate(h.row))}
+    if r!=h.header.utxo_commitment{return .Err(.RootMismatch(h.row))}
+    .Ok(Bound{corpus:c,block:move h,index:move index,accumulator:move accumulator})
+}

@@ -1,0 +1,199 @@
+// Exact trusted-sub-DAG cover over complete, pinned original archival data.
+// Staged extension of kaspa.scalable_proof; no current admission capability.
+namespace kaspa.scalable_proof
+@derive(Copy,Eq) pub enum CoverError{Source,Bounds,History,Depth,Window,Metadata,Wire,WrongProfile}
+pub struct CoverWindow{pub owner:u64,pub difficulty:Vec<u64>,pub median:Vec<u64>,pub cover:Vec<u64>,pub missing_pmt_metadata:Vec<u64>,pub pmt:u64}
+pub struct CoverMeta{pub row:u64,pub id:Vec<u8>,pub canonical:Vec<u8>,pub ghost:kaspa.trustedwire.Ghostdag}
+pub struct CoverReport{
+    pub source:Vec<u8>,pub point:u64,pub frontier:u64,pub source_rows:u64,pub virtual_score:u64,pub anticone:Vec<u64>,
+    pub difficulty_cover:Vec<u64>,pub legacy_metadata:Vec<u64>,pub retained_metadata:Vec<u64>,pub header_only_tail:Vec<u64>,
+    pub cutoff:u64,pub minimum_work:Vec<u8>,pub windows:Vec<CoverWindow>,pub metadata_digest:Vec<u8>,pub cover_digest:Vec<u8>,
+    pub exact_archived_history:bool,pub current_history_authenticated:bool,pub current_import_allowed:bool
+}
+pub struct TrustedCover{priv report:CoverReport,priv metadata:Vec<CoverMeta>}
+pub struct CheckedCover{priv cover_pin:Vec<u8>,priv wire_pin:Vec<u8>,priv rows:u64}
+priv struct FullWindows{d:Vec<Vec<u64>>,p:Vec<Vec<u64>>,pmt:Vec<u64>}
+priv fn keep_samples(s:Source,p:Vec<u64>,cap:u64)->Vec<u64>{
+    let sorted=p.clone();sorted.sort_by{a,b=>glob_rank(s,a,b)}
+    let out:Vec<u64>=[];let start=if sorted.len()>cap{sorted.len()-cap}else{0}
+    for i in start..sorted.len(){out.push(sorted[i])};out
+}
+priv fn all_windows(s:Source,meta:[kaspa.archive_windows.Meta],c:[kaspa.fullarchive_ghostdag.Coloring])->Result<FullWindows,CoverError>{
+    let r=kaspa.archive_windows.custom_1bps()
+    let d:Vec<Vec<u64>>=[[]];let p:Vec<Vec<u64>>=[[]];let pmt:Vec<u64>=[meta[0].timestamp]
+    for i in 1..meta.len(){
+        let g=c[i];let sp=g.selected_parent
+        if sp>=i||g.blue_score!=meta[i].blue_score||rev(g.blue_work_le)!=meta[i].blue_work_be{return .Err(.History)}
+        let rest:Vec<u64>=[];for j in 1..g.blues.len(){rest.push(g.blues[j])};for j in g.reds{rest.push(j)}
+        rest.sort_by{a,b=>glob_rank(s,b,a)}
+        let merge:Vec<u64>=[sp];for j in rest{merge.push(j)}
+        let lo=if g.blue_score>64{g.blue_score-64}else{0}
+        let ds=d[sp].clone();let ps=p[sp].clone();let n:u64=0
+        for j in merge{
+            if j==0||meta[j].blue_score<lo{continue}
+            n+=1;let idx=meta[sp].daa_score+n
+            if idx%2==0{ds.push(j)};if idx%10==0{ps.push(j)}
+        }
+        if meta[i].daa_score!=meta[sp].daa_score+n{return .Err(.Window)}
+        let a=keep_samples(s,ds,32);let b=keep_samples(s,ps,27)
+        let .Some(t)=kaspa.archive_windows.sampled_target(r,meta,a,sp) else{return .Err(.Window)}
+        let .Some(m)=kaspa.archive_windows.sampled_pmt(r,meta,b,sp) else{return .Err(.Window)}
+        if t.bits!=meta[i].bits||meta[i].timestamp<=m{return .Err(.Window)}
+        d.push(a);p.push(b);pmt.push(m)
+    }
+    .Ok(FullWindows{d:d,p:p,pmt:pmt})
+}
+priv fn mark_sorted(v:[bool])->Vec<u64>{let out:Vec<u64>=[];for i in 0..v.len(){if v[i]{out.push(i)}};out}
+priv fn raw_ghost(s:Source,c:[kaspa.fullarchive_ghostdag.Coloring],past:[u64],words:u64,row:u64)->kaspa.trustedwire.Ghostdag{
+    let g=c[row];let sizes:Vec<kaspa.trustedwire.Anticone>=[];let blue:Vec<Vec<u8>>=[];let red:Vec<Vec<u8>>=[]
+    for j in g.blues{blue.push(s.rows[j].id.clone())};for j in g.reds{red.push(s.rows[j].id.clone())}
+    // The upstream per-block map stores the selected parent, all new
+    // blue candidates, and inherited blue blocks affected by a new blue.
+    // Compute exact full-context sizes, but emit only that sparse delta.
+    if row>0{
+        let all:Vec<u64>=[];let j=row
+        while j!=0{for b in c[j].blues{all.push(b)};j=c[j].selected_parent}
+        let changed=Vec.filled(c.len(),false);for b in g.blues{changed[b]=true}
+        for i in 1..g.blues.len(){
+            let b=g.blues[i]
+            for q in all{if !related(past,words,q,b)&&!related(past,words,b,q){changed[q]=true}}
+        }
+        for q in mark_sorted(changed){
+            let n:u64=0;for b in all{if !related(past,words,q,b)&&!related(past,words,b,q){n+=1}}
+            sizes.push(kaspa.trustedwire.Anticone{hash:s.rows[q].id.clone(),size:n.to_u16()})
+        }
+    }
+    sizes.sort_by{a,b=>cmp(a.hash,b.hash)}
+    kaspa.trustedwire.Ghostdag{score:g.blue_score,work:rev(g.blue_work_le),selected:if row==0{Vec.filled(32,254u8)}else{s.rows[g.selected_parent].id.clone()},
+        blues:blue,reds:red,sizes:sizes}
+}
+priv fn add_ids(mut v:Vec<u8>,x:[Vec<u8>]){le(mut v,x.len());for id in x{append(mut v,id)}}
+priv fn ghost_bytes(mut v:Vec<u8>,g:kaspa.trustedwire.Ghostdag){
+    le(mut v,g.score);append(mut v,g.work);append(mut v,g.selected);add_ids(mut v,g.blues);add_ids(mut v,g.reds)
+    le(mut v,g.sizes.len());for a in g.sizes{append(mut v,a.hash);le(mut v,a.size.to_u64())}
+}
+priv fn metadata_pin(m:[CoverMeta])->Vec<u8>{
+    let v=bytes(b"KBTRMD01");le(mut v,m.len())
+    for x in m{le(mut v,x.row);append(mut v,x.id);le(mut v,x.canonical.len());append(mut v,x.canonical);ghost_bytes(mut v,x.ghost)}
+    sha(v)
+}
+priv fn report_pin(r:CoverReport)->Vec<u8>{
+    let b=bytes(b"KBTRCV01");append(mut b,r.source)
+    for x in [r.point,r.frontier,r.source_rows,r.virtual_score,r.cutoff]{le(mut b,x)}
+    for l in [r.anticone.clone(),r.difficulty_cover.clone(),r.legacy_metadata.clone(),r.retained_metadata.clone(),r.header_only_tail.clone()]{nums(mut b,l)}
+    append(mut b,r.minimum_work);le(mut b,r.windows.len())
+    for w in r.windows{le(mut b,w.owner);le(mut b,w.pmt);nums(mut b,w.difficulty);nums(mut b,w.median);nums(mut b,w.cover);nums(mut b,w.missing_pmt_metadata)}
+    append(mut b,r.metadata_digest);sha(b)
+}
+// Proven archive wire bytes are from one independently pinned complete
+// source. Frontier is an actual original relay block used as a specified
+// single-parent virtual perspective; it is not a captured virtual state.
+pub fn derive_archive_cover(data:[u8],expected:[u8],point:u64,frontier:u64)->Result<TrustedCover,CoverError>{
+    let .Ok(s)=open_archive(data,expected) else{return .Err(.Source)}
+    if point==0||point>=frontier||frontier>=s.rows.len()||!relay_ok(s,point,frontier){return .Err(.WrongProfile)}
+    if s.rows[frontier].score+1<s.rows[point].score+450{return .Err(.Depth)}
+    let n=frontier+1;let words=(n+63)/64;let past=Vec.filled(n*words,0u64)
+    let offsets:Vec<u64>=[0];let edges:Vec<u64>=[];let keys:Vec<kaspa.fullarchive_ghostdag.BlockKey>=[]
+    let meta:Vec<kaspa.archive_windows.Meta>=[];let raws:Vec<Vec<u8>>=[];let at:u64=16
+    for i in 0..n{
+        let size=uint(data,at+33,4) ?? 0;let raw=bytes(data[at+37..at+37+size]);at+=37+size
+        let .Some(h)=kaspa.header.parse_preimage(raw) else{return .Err(.Source)}
+        let v=s.rows[i];raws.push(raw)
+        keys.push(kaspa.fullarchive_ghostdag.BlockKey{hash:v.id.clone(),own_work_le:rev(v.own)})
+        meta.push(kaspa.archive_windows.Meta{id:v.id.clone(),bits:v.bits,timestamp:h.timestamp,blue_score:v.score,blue_work_be:v.work.clone(),daa_score:h.daa_score})
+        for p in parents(s,i,0){if p>=i{return .Err(.History)};edges.push(p);for w in 0..words{past[i*words+w]|=past[p*words+w]}}
+        past[i*words+i/64]|=1u64<<(i%64);offsets.push(edges.len())
+    }
+    let .Some(c)=kaspa.fullarchive_ghostdag.color_dag(keys,offsets,edges,20) else{return .Err(.History)}
+    let f=all_windows(s,meta,c)?
+    let rest:Vec<u64>=[]
+    for i in 0..n{
+        if related(past,words,i,frontier)&&!related(past,words,i,point)&&!related(past,words,point,i){rest.push(i)}
+    }
+    rest.sort_by{a,b=>glob_rank(s,a,b)}
+    let owners:Vec<u64>=[point];for i in rest{owners.push(i)}
+    let dc=Vec.filled(n,false);let lg=Vec.filled(n,false);let wins:Vec<CoverWindow>=[]
+    for b in owners{
+        let missing=f.d[b].clone();let covered=Vec.filled(n,false);let j=b
+        while missing.len()>0{
+            if j==0||j>=n{return .Err(.Window)}
+            let gd=c[j];let m=gd.blues.clone();for q in gd.reds{m.push(q)}
+            for q in m{
+                covered[q]=true;dc[q]=true
+                for i in 0..missing.len(){
+                    if missing[i]==q{
+                        let k=c[q].selected_parent;if k<n{covered[k]=true;dc[k]=true}
+                        let _=try {missing.remove(i)?} catch {std.NotFound{..}=>return .Err(.Window)};break
+                    }
+                }
+            }
+            j=gd.selected_parent
+        }
+        j=b
+        for i in 0..21{lg[j]=true;j=c[j].selected_parent;if j==0||j>=n{break}}
+        wins.push(CoverWindow{owner:b,difficulty:f.d[b].clone(),median:f.p[b].clone(),cover:mark_sorted(covered),missing_pmt_metadata:[],pmt:f.pmt[b]})
+    }
+    let trusted=Vec.filled(n,false);let min=Vec.filled(24,255u8);let nn:u64=0
+    for i in 0..n{if dc[i]||lg[i]{trusted[i]=true;nn+=1;if cmp(s.rows[i].work,min) is .Less{min=s.rows[i].work.clone()}}}
+    if nn==0{return .Err(.History)}
+    let queue=owners.clone();let visited=Vec.filled(n,false);for i in queue{visited[i]=true}
+    let q:u64=0
+    while q<queue.len(){
+        let row=queue[q];q+=1
+        if !trusted[row]&&cmp(s.rows[row].work,min) is .Less{continue}
+        trusted[row]=true
+        for p in parents(s,row,0){if !visited[p]{visited[p]=true;queue.push(p)}}
+    }
+    let cut=point;let tail:Vec<u64>=[];let pp_sp=c[point].selected_parent;let sp_score=s.rows[pp_sp].score
+    while true{
+        if !trusted[cut]{tail.push(cut)}
+        if cut==0||s.rows[cut].score+200<=sp_score{break}
+        cut=c[cut].selected_parent
+    }
+    for w in mut wins{
+        let absent:Vec<u64>=[];for j in w.median{if !trusted[j]{absent.push(j)}}
+        w.missing_pmt_metadata=absent
+    }
+    let roster=mark_sorted(trusted);let values:Vec<CoverMeta>=[]
+    for j in roster{
+        let gd=raw_ghost(s,c,past,words,j)
+        for a in gd.sizes{if a.size>20{return .Err(.History)}}
+        values.push(CoverMeta{row:j,id:s.rows[j].id.clone(),canonical:raws[j].clone(),ghost:gd})
+    }
+    let r=CoverReport{source:s.pin.clone(),point:point,frontier:frontier,source_rows:n,virtual_score:s.rows[frontier].score+1,anticone:owners,
+        difficulty_cover:mark_sorted(dc),legacy_metadata:mark_sorted(lg),retained_metadata:roster,header_only_tail:tail,cutoff:cut,
+        minimum_work:min,windows:wins,metadata_digest:metadata_pin(values),cover_digest:[],exact_archived_history:true,current_history_authenticated:false,current_import_allowed:false}
+    r.cover_digest=report_pin(r)
+    .Ok(TrustedCover{report:r,metadata:values})
+}
+pub fn cover_report(c:TrustedCover)->CoverReport{c.report.clone()}
+pub fn cover_meta(c:TrustedCover)->Vec<CoverMeta>{c.metadata.clone()}
+priv fn same_ghost(a:kaspa.trustedwire.Ghostdag,b:kaspa.trustedwire.Ghostdag)->bool{
+    if a.score!=b.score||a.work!=b.work||a.selected!=b.selected||a.blues!=b.blues||a.reds!=b.reds||a.sizes.len()!=b.sizes.len(){return false}
+    let sizes=b.sizes.clone();sizes.sort_by{x,y=>cmp(x.hash,y.hash)}
+    for i in 0..a.sizes.len(){if a.sizes[i].hash!=sizes[i].hash||a.sizes[i].size!=sizes[i].size{return false}}
+    true
+}
+// Exact V11 metadata chunks against complete pre-prune archival context,
+// not post-prune linked GHOSTDAG (which deliberately drops unmatched refs).
+pub fn verify_archive_metadata(c:TrustedCover,chunks:[Vec<u8>],expected_wire:[u8])->Result<CheckedCover,CoverError>{
+    if chunks.len()==0||chunks.len()>256{return .Err(.Bounds)}
+    let b=bytes(b"KBTCW001");le(mut b,chunks.len());let seen=Vec.filled(c.metadata.len(),false);let total:u64=0;let count:u64=0
+    for wire in chunks{
+        if wire.len()>2097152||wire.len()>16777216-total{return .Err(.Bounds)};total+=wire.len()
+        le(mut b,wire.len());append(mut b,wire)
+        let .Some(m)=kaspa.trustedwire.decode_metadata(wire,true) else{return .Err(.Wire)}
+        for d in m.daa{
+            let w=d.header.witness
+            let pos:u64=c.metadata.len()
+            for i in 0..c.metadata.len(){if c.metadata[i].id==w.hash{pos=i;break}}
+            if pos>=c.metadata.len()||seen[pos]||c.metadata[pos].canonical!=w.canonical||!same_ghost(c.metadata[pos].ghost,d.ghost){return .Err(.Metadata)}
+            seen[pos]=true;count+=1
+        }
+    }
+    let pin=sha(b)
+    if pin!=expected_wire||count!=c.metadata.len(){return .Err(.Metadata)}
+    .Ok(CheckedCover{cover_pin:c.report.cover_digest.clone(),wire_pin:pin,rows:count})
+}
+pub fn checked_cover_pins(c:CheckedCover)->Vec<Vec<u8>>{[c.cover_pin.clone(),c.wire_pin.clone()]}
+pub fn checked_cover_rows(c:CheckedCover)->u64{c.rows}

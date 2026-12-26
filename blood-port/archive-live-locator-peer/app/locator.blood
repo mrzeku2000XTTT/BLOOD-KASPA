@@ -1,0 +1,51 @@
+// Actual locally bound original archive lookup. Rusty Kaspa v2.3.0
+// sync.rs create_block_locator_from_pruning_point and selected-chain
+// locator semantics kept distinct; use previously verified pure blue-score
+// stepping primitive. No new state/authority issuer.
+namespace kaspa.archive_complete
+priv fn index_by_row(v:ArchivePeerView,row:u64)->Option<u64>{for i in 0..v.rows.len(){if v.rows[i].row==row{return .Some(i)}};.None}
+priv fn ancestor_score_chain(v:ArchivePeerView,id:[u8])->Option<Vec<kaspa.peersync.ChainEntry>>{
+ let p=view_index(v,id)?;let rev:Vec<kaspa.peersync.ChainEntry>=[]
+ for _ in 0..v.rows.len(){
+  let b=v.rows[p];rev.push(kaspa.peersync.ChainEntry{hash:b.id.clone(),blue_score:b.blue})
+  if b.row==206&&b.id==v.point{let out:Vec<kaspa.peersync.ChainEntry>=[];for i in 0..rev.len(){out.push(rev[rev.len()-1-i].clone())};return .Some(move out)}
+  let row=b.selected_row?;if row>=b.row{return .None};p=index_by_row(v,row)?
+ };.None
+}
+priv fn path_hash(v:ArchivePeerView,i:u64)->Option<Vec<u8>>{if i>=v.path.len(){return .None};let j=index_by_row(v,v.path[i])?;.Some(v.rows[j].id.clone())}
+priv fn selected_locator(v:ArchivePeerView,low:[u8],high:[u8])->Result<Vec<Vec<u8>>,PeerReadError>{
+ // Rust's outer API validates block existence even when equal. Known
+ // nonselected equal is an intentional one-hash result; distinct known
+ // off-chain endpoints signal the upstream IBD zoom reset (empty).
+ if view_index(v,low).is_none()||view_index(v,high).is_none(){return .Err(.Unknown)}
+ if low==high{return .Ok([cp(low)])}
+ let .Some(lo)=path_index(v,low) else{return .Ok([])};let .Some(hi)=path_index(v,high) else{return .Ok([])}
+ if lo>hi{return .Err(.Order)}
+ let out:Vec<Vec<u8>>=[];let i=hi;let step:u64=1
+ while i>lo{let .Some(h)=path_hash(v,i) else{return .Err(.Canonical)};out.push(h);if i<step{break};i-=step;step*=2}
+ out.push(cp(low));.Ok(move out)
+}
+priv fn serve_locator(v:ArchivePeerView,mut s:ArchiveReadSession,m:kaspa.peerstream.Envelope)->Result<Vec<Vec<u8>>,PeerReadError> from {}{
+ if m.response_id!=0||s.active{return .Err(.Order)}
+ if m.payload_field==46{
+  if m.request_id==0||m.request_id<=s.route{return .Err(.Malformed)}
+  let .Some(q)=kaspa.peersync.decode_payload(46,m.payload) else{return .Err(.Malformed)};let .RequestBlockLocator(r)=q else{return .Err(.Malformed)}
+  if kaspa.peersync.encode_payload(q)!=.Some(m.payload.clone()){return .Err(.Malformed)}
+  // Upstream zero is unlimited after push; bounded retained chain still
+  // terminates. Lab rejects explicit limits above verified codec bound.
+  if r.limit.to_u64()>kaspa.archive_on_demand.LOCATOR_LIMIT{return .Err(.Bounds)}
+  let .Some(chain)=ancestor_score_chain(v,r.high) else{return .Err(.Unknown)}
+  let .Some(loc)=kaspa.peersync.build_locator(chain,r.limit) else{return .Err(.Canonical)}
+  if loc.len()==0||loc[0]!=r.high{return .Err(.Canonical)}
+  let .Some(b)=kaspa.archive_on_demand.encode_locator(loc) else{return .Err(.Bounds)}
+  let .Some(w)=kaspa.archive_on_demand.encode(5,0,m.request_id,b) else{return .Err(.Bounds)};s.route=m.request_id;return .Ok([w])
+ }
+ if m.payload_field==53{
+  if m.request_id!=0&&m.request_id<=s.route{return .Err(.Malformed)}
+  let .Some(b)=kaspa.archive_on_demand.chain_bounds(m.payload) else{return .Err(.Malformed)};let lo=b.low ?? v.point.clone();let hi=b.high ?? v.high.clone()
+  let loc=selected_locator(v,lo,hi)?;let .Some(payload)=kaspa.archive_on_demand.encode_locator(loc) else{return .Err(.Bounds)}
+  let .Some(w)=kaspa.archive_on_demand.encode(54,0,m.request_id,payload) else{return .Err(.Bounds)}
+  if m.request_id!=0{s.route=m.request_id};return .Ok([w])
+ }
+ .Err(.Unsupported)
+}

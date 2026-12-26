@@ -1,0 +1,149 @@
+// Offline selector diagnostics. No block/template construction, clock,
+// random live sampling, nonce, current admission or network.
+namespace kaspa.mempool_validation
+@derive(Copy,Eq)
+pub enum PriorityError{Bounds,WrongRoot,Invariant,Duplicate,Unknown,NotSelected,AlreadyRejected}
+@derive(Copy,Eq)
+pub enum SelectorBranch{TakeAll,MutatingTree,Sequence}
+@derive(Copy,Eq)
+pub enum PriorityScope{Archived,Control}
+@derive(Copy)
+pub struct PriorityKey{pub id:[u8;32],pub fee:u64,pub mass:u64}
+pub struct PriorityItem{
+ pub key:PriorityKey,pub compute:u64,pub transient:u64,pub storage:u64,pub lane:[u8;20],pub gas:u64
+}
+// Rust caches positive finite f64 feerate^3; tie-break absolute fee then
+// raw ID. This is distinct from the earlier exact-rational comparator.
+pub fn reference_weight_order(a:PriorityKey,b:PriorityKey)->Option<std.Ordering>{
+ if a.mass==0||b.mass==0{return .None}
+ let x=a.fee.to_f64()/a.mass.to_f64();let y=b.fee.to_f64()/b.mass.to_f64()
+ let wx=x*x*x;let wy=y*y*y
+ if wx<wy{return .Some(.Less)};if wx>wy{return .Some(.Greater)}
+ if a.fee!=b.fee{return .Some(if a.fee>b.fee{.Greater}else{.Less})}
+ for i in 0..32{if a.id[i]!=b.id[i]{return .Some(if a.id[i]>b.id[i]{.Greater}else{.Less})}}
+ .Some(.Equal)
+}
+pub fn source_priority_branch(total:u64,budget:u64)->Option<SelectorBranch>{
+ if budget==0||budget>COMPUTE_LIMIT{return .None}
+ if total<=budget{return .Some(.TakeAll)}
+ if total>budget*4{return .Some(.Sequence)}
+ .Some(.MutatingTree)
+}
+pub struct ArchivePriority{
+ priv row:u64,priv root:Vec<u8>,priv items:Vec<PriorityItem>,priv mass:u64,priv fees:u64,priv orphans:u64,priv accepted:u64
+}
+pub struct ArchivePriorityReport{
+ pub row:u64,pub root:Vec<u8>,pub items:Vec<PriorityItem>,pub total_mass:u64,pub total_fees:u64,
+ pub orphans:u64,pub accepted:u64,pub archival_only:bool,pub current_admission:bool
+}
+pub fn build_archive_priority(p:Pool,b:kaspa.historical_indexed.Bound,s:kaspa.utxo_availability.FullState)->Result<ArchivePriority,PriorityError>{
+ if !anchor_ok(b,s)||p.root!=kaspa.historical_indexed.root(b)||p.anchor_id!=kaspa.historical_indexed.block_id(b)||p.anchor_row!=kaspa.historical_indexed.at(b){return .Err(.WrongRoot)}
+ if p.ready.len()>MAX_READY{return .Err(.Bounds)}
+ let a:Vec<PriorityItem>=[];let total:u64=0;let fees:u64=0
+ for e in p.ready.entries_cloned(){
+  let r=e.1
+  let .Ok(rank)=validate_fixture(r.candidate,b,s,p.policy) else{return .Err(.Invariant)}
+  if rank!=r.rank||rank.mass==0||e.0!=vb(rank.id){return .Err(.Invariant)}
+  for i in r.candidate.tx.inputs{
+   // Frontier must contain only candidates with no unconfirmed
+   // mempool ancestor; real input availability already checked.
+   if p.ready.contains(vb(i.transaction_id)){return .Err(.Invariant)}
+  }
+  if rank.mass>std.u64.MAX-total||rank.fee>std.u64.MAX-fees{return .Err(.Bounds)}
+  total+=rank.mass;fees+=rank.fee
+  a.push(PriorityItem{key:PriorityKey{id:rank.id,fee:rank.fee,mass:rank.mass},compute:r.candidate.compute,transient:r.candidate.transient,storage:r.candidate.tx.storage_mass,lane:r.candidate.tx.subnet,gas:r.candidate.tx.gas})
+ }
+ a.sort_by{a,b=>reference_weight_order(b.key,a.key).unwrap_or(.Equal)}
+ .Ok(ArchivePriority{row:p.anchor_row,root:p.root.clone(),items:move a,mass:total,fees:fees,orphans:p.orphans.len(),accepted:p.accepted.len()})
+}
+pub fn archive_priority_report(p:ArchivePriority)->ArchivePriorityReport{
+ ArchivePriorityReport{row:p.row,root:p.root.clone(),items:p.items.clone(),total_mass:p.mass,total_fees:p.fees,orphans:p.orphans,accepted:p.accepted,archival_only:true,current_admission:false}
+}
+// Post-sampling sequence controls. IDs are diagnostics, not signed txs,
+// and control inputs can never create archive scope.
+pub struct SequenceItem{pub id:[u8;32],pub mass:u64,pub lane:[u8;20],pub gas:u64}
+@derive(Copy)
+pub struct SequencePolicy{pub mass:u64,pub lanes:u64,pub gas:u64}
+@derive(Copy)
+priv struct Lane{key:[u8;20],count:u64,gas:u64}
+priv struct Selected{item:SequenceItem,rejected:bool}
+pub struct SequenceReview{
+ priv scope:PriorityScope,priv row:Option<u64>,priv root:Vec<u8>,priv policy:SequencePolicy,
+ priv remaining:Vec<SequenceItem>,priv selected:Vec<Selected>,priv lanes:Vec<Lane>,
+ priv total:u64,priv candidates:u64,priv rejects:u64,priv round:u64
+}
+pub struct SequenceResult{pub scope:PriorityScope,pub row:Option<u64>,pub root:Vec<u8>,pub selected:Vec<[u8;32]>,pub total_mass:u64,pub remaining:u64,pub occupied_lanes:u64,pub rejections:u64,pub rounds:u64,pub successful:bool,pub current_admission:bool}
+priv fn valid_seq_policy(p:SequencePolicy)->bool{p.mass>0&&p.mass<=COMPUTE_LIMIT&&p.lanes>0&&p.lanes<=50&&p.gas<=GAS_LIMIT}
+priv fn sequence_start(items:[SequenceItem],p:SequencePolicy,scope:PriorityScope,row:Option<u64>,root:[u8])->Result<SequenceReview,PriorityError>{
+ if !valid_seq_policy(p)||items.len()>MAX_READY{return .Err(.Bounds)}
+ let v:Vec<SequenceItem>=[];let seen:Vec<[u8;32]>=[]
+ for a in items{
+  if a.mass==0||a.mass>COMPUTE_LIMIT||a.gas>GAS_LIMIT{return .Err(.Bounds)}
+  if seen.contains(a.id){return .Err(.Duplicate)};seen.push(a.id);v.push(a.clone())
+ }
+ .Ok(SequenceReview{scope:scope,row:row,root:vb(root),policy:p,remaining:move v,selected:[],lanes:[],total:0,candidates:items.len(),rejects:0,round:0})
+}
+pub fn start_sequence_control(items:[SequenceItem],p:SequencePolicy)->Result<SequenceReview,PriorityError>{sequence_start(items,p,.Control,.None,[])}
+// Explicit sampled order supplied by caller, restricted to actual verified
+// frontier IDs. Not implementing upstream random sampling or building jobs.
+pub fn start_archive_sequence(f:ArchivePriority,order:[[u8;32]],p:SequencePolicy)->Result<SequenceReview,PriorityError>{
+ if order.len()>f.items.len(){return .Err(.Bounds)}
+ let out:Vec<SequenceItem>=[]
+ for id in order{
+  let item:Option<PriorityItem>=for x in f.items{if x.key.id==id{break .Some(x.clone())}}else{.None}
+  let .Some(x)=item else{return .Err(.Unknown)}
+  out.push(SequenceItem{id:id,mass:x.key.mass,lane:x.lane,gas:x.gas})
+ }
+ sequence_start(out,p,.Archived,.Some(f.row),f.root)
+}
+priv fn lane_select(mut s:SequenceReview,item:SequenceItem)->bool{
+ for i in 0..s.lanes.len(){
+  let l=s.lanes[i]
+  if l.key==item.lane{
+   if item.gas>s.policy.gas-l.gas{return false}
+   s.lanes[i]=Lane{key:l.key,count:l.count+1,gas:l.gas+item.gas};return true
+  }
+ }
+ if s.lanes.len()>=s.policy.lanes||item.gas>s.policy.gas{return false}
+ s.lanes.push(Lane{key:item.lane,count:1,gas:item.gas});true
+}
+pub struct SequenceStep{priv state:SequenceReview,priv chosen:Vec<[u8;32]>}
+pub fn sequence_state(s:SequenceStep)->SequenceReview{s.state.clone()}
+pub fn sequence_chosen(s:SequenceStep)->Vec<[u8;32]>{s.chosen.clone()}
+// Mirrors pinned Rust SequenceSelector once sampled sequence is provided.
+// Previous selections removed permanently, even rejected; previously
+// accepted resources remain counted. Keep non-fitting/unselected entries.
+pub fn sequence_next(s:SequenceReview)->Result<SequenceStep,PriorityError>{
+ if s.round>=MAX_READY+1{return .Err(.Bounds)}
+ let n=s.clone();n.selected=[];let rem:Vec<SequenceItem>=[];let chosen:Vec<[u8;32]>=[]
+ for x in s.remaining{
+  if x.mass>n.policy.mass-n.total||!lane_select(mut n,x){rem.push(x.clone());continue}
+  n.total+=x.mass;n.selected.push(Selected{item:x.clone(),rejected:false});chosen.push(x.id)
+ }
+ n.remaining=move rem;n.round+=1
+ .Ok(SequenceStep{state:move n,chosen:move chosen})
+}
+pub fn sequence_reject(s:SequenceReview,id:[u8;32])->Result<SequenceReview,PriorityError>{
+ let n=s.clone()
+ let found:Option<u64>=for i in 0..n.selected.len(){if n.selected[i].item.id==id{break .Some(i)}}else{.None}
+ let .Some(i)=found else{return .Err(.NotSelected)}
+ if n.selected[i].rejected{return .Err(.AlreadyRejected)}
+ let item=n.selected[i].item
+ let pos:Option<u64>=for j in 0..n.lanes.len(){if n.lanes[j].key==item.lane{break .Some(j)}}else{.None}
+ let .Some(j)=pos else{return .Err(.Invariant)}
+ let l=n.lanes[j]
+ if l.count==0||l.gas<item.gas||item.mass>n.total{return .Err(.Invariant)}
+ let lanes:Vec<Lane>=[]
+ for k in 0..n.lanes.len(){
+  if k!=j{lanes.push(n.lanes[k])}
+  else if l.count>1{lanes.push(Lane{key:l.key,count:l.count-1,gas:l.gas-item.gas})}
+ }
+ n.lanes=move lanes;n.selected[i]=Selected{item:item.clone(),rejected:true};n.total-=item.mass;n.rejects+=1
+ .Ok(move n)
+}
+pub fn sequence_report(s:SequenceReview)->SequenceResult{
+ let ids:Vec<[u8;32]>=[]
+ for e in s.selected{if !e.rejected{ids.push(e.item.id)}}
+ let ok=s.rejects==0||s.total.to_f64()>s.policy.mass.to_f64()*0.8||s.rejects.to_f64()<s.candidates.to_f64()*0.2
+ SequenceResult{scope:s.scope,row:s.row,root:s.root.clone(),selected:move ids,total_mass:s.total,remaining:s.remaining.len(),occupied_lanes:s.lanes.len(),rejections:s.rejects,rounds:s.round,successful:ok,current_admission:false}
+}

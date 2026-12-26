@@ -1,0 +1,75 @@
+// Offline query over the actual sealed original joint UTXO+map generation.
+// No raw issuer, writer, external peer or current authority.
+namespace kaspa.archive_shards
+pub const JOINT_QUERY_LIMIT:u64=128
+pub struct JointQueryEntry{pub height:u64,pub id:Vec<u8>}
+pub struct JointQueryPage{pub generation:Vec<u8>,pub offset:u64,pub total:u64,pub next:Option<u64>,pub entries:Vec<JointQueryEntry>}
+pub struct JointQueryStatus{pub active_generation:Vec<u8>,pub requested:JointStatus,pub active_mode:bool}
+pub struct JointOfflineReader{priv prefix:str,priv active:Vec<u8>,priv view:JointArchiveView,priv status:JointQueryStatus}
+priv fn offline_guard(v:JointOfflineReader,pin:[u8])->Result<(),Error> needs {std.sys.Fs}{
+ let s=v.status;let m=s.requested.marker
+ if pin.len()!=32||pin!=s.requested.generation||sha(v.view.bytes)!=pin||sha(v.active)!=s.active_generation{return .Err(.Stale)}
+ if joint_pointer(v.prefix)?!=.Some(v.active.clone()){return .Err(.Stale)}
+ let .Some(j)=path(v.prefix,"joint-manifest-",pin) else{return .Err(.Path)}
+ if read(j,JOINT_LEN)?!=v.view.bytes{return .Err(.Corrupt)}
+ let .Some(u)=path(v.prefix,"manifest-",m.state_generation) else{return .Err(.Path)}
+ let raw=read(u,MANIFEST_LEN)?;if sha(raw)!=m.state_generation{return .Err(.Corrupt)}
+ let .Some(a)=parse(raw) else{return .Err(.Corrupt)}
+ if a.scope!=4||a.row!=m.row||a.revision!=m.revision||a.root!=s.requested.state.physical.verified_disk_root{return .Err(.Identity)}
+ .Ok(())
+}
+pub fn open_joint_offline_reader(prefix:str,j:JointMilestones,active_pin:[u8],rev:u64,query_pin:[u8],state_pin:[u8],active:bool)->Result<JointOfflineReader,Error> needs {std.sys.Fs}{
+ if active_pin.len()!=32||query_pin.len()!=32||state_pin.len()!=32||active_pin==zero()||query_pin==zero()||state_pin==zero(){return .Err(.Identity)}
+ // Real sealed proof plus complete exact all physical state/map prefix
+ // revalidation rederives each original MuHash. No stored status trusted.
+ let now=joint_reopen(prefix,j)?
+ if now.len()==0||now[now.len()-1].generation!=active_pin||rev>=now.len()||(active&&rev+1!=now.len())||now[rev].generation!=query_pin||now[rev].marker.state_generation!=state_pin{return .Err(.Stale)}
+ let view=joint_load(prefix,j,rev)?;let s=view.status
+ if s.generation!=query_pin||s.marker.state_generation!=state_pin||!s.archival_only||s.current_admission_allowed||!s.state.physical.archival_only||s.state.physical.current_admission_allowed||s.state.physical.active_current_state_write_allowed||s.state.physical.verified_disk_root!=s.state.physical.marker.root{return .Err(.Authority)}
+ let .Some(b)=joint_pointer(prefix)? else{return .Err(.Missing)}
+ if sha(b)!=active_pin{return .Err(.Stale)}
+ let v=JointOfflineReader{prefix:prefix.clone(),active:move b,view:move view,status:JointQueryStatus{active_generation:cp(active_pin),requested:s.clone(),active_mode:active}}
+ offline_guard(v,query_pin)?;.Ok(move v)
+}
+pub fn joint_offline_check(v:JointOfflineReader,pin:[u8])->Result<(),Error> needs {std.sys.Fs}{offline_guard(v,pin)}
+pub fn joint_offline_status(v:JointOfflineReader,pin:[u8])->Result<JointQueryStatus,Error> needs {std.sys.Fs}{offline_guard(v,pin)?;.Ok(v.status.clone())}
+// Read requested physical page again and canonical redo decode; compare
+// exact already authenticated image, so post-open requested-page missing
+// or corruption also fails rather than returning unchecked information.
+priv fn offline_map(v:JointOfflineReader,slot:u64)->Result<kaspa.persist.Snapshot,Error> needs {std.sys.Fs}{
+ if slot>=JOINT_PAGES{return .Err(.Bounds)};let e=v.status.requested.marker.entries[slot]
+ let raw=joint_map_object(v.prefix,e)?;let .Some(s)=recover(raw,e.revision) else{return .Err(.Journal)}
+ let enc=kaspa.persist.encode(s)
+ if kaspa.persist.count(s)!=e.count||sha(enc)!=v.status.requested.map_images[slot]||enc!=kaspa.persist.encode(v.view.pages[slot]){return .Err(.Corrupt)}
+ .Ok(move s)
+}
+priv fn offline_forward(v:JointOfflineReader,n:u64)->Result<Option<Vec<u8>>,Error> needs {std.sys.Fs}{
+ if n>v.status.requested.marker.highest{return .Ok(.None)};let p=offline_map(v,n/128)?
+ let .Some(id)=kaspa.persist.get(p,joint_key(20,joint_index_bytes(n))) else{return .Err(.Corrupt)}
+ if id.len()!=32{return .Err(.Corrupt)};.Ok(.Some(move id))
+}
+priv fn offline_reverse(v:JointOfflineReader,id:[u8])->Result<Option<u64>,Error> needs {std.sys.Fs}{
+ if id.len()!=32{return .Err(.Bounds)};let p=offline_map(v,JOINT_FORWARD+(id[0]>>2).to_u64())?
+ let .Some(k)=kaspa.persist.get(p,joint_key(21,id)) else{return .Ok(.None)}
+ if k.len()!=8{return .Err(.Corrupt)};let n=get(k,0,8);if n>v.status.requested.marker.highest{return .Err(.Corrupt)};.Ok(.Some(n))
+}
+pub fn joint_offline_height(v:JointOfflineReader,pin:[u8],n:u64)->Result<Option<Vec<u8>>,Error> needs {std.sys.Fs}{
+ offline_guard(v,pin)?;let x=offline_forward(v,n)?
+ if x is .Some(id){if offline_reverse(v,id)?!=.Some(n){return .Err(.Corrupt)}}
+ offline_guard(v,pin)?;.Ok(move x)
+}
+pub fn joint_offline_id(v:JointOfflineReader,pin:[u8],id:[u8])->Result<Option<u64>,Error> needs {std.sys.Fs}{
+ offline_guard(v,pin)?;let x=offline_reverse(v,id)?
+ if x is .Some(n){if offline_forward(v,n)?!=.Some(cp(id)){return .Err(.Corrupt)}}
+ offline_guard(v,pin)?;.Ok(x)
+}
+pub fn joint_offline_page(v:JointOfflineReader,pin:[u8],offset:u64,limit:u64)->Result<JointQueryPage,Error> needs {std.sys.Fs}{
+ offline_guard(v,pin)?;let total=v.status.requested.marker.highest+1
+ if offset>total||limit==0||limit>JOINT_QUERY_LIMIT{return .Err(.Bounds)}
+ let end=offset+(if limit>total-offset{total-offset}else{limit});let entries:Vec<JointQueryEntry>=[];let n=offset
+ while n<end{
+  let slot=n/128;let p=offline_map(v,slot)?;let stop=if (slot+1)*128<end{(slot+1)*128}else{end}
+  while n<stop{let .Some(id)=kaspa.persist.get(p,joint_key(20,joint_index_bytes(n))) else{return .Err(.Corrupt)};if id.len()!=32{return .Err(.Corrupt)};entries.push(JointQueryEntry{height:n,id:move id});n+=1}
+ }
+ offline_guard(v,pin)?;.Ok(JointQueryPage{generation:cp(pin),offset:offset,total:total,next:if end==total{.None}else{.Some(end)},entries:move entries})
+}

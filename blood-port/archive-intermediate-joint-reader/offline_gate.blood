@@ -1,0 +1,71 @@
+// Actual previously observed459 raw capture replay through prior pure SMT
+// consumer, same sealed original Complete and durable-proof reopen; no Net,
+// no apply_live_smt and no state or proof write call.
+namespace kaspa.archive_complete
+pub struct OfflineJointReport{pub complete:Report,pub smt:kaspa.archive_smt_complete.Report,pub capture_pin:Vec<u8>,pub status:kaspa.archive_shards.JointQueryStatus}
+pub struct OfflineJointReader{priv reader:kaspa.archive_shards.JointOfflineReader,priv report:OfflineJointReport}
+priv fn replay_smt_capture(raw:[u8],source:[u8],plan:[u8],headers:[u8],metadata:[u8])->Result<kaspa.archive_smt_complete.Review,Error>{
+ let .Some(_)=project_smt(raw) else{return .Err(.Input)}
+ let .Ok(p)=kaspa.archive_smt_complete.prepare(source,plan,headers,metadata) else{return .Err(.History)}
+ let started=kaspa.archive_smt_complete.start(p,0);let s=started.state.clone()
+ let .Some(req)=kaspa.archive_smt_complete.encode(started.request) else{return .Err(.Input)}
+ let pending:Option<Vec<u8>>=.Some(req);let at:u64=12
+ for i in 0..459{
+  if at>raw.len()||raw.len()-at<5{return .Err(.Input)}
+  let direction=raw[at];let .Some(n)=read_uint(raw,at+1,4) else{return .Err(.Input)};at+=5
+  if direction>1||n==0||n>262144||n>raw.len()-at{return .Err(.Input)}
+  let frame=cp(raw[at..at+n]);at+=n
+  if direction==0{if pending!=.Some(frame.clone()){return .Err(.Binding)};pending=.None}
+  else{
+   if pending.is_some(){return .Err(.Binding)}
+   let .Ok(next)=kaspa.archive_smt_complete.consume(mut s,frame,i+1) else{return .Err(.History)}
+   if next is .Some(q){let .Some(bytes)=kaspa.archive_smt_complete.encode(q) else{return .Err(.Input)};pending=.Some(move bytes)}
+  }
+ }
+ if at!=raw.len()||pending.is_some()||!(kaspa.archive_smt_complete.phase(s)is .Done){return .Err(.Binding)}
+ let .Some(r)=kaspa.archive_smt_complete.review(s) else{return .Err(.History)}
+ let x=kaspa.archive_smt_complete.report(r)
+ if x.app_events!=459||x.ordinary_headers!=115||x.ordinary_bodies!=115||!x.actual_smt_checked||x.current_admission||x.pmt_complete||x.state_applied||x.source!=sha(source)||!eqhex(x.whole_transcript,b"c91d646bb92f7380cc2247f0b0a9bdf282e6d2b93579763cc3b731682a3aacf1"){return .Err(.Binding)}
+ .Ok(move r)
+}
+priv fn open_offline_joint(prefix:str,c:Complete,obs:kaspa.archive_smt_complete.Review,capture:[u8],proof_pin:[u8],active_pin:[u8],rev:u64,query_pin:[u8],state_pin:[u8],active:bool)->Result<OfflineJointReader,Error> needs {std.sys.Fs}{
+ let r=report(c);let s=kaspa.archive_smt_complete.report(obs)
+ if !(request_current(c) is .Err(.CurrentUnavailable))||!r.verified_archive_only||r.current_admission_allowed||r.active_current_state_write_allowed||r.proof_revision<3||r.proof_generation!=proof_pin||
+ !s.actual_smt_checked||s.current_admission||s.pmt_complete||s.state_applied||s.point!=r.point||s.high!=r.high||s.root!=r.point_root||s.sequence!=r.point_sequence||s.compact!=r.compact_wire||!eqhex(capture,b"41e4c462ced116738b1bf05a6779923738872dbf2d69796900874317c4c51684"){return .Err(.Binding)}
+ let .Ok(route)=kaspa.archive_shards.joint_milestones(c.body,c.range) else{return .Err(.Storage)}
+ if !(kaspa.archive_shards.joint_request_current(route) is .Err(.Authority)){return .Err(.CurrentUnavailable)}
+ let .Ok(v)=kaspa.archive_shards.open_joint_offline_reader(prefix,route,active_pin,rev,query_pin,state_pin,active) else{return .Err(.Storage)}
+ let .Ok(status)=kaspa.archive_shards.joint_offline_status(v,query_pin) else{return .Err(.Storage)}
+ if status.requested.marker.receipt!=r.body_receipt||status.requested.marker.source!=kaspa.archive_ibd_gate.report(c.body).source_pin||status.active_generation!=active_pin||status.requested.generation!=query_pin||status.requested.marker.state_generation!=state_pin{return .Err(.Binding)}
+ .Ok(OfflineJointReader{reader:move v,report:OfflineJointReport{complete:r.clone(),smt:s.clone(),capture_pin:cp(capture),status:move status}})
+}
+// The only convenience entry performs pure offline actual transcript replay,
+// proof-only read reopen and sealed prior bind. Never calls either writer.
+pub fn offline_joint_open(pp:str,sp:str,source:[u8],plan:[u8],headers:[u8],metadata:[u8],local:[u8],raw:[u8],proof_pin:[u8],active_pin:[u8],rev:u64,query_pin:[u8],state_pin:[u8],active:bool)->Result<OfflineJointReader,Error> needs {std.sys.Fs}{
+ let obs=replay_smt_capture(raw,source,plan,headers,metadata)?
+ let .Some(proj)=project_smt(raw) else{return .Err(.Input)}
+ let whole=open_whole(proj,sha(proj))?
+ let .Ok(anchor)=kaspa.archive_bundle_durable.open_anchor(source,plan,required(b"27a1673fe21f4bb2a01d1c04745a28d48737b0291a0ce3f47992eadd532c70a2"),required(b"cd6a44347d63219116400a211b8c09119bdd65a4817c41e1e63fa53188a31928")) else{return .Err(.Bundle)}
+ let .Ok(view)=kaspa.archive_bundle_durable.reopen(pp,anchor) else{return .Err(.Bundle)}
+ let d=kaspa.archive_bundle_durable.report(view);if !d.pointer_bound||d.phase!=3||d.digest!=proof_pin{return .Err(.Binding)}
+ let c=bind_whole(source,view,local,whole)?
+ let depth=depth_live_join(c,whole,view,kaspa.archive_smt_complete.prior_review(obs),source)?
+ let virt=archive_virtual_join(c,depth.checked)?
+ if !eqhex(virt.identity,b"c33705e0ad3eed7e7add4135d06780fea60d37f3ec722c2b84cefec97884b3ca")||!eqhex(virt.pin,b"a4427c0de9f0d3fdf062753fcf4e586fd15833df7d7a6ce3ee93fb34a6a0eb4d"){return .Err(.Binding)}
+ open_offline_joint(sp,c,obs,sha(raw),proof_pin,active_pin,rev,query_pin,state_pin,active)
+}
+pub fn offline_joint_report(v:OfflineJointReader)->OfflineJointReport{v.report.clone()}
+pub fn offline_joint_check(pp:str,v:OfflineJointReader,pin:[u8])->Result<(),Error> needs {std.sys.Fs}{
+ if kaspa.archive_shards.joint_offline_check(v.reader,pin).is_err(){return .Err(.Storage)}
+ // Exact proof pointer bytes are checked against its independently fully
+ // reopened generation. Pointer digest layout is the prior actual format.
+ let f="${pp}-active";let .Ok(b)=try std.sys.Fs.read_regular_bounded_nofollow(f,72) else{return .Err(.Bundle)}
+ let a=b.view_of();if a.len()!=72||a[0..8]!=b"KBPABP01"||sha(a[0..40])!=a[40..72]||a[8..40]!=v.report.complete.proof_generation{return .Err(.Binding)}
+ let p="${pp}-manifest-${hex(v.report.complete.proof_generation)}"
+ let .Ok(m)=try std.sys.Fs.read_regular_bounded_nofollow(p,453) else{return .Err(.Bundle)}
+ if sha(m.view_of())!=v.report.complete.proof_generation{return .Err(.Binding)}
+ .Ok(())
+}
+pub fn offline_joint_height(v:OfflineJointReader,pin:[u8],n:u64)->Result<Option<Vec<u8>>,Error> needs {std.sys.Fs}{let .Ok(x)=kaspa.archive_shards.joint_offline_height(v.reader,pin,n) else{return .Err(.Storage)};.Ok(move x)}
+pub fn offline_joint_id(v:OfflineJointReader,pin:[u8],id:[u8])->Result<Option<u64>,Error> needs {std.sys.Fs}{let .Ok(x)=kaspa.archive_shards.joint_offline_id(v.reader,pin,id) else{return .Err(.Storage)};.Ok(x)}
+pub fn offline_joint_page(v:OfflineJointReader,pin:[u8],offset:u64,limit:u64)->Result<kaspa.archive_shards.JointQueryPage,Error> needs {std.sys.Fs}{let .Ok(x)=kaspa.archive_shards.joint_offline_page(v.reader,pin,offset,limit) else{return .Err(.Storage)};.Ok(move x)}

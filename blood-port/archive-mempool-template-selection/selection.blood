@@ -1,0 +1,159 @@
+// Native read-only historical small-frontier selection and exact old block
+// body comparison. No mining job, current header creation, nonce/timestamp
+// search, miner data, signing, network or submission. Prior exact native
+// local archived Session, mempool, reward, hash/Merkle engines are reused.
+namespace kaspa.mempool_validation
+
+@derive(Copy)
+pub enum TemplateReviewError{Lifecycle(LifecycleError),Pool(Rule),Bounds,NeedWeightedSampling,Stale,Scope,Identity,Context,Coinbase,Reward,Body,OriginalMismatch}
+pub struct ArchiveSelectedItem{
+ pub id:[u8;32],pub full_hash:[u8;32],pub fee:u64,pub normalized:u64,pub compute:u64,pub transient:u64,pub storage:u64
+}
+priv struct SelectedCandidate{candidate:Candidate,item:ArchiveSelectedItem}
+pub struct ArchiveSelection{
+ priv generation:Vec<u8>,priv root:Vec<u8>,priv row:u64,priv budget:u64,
+ priv items:Vec<SelectedCandidate>,priv ready:u64,priv orphan:u64,priv accepted_tracked:u64,
+ priv fee:u64,priv normalized:u64,priv compute:u64,priv transient:u64,priv storage:u64
+}
+pub struct ArchiveSelectionReview{
+ pub row:u64,pub root:Vec<u8>,pub generation:Vec<u8>,pub budget:u64,pub items:Vec<ArchiveSelectedItem>,
+ pub ready:u64,pub orphan_excluded:u64,pub accepted_excluded:u64,pub fees:u64,pub normalized_mass:u64,
+ pub compute:u64,pub transient:u64,pub storage:u64,pub lanes:u64,pub gas:u64,
+ pub archive_only:bool,pub small_frontier_take_all:bool,pub current_job:bool
+}
+pub struct ArchiveBodyComparison{
+ pub original_row:u64,pub original_id:[u8;32],pub original_merkle:Vec<u8>,pub original_coinbase_id:Vec<u8>,pub original_coinbase_full:Vec<u8>,
+ pub source_ids:Vec<[u8;32]>,pub source_fees:Vec<u64>,pub reward_values:Vec<u64>,pub original_subsidy:u64,
+ pub candidate_ids:Vec<[u8;32]>,pub candidate_fees:Vec<u64>,pub original_body_compute:u64,pub original_body_transient:u64,pub original_body_storage:u64,
+ pub exact_original_body:bool,pub skip_pow_archive:bool,pub current_template:bool
+}
+priv fn selected_sum(a:u64,b:u64)->Option<u64>{
+ if b>std.u64.MAX-a{return .None};.Some(a+b)
+}
+// Upstream Frontier::build_selector TakeAllSelector only when entire
+// normalized mass fits. The existing exact rational rank ordering avoids
+// f64 instability; actual equal-fee/equal-mass fixture tie-break equals
+// official best-first ID. No weighted sampling claim when saturated.
+pub fn review_archive_take_all(s:ArchiveMemSession,budget:u64)->Result<ArchiveSelection,TemplateReviewError> needs {std.sys.Fs}{
+ if check_head(s) is .Err(e){return .Err(.Lifecycle(e))}
+ if !invariant(s)||budget==0||budget>COMPUTE_LIMIT{return .Err(.Bounds)}
+ let ranks=ready_order(s.pool)
+ let items:Vec<SelectedCandidate>=[]
+ let fees:u64=0;let nm:u64=0;let cm:u64=0;let tm:u64=0;let sm:u64=0
+ for rank in ranks{
+  let .Some(r)=s.pool.ready.get_cloned(vb(rank.id)) else{return .Err(.Identity)}
+  let c=r.candidate
+  // Ready native v0 inputs only. All spend confirmed archival outputs;
+  // prior context rejects unconfirmed provisional parent UTXOs.
+  if c.tx.version!=0||c.tx.subnet!=[0u8;20]||c.tx.gas!=0{return .Err(.Scope)}
+  let q=validate_fixture(c,s.bound,s.full,s.pool.policy)
+  let z=match q{.Ok(v)=>v,.Err(e)=>return .Err(.Pool(e))}
+  if z!=rank||z.mass==0{return .Err(.Identity)}
+  let .Some(f)=selected_sum(fees,z.fee) else{return .Err(.Bounds)};fees=f
+  let .Some(n)=selected_sum(nm,z.mass) else{return .Err(.Bounds)};nm=n
+  let .Some(k)=selected_sum(cm,c.compute) else{return .Err(.Bounds)};cm=k
+  let .Some(t)=selected_sum(tm,c.transient) else{return .Err(.Bounds)};tm=t
+  let .Some(m)=selected_sum(sm,c.tx.storage_mass) else{return .Err(.Bounds)};sm=m
+  items.push(SelectedCandidate{candidate:c.clone(),item:ArchiveSelectedItem{id:c.id,full_hash:c.full,fee:z.fee,normalized:z.mass,compute:c.compute,transient:c.transient,storage:c.tx.storage_mass}})
+ }
+ if nm>budget{return .Err(.NeedWeightedSampling)}
+ if cm>COMPUTE_LIMIT||tm>TRANSIENT_LIMIT||sm>STORAGE_LIMIT{return .Err(.Bounds)}
+ let accepted:u64=0;for t in s.tracked{if t.view.stage==TrackedState.AcceptedInObservedArchive{accepted+=1}}
+ if check_head(s) is .Err(e){return .Err(.Lifecycle(e))}
+ .Ok(ArchiveSelection{generation:s.generation.clone(),root:kaspa.historical_indexed.root(s.bound),row:kaspa.historical_indexed.at(s.bound),budget:budget,
+ items:move items,ready:s.pool.ready.len(),orphan:s.pool.orphans.len(),accepted_tracked:accepted,
+ fee:fees,normalized:nm,compute:cm,transient:tm,storage:sm})
+}
+pub fn selection_review(s:ArchiveSelection)->ArchiveSelectionReview{
+ let items:Vec<ArchiveSelectedItem>=[];for r in s.items{items.push(r.item.clone())}
+ ArchiveSelectionReview{row:s.row,root:s.root.clone(),generation:s.generation.clone(),budget:s.budget,items:move items,
+ ready:s.ready,orphan_excluded:s.orphan,accepted_excluded:s.accepted_tracked,fees:s.fee,normalized_mass:s.normalized,compute:s.compute,transient:s.transient,storage:s.storage,
+ lanes:if s.items.len()>0{1}else{0},gas:0,archive_only:true,small_frontier_take_all:true,current_job:false}
+}
+priv fn checked_original_block(b:kaspa.historical_indexed.ArchiveBlock,id:[u8])->Option<kaspa.header.Header>{
+ if !kaspa.header.matches_preimage_hash(b.header,id){return .None}
+ let h=kaspa.header.parse_preimage(b.header)?
+ if h.nonce!=0{return .None}
+ if !(kaspa.block_body_validation.validate_body(b.body,h.hash_merkle_root,kaspa.block_body_validation.default_limits()) is .Accepted(_)){return .None}
+ .Some(h)
+}
+priv fn archival_subsidy(daa:u64)->u64{
+ let schedule=kaspa.coinbase_reward.schedule(.Devnet)
+ // Actual original Custom450 archive 1 BPS, deflation starting DAA0.
+ schedule.deflation=0;schedule.base_subsidy=5000000000;schedule.activation=0;schedule.pre_rate=1;schedule.post_rate=1
+ kaspa.coinbase_reward.subsidy_at(schedule,daa)
+}
+priv fn source_payload(b:kaspa.historical_indexed.ArchiveBlock,h:kaspa.header.Header)->Option<kaspa.coinbase_reward.Payload>{
+ if b.body.len()==0{return .None}
+ let t=kaspa.body.parse_full(b.body[0])?
+ let .Valid(p)=kaspa.coinbase_reward.deserialize_payload(.Devnet,t.payload) else{return .None}
+ if t.version!=1||t.inputs.len()!=0||t.storage_mass!=0||
+ t.subnet!=[1u8,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]||
+ p.blue_score!=h.blue_score||p.subsidy!=archival_subsidy(h.daa_score){return .None}
+ .Some(p)
+}
+// Compare only the exact already-existing archive row5000 source body. Its
+// selected parent 4996 and other merge source4995 are fixed by genuine
+// ChildProof. With two exact source receipts, *both* blues and DAA eligible
+// follow the original score increments of 2 (pinned GHOSTDAG equations).
+// No claim of new/general header context, timestamp, proof construction.
+pub fn compare_original_archive5000(s:ArchiveMemSession,plan:ArchiveSelection,p:kaspa.historical_indexed.ChildProof,
+ original:kaspa.historical_indexed.ArchiveBlock,sources:[kaspa.historical_indexed.ArchiveBlock])->Result<ArchiveBodyComparison,TemplateReviewError> needs {std.sys.Fs}{
+ if check_head(s) is .Err(e){return .Err(.Lifecycle(e))}
+ if plan.generation!=s.generation||plan.root!=kaspa.historical_indexed.root(s.bound)||plan.row!=kaspa.historical_indexed.at(s.bound){return .Err(.Stale)}
+ if plan.row!=5000||original.row!=5000||sources.len()!=2||sources[0].row!=4996||sources[1].row!=4995{return .Err(.Scope)}
+ if !bound_equal(kaspa.historical_indexed.child_bound(p),s.bound)||kaspa.historical_indexed.source_count(p)!=2||kaspa.historical_indexed.accepted_count(p)!=2||kaspa.historical_indexed.declined_count(p)!=0{return .Err(.Context)}
+ let id=kaspa.historical_indexed.block_id(s.bound)
+ let .Some(h)=checked_original_block(original,id) else{return .Err(.Body)}
+ if h.utxo_commitment!=plan.root||h.daa_score!=kaspa.historical_indexed.daa(s.bound){return .Err(.Identity)}
+ let rewards:Vec<kaspa.coinbase_reward.RewardRecord>=[];let scripts:Vec<kaspa.coinbase_reward.Payload>=[];let source_ids:Vec<[u8;32]>=[];let source_fees:Vec<u64>=[];let sum:u64=0
+ for i in 0..2{
+  let .Some(receipt)=kaspa.historical_indexed.source_receipt(p,i) else{return .Err(.Context)}
+  let b=sources[i];if b.row!=receipt.row||receipt.accepted.len()!=1||receipt.declined.len()!=0{return .Err(.Context)}
+  let .Some(sh)=checked_original_block(b,receipt.id) else{return .Err(.Body)}
+  if i==0{
+   if h.blue_score<sh.blue_score||h.daa_score<sh.daa_score||h.blue_score-sh.blue_score!=2||h.daa_score-sh.daa_score!=2{return .Err(.Context)}
+  }
+  let .Some(n)=selected_sum(sum,receipt.fees) else{return .Err(.Bounds)};sum=n
+  let .Some(payload)=source_payload(b,sh) else{return .Err(.Coinbase)}
+  source_ids.push(receipt.id);source_fees.push(receipt.fees)
+  rewards.push(kaspa.coinbase_reward.RewardRecord{block_id:vb(receipt.id),subsidy:payload.subsidy,total_fees:receipt.fees,non_daa:false})
+  scripts.push(move payload)
+ }
+ if sum!=kaspa.historical_indexed.fees(p){return .Err(.Context)}
+ let .Some(account)=kaspa.coinbase_reward.account_rewards(.Devnet,h.daa_score,rewards,[]) else{return .Err(.Reward)}
+ if account.ordered_nonzero_blues.len()!=2||account.has_red_reward||account.combined_red_reward!=0{return .Err(.Reward)}
+ let values:Vec<u64>=[];let outs:Vec<kaspa.txlab.Output>=[]
+ for i in 0..2{
+  let r=account.ordered_nonzero_blues[i];let q=scripts[i]
+  if r.block_id!=vb(source_ids[i])||r.amount==0{return .Err(.Reward)}
+  values.push(r.amount);outs.push(kaspa.txlab.Output{value:r.amount,script_version:q.script_version,script:q.script_public_key.clone(),has_covenant:false})
+ }
+ let .Some(current_payload)=source_payload(original,h) else{return .Err(.Coinbase)}
+ let subsidy=archival_subsidy(h.daa_score)
+ // No caller miner data. Only original payload's exact source script/extra
+ // and known score and archival subsidy, re-create original public coinbase.
+ let .Some(payload)=kaspa.coinbase_reward.serialize_payload(.Devnet,kaspa.coinbase_reward.Payload{blue_score:h.blue_score,subsidy:subsidy,script_version:current_payload.script_version,
+  script_public_key:current_payload.script_public_key.clone(),extra_data:current_payload.extra_data.clone()}) else{return .Err(.Coinbase)}
+ let cb=kaspa.txlab.Tx{version:1,inputs:[],outputs:move outs,lock_time:0,subnet:[1u8,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],gas:0,payload:move payload,storage_mass:0}
+ let .Some(raw)=kaspa.txlab.preimage(cb,0) else{return .Err(.Coinbase)}
+ let .Some(cbid)=kaspa.txhash3.txid_v1(cb) else{return .Err(.Coinbase)}
+ let .Some(fh)=kaspa.txhash.full_hash(cb) else{return .Err(.Coinbase)}
+ if original.body.len()==0||raw!=original.body[0]{return .Err(.OriginalMismatch)}
+ let own=kaspa.historical_indexed.own_spends(p)
+ if own.len()!=plan.items.len()||original.body.len()!=plan.items.len()+1{return .Err(.OriginalMismatch)}
+ let preimages:Vec<Vec<u8>>=[raw];let candidate_ids:Vec<[u8;32]>=[];let candidate_fees:Vec<u64>=[]
+ let leaves=vb(fh)
+ for i in 0..plan.items.len(){
+  let r=plan.items[i];let o=own[i]
+  if r.candidate.raw!=original.body[i+1]||o.row!=5000||o.ordinal!=i+1||r.item.id!=o.id||r.item.full_hash!=o.full_hash||
+     r.item.fee!=o.fee||r.item.compute!=o.compute||r.item.transient!=o.transient||r.item.storage!=o.storage{return .Err(.OriginalMismatch)}
+  preimages.push(r.candidate.raw.clone());leaves.push_bytes(r.item.full_hash);candidate_ids.push(r.item.id);candidate_fees.push(r.item.fee)
+ }
+ let .Some(merkle)=kaspa.merkle.root(leaves) else{return .Err(.Body)}
+ if merkle!=h.hash_merkle_root{return .Err(.OriginalMismatch)}
+ let .Accepted(t)=kaspa.block_body_validation.validate_body(preimages,merkle,kaspa.block_body_validation.default_limits()) else{return .Err(.Body)}
+ .Ok(ArchiveBodyComparison{original_row:5000,original_id:id,original_merkle:move merkle,original_coinbase_id:move cbid,original_coinbase_full:move fh,
+ source_ids:move source_ids,source_fees:move source_fees,reward_values:move values,original_subsidy:subsidy,candidate_ids:move candidate_ids,candidate_fees:move candidate_fees,
+ original_body_compute:t.compute,original_body_transient:t.transient,original_body_storage:t.storage_commitment,exact_original_body:true,skip_pow_archive:true,current_template:false})
+}

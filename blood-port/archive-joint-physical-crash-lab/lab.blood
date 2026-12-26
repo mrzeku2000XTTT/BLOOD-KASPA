@@ -1,0 +1,167 @@
+// TEST-ONLY native raw physical fault lab. No Proof / ChainPlan / Witness
+// is issued or constructed here. The real production typed chain_activate
+// still requires chain_load with actual ChainPlan before shared pointer write.
+namespace kaspa.archive_indexed_disk
+priv struct LabGen{joint:Vec<u8>,state:Vec<u8>,m:ChainMarker,u:Marker}
+priv fn lab_expected(a:Entry,b:kaspa.archive_selected_oracle.PagePin)->bool{
+ a.revision==b.revision&&a.count==b.count&&a.digest==b.object_sha256&&a.length==b.object_bytes
+}
+priv fn lab_manifest(dir:str,step:u64)->Result<LabGen,Error> needs {std.sys.Fs}{
+ let .Some(w)=kaspa.archive_selected_oracle.state_pin(step) else{return .Err(.Bounds)}
+ let .Some(f)=path(dir,"chain-manifest-",w.joint_generation) else{return .Err(.Path)}
+ let .Some(g)=path(dir,"manifest-",w.utxo_manifest_sha256) else{return .Err(.Path)}
+ let jb=read(f,CHAIN_MANIFEST_LEN)?;let ub=read(g,MANIFEST_LEN)?
+ if sha(jb)!=w.joint_generation||sha(ub)!=w.utxo_manifest_sha256{return .Err(.Corrupt)}
+ let .Some(m)=chain_parse(jb) else{return .Err(.Corrupt)}
+ let .Some(u)=parse(ub) else{return .Err(.Corrupt)}
+ if m.revision!=step||m.row!=w.row||m.highest+1!=w.chain_len||m.state_generation!=w.utxo_manifest_sha256||m.state_digest!=w.state_digest||
+ m.path_hash!=w.path_digest||m.previous!=w.joint_previous||u.revision!=step||u.row!=w.row||u.id!=w.id||u.root!=w.root||u.sequence!=w.sequence||u.count!=w.count||u.previous!=w.utxo_manifest_previous{return .Err(.Identity)}
+ let .Some(mp)=kaspa.archive_selected_oracle.map_pins(step) else{return .Err(.Bounds)}
+ let .Some(up)=kaspa.archive_selected_oracle.utxo_pins(step) else{return .Err(.Bounds)}
+ for i in 0..CHAIN_PAGES{if !lab_expected(m.entries[i],mp[i]){return .Err(.Identity)}}
+ for i in 0..SHARDS{if !lab_expected(u.entries[i],up[i]){return .Err(.Identity)}}
+ .Ok(LabGen{joint:move jb,state:move ub,m:move m,u:move u})
+}
+priv fn lab_snapshot(dir:str,e:Entry,pin:kaspa.archive_selected_oracle.PagePin,map:bool)->Result<kaspa.persist.Snapshot,Error> needs {std.sys.Fs}{
+ let raw=if map{chain_object(dir,e)?}else{object(dir,e)?}
+ let .Some(s)=recover(raw,e.revision) else{return .Err(.Journal)}
+ let b=kaspa.persist.encode(s)
+ if kaspa.persist.count(s)!=e.count||!lab_expected(e,pin)||sha(b)!=pin.image_sha256||b.len()!=pin.image_bytes{return .Err(.Identity)}
+ .Ok(move s)
+}
+priv fn lab_image_link(dir:str,prev:Entry,next:Entry,map:bool)->Result<(),Error> needs {std.sys.Fs}{
+ if same(prev,next){return .Ok(())}
+ if next.revision!=prev.revision+1{return .Err(.Corrupt)}
+ let a=if map{chain_object(dir,prev)?}else{object(dir,prev)?}
+ let b=if map{chain_object(dir,next)?}else{object(dir,next)?}
+ let .Some(old)=recover(a,prev.revision) else{return .Err(.Journal)}
+ let n=get(b,8,4)
+ if n>b.len()-16||kaspa.persist.encode(old)!=b[16..16+n]{return .Err(.Corrupt)}
+ .Ok(())
+}
+// Full physical raw checksum/redo/original typed row root and actual map
+// shape comparison (fixture pins), not semantic DAG or network authority.
+priv fn lab_validate(dir:str,step:u64)->Result<LabGen,Error> needs {std.sys.Fs}{
+ let gen=lab_manifest(dir,step)?
+ let .Some(mp)=kaspa.archive_selected_oracle.map_pins(step) else{return .Err(.Bounds)}
+ let .Some(up)=kaspa.archive_selected_oracle.utxo_pins(step) else{return .Err(.Bounds)}
+ let .Some(ids)=kaspa.archive_selected_oracle.chain_ids(gen.m.row) else{return .Err(.Bounds)}
+ let prior:Option<LabGen>=if step==0{.None}else{.Some(lab_manifest(dir,step-1)?)}
+ let a=kaspa.utxocommitment.empty();let n:u64=0
+ for i in 0..SHARDS{
+  let e=gen.u.entries[i];let s=lab_snapshot(dir,e,up[i],false)?
+  if prior is .Some(p){lab_image_link(dir,p.u.entries[i],e,false)?}
+  let .Some(rows)=chain_snapshot_rows(s) else{return .Err(.Corrupt)}
+  if rows.len()!=e.count{return .Err(.Corrupt)}
+  for p in rows{
+   let .Some(r)=logical(p) else{return .Err(.Row)}
+   if (r.tx_id[0]>>2).to_u64()!=i{return .Err(.Row)}
+   let .Some(next)=kaspa.utxocommitment.insert_utxo(a,r) else{return .Err(.Root)}
+   a=move next;n+=1
+  }
+ }
+ let .Some(root)=kaspa.utxocommitment.finalize(a) else{return .Err(.Root)}
+ if n!=gen.u.count||root!=gen.u.root{return .Err(.Root)}
+ let maps:Vec<kaspa.persist.Snapshot>=[]
+ for i in 0..CHAIN_PAGES{
+  let e=gen.m.entries[i];let s=lab_snapshot(dir,e,mp[i],true)?
+  if prior is .Some(p){lab_image_link(dir,p.m.entries[i],e,true)?}
+  maps.push(move s)
+ }
+ if ids.len()!=gen.m.highest+1||kaspa.persist.get(maps[0],[22])!=.Some(chain_index_bytes(gen.m.highest)){return .Err(.Identity)}
+ for i in 0..ids.len(){
+  let id=ids[i];let f=chain_key(20,chain_index_bytes(i));let rev=CHAIN_FORWARD+(id[0]>>2).to_u64()
+  if kaspa.persist.get(maps[i/128],f)!=.Some(id.clone())||kaspa.persist.get(maps[rev],chain_key(21,id))!=.Some(chain_index_bytes(i)){return .Err(.Identity)}
+ }
+ .Ok(move gen)
+}
+priv fn lab_pointer(dir:str)->Result<Option<Vec<u8>>,Error> needs {std.sys.Fs}{
+ let .Some(f)=pointer(dir) else{return .Err(.Path)}
+ let x=try std.sys.Fs.lstat(f)
+ if x is .Err(e){if e.kind is .NotFound{return .Ok(.None)};return .Err(.Missing)}
+ let b=read(f,CHAIN_MANIFEST_LEN)?
+ if chain_parse(b).is_none(){return .Err(.Corrupt)}
+ .Ok(.Some(move b))
+}
+priv fn lab_status(dir:str,step:u64)->Result<LabGen,Error> needs {std.sys.Fs}{
+ let .Some(b)=lab_pointer(dir)? else{return .Err(.Missing)}
+ let gen=lab_validate(dir,step)?
+ if gen.joint!=b{return .Err(.Stale)}
+ .Ok(move gen)
+}
+priv fn lab_stage(src:str,dst:str,step:u64,partial:bool)->Result<(),Error> needs {std.sys.Fs}{
+ let gen=lab_validate(src,step)?
+ let .Some(w)=kaspa.archive_selected_oracle.state_pin(step) else{return .Err(.Bounds)}
+ let .Some(mp)=kaspa.archive_selected_oracle.map_pins(step) else{return .Err(.Bounds)}
+ let .Some(up)=kaspa.archive_selected_oracle.utxo_pins(step) else{return .Err(.Bounds)}
+ if partial&&step!=1{return .Err(.Bounds)}
+ // Same actual production stage order and immutable writer: changed UTXO
+ // objects, legacy immutable state manifest (no pointer), changed map pages,
+ // joint immutable manifest. No typed plan or authority is fabricated.
+ for i in 0..SHARDS{
+  let e=gen.u.entries[i]
+  if up[i].changed{let b=object(src,e)?;let .Some(f)=path(dst,"shard-",e.digest) else{return .Err(.Path)};immutable(f,b)?}
+ }
+ let .Some(uf)=path(dst,"manifest-",w.utxo_manifest_sha256) else{return .Err(.Path)}
+ immutable(uf,gen.state)?
+ for i in 0..CHAIN_PAGES{
+  let e=gen.m.entries[i]
+  if mp[i].changed{
+   let b=chain_object(src,e)?;let .Some(f)=path(dst,"chain-page-",e.digest) else{return .Err(.Path)};immutable(f,b)?
+   if partial{return .Ok(())}
+  }
+ }
+ if partial{return .Err(.Bounds)}
+ let .Some(gf)=path(dst,"chain-manifest-",w.joint_generation) else{return .Err(.Path)}
+ immutable(gf,gen.joint)
+}
+priv fn lab_preflight(src:str,dst:str,step:u64)->Result<bool,Error> needs {std.sys.Fs}{
+ let .Some(w)=kaspa.archive_selected_oracle.state_pin(step) else{return .Err(.Bounds)}
+ let gen=lab_manifest(src,step)?
+ let old=lab_pointer(dst)?
+ if old is .Some(b){
+  if b==gen.joint{let _=lab_status(dst,step)?;return .Ok(true)}
+  if step==0||sha(b)!=w.joint_previous{return .Err(.Stale)}
+  let _=lab_status(dst,step-1)?
+ }else if step!=0{return .Err(.Missing)}
+ .Ok(false)
+}
+priv fn lab_publish(src:str,dst:str,step:u64)->Result<LabGen,Error> needs {std.sys.Fs}{
+ if lab_preflight(src,dst,step)?{return lab_status(dst,step)}
+ let before=lab_pointer(dst)?
+ lab_stage(src,dst,step,false)?
+ let gen=lab_validate(dst,step)?
+ if lab_pointer(dst)?!=before{return .Err(.Stale)}
+ // Shared private production stable pointer routine -- test-only raw caller,
+ // actual production typed activation still must perform semantic chain_load.
+ chain_publish_pointer(dst,gen.joint)?
+ lab_status(dst,step)
+}
+priv fn lab_hex(a:[u8])->str{let v=std.text.Builder.new();for b in a{v.push_hex(b.to_u64(),2,.Lower)};v.finish()}
+priv fn lab_output(s:str)->u8 needs {std.sys.Stdio}{try{std.sys.Stdio.write_out(std.bytes.of_str(s))?;0}catch{std.sys.IoError{..}=>4}}
+priv fn lab_error(e:Error)->u8 needs {std.sys.Stdio}{
+ let s=match e{.Bounds=>"Bounds",.Authority=>"Authority",.Root=>"Root",.Identity=>"Identity",.Row=>"Row",.Journal=>"Journal",.Corrupt=>"Corrupt",.Missing=>"Missing",.Stale=>"Stale",.Existing=>"Existing",.CommitUnknown=>"CommitUnknown",.Path=>"Path"}
+ std.sys.Stdio.eprintln(s);2
+}
+priv fn lab_run()->u8 needs {std.sys.Env,std.sys.Fs,std.sys.Stdio}{
+ let .Some(mode)=std.sys.Env.arg(0) else{return 3};let .Some(dst)=std.sys.Env.arg(1) else{return 3};let .Some(src)=std.sys.Env.arg(2) else{return 3};let .Some(arg)=std.sys.Env.arg(3) else{return 3}
+ if dst==src||dst.len()==0||src.len()==0||arg.len()!=1||arg.byte(0)<48||arg.byte(0)>53||std.sys.Env.arg(4)!=.Some("--raw-archive-physical-lab-only")||std.sys.Env.arg(5).is_some(){return 3}
+ let step=(arg.byte(0)-48).to_u64()
+ if mode=="stage-partial"||mode=="stage-all"{
+  if step==0{return 3}
+  let check=lab_preflight(src,dst,step)
+  if check is .Err(e){return lab_error(e)};if check is .Ok(true){return lab_error(.Stale)}
+  let g=lab_stage(src,dst,step,mode=="stage-partial")
+  if g is .Err(e){return lab_error(e)}
+  if mode=="stage-all"{let v=lab_validate(dst,step);if v is .Err(e){return lab_error(e)}}
+  let old=lab_status(dst,step-1)
+  if old is .Err(e){return lab_error(e)};let .Ok(o)=old else{return 2}
+  let code=lab_output("RAW STAGED STEP ${step} OLD ${lab_hex(sha(o.joint))}\n");if code!=0{return code}
+  let input=std.bytes.Bytes.new();return try{std.sys.Stdio.read_in(mut input)?;77u8}catch{std.sys.IoError{..}=>6u8}
+ }
+ let r=if mode=="publish"{lab_publish(src,dst,step)}else if mode=="status"{lab_status(dst,step)}else{return 3}
+ if r is .Err(e){return lab_error(e)}
+ let .Ok(g)=r else{return 2}
+ lab_output("RAW PHYSICAL ONLY STEP ${step} ROW ${g.u.row} COUNT ${g.u.count} ROOT ${lab_hex(g.u.root)} JOINT ${lab_hex(sha(g.joint))}\n")
+}
+pub fn main()->u8{provide{std.sys.Host}{lab_run()}}

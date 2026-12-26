@@ -1,0 +1,94 @@
+// Static SDK estimators and ZK tag/meter boundary for pinned Rust v2.3.0.
+// Estimation is NOT permission to execute or accept a transaction.
+namespace kaspa.script_budget
+@derive(Copy,Eq)
+pub enum Error{LabLimit,OriginalOp16Panic}
+@derive(Copy,Eq)
+pub enum TagError{MissingTag,InvalidTagLength(u64),UnknownTag(u8)}
+@derive(Copy,Eq)
+pub enum Tag{Groth16,R0Succinct}
+pub struct Estimate{pub sigops_upper:u64,pub zk_units:u64,pub total_units:u64,pub covering_budget:Option<u16>,pub complete:bool,pub p2sh:bool}
+struct Scan{ops:Vec<kaspa.script.Opcode>,complete:bool}
+pub fn parse_tag(tag:[u8])->Result<Tag,TagError>{
+    if tag.len()==0{return .Err(.MissingTag)}
+    if tag.len()!=1{return .Err(.InvalidTagLength(tag.len()))}
+    if tag[0]==0x20{return .Ok(.Groth16)}
+    if tag[0]==0x21{return .Ok(.R0Succinct)}
+    .Err(.UnknownTag(tag[0]))
+}
+pub fn tag_code(tag:Tag)->u8{if tag==.Groth16{0x20}else{0x21}}
+pub fn tag_cost(tag:Tag)->u64{if tag==.Groth16{14000000}else{25000000}}
+pub fn compute_zk_cost(tag:u8)->u64{if tag==0x20{14000000}else{25000000}}
+pub fn is_p2sh(spk:[u8])->bool{spk.len()==35&&spk[0]==0xaa&&spk[1]==32&&spk[34]==0x87}
+pub fn covering_budget(required:u64)->Option<u16>{
+    let n=required/10000
+    if n>65535{return .None};.Some(n.to_u16())
+}
+pub fn rounded_budget(required:u64)->Option<u16>{
+    let n=required/10000+if required%10000==0{0}else{1}
+    if n>65535{return .None};.Some(n.to_u16())
+}
+priv fn scan(script:[u8])->Result<Scan,Error>{
+    if script.len()>kaspa.script.script_limit(){return .Err(.LabLimit)}
+    let ops:Vec<kaspa.script.Opcode>=[];let at:u64=0;let complete=true
+    while at<script.len(){
+        if ops.len()>=kaspa.script.instruction_limit(){return .Err(.LabLimit)}
+        let parsed=kaspa.script.next_opcode(script,at)
+        if parsed is .Err(.LabLimit){return .Err(.LabLimit)}
+        let .Ok(op)=move parsed else{complete=false;break}
+        at=op.next;ops.push(move op)
+    }
+    .Ok(Scan{ops:move ops,complete:complete})
+}
+priv fn prepare(sig:[u8],spk:[u8])->Result<Scan,Error>{
+    if sig.len()>kaspa.script.script_limit()||spk.len()>kaspa.script.script_limit(){return .Err(.LabLimit)}
+    if !is_p2sh(spk){return scan(spk)}
+    let s=scan(sig)?
+    if !s.complete||s.ops.len()==0{return .Ok(Scan{ops:[],complete:s.complete})}
+    scan(s.ops[s.ops.len()-1].data)
+}
+priv fn multi(code:u8)->bool{code==0xa9||code==0xae||code==0xaf}
+priv fn sig(code:u8)->bool{code==0xab||code==0xac||code==0xad}
+pub fn estimate(signature_script:[u8],spk:[u8],sigop_units:u64)->Result<Estimate,Error>{
+    let scan=prepare(signature_script,spk)?
+    let n:u64=0;let z:u64=0
+    for i in 0..scan.ops.len(){
+        let op=scan.ops[i]
+        if sig(op.code){n+=1}
+        if multi(op.code){
+            let prev:u8=if i==0{0}else{scan.ops[i-1].code}
+            // Original to_small_int asserts half-open OpTrue..Op16, though
+            // caller includes Op16. Refuse explicitly instead of a node panic.
+            if prev==0x60{return .Err(.OriginalOp16Panic)}
+            n+=if prev>=0x51&&prev<=0x5f{(prev-0x50).to_u64()}else{20u64}
+        }
+        if op.code==0xa6{
+            let cost=if i==0||scan.ops[i-1].data.len()==0{25000000}else{compute_zk_cost(scan.ops[i-1].data[0])}
+            z=z.saturating_add(cost)
+        }
+    }
+    let sigunits=if n!=0&&sigop_units>std.u64.MAX/n {std.u64.MAX}else{n*sigop_units}
+    let total=sigunits.saturating_add((signature_script.len()+spk.len())*100).saturating_add(z)
+    .Ok(Estimate{sigops_upper:n,zk_units:z,total_units:total,covering_budget:covering_budget(total),complete:scan.complete,p2sh:is_p2sh(spk)})
+}
+// Distinct relay standardness scanner: from-stack checks count, literal
+// pushed numbers are recognized, malformed redeem returns zero not prefix.
+pub fn p2sh_sig_scanner(signature_script:[u8],spk:[u8])->Result<u64,Error>{
+    if !is_p2sh(spk){return .Ok(0)}
+    let s=prepare(signature_script,spk)?
+    if !s.complete{return .Ok(0)}
+    let n:u64=0;let prev:Option<u64>=.None
+    for op in s.ops{
+        let k=prev;prev=.None
+        if sig(op.code)||op.code==0xd7||op.code==0xd8{n=n.saturating_add(1)}
+        else if multi(op.code){
+            n=n.saturating_add(match k{.Some(v)=>v,.None=>20})
+        }
+        else if op.code>=0x51&&op.code<=0x60{prev=.Some((op.code-0x50).to_u64())}
+        else if op.code<=0x4e{
+            let value=kaspa.script.decode_number(op.data)
+            if value is .Ok(x){if x>=1&&x<=20{prev=.Some(x.to_u64())}}
+        }
+    }
+    .Ok(n)
+}

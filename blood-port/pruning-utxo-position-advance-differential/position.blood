@@ -1,0 +1,163 @@
+// Exact original selected pruning UTXO-set advancement, read-only archive.
+// Every step preflights root and exact old rows before an immutable plan;
+// no real storage, observed runtime status or current admission.
+namespace kaspa.archive_relative_anchor
+@derive(Copy,Eq)pub enum PositionError{Scope,Source,Malformed,Bounds,Pin,Path,MissingDiff,Root,State,Stale,Interrupted,Authority}
+pub struct PositionReport{
+ pub source:Vec<u8>,pub corpus:Vec<u8>,pub row:u64,pub id:Vec<u8>,pub root:Vec<u8>,pub state:Vec<u8>,pub count:u64,pub physical:Vec<u8>,
+ pub actual_archive_commitment:bool,pub physical_write:bool,pub current_allowed:bool
+}
+pub struct PruningPosition{priv report:PositionReport,priv rows:Vec<Vec<u8>>,priv acc:kaspa.utxocommitment.MuHash}
+priv struct PositionEdge{parent:u64,child:u64,sides:Sides,state:Vec<u8>,physical:Vec<u8>}
+pub struct PositionCorpus{priv pin:Vec<u8>,priv source:Vec<u8>,priv initial:PruningPosition,priv edges:Vec<PositionEdge>}
+pub struct PositionRoute{priv source:Vec<u8>,priv corpus:Vec<u8>,priv start:u64,priv target:u64,priv sink:u64,priv sink_id:Vec<u8>,priv points:Vec<u64>,priv path:Vec<u64>}
+pub struct PositionRouteReport{pub source:Vec<u8>,pub start:u64,pub target:u64,pub sink:u64,pub sink_id:Vec<u8>,pub points:Vec<u64>,pub path:Vec<u64>,pub current_allowed:bool}
+pub struct PositionStepReport{pub parent:u64,pub child:u64,pub add:u64,pub remove:u64,pub operations:u64,pub delta:Vec<u8>,pub old_root:Vec<u8>,pub new_root:Vec<u8>,pub old_physical:Vec<u8>,pub new_physical:Vec<u8>,pub state:Vec<u8>,pub current_allowed:bool}
+pub struct PositionPlan{priv old:PositionReport,priv next:PruningPosition,priv report:PositionStepReport}
+priv struct PPhysical{key:Vec<u8>,value:Vec<u8>}
+priv fn pp_cmp(a:PPhysical,b:PPhysical)->std.Ordering{
+ let n=if a.key.len()<b.key.len(){a.key.len()}else{b.key.len()}
+ for i in 0..n{if a.key[i]<b.key[i]{return .Less};if a.key[i]>b.key[i]{return .Greater}}
+ if a.key.len()<b.key.len(){.Less}else if a.key.len()>b.key.len(){.Greater}else{.Equal}
+}
+priv fn position_physical(c:Context,row:u64,rs:[Vec<u8>])->Option<Vec<u8>>{
+ if row>=c.ids.len(){return .None}
+ let p:Vec<PPhysical>=[]
+ for b in rs{
+  let r=record(b)?;let up=kaspa.utxokey.encode_key(r.tx_id,r.index)?;let k:Vec<u8>=[11u8];k.push_bytes(up)
+  let v=kaspa.utxovalue.encode_entry(kaspa.utxovalue.Entry{amount:r.amount,version:r.script_version,script:r.script.clone(),block_daa_score:r.daa_score,is_coinbase:r.coinbase,covenant_id:r.covenant_id.clone()},false)?
+  p.push(PPhysical{key:move k,value:move v})
+ }
+ // Modeled stable flag held unchanged at true, not observed DB flag.
+ p.push(PPhysical{key:[12u8],value:c.ids[row].clone()});p.push(PPhysical{key:[60u8],value:[1u8]})
+ p.sort_by(pp_cmp);for i in 1..p.len(){if p[i-1].key==p[i].key{return .None}}
+ let b:Vec<u8>=[];le(mut b,p.len());for r in p{le(mut b,r.key.len());b.push_bytes(r.key);le(mut b,r.value.len());b.push_bytes(r.value)};.Some(sha(b))
+}
+priv fn read_records(data:[u8],mut pos:u64,limit:u64)->Option<Vec<Vec<u8>>>{
+ let n=uint(data,pos,8)?;if n>limit{return .None};pos+=8;let rows:Vec<Vec<u8>>=[]
+ for _ in 0..n{
+  let z=uint(data,pos,8)?;if z<63||z>65600||data.len()-pos<8||z>data.len()-pos-8{return .None};pos+=8
+  let r=cp(data[pos..pos+z]);let _t=record(r)?;if rows.len()>0&&keycmp(rows[rows.len()-1],r)!=.Less{return .None}
+  rows.push(move r);pos+=z
+ };.Some(move rows)
+}
+priv fn normalized(c:Context,corpus:[u8],row:u64,rs:[Vec<u8>],state:[u8],physical:[u8])->Result<PruningPosition,PositionError>{
+ if row>=c.ids.len()||rs.len()>MAX_ROWS{return .Err(.Bounds)}
+ let m=kaspa.utxocommitment.empty()
+ for i in 0..rs.len(){
+  if i>0&&keycmp(rs[i-1],rs[i])!=.Less{return .Err(.Malformed)}
+  let .Some(x)=record(rs[i]) else{return .Err(.Malformed)}
+  let .Some(q)=kaspa.utxocommitment.insert_utxo(m,x) else{return .Err(.Root)};m=move q
+ }
+ if kaspa.utxocommitment.finalize(m)!=.Some(c.roots[row].clone()){return .Err(.Root)}
+ let st=digest(rs);let .Some(ph)=position_physical(c,row,rs) else{return .Err(.State)}
+ if st!=state||ph!=physical{return .Err(.State)}
+ .Ok(PruningPosition{report:PositionReport{source:c.pin.clone(),corpus:cp(corpus),row:row,id:c.ids[row].clone(),root:c.roots[row].clone(),state:move st,count:rs.len(),physical:move ph,actual_archive_commitment:true,physical_write:false,current_allowed:false},rows:cp_records(rs),acc:move m})
+}
+priv fn cp_records(rs:[Vec<u8>])->Vec<Vec<u8>>{let r:Vec<Vec<u8>>=[];for x in rs{r.push(x.clone())};move r}
+pub fn open_position_corpus(c:Context,raw:[u8],expected:[u8])->Result<PositionCorpus,PositionError>{
+ if raw.len()<64||raw.len()>MAX_BYTES||raw[0..8]!=b"KBPPUT01"||raw[8..40]!=c.pin{return .Err(.Source)}
+ let pin=sha(raw);if pin!=expected||pin!=position_corpus_pin(){return .Err(.Pin)}
+ let .Some(row)=uint(raw,40,8) else{return .Err(.Malformed)}
+ if row!=206{return .Err(.Scope)}
+ let pos:u64=48;let .Some(rs)=read_records(raw,mut pos,MAX_ROWS) else{return .Err(.Malformed)}
+ let base=position_base()
+ let initial=normalized(c,pin,row,rs,base.0,base.1)?
+ let .Some(n)=uint(raw,pos,8) else{return .Err(.Malformed)};pos+=8
+ if n!=135{return .Err(.Bounds)}
+ let edges:Vec<PositionEdge>=[];let prev=row
+ for _ in 0..n{
+  let .Some(parent)=uint(raw,pos,8) else{return .Err(.Malformed)}
+  let .Some(child)=uint(raw,pos+8,8) else{return .Err(.Malformed)};pos+=16
+  if parent!=prev||child>=c.ids.len(){return .Err(.Path)}
+  let .Some(h)=kaspa.archive_pruning.at(c.authority,child) else{return .Err(.Path)}
+  if h.selected!=parent||h.id!=c.ids[child]{return .Err(.Path)}
+  let .Some(a)=read_records(raw,mut pos,256) else{return .Err(.Malformed)}
+  let .Some(r)=read_records(raw,mut pos,256) else{return .Err(.Malformed)}
+  if pos>raw.len()||raw.len()-pos<64{return .Err(.Malformed)}
+  let state=cp(raw[pos..pos+32]);let physical=cp(raw[pos+32..pos+64]);pos+=64
+  edges.push(PositionEdge{parent:parent,child:child,sides:Sides{add:move a,remove:move r},state:move state,physical:move physical});prev=child
+ }
+ if pos!=raw.len()||prev!=602{return .Err(.Malformed)}
+ .Ok(PositionCorpus{pin:move pin,source:c.pin.clone(),initial:move initial,edges:move edges})
+}
+pub fn initial_position(b:PositionCorpus)->PruningPosition{b.initial.clone()}
+pub fn pruning_position_report(p:PruningPosition)->PositionReport{p.report.clone()}
+priv fn selected_path(c:Context,start:u64,target:u64)->Result<Vec<u64>,PositionError>{
+ if start>=c.ids.len()||target>=c.ids.len(){return .Err(.Path)}
+ let rev:Vec<u64>=[];let x=target
+ for _ in 0..c.ids.len(){
+  if x==start{let p:Vec<u64>=[];for j in 0..rev.len(){p.push(rev[rev.len()-1-j])};return .Ok(move p)}
+  rev.push(x);let .Some(r)=kaspa.archive_pruning.at(c.authority,x) else{return .Err(.Path)}
+  if r.selected>=x{return .Err(.Path)};x=r.selected
+ };.Err(.Path)
+}
+pub fn position_route(c:Context,b:PositionCorpus,previous:u64,target:u64,sink:u64,expected_id:[u8])->Result<PositionRoute,PositionError>{
+ if c.pin!=b.source||previous>=c.ids.len()||target>=c.ids.len()||sink>=c.ids.len()||c.ids[sink]!=expected_id{return .Err(.Source)}
+ let .Ok(points)=kaspa.archive_pruning.next_points(c.authority,sink,previous) else{return .Err(.Path)}
+ if points.len()==0||points[points.len()-1]!=target{return .Err(.Path)}
+ let path=selected_path(c,previous,target)?
+ let prev=previous
+ for x in path{let found=for e in b.edges{if e.parent==prev&&e.child==x{break true}}else{false};if !found{return .Err(.MissingDiff)};prev=x}
+ .Ok(PositionRoute{source:c.pin.clone(),corpus:b.pin.clone(),start:previous,target:target,sink:sink,sink_id:c.ids[sink].clone(),points:move points,path:move path})
+}
+pub fn position_route_report(r:PositionRoute)->PositionRouteReport{
+ PositionRouteReport{source:r.source.clone(),start:r.start,target:r.target,sink:r.sink,sink_id:r.sink_id.clone(),points:r.points.clone(),path:r.path.clone(),current_allowed:false}
+}
+priv fn position_same(a:PositionReport,b:PositionReport)->bool{
+ a.source==b.source&&a.corpus==b.corpus&&a.row==b.row&&a.id==b.id&&a.root==b.root&&a.state==b.state&&a.count==b.count&&a.physical==b.physical
+}
+priv fn prepare_position_edge(c:Context,p:PruningPosition,e:PositionEdge)->Result<PositionPlan,PositionError>{
+ let old=p.report
+ if old.source!=c.pin||e.parent!=old.row||e.child>=c.ids.len(){return .Err(.Stale)}
+ let .Some(q)=kaspa.archive_pruning.at(c.authority,e.child) else{return .Err(.Path)}
+ if q.selected!=old.row||q.id!=c.ids[e.child]||old.id!=c.ids[e.parent]||old.root!=c.roots[e.parent]{return .Err(.Path)}
+ // Apply exact complete old records before additions. Missing/mismatching
+ // removal or collision fails before any physical operation is proposed.
+ let .Some(rows)=apply(p.rows,e.sides,false) else{return .Err(.State)}
+ let .Some(d)=typed(e.sides,false) else{return .Err(.Malformed)}
+ let .Some(m)=kaspa.utxocommitment.update(p.acc,d,false) else{return .Err(.Root)}
+ let .Some(serial)=kaspa.utxocommitment.serialize(m) else{return .Err(.Root)}
+ // Normalize the accumulator at every edge, and independently compare the
+ // genuine resulting canonical header MuHash before issuing the plan.
+ let .Some(acc)=kaspa.utxocommitment.deserialize(serial) else{return .Err(.Root)}
+ if kaspa.utxocommitment.finalize(acc)!=.Some(c.roots[e.child].clone()){return .Err(.Root)}
+ let st=digest(rows);let .Some(ph)=position_physical(c,e.child,rows) else{return .Err(.State)}
+ if st!=e.state||ph!=e.physical{return .Err(.State)}
+ let report=PositionReport{source:c.pin.clone(),corpus:old.corpus.clone(),row:e.child,id:c.ids[e.child].clone(),root:c.roots[e.child].clone(),state:st.clone(),count:rows.len(),physical:ph.clone(),actual_archive_commitment:true,physical_write:false,current_allowed:false}
+ .Ok(PositionPlan{old:old.clone(),next:PruningPosition{report:report,rows:move rows,acc:move acc},report:PositionStepReport{parent:e.parent,child:e.child,add:e.sides.add.len(),remove:e.sides.remove.len(),operations:e.sides.add.len()+e.sides.remove.len()+1,delta:side_pin(e.sides),old_root:old.root.clone(),new_root:c.roots[e.child].clone(),old_physical:old.physical.clone(),new_physical:move ph,state:move st,current_allowed:false}})
+}
+pub fn prepare_position_step(c:Context,b:PositionCorpus,r:PositionRoute,p:PruningPosition)->Result<Option<PositionPlan>,PositionError>{
+ if c.pin!=r.source||b.source!=r.source||p.report.source!=r.source||b.pin!=r.corpus||p.report.corpus!=r.corpus{return .Err(.Source)}
+ if p.report.row==r.target{return .Ok(.None)}
+ let next:Option<u64>=.None
+ if p.report.row==r.start{if r.path.len()>0{next=.Some(r.path[0])}}else{
+  for i in 1..r.path.len(){if r.path[i-1]==p.report.row{next=.Some(r.path[i]);break}}
+ }
+ let .Some(child)=next else{return .Err(.Path)}
+ for e in b.edges{if e.parent==p.report.row&&e.child==child{return .Ok(.Some(prepare_position_edge(c,p,e)?))}}
+ .Err(.MissingDiff)
+}
+pub fn position_step_report(p:PositionPlan)->PositionStepReport{p.report.clone()}
+pub fn review_position_step(old:PruningPosition,p:PositionPlan,interrupt_before_commit:bool)->Result<PruningPosition,PositionError>{
+ if !position_same(old.report,p.old){return .Err(.Stale)}
+ if interrupt_before_commit{return .Err(.Interrupted)}
+ .Ok(p.next.clone())
+}
+// Deterministic cold semantic image. A restored token is NOT minted from
+// hash or marker alone: check exact source edge receipt and reconstruct
+// complete canonical UTXO root and physical image from all records.
+pub fn position_image(p:PruningPosition)->Vec<u8>{
+ let b=cp(b"KBPPRST1");b.push_bytes(p.report.source);b.push_bytes(p.report.corpus);le(mut b,p.report.row);b.push_bytes(p.report.id);b.push_bytes(p.report.root);b.push_bytes(state_bytes(p.rows));move b
+}
+pub fn restore_position(c:Context,b:PositionCorpus,raw:[u8])->Result<PruningPosition,PositionError>{
+ if raw.len()<152||raw.len()>MAX_BYTES||raw[0..8]!=b"KBPPRST1"||raw[8..40]!=c.pin||raw[40..72]!=b.pin{return .Err(.Source)}
+ let .Some(row)=uint(raw,72,8) else{return .Err(.Malformed)}
+ if row>=c.ids.len()||raw[80..112]!=c.ids[row]||raw[112..144]!=c.roots[row]{return .Err(.Pin)}
+ let pos:u64=144;let .Some(rs)=read_records(raw,mut pos,MAX_ROWS) else{return .Err(.Malformed)}
+ if pos!=raw.len(){return .Err(.Malformed)}
+ if row==b.initial.report.row{return normalized(c,b.pin,row,rs,b.initial.report.state,b.initial.report.physical)}
+ for e in b.edges{if e.child==row{return normalized(c,b.pin,row,rs,e.state,e.physical)}}
+ .Err(.Scope)
+}
+pub fn current_position_write(_p:PositionPlan)->Result<(),PositionError>{.Err(.Authority)}

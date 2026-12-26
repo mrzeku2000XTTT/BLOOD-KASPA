@@ -1,0 +1,148 @@
+// Exact archived post-p602 body state proof. Full original local 602-body
+// supplement is mandatory: actual p602 compact+UTXO+SMT has no trusted
+// metadata/history authority. Never promote current admission.
+// One existing bounded native replay; actual received body bytes supply
+// the entire new original603..657 suffix.
+namespace kaspa.archive_p602_ordinary
+@derive(Copy,Eq)
+pub enum StateError{Scope,Binding,Local,Body,Snapshot,Replay,Context,Commitment,WireGate,CurrentUnavailable}
+pub struct StateReport{
+ pub identity:Vec<u8>,pub local_pin:Vec<u8>,pub point:Vec<u8>,pub point_root:Vec<u8>,pub point_sequence:Vec<u8>,pub point_state:Vec<u8>,
+ pub high:Vec<u8>,pub high_root:Vec<u8>,pub high_sequence:Vec<u8>,pub high_state:Vec<u8>,pub frame_digest:Vec<u8>,pub suffix_digest:Vec<u8>,pub context_digest:Vec<u8>,
+ pub point_count:u64,pub high_count:u64,pub local_bodies:u64,pub received_bodies:u64,pub verified_new_contexts:u64,pub accepted:u64,pub declined:u64,pub own:u64,pub fees:u64,pub masses:Vec<u64>,
+ pub actual_storage_witness:bool,pub original_header_point:u64,pub header_chunks:u64,pub batches:u64,pub complete_archival_gate:bool,
+ pub trusted_missing:bool,pub independent_original_supplement:bool,pub current_admission_allowed:bool,pub live_state_write_allowed:bool
+}
+pub struct StateProof{priv report:StateReport}
+pub struct CurrentAuthority{priv impossible:Vec<u8>}
+priv fn hx(s:[u8])->Vec<u8>{
+ let out:Vec<u8>=[];for i in 0..s.len()/2{let a=s[2*i];let b=s[2*i+1];out.push((if a<=57{a-48}else{a-87})*16+(if b<=57{b-48}else{b-87}))};move out
+}
+priv fn nums(mut b:Vec<u8>,v:[u64]){put64(mut b,v.len());for x in v{put64(mut b,x)}}
+priv fn ptr_key(a:kaspa.utxostate.Record,b:kaspa.utxostate.Record)->std.Ordering{
+ for i in 0..32{if a.tx_id[i]!=b.tx_id[i]{return if a.tx_id[i]<b.tx_id[i]{.Less}else{.Greater}}}
+ for i in 0..4{let x=(a.index.to_u64()>>(8*i))&255;let y=(b.index.to_u64()>>(8*i))&255;if x!=y{return if x<y{.Less}else{.Greater}}};.Equal
+}
+priv fn sorted_state(rows:[kaspa.utxostate.Record])->Option<Vec<Vec<u8>>>{
+ let a:Vec<kaspa.utxostate.Record>=[];for r in rows{if r.tx_id.len()!=32{return .None};a.push(r.clone())};a.sort_by(ptr_key)
+ let out:Vec<Vec<u8>>=[]
+ for i in 0..a.len(){if i>0&&ptr_key(a[i-1],a[i])==.Equal{return .None};out.push(kaspa.utxocommitment.utxo_bytes(a[i])?)};.Some(move out)
+}
+priv fn state_digest(s:[Vec<u8>])->Vec<u8>{
+ let b:Vec<u8>=[];put64(mut b,s.len());for v in s{put64(mut b,v.len());b.push_bytes(v)};sha(b)
+}
+priv fn local602(raw:[u8])->Option<Vec<Vec<u8>>>{
+ if raw.len()!=232759||raw[0..8]!=b"KBLOC602"||get64(raw,8)!=602||sha(raw)!=local_sha(){return .None}
+ let pos:u64=16;let r:Vec<Vec<u8>>=[]
+ for i in 1..603{
+  if pos>raw.len()||raw.len()-pos<16||get64(raw,pos)!=i{return .None}
+  let n=get64(raw,pos+8);pos+=16;if n==0||n>LIMIT||n>raw.len()-pos{return .None}
+  r.push(cp(raw[pos..pos+n]));pos+=n
+ };if pos!=raw.len(){return .None};.Some(move r)
+}
+priv fn full_source(p:Prepared,r:Review,local:[u8])->Result<Vec<kaspa.archive_context.SourceBlock>,StateError>{
+ if r.digest!=p.pin||r.source!=p.source||r.low!=p.low||r.high!=p.high||r.rows!=p.rows||r.raw_bodies.len()!=COUNT||r.gate.phase!=.HeaderGate{return .Err(.Binding)}
+ let .Some(old)=local602(local) else{return .Err(.Local)}
+ let bodies:Vec<Vec<u8>>=[];for _ in 0..658{bodies.push([])}
+ for i in 1..603{bodies[i]=old[i-1].clone()}
+ for i in 0..COUNT{
+  let row=r.rows[i];if row<=LOW||row>HIGH||bodies[row].len()!=0{return .Err(.Body)}
+  let .Some(m)=decode(r.raw_bodies[i]) else{return .Err(.Body)}
+  if m.payload_field!=57||m.response_id!=ROUTE||m.request_id!=0||!body_matches(p,i,m.payload){return .Err(.Body)}
+  bodies[row]=m.payload.clone()
+ }
+ let out:Vec<kaspa.archive_context.SourceBlock>=[]
+ for i in 1..658{
+  if bodies[i].len()==0{return .Err(.Body)}
+  let h=p.input[i];let .Some(b)=kaspa.peerblockbody.decode_body(bodies[i]) else{return .Err(.Body)}
+  let .Some(head)=kaspa.header.parse_preimage(h.preimage) else{return .Err(.Body)}
+  if b.hash_merkle_root!=head.hash_merkle_root{return .Err(.Body)}
+  out.push(kaspa.archive_context.SourceBlock{id:h.id.clone(),header_preimage:h.preimage.clone(),body_wire:bodies[i].clone()})
+ };.Ok(move out)
+}
+priv fn finish_gate(p:Prepared,r:Review,q:kaspa.archive_advance.Proof)->bool{
+ let s=r.gate.clone();let t=r.clock+1
+ if s.phase!=.HeaderGate{return false}
+ // Ordinary read-only wire did not advance HeaderGate. Only the complete
+ // original replay supplied by q allows this offline archive evidence step.
+ for i in 0..COUNT{
+  let .Some(f)=kaspa.archive_advance.at(q,r.rows[i]) else{return false}
+  if !f.body_context_checked||f.id!=p.expected[i].meta.id{return false}
+ }
+ let .Some(after)=kaspa.ibd.after_headers(mut s,kaspa.ibd.HeaderGate{validated:true,relay_known:true},t) else{return false}
+ t+=1;if after.next.is_some()||s.phase!=.ConsensusGate||!kaspa.ibd.allow_body_fetch(mut s,true)||s.phase!=.BodyReady{return false}
+ let hs:Vec<Vec<u8>>=[];for x in p.expected{hs.push(x.meta.header_wire.clone())}
+ let .Some(req)=kaspa.ibd.begin_body_batch(mut s,hs,t) else{return false}
+ t+=1;if encode(into(req))!=encode(first_body_request(p)){return false}
+ for i in 0..COUNT{
+  let .Some(m)=decode(r.raw_bodies[i]) else{return false}
+  let .Some(x)=kaspa.ibd.receive_body(mut s,from(m),t) else{return false}
+  t+=1;if x.matched_block_hash!=p.expected[i].meta.id{return false}
+ }
+ if s.phase!=.BatchEvidence||!kaspa.ibd.complete_batch(mut s,true)||s.phase!=.BodyReady{return false}
+ kaspa.ibd.finish(mut s,true)&&s.phase==.CompleteEvidence&&s.total_bodies==COUNT&&s.headers_chunks==3&&s.batches==1
+}
+pub fn bind_archival_state(p:Prepared,r:Review,snapshot:kaspa.archive_p602_bundle.Review,actual_utxo:[u8],local:[u8])->Result<StateProof,StateError>{
+ let prior=kaspa.archive_p602_bundle.report(snapshot)
+ if !prior.actual_context_and_crypto_checked||prior.current_admission||prior.historical_peer_capture||prior.trusted_history_authenticated||
+ prior.app_events!=263||prior.utxo_rows!=987||prior.smt_lanes!=2||prior.point!=p.low||prior.transcript!=hx(b"bf4c02ce46d1562b36bd55c38a1588352cb9f1c283004c876ab62ca2fe085aeb"){return .Err(.Snapshot)}
+ let .Some(received)=kaspa.pruningimport.decode_chunk(actual_utxo) else{return .Err(.Snapshot)}
+ if received.len()!=987||kaspa.pruningimport.encode_chunk(received)!=.Some(cp(actual_utxo)){return .Err(.Snapshot)}
+ let .Some(typed)=sorted_state(received) else{return .Err(.Snapshot)}
+ if state_digest(typed)!=prior.utxo_state{return .Err(.Snapshot)}
+ let source=full_source(p,r,local)?
+ let .Some(seed)=kaspa.genesis_bootstrap.bootstrap(.Devnet) else{return .Err(.Scope)}
+ let .Ok(q)=kaspa.archive_advance.replay(seed,source,p.authority) else{return .Err(.Replay)}
+ let .Ok(s)=kaspa.archive_advance.snapshot(q,p.authority,LOW) else{return .Err(.Snapshot)}
+ let sr=kaspa.archive_advance.summary(s);let .Some(actual)=sorted_state(kaspa.archive_advance.snapshot_rows(s)) else{return .Err(.Snapshot)}
+ if sr.id!=prior.point||sr.root!=prior.root||sr.sequence!=prior.sequence||sr.count!=987||
+ sr.digest!=prior.utxo_state||actual!=typed||sr.history!=[0u64,206,402,602]||!sr.native_continuous_body_state||sr.live_adoption_allowed{return .Err(.Snapshot)}
+ let .Some(low)=kaspa.archive_pruning.at(p.authority,LOW) else{return .Err(.Context)}
+ if low.score!=602{return .Err(.Context)}
+ let all:Vec<u8>=[];let suffix:Vec<u8>=[];let contexts:Vec<u8>=[]
+ let accepted:u64=0;let declined:u64=0;let own:u64=0;let fees:u64=0;let masses=[0u64,0,0];let checked:u64=0
+ for row in 321..658{
+  let .Some(f)=kaspa.archive_advance.at(q,row) else{return .Err(.Replay)}
+  let .Some(c)=kaspa.archive_advance.context_at(q,row) else{return .Err(.Context)}
+  if !f.body_context_checked||f.row!=row||f.id!=p.input[row].id||c.id!=f.id||f.masses.len()!=3{return .Err(.Context)}
+  let b=cp(f.id);put64(mut b,row);put64(mut b,f.selected);nums(mut b,f.ordered);b.push_bytes(f.root);b.push_bytes(f.sequence)
+  for x in [f.count,f.accepted,f.declined,f.own,f.fees,f.masses[0],f.masses[1],f.masses[2]]{put64(mut b,x)}
+  let d=sha(b);all.push_bytes(d)
+  let cc=cp(c.id);put64(mut cc,row);put64(mut cc,c.bits.to_u64());put64(mut cc,c.window.daa_score);put64(mut cc,c.window.pmt)
+  nums(mut cc,c.window.difficulty_samples);nums(mut cc,c.window.pmt_samples);put64(mut cc,c.block_level);cc.push_bytes(c.evaluated_pow_le);contexts.push_bytes(sha(cc))
+  if row>602{
+   // Exact original scope point602; every supplied new source row has a
+   // future direct parent, selected-chain p602 ancestry, no reds and
+   // insufficient score distance for non-ORIGIN merge and finality roots.
+   let .Some(h)=kaspa.archive_pruning.at(p.authority,row) else{return .Err(.Context)}
+   let future=for x in h.direct{if kaspa.archive_pruning.dag_ancestor(p.authority,LOW,x){break true}}else{false}
+   if !contains(r.rows,row)||!future||!kaspa.archive_pruning.chain_ancestor(p.authority,LOW,h.selected)||
+   h.score>=low.score+128||h.score<200||c.window.reds.len()!=0||c.pow_meets_target{return .Err(.Context)}
+   checked+=1;suffix.push_bytes(d);accepted+=f.accepted;declined+=f.declined;own+=f.own;fees+=f.fees;for i in 0..3{masses[i]+=f.masses[i]}
+  }
+ }
+ let fd=sha(all);let sd=sha(suffix);let ctx=sha(contexts)
+ if fd!=hx(b"a6fb3d7b70351ed8737f0a16eee905017b124e0d3f39ff1e3479db782e4dd832")||ctx!=hx(b"b4f04e613acfaaf201005618b1516521c828173c045802764c4c30ef50320654")||
+ sd!=hx(b"6d39ca4f0abd2681b023f6eca1d5a8db7a33ae8698073a37d71db8a050f5afe0")||checked!=55||accepted!=155||declined!=0||own!=55||fees!=234||masses!=[224u64,315580,195920]{return .Err(.Commitment)}
+ let .Some(high)=kaspa.archive_advance.at(q,HIGH) else{return .Err(.Replay)}
+ let .Some(hrows)=kaspa.archive_advance.state_rows(q,HIGH) else{return .Err(.Replay)}
+ let .Some(hs)=sorted_state(hrows) else{return .Err(.Replay)}
+ let hd=state_digest(hs)
+ if high.id!=p.high||high.count!=1096||hrows.len()!=1096||high.root!=hx(b"4e0128e59495feac9b205387e94090c0420437e64c59df158597cb66032e9d85")||
+ high.sequence!=hx(b"9c613a3909b872cfc1cbda8b02093caeff023ae34088044d4d8373f6cf3d9fe1")||hd!=hx(b"c64a63c4a2ef344da1729ddb516d2b7bd42e29df7c16294cb1bc75af1c98c500"){return .Err(.Commitment)}
+ let .Some(w)=kaspa.archive_advance.original_spend641(q) else{return .Err(.Replay)}
+ let .Some(fork)=kaspa.archive_advance.child645(q) else{return .Err(.Replay)}
+ if w.storage!=2||w.compute!=2036||w.transient!=1264||w.fee!=1||
+ kaspa.advance_transactions.accepted_count(fork)!=4||kaspa.advance_transactions.masses(fork)!=[8u64,8144,5056]||kaspa.advance_transactions.fees(fork)!=6{return .Err(.Replay)}
+ let .Some(head)=kaspa.archive_pruning.at(p.authority,HIGH) else{return .Err(.Context)}
+ if head.point!=206{return .Err(.Context)}
+ if !finish_gate(p,r,q){return .Err(.WireGate)}
+ let rec=cp(b"KBP6STATE");for x in [prior.transcript.clone(),p.pin.clone(),local_sha(),prior.utxo_state.clone(),sd.clone(),ctx.clone(),hd.clone(),high.root.clone(),high.sequence.clone()]{rec.push_bytes(x)}
+ .Ok(StateProof{report:StateReport{identity:sha(rec),local_pin:local_sha(),point:sr.id,point_root:sr.root,point_sequence:sr.sequence,point_state:sr.digest,
+ high:high.id,high_root:high.root,high_sequence:high.sequence,high_state:hd,frame_digest:fd,suffix_digest:sd,context_digest:ctx,
+ point_count:987,high_count:1096,local_bodies:602,received_bodies:COUNT,verified_new_contexts:checked,accepted:accepted,declined:declined,own:own,fees:fees,
+ masses:[masses[0],masses[1],masses[2]],actual_storage_witness:true,original_header_point:head.point,header_chunks:3,batches:1,complete_archival_gate:true,
+ trusted_missing:true,independent_original_supplement:true,current_admission_allowed:false,live_state_write_allowed:false}})
+}
+pub fn state_report(p:StateProof)->StateReport{p.report.clone()}
+pub fn request_current(_p:StateProof)->Result<CurrentAuthority,StateError>{.Err(.CurrentUnavailable)}

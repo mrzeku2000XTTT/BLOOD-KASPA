@@ -1,0 +1,347 @@
+// Fixed-width multiply, divide, and shift for the pinned Rusty Kaspa
+// v2.3.0 math::uint macro. Widths are Uint192, Uint256, and Uint320.
+// Public bytes are big-endian. Limbs are little-endian u64 words.
+// Products use 32-bit halves so checked u64 arithmetic does not trap.
+// overflowing_mul follows the pinned loop, including partial products
+// that start past the last limb: those words are dropped and do not
+// set the overflow flag.
+namespace kaspa.fixed_width_uint_muldiv
+
+pub struct UintFlags {
+    pub be: Vec<u8>
+    pub overflow: bool
+}
+
+pub struct UintCarry {
+    pub be: Vec<u8>
+    pub carry: u64
+}
+
+pub struct UintQuotRem {
+    pub quot: Vec<u8>
+    pub rem: Vec<u8>
+}
+
+pub struct UintQuotRemU64 {
+    pub quot: Vec<u8>
+    pub rem: u64
+}
+
+pub fn current_adoption_allowed() -> bool { false }
+
+pub fn live_sync_enabled() -> bool { false }
+
+fn load_be(be: [u8], off: u64) -> u64 {
+    let v: u64 = 0
+    for i in 0..8 {
+        v = (v << 8) + be[off + i].to_u64()
+    }
+    v
+}
+
+fn push_be(mut out: Vec<u8>, value: u64) {
+    out.push(((value >> 56) & 255).to_u8())
+    out.push(((value >> 48) & 255).to_u8())
+    out.push(((value >> 40) & 255).to_u8())
+    out.push(((value >> 32) & 255).to_u8())
+    out.push(((value >> 24) & 255).to_u8())
+    out.push(((value >> 16) & 255).to_u8())
+    out.push(((value >> 8) & 255).to_u8())
+    out.push((value & 255).to_u8())
+}
+
+fn parse_be(be: Vec<u8>) -> Option<Vec<u64>> {
+    let n = be.len()
+    if n != 24 && n != 32 && n != 40 { return .None }
+    let limbs = n / 8
+    let out: Vec<u64> = []
+    for k in 0..limbs {
+        let be_index = limbs - 1 - k
+        out.push(load_be(be, be_index * 8))
+    }
+    .Some(out)
+}
+
+fn emit_be(limbs: Vec<u64>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let k = limbs.len()
+    while k > 0 {
+        k -= 1
+        push_be(mut out, limbs[k])
+    }
+    out
+}
+
+fn copy_limbs(a: Vec<u64>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..a.len() { out.push(a[i]) }
+    out
+}
+
+fn zero_limbs(n: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..n { out.push(0) }
+    out
+}
+
+fn mul_wide(a: u64, b: u64) -> (u64, u64) {
+    let mask = 4294967295u64
+    let a0 = a & mask
+    let a1 = a >> 32
+    let b0 = b & mask
+    let b1 = b >> 32
+    let p00 = a0 * b0
+    let p01 = a0 * b1
+    let p10 = a1 * b0
+    let p11 = a1 * b1
+    let col1 = (p00 >> 32) + (p01 & mask) + (p10 & mask)
+    let col2 = (p01 >> 32) + (p10 >> 32) + (p11 & mask) + (col1 >> 32)
+    let col3 = (p11 >> 32) + (col2 >> 32)
+    let lo = (p00 & mask) | ((col1 & mask) << 32)
+    let hi = (col2 & mask) | ((col3 & mask) << 32)
+    (lo, hi)
+}
+
+fn add_u64_wide(lo: u64, hi: u64, extra: u64) -> (u64, u64) {
+    let sum = lo.wrapping_add(extra)
+    let carry: u64 = 0
+    if sum < lo { carry = 1 }
+    (sum, hi + carry)
+}
+
+fn overflowing_shl_limbs(a: Vec<u64>, s: u64) -> (Vec<u64>, bool) {
+    let bits = a.len() * 64
+    let overflows = s >= bits
+    let shift = s % bits
+    let left_words = shift / 64
+    let left_shifts = shift % 64
+    let ret = zero_limbs(a.len())
+    for i in left_words..a.len() {
+        ret[i] = a[i - left_words] << left_shifts
+    }
+    if left_shifts > 0 {
+        let left_over = 64 - left_shifts
+        for i in (left_words + 1)..a.len() {
+            ret[i] = ret[i] | (a[i - 1 - left_words] >> left_over)
+        }
+    }
+    (ret, overflows)
+}
+
+fn overflowing_shr_limbs(a: Vec<u64>, s: u64) -> (Vec<u64>, bool) {
+    let bits = a.len() * 64
+    let overflows = s >= bits
+    let shift = s % bits
+    let left_words = shift / 64
+    let left_shifts = shift % 64
+    let ret = zero_limbs(a.len())
+    for i in left_words..a.len() {
+        ret[i - left_words] = a[i] >> left_shifts
+    }
+    if left_shifts > 0 {
+        let left_over = 64 - left_shifts
+        for i in (left_words + 1)..a.len() {
+            let dest = i - left_words - 1
+            ret[dest] = ret[dest] | (a[i] << left_over)
+        }
+    }
+    (ret, overflows)
+}
+
+fn overflowing_mul_limbs(a: Vec<u64>, b: Vec<u64>) -> (Vec<u64>, bool) {
+    let n = a.len()
+    let result = zero_limbs(n)
+    let carry_out = false
+    for j in 0..n {
+        let carry: u64 = 0
+        let i: u64 = 0
+        while i + j < n {
+            let (plo, phi) = mul_wide(a[i], b[j])
+            let (s1, h1) = add_u64_wide(plo, phi, result[i + j])
+            let (s2, h2) = add_u64_wide(s1, h1, carry)
+            result[i + j] = s2
+            carry = h2
+            i += 1
+        }
+        if carry != 0 { carry_out = true }
+    }
+    (result, carry_out)
+}
+
+fn carrying_mul_u64_limbs(a: Vec<u64>, other: u64) -> (Vec<u64>, u64) {
+    let out: Vec<u64> = []
+    let carry: u64 = 0
+    for i in 0..a.len() {
+        let (plo, phi) = mul_wide(a[i], other)
+        let (s1, h1) = add_u64_wide(plo, phi, carry)
+        out.push(s1)
+        carry = h1
+    }
+    (out, carry)
+}
+
+fn bit_length(a: Vec<u64>) -> u64 {
+    let i = a.len()
+    while i > 0 {
+        i -= 1
+        if a[i] != 0 {
+            let z: u64 = a[i].leading_zeros()
+            return (i + 1) * 64 - z
+        }
+    }
+    0
+}
+
+fn cmp_ge(a: Vec<u64>, b: Vec<u64>) -> bool {
+    let i = a.len()
+    while i > 0 {
+        i -= 1
+        if a[i] < b[i] { return false }
+        if a[i] > b[i] { return true }
+    }
+    true
+}
+
+fn sub_u64(lhs: u64, rhs: u64, borrow: u64) -> (u64, u64) {
+    let d1 = lhs.wrapping_sub(rhs)
+    let b1 = rhs > lhs
+    let d2 = d1.wrapping_sub(borrow)
+    let b2 = borrow > d1
+    let out: u64 = 0
+    if b1 != b2 { out = 1 }
+    (d2, out)
+}
+
+fn sub_limbs(a: Vec<u64>, b: Vec<u64>) -> (Vec<u64>, u64) {
+    let out: Vec<u64> = []
+    let borrow: u64 = 0
+    for i in 0..a.len() {
+        let (diff, next) = sub_u64(a[i], b[i], borrow)
+        out.push(diff)
+        borrow = next
+    }
+    (out, borrow)
+}
+
+fn div_rem_limbs(a: Vec<u64>, b: Vec<u64>) -> Option<(Vec<u64>, Vec<u64>)> {
+    let my_bits = bit_length(a)
+    let your_bits = bit_length(b)
+    if your_bits == 0 { return .None }
+    let quot = zero_limbs(a.len())
+    if my_bits < your_bits {
+        return .Some((quot, copy_limbs(a)))
+    }
+    let shift = my_bits - your_bits
+    let (shift_copy, shl_overflow) = overflowing_shl_limbs(b, shift)
+    if shl_overflow { return .None }
+    let sub_copy = copy_limbs(a)
+    let steps = shift + 1
+    while steps > 0 {
+        if cmp_ge(sub_copy, shift_copy) {
+            let shift_index = shift / 64
+            let shift_val = shift % 64
+            quot[shift_index] = quot[shift_index] | (1u64 << shift_val)
+            let (diff, borrow) = sub_limbs(sub_copy, shift_copy)
+            if borrow != 0 { return .None }
+            sub_copy = diff
+        }
+        let (next, shr_overflow) = overflowing_shr_limbs(shift_copy, 1)
+        if shr_overflow { return .None }
+        shift_copy = next
+        if shift > 0 { shift -= 1 }
+        steps -= 1
+    }
+    .Some((quot, sub_copy))
+}
+
+fn divmod_wide(hi: u64, lo: u64, divisor: u64) -> (u64, u64) {
+    let rem_low: u64 = 0
+    let quot: u64 = 0
+    for bit in 0..128u64 {
+        let incoming: u64 = 0
+        if bit < 64 {
+            incoming = (hi >> (63u64 - bit)) & 1
+        } else {
+            incoming = (lo >> (127u64 - bit)) & 1
+        }
+        let new_high = rem_low >> 63
+        rem_low = (rem_low << 1) | incoming
+        if new_high == 1 || rem_low >= divisor {
+            if new_high == 0 {
+                rem_low = rem_low - divisor
+            } else {
+                rem_low = rem_low + divisor.wrapping_neg()
+            }
+            quot = (quot << 1) | 1
+        } else {
+            quot = quot << 1
+        }
+    }
+    (quot, rem_low)
+}
+
+fn div_rem_u64_limbs(a: Vec<u64>, other: u64) -> Option<(Vec<u64>, u64)> {
+    if other == 0 { return .None }
+    let out = copy_limbs(a)
+    let rem: u64 = 0
+    let i = out.len()
+    while i > 0 {
+        i -= 1
+        let (q, r) = divmod_wide(rem, out[i], other)
+        out[i] = q
+        rem = r
+    }
+    .Some((out, rem))
+}
+
+pub fn overflowing_shl_be(be: Vec<u8>, shift: u64) -> Option<UintFlags> {
+    if shift > 4294967295 { return .None }
+    let .Some(a) = parse_be(be) else { return .None }
+    let (limbs, overflow) = overflowing_shl_limbs(a, shift)
+    .Some(UintFlags { be: emit_be(limbs), overflow: overflow })
+}
+
+pub fn overflowing_shr_be(be: Vec<u8>, shift: u64) -> Option<UintFlags> {
+    if shift > 4294967295 { return .None }
+    let .Some(a) = parse_be(be) else { return .None }
+    let (limbs, overflow) = overflowing_shr_limbs(a, shift)
+    .Some(UintFlags { be: emit_be(limbs), overflow: overflow })
+}
+
+pub fn wrapping_shl_be(be: Vec<u8>, shift: u64) -> Option<Vec<u8>> {
+    let .Some(wide) = overflowing_shl_be(be, shift) else { return .None }
+    .Some(wide.be)
+}
+
+pub fn overflowing_mul_be(left: Vec<u8>, right: Vec<u8>) -> Option<UintFlags> {
+    if left.len() != right.len() { return .None }
+    let .Some(a) = parse_be(left) else { return .None }
+    let .Some(b) = parse_be(right) else { return .None }
+    let (limbs, overflow) = overflowing_mul_limbs(a, b)
+    .Some(UintFlags { be: emit_be(limbs), overflow: overflow })
+}
+
+pub fn carrying_mul_u64_be(be: Vec<u8>, other: u64) -> Option<UintCarry> {
+    let .Some(a) = parse_be(be) else { return .None }
+    let (limbs, carry) = carrying_mul_u64_limbs(a, other)
+    .Some(UintCarry { be: emit_be(limbs), carry: carry })
+}
+
+pub fn overflowing_mul_u64_be(be: Vec<u8>, other: u64) -> Option<UintFlags> {
+    let .Some(product) = carrying_mul_u64_be(be, other) else { return .None }
+    .Some(UintFlags { be: product.be, overflow: product.carry != 0 })
+}
+
+pub fn div_rem_be(left: Vec<u8>, right: Vec<u8>) -> Option<UintQuotRem> {
+    if left.len() != right.len() { return .None }
+    let .Some(a) = parse_be(left) else { return .None }
+    let .Some(b) = parse_be(right) else { return .None }
+    let .Some((quot, rem)) = div_rem_limbs(a, b) else { return .None }
+    .Some(UintQuotRem { quot: emit_be(quot), rem: emit_be(rem) })
+}
+
+pub fn div_rem_u64_be(be: Vec<u8>, other: u64) -> Option<UintQuotRemU64> {
+    let .Some(a) = parse_be(be) else { return .None }
+    let .Some((quot, rem)) = div_rem_u64_limbs(a, other) else { return .None }
+    .Some(UintQuotRemU64 { quot: emit_be(quot), rem: rem })
+}

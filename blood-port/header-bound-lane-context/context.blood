@@ -1,0 +1,74 @@
+// Hash-bound header and isolated canonical body, NOT accepted DAG or UTXO.
+namespace kaspa.header_bound_lane
+@derive(Copy,Eq)
+pub enum Error{MalformedHeader,HeaderIdentity,Body(kaspa.covenant_lane_body.Outcome),MalformedTransaction(u64),
+    MissingMedianTime(u64,[u8;32]),NotFinalized(u64,[u8;32],u64),NoOrdinaryTransaction,UnsupportedVersion(u16),
+    Lane(kaspa.user_lane_script.LaneError)}
+pub struct Bound{priv id:Vec<u8>,priv header:kaspa.header.Header,priv body:kaspa.covenant_lane_body.BodyReview}
+pub struct HeaderSummary{
+    pub id:Vec<u8>,pub hash_merkle_root:Vec<u8>,pub declared_accepted_id_root:Vec<u8>,pub declared_utxo_root:Vec<u8>,
+    pub daa:u64,pub body:kaspa.covenant_lane_body.Summary,pub header_hash_verified:bool,
+    pub topology_verified:bool,pub pow_verified:bool,pub accepted_past_authenticated:bool,pub current_authority:bool
+}
+pub struct FinalityReview{pub transaction_count:u64,pub time_lock_count:u64,pub caller_median_time:Option<u64>,pub median_time_authenticated:bool,pub original_header_daa:u64}
+pub struct OwnDiagnostic{pub header_id:Vec<u8>,pub tx_id:[u8;32],pub full_hash:[u8;32],pub ordinal:u64,pub header_daa:u64,
+    pub own_pov_daa:u64,pub finality:FinalityReview,pub lane:kaspa.user_lane_script.LaneReview,
+    pub topology_verified:bool,pub accepted_past_authenticated:bool,pub current_authority:bool}
+pub fn bind(raw:[u8],expected_id:[u8],preimages:[Vec<u8>],limits:kaspa.covenant_lane_body.Limits)->Result<Bound,Error>{
+    if raw.len()>16384||expected_id.len()!=32{return .Err(.MalformedHeader)}
+    let .Some(h)=kaspa.header.parse_preimage(raw) else{return .Err(.MalformedHeader)}
+    let .Some(encoded)=kaspa.header.preimage(h) else{return .Err(.MalformedHeader)}
+    if encoded!=raw{return .Err(.MalformedHeader)}
+    let .Some(id)=kaspa.hash.header_hash(h) else{return .Err(.MalformedHeader)}
+    if id!=expected_id{return .Err(.HeaderIdentity)}
+    let r=kaspa.covenant_lane_body.inspect_body(preimages,h.hash_merkle_root,limits)
+    if r is .Err(e){return .Err(.Body(e))}
+    let .Ok(b)=move r else{return .Err(.MalformedHeader)}
+    .Ok(Bound{id:move id,header:move h,body:move b})
+}
+pub fn summary(b:Bound)->HeaderSummary{
+    HeaderSummary{id:b.id.clone(),hash_merkle_root:b.header.hash_merkle_root.clone(),declared_accepted_id_root:b.header.accepted_id_merkle_root.clone(),
+      declared_utxo_root:b.header.utxo_commitment.clone(),daa:b.header.daa_score,body:kaspa.covenant_lane_body.summary(b.body),
+      header_hash_verified:true,topology_verified:false,pow_verified:false,accepted_past_authenticated:false,current_authority:false}
+}
+// Exact header-context lock classification. A time-lock invokes PMT lookup
+// even when sequences are max; absent caller PMT refuses. Non-time paths
+// never fabricate, or require, PMT. No parent-body/coinbase check claim.
+pub fn review_finality(b:Bound,caller_pmt:Option<u64>)->Result<FinalityReview,Error>{
+    let diag=kaspa.covenant_lane_body.summary(b.body)
+    let timed:u64=0
+    for j in 0..diag.count{
+        let .Some(t)=kaspa.covenant_lane_body.transaction(b.body,j) else{return .Err(.MalformedTransaction(j))}
+        let .Some(id)=kaspa.tx_acceptance.identity(t) else{return .Err(.MalformedTransaction(j))}
+        if t.lock_time==0{continue}
+        let bound=b.header.daa_score
+        if t.lock_time>=500000000000{
+            timed+=1
+            let .Some(p)=caller_pmt else{return .Err(.MissingMedianTime(j,id.id))}
+            bound=p
+        }
+        if t.lock_time<bound{continue}
+        for i in 0..t.inputs.len(){if t.inputs[i].sequence!=std.u64.MAX{return .Err(.NotFinalized(j,id.id,i))}}
+    }
+    .Ok(FinalityReview{transaction_count:diag.count,time_lock_count:timed,caller_median_time:if timed>0{caller_pmt}else{.None},
+      median_time_authenticated:false,original_header_daa:b.header.daa_score})
+}
+// Own-block diagnostics use its canonical header DAA as both block/POV DAA,
+// matching original own-block full verification context (not mergeset replay).
+// Selected-parent ancestry/Pow/prestate are NOT proven, so no sequence accessor
+// or current authority is accepted/invented.
+pub fn review_own_lane(b:Bound,j:u64,view:[kaspa.context_validation.UtxoEntry],post_toccata:bool,caller_pmt:Option<u64>)->Result<OwnDiagnostic,Error>{
+    let f=review_finality(b,caller_pmt)?
+    if j==0{return .Err(.NoOrdinaryTransaction)}
+    let .Some(t)=kaspa.covenant_lane_body.transaction(b.body,j) else{return .Err(.NoOrdinaryTransaction)}
+    if t.version!=1{return .Err(.UnsupportedVersion(t.version))}
+    let .Some(id)=kaspa.tx_acceptance.identity(t) else{return .Err(.MalformedTransaction(j))}
+    let p=match f.caller_median_time{.Some(n)=>n,.None=>0}
+    let ctx=kaspa.v1_context.V1Context{post_toccata:post_toccata,header:kaspa.context_validation.HeaderContext{
+      header_daa_score:b.header.daa_score,past_median_time_ms:p,pov_daa_score:b.header.daa_score}}
+    let rr=kaspa.covenant_lane_body.review_body_lane(b.body,j,view,ctx)
+    if rr is .Err(e){return .Err(.Lane(e))}
+    let .Ok(r)=move rr else{return .Err(.MalformedTransaction(j))}
+    .Ok(OwnDiagnostic{header_id:b.id.clone(),tx_id:id.id,full_hash:id.full_hash,ordinal:j,header_daa:b.header.daa_score,own_pov_daa:b.header.daa_score,
+      finality:move f,lane:move r,topology_verified:false,accepted_past_authenticated:false,current_authority:false})
+}

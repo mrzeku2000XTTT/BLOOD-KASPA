@@ -1,0 +1,62 @@
+namespace kaspa.singleton_item
+// Synthetic reference codec only; not actual bincode or virtual state.
+priv fn stub_claims(l:ItemLayout,rows:[Physical])->Vec<DecodeClaim>{
+ let out:Vec<DecodeClaim>=[]
+ for x in rows{
+  let live=x.key==live_key(l)
+  let legacy=legacy_key(l)==.Some(x.key.clone())&&!live
+  if !live&&!legacy{continue}
+  let v:Option<Vec<u8>>=.None
+  if x.raw.len()==2&&live&&x.raw[0]==187{v=.Some(x.raw.clone())}
+  if x.raw.len()==2&&legacy&&x.raw[0]==170{v=.Some([187u8,((x.raw[1].to_u64()+10)%256).to_u8()])}
+  out.push(DecodeClaim{key:x.key.clone(),raw:x.raw.clone(),canonical:move v})
+ };move out
+}
+priv fn hx(b:[u8])->str{
+ if b.len()==0{return "-"}
+ let a=std.bytes.Bytes.new();let digits=b"0123456789abcdef"
+ for x in b{a.push_byte(digits[(x>>4).to_u64()]);a.push_byte(digits[(x&15).to_u64()])}
+ try{a.to_str()?}catch{std.Malformed{..}=>"bad"}
+}
+priv fn steps_equal(a:[Step],b:[Step])->bool{
+ if a.len()!=b.len(){return false};for i in 0..a.len(){if a[i].kind!=b[i].kind||a[i].key!=b[i].key||a[i].value!=b[i].value{return false}};true
+}
+priv fn same_rows(a:[Physical],b:[Physical])->bool{
+ if a.len()!=b.len(){return false}
+ for x in a{let n:u64=0;for y in b{if x.key==y.key&&x.raw==y.raw{n+=1}};if n!=1{return false}};true
+}
+struct Trace{priv rows:Vec<Physical>,priv cache:Option<Vec<u8>>,priv outcome:str,priv attempted:Vec<str>}
+// Test-only pure in-memory failpoint model. No physical writing.
+priv fn simulate(p:Plan,s:Snapshot,fail_at:u64)->Trace{
+ let r=report(p);let rows=s.rows.clone();let c=s.cache.clone();let attempted:Vec<str>=[];let count:u64=0
+ for x in r.steps{
+  if x.kind==2{c=x.value.clone();continue}
+  count+=1
+  if x.kind==0{let .Some(v)=x.value else{return Trace{rows:move rows,cache:move c,outcome:"bad",attempted:move attempted}};let k=hx(x.key);let b=hx(v);attempted.push("p:${k}:${b}")}
+  else{let k=hx(x.key);attempted.push("d:${k}")};
+  if count==fail_at{break};
+  let updated:Vec<Physical>=[]
+  for y in rows{if y.key!=x.key{updated.push(y.clone())}}
+  if x.kind==0{let .Some(v)=x.value else{return Trace{rows:move rows,cache:move c,outcome:"bad",attempted:move attempted}};updated.push(Physical{key:x.key.clone(),raw:v.clone()})}
+  rows=move updated
+ }
+ let outcome=if fail_at!=0&&count==fail_at{"io"}else if r.failure==.Some(.Missing){"missing"}else if r.failure==.Some(.Decode){"decode"}else if r.value is .Some(v){let q=hx(v);"ok:${q}"}else{"ok:-"}
+ Trace{rows:move rows,cache:move c,outcome,attempted:move attempted}
+}
+test "concrete virtual state key and codec/operation claim boundaries"{
+ let l=virtual_state_layout();assert live_key(l)==[28u8,1]&&legacy_key(l)==.Some([28u8])
+ let rows:Vec<Physical>=[Physical{key:[28u8],raw:[170u8,7]}]
+ let s=Snapshot{cache:.None,rows:rows.clone(),decodes:[]}
+ assert read_plan(l,s) is .Err(.CodecBinding)
+ let x=s.clone();x.decodes=[DecodeClaim{key:[28u8],raw:[170u8,8],canonical:.Some([187u8,17])}]
+ assert read_plan(l,x) is .Err(.CodecBinding)
+ let x=s.clone();x.decodes=stub_claims(l,rows)
+ assert update_plan(l,x,.Some([187u8,18]),.Some([187u8,19])) is .Err(.UpdateBinding)
+ assert update_plan(l,x,.Some([187u8,17]),.None) is .Err(.UpdateBinding)
+ let bad=x.clone();bad.rows.push(rows[0].clone())
+ assert read_plan(l,bad) is .Err(.Duplicate)
+ let bad=x.clone();bad.decodes.push(bad.decodes[0].clone())
+ assert read_plan(l,bad) is .Err(.Duplicate)
+ assert versioned(Vec.filled(65,1u8),1,.None).is_none()
+ assert write_plan(l,x,Vec.filled(MAX_VALUE+1,0u8)) is .Err(.Bounds)
+}

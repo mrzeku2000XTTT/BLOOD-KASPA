@@ -1,0 +1,142 @@
+namespace kaspa.mempool_validation
+// Actual isolated two-stream local witness fixture. Only published original
+// archive signed bodies, no sender pool, new transactions, forwarding or
+// mempool state. v10/v11 use official no-route tx envelope fields.
+priv const SCOPE_PATH:str="/protowire.P2P/MessageStream"
+priv fn scope_limits()->grpc.EnvelopeLimits{grpc.EnvelopeLimits{max_recv_message_bytes:RELAY_WIRE,max_send_message_bytes:RELAY_WIRE}}
+priv fn scope_id(role:u8)->Vec<u8>{Vec.filled(16,if role==0{81u8}else if role==1{83u8}else{82u8})}
+priv fn scope_version(protocol:u32,role:u8)->Vec<u8> fails {grpc.Status}{
+ let .Some(w)=kaspa.peerhandshake.encode_version(kaspa.peerhandshake.VersionInfo{protocol_version:protocol,services:0,timestamp_bits:123,address:.None,peer_id:scope_id(role),user_agent:[66,108,111,111,100,45,84,120,83,99,111,112,101,76,97,98],disable_relay_tx:false,subnetwork_id:.None,network:kaspa.peerhandshake.tn10_name()}) else{fail grpc.Status.internal("archived scope version")};move w
+}
+priv fn scope_gate(v:kaspa.peerhandshake.VersionInfo,protocol:u32,local:u8,remote:u8)->bool{
+ if v.peer_id!=scope_id(remote)||v.disable_relay_tx||v.protocol_version!=protocol{return false}
+ let g=kaspa.peerhandshake.gate(v,scope_id(local),[127,0,0,1],[]);g is .Accepted(n)&&n==protocol
+}
+priv fn scope_ping(pong:bool,n:u64)->Vec<u8>{kaspa.p2pcodec.encode_keepalive(kaspa.p2pcodec.Keepalive{pong:pong,nonce:n})}
+priv fn scope_protocol(role:u8)->u32{if role==0{10}else{11}}
+priv fn scope_assert(x:bool) fails {grpc.Status}{if !x{fail grpc.Status.internal("archive tx request scheduler transcript")}}
+priv fn scope_hex(v:[u8])->str{let b=std.text.Builder.new();for x in v{b.push_hex(x.to_u64(),2,.Lower)};b.finish()}
+priv fn scope_mark(s:str) needs {std.sys.Stdio} fails {std.sys.IoError}{std.sys.Stdio.write_out(s)?}
+priv fn scope_inv(role:u8,round:u64)->Option<Vec<u8>>{
+ let ids=checkpoint_ids();let inv:Vec<[u8;32]>=if role==0||round==1{[ids[0],ids[2]]}else{[ids[0],ids[2],ids[1],[255u8;32]]};let .Ok(w)=encode_relay_ids(15,inv) else{return .None};.Some(w)
+}
+priv fn scope_req_ids(role:u8,round:u64)->Vec<[u8;32]>{let ids=checkpoint_ids();if role==0||round==1{[ids[0],ids[2]]}else{[ids[1],[255u8;32]]}}
+priv fn scope_response(id:[u8;32])->Option<Vec<u8>>{
+ let ids=checkpoint_ids();let raws=relay_fixture_txs();let full=relay_fixture_fulls();let canon=checkpoint_raws()
+ for i in 0..3{if id==ids[i]{let .Ok(w)=encode_archived_transaction(canon[i]) else{return .None};if w!=raws[i]{return .None};let .Ok(.Found(t))=decode_relay_response(w,id) else{return .None};if t.full_hash!=full[i]{return .None};return .Some(w)}}
+ if id!=[255u8;32]{return .None};encode_relay_notfound(id)
+}
+priv struct ScopeHandler{role:u8,stage:u8=0,round:u64=0,sent:Vec<Vec<u8>>=[],received:Vec<Vec<u8>>=[],rejected:bool=false}
+priv fn scope_send(mut h:ScopeHandler,mut call:grpc.ServerCall,w:Vec<u8>) fails {grpc.Status}{call.send_message(w.clone())?;h.sent.push(w.clone())}
+impl grpc.ServerHandler for ScopeHandler{
+ fn start(mut h:Self,mut call:grpc.ServerCall) fails {grpc.Status}{
+  if h.stage!=0||!call.path_eq(SCOPE_PATH){fail grpc.Status.unimplemented("archive tx scope only")}
+  if !(call.encoding() is .Identity){fail grpc.Status.invalid_argument("identity only")};call.negotiate_response_encoding(.IdentityOnly);call.send_message(scope_version(scope_protocol(h.role),h.role)?)?;h.stage=1
+ }
+ fn message(mut h:Self,mut call:grpc.ServerCall,raw:Vec<u8>) fails {grpc.Status}{
+  try{scope_handle(mut h,mut call,raw)?}catch{e=>{h.rejected=true;fail e}}
+ }
+ fn half_close(mut h:Self,mut call:grpc.ServerCall) fails {grpc.Status}{
+  if h.stage!=6||h.round!=(if h.role==0{1}else{2}){fail grpc.Status.failed_precondition("incomplete archived scope")};call.finish(grpc.Status.ok());h.stage=7
+ }
+ fn cancel(mut h:Self,mut call:grpc.ServerCall,cause:grpc.CancelCause){h.stage=255}
+}
+priv fn scope_handle(mut h:ScopeHandler,mut call:grpc.ServerCall,raw:[u8]) fails {grpc.Status}{
+ let p=scope_protocol(h.role);let n:u64=150+h.role.to_u64();let challenge:u64=350+h.role.to_u64()
+ if h.stage==1{let .Some(.Version(v))=kaspa.peerhandshake.decode_message(raw) else{fail grpc.Status.invalid_argument("Version expected")};scope_assert(scope_gate(v,p,h.role,2))?;call.send_message(kaspa.peerhandshake.encode_verack())?;h.stage=2;return}
+ if h.stage==2{scope_assert(kaspa.peerhandshake.decode_message(raw) is .Some(.Verack))?;call.send_message(kaspa.peerhandshake.encode_ready())?;h.stage=3;return}
+ if h.stage==3{scope_assert(kaspa.peerhandshake.decode_message(raw) is .Some(.Ready))?;h.stage=4;return}
+ if h.stage==4{scope_assert(raw==scope_ping(false,n))?;call.send_message(scope_ping(true,n))?;call.send_message(scope_ping(false,challenge))?;h.stage=5;return}
+ if h.stage==5{scope_assert(raw==scope_ping(true,challenge))?;let .Some(w)=scope_inv(h.role,0) else{fail grpc.Status.internal("inventory")};scope_send(mut h,mut call,w)?;h.stage=6;return}
+ if h.stage!=6||h.round>=(if h.role==0{1}else{2}){fail grpc.Status.failed_precondition("extra request")}
+ let .Ok(ids)=decode_relay_ids(raw,12) else{fail grpc.Status.invalid_argument("strict bounded request")}
+ if ids!=scope_req_ids(h.role,h.round){fail grpc.Status.invalid_argument("fixture scope only")}
+ h.received.push(vb(raw));for id in ids{let .Some(w)=scope_response(id) else{fail grpc.Status.internal("archived original only")};scope_send(mut h,mut call,w)?}
+ h.round+=1;if h.role==1&&h.round==1{let .Some(w)=scope_inv(1,1) else{fail grpc.Status.internal("retry inventory")};scope_send(mut h,mut call,w)?}
+}
+priv fn scope_wait(l:std.os.Fd)->bool needs {std.sys.Poll} fails {std.sys.IoError}{
+ let p=std.sys.Poll.open()?
+ let r=try{std.sys.Poll.register_fd(mut p,l.borrow(),std.sys.Token{raw:1},std.sys.Interest.of(.Readable))?;let ev:Vec<std.sys.PollEvent>=[];let n=std.sys.Poll.wait(mut p,mut ev,.Some(60000000000))?;n>0&&ev.len()>0&&ev[0].readable}
+ std.sys.Poll.close(mut p)?;match r{.Ok(x)=>x,.Err(e)=>fail e}
+}
+priv struct ScopeClosed{stage:u8,round:u64,sent:Vec<Vec<u8>>,received:Vec<Vec<u8>>,rejected:bool}
+priv fn scope_serve(role:u8)->u8 needs {std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Process,std.sys.Stdio} fails {std.sys.IoError}{
+ let l=std.sys.Net.listen(std.sys.SocketAddr.localhost(0),std.sys.ListenOptions{backlog:1,reuse_addr:false})?;defer std.sys.Net.close_quiet(move l)
+ let port=std.sys.Net.local_port(l)?;let pid=std.sys.Process.pid();scope_mark("TX SCOPE READY role=${role} 127.0.0.1 ${port} PID ${pid} protocol=${scope_protocol(role)} archiveOnly=true\n")?
+ if !scope_wait(l)?{return 2};let fd=std.sys.Net.accept_nonblocking(l)?
+ let cfg=http.H2Config{mode:.Streaming,max_streams:1,max_body:65536,max_send_body:65536,max_buffered:65536,max_send_buffered:65536}
+ let sock:http.H2Socket=try{http.H2Socket.accept(move fd,cfg)?}catch{e=>{std.sys.Stdio.eprintln("archive tx scope accept: $e");return 1}}
+ let conn=grpc.ServerConnection.new_with_limits(move sock,ScopeHandler{role:role},scope_limits());let start=std.sys.Clock.now()
+ while !conn.is_closed()&&std.sys.Clock.now()-start<30000000000{conn.poll(std.sys.Clock.now()+2000000)}
+ let closed=conn.is_closed();let end=conn.dual_read<ScopeHandler,ScopeClosed>(|h:ScopeHandler|{ScopeClosed{stage:h.stage,round:h.round,sent:h.sent.clone(),received:h.received.clone(),rejected:h.rejected}});conn.close()
+ if !closed||end.rejected||end.stage!=7||end.round!=(if role==0{1}else{2}){return 1}
+ for i in 0..end.received.len(){scope_mark("SERVER ${role} recv ${i} ${scope_hex(end.received[i])}\n")?}
+ for i in 0..end.sent.len(){scope_mark("SERVER ${role} send ${i} ${scope_hex(end.sent[i])}\n")?}
+ scope_mark("TX SCOPE CLOSED role=${role} requests=${end.received.len()} responses=${end.sent.len()} pong=true broadcast=false PID ${pid}\n")?;0
+}
+priv fn scope_recv(mut ch:grpc.Channel,rx:grpc.CallReceiver)->Vec<u8> needs {std.sys.Net,std.sys.Poll,std.sys.Clock} fails {grpc.Status}{
+ let .Some(w)=grpc.Channel.recv(mut ch,rx)? else{fail grpc.Status.internal("unexpected scope EOF")};move w
+}
+priv fn scope_handshake(mut ch:grpc.Channel,tx:grpc.CallSender,rx:grpc.CallReceiver,role:u8)->bool needs {std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Stdio} fails {grpc.Status,std.sys.IoError}{
+ let p=scope_protocol(role);let n:u64=150+role.to_u64();let challenge:u64=350+role.to_u64()
+ grpc.Channel.send(mut ch,tx,scope_version(p,2)?)?
+ let .Some(.Version(v))=kaspa.peerhandshake.decode_message(scope_recv(mut ch,rx)?) else{return false}
+ scope_assert(scope_gate(v,p,2,role))?;scope_assert(kaspa.peerhandshake.decode_message(scope_recv(mut ch,rx)?) is .Some(.Verack))?
+ grpc.Channel.send(mut ch,tx,kaspa.peerhandshake.encode_verack())?;scope_assert(kaspa.peerhandshake.decode_message(scope_recv(mut ch,rx)?) is .Some(.Ready))?;grpc.Channel.send(mut ch,tx,kaspa.peerhandshake.encode_ready())?
+ grpc.Channel.send(mut ch,tx,scope_ping(false,n))?;scope_assert(scope_recv(mut ch,rx)?==scope_ping(true,n))?;scope_assert(scope_recv(mut ch,rx)?==scope_ping(false,challenge))?;grpc.Channel.send(mut ch,tx,scope_ping(true,challenge))?
+ scope_mark("TX SCOPE QUALIFIED role=${role} protocol=${p} nonce=${n} pong=true\n")?;true
+}
+priv fn scope_wire(mut ch:grpc.Channel,rx:grpc.CallReceiver,role:u8)->Vec<u8> needs {std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Stdio} fails {grpc.Status,std.sys.IoError}{let w=scope_recv(mut ch,rx)?;scope_mark("EVENT ${role} recv ${scope_hex(w)}\n")?;move w}
+priv fn scope_issue(mut ch:grpc.Channel,tx:grpc.CallSender,l:TxLease,role:u8) needs {std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Stdio} fails {grpc.Status,std.sys.IoError}{
+ let w=tx_lease_wire(l);grpc.Channel.send(mut ch,tx,w.clone())?;scope_mark("EVENT ${role} send ${scope_hex(w)}\n")?
+}
+priv fn scope_now()->u64 needs {std.sys.Clock}{std.sys.Clock.now()/1000000}
+priv fn scope_pair(mut a:grpc.Channel,at:grpc.CallSender,ar:grpc.CallReceiver,mut b:grpc.Channel,bt:grpc.CallSender,br:grpc.CallReceiver)->bool needs {std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Stdio} fails {grpc.Status,std.sys.IoError}{
+ if !scope_handshake(mut a,at,ar,0)?||!scope_handshake(mut b,bt,br,1)?{return false}
+ let .Ok(s)=new_tx_request_schedule([],scope_now()) else{return false}
+ let ia=scope_wire(mut a,ar,0)?;let ib=scope_wire(mut b,br,1)?
+ let .Ok(.Some(la))=tx_schedule_inventory(mut s,0,ia,scope_now()) else{return false};scope_issue(mut a,at,la,0)?
+ let .Ok(.Some(lb))=tx_schedule_inventory(mut s,1,ib,scope_now()) else{return false};scope_issue(mut b,bt,lb,1)?
+ if tx_lease_ids(la)!=scope_req_ids(0,0)||tx_lease_ids(lb)!=scope_req_ids(1,0)||tx_schedule_report(s).active!=2{return false}
+ scope_mark("SCOPE PENDING active=2 A=${tx_lease_epoch(la)} B=${tx_lease_epoch(lb)} globallyDisjoint=true\n")?
+ let cb=scope_wire(mut b,br,1)?;if !(tx_schedule_receive(mut s,1,la,cb,scope_now()) is .Err(.WrongPeer)){return false}
+ let .Ok(())=tx_schedule_receive(mut s,1,lb,cb,scope_now()) else{return false}
+ let nf=scope_wire(mut b,br,1)?;let .Ok(())=tx_schedule_receive(mut s,1,lb,nf,scope_now()) else{return false}
+ let .Ok(rb)=tx_schedule_finish(mut s,lb,scope_now()) else{return false};if rb.found.len()!=1||rb.missing.len()!=1||rb.admitted{return false}
+ let again=scope_wire(mut b,br,1)?
+ // Original A has outstanding actual responses; intentionally retain its
+ // undrained queue until the local strictly-greater-than-one-second deadline.
+ let elapsed=scope_now()-tx_lease_started(la)
+ if elapsed<=TX_SCOPE_WAIT_MS{std.sys.Clock.sleep(std.time.nanos((TX_SCOPE_WAIT_MS+5-elapsed)*1000000))}
+ let now=scope_now();let .Ok(0)=tx_schedule_expire(mut s,la,now) else{return false}
+ for _ in 0..2{let w=scope_wire(mut a,ar,0)?;if !(tx_schedule_receive(mut s,0,la,w,scope_now()) is .Err(.Stale)){return false}}
+ grpc.Channel.half_close(mut a,at)?;scope_assert(grpc.Channel.recv(mut a,ar)?.is_none())?;grpc.Channel.release(mut a,ar)
+ scope_mark("SCOPE OLD RETIRED epoch=${tx_lease_epoch(la)} waitedMs=${now-tx_lease_started(la)} actualLateRefused=2\n")?
+ let .Ok(.Some(lc))=tx_schedule_inventory(mut s,1,again,scope_now()) else{return false}
+ if tx_lease_ids(lc)!=scope_req_ids(1,1)||!(tx_schedule_abort(mut s,la,scope_now()) is .Err(.Stale)){return false};scope_issue(mut b,bt,lc,1)?
+ for _ in 0..2{let w=scope_wire(mut b,br,1)?;let .Ok(())=tx_schedule_receive(mut s,1,lc,w,scope_now()) else{return false}}
+ let .Ok(rc)=tx_schedule_finish(mut s,lc,scope_now()) else{return false};if rc.found.len()!=2||rc.missing.len()!=0||rc.admitted{return false}
+ grpc.Channel.half_close(mut b,bt)?;scope_assert(grpc.Channel.recv(mut b,br)?.is_none())?;grpc.Channel.release(mut b,br)
+ let got=tx_schedule_report(s);let ids=checkpoint_ids();let full=relay_fixture_fulls()
+ if got.active!=0||got.outstanding.len()!=0||got.observed!=[ids[1],ids[0],ids[2]]||got.full_hashes!=[full[1],full[0],full[2]]||got.epochs!=3||got.retired!=1||got.completed!=2||got.notfound!=1||got.contextual_admission||got.broadcast_allowed||got.current_admission{return false}
+ scope_mark("TX SCOPE COMPLETE observed=3 notfound=1 completed=2 retired=1 epochs=3 wrongPeerRefused=true staleAbortRefused=true currentAdmission=false broadcast=false\n")?;true
+}
+priv fn scope_open(port:u16)->grpc.Channel needs {std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Random,http.HostLookup} fails {grpc.Status}{
+ let cfg=grpc.ChannelConfig.cleartext("127.0.0.1",port)?.with_private_ips().with_connect_timeout_ms(2000).with_default_timeout_ms(30000).with_envelope_limits(scope_limits()).with_queue_limits(16,65536);grpc.Channel.open(move cfg)?
+}
+priv fn scope_client(pa:u16,pb:u16)->u8 needs {std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Random,http.HostLookup,std.sys.Stdio} fails {grpc.Status,std.sys.IoError}{
+ if pa==pb{return 3};let a=scope_open(pa)?;defer grpc.Channel.close(move a);let b=scope_open(pb)?;defer grpc.Channel.close(move b)
+ let x=grpc.Channel.bidi_stream(mut a,SCOPE_PATH,grpc.CallOptions.default().with_timeout_ms(30000))?;let y=grpc.Channel.bidi_stream(mut b,SCOPE_PATH,grpc.CallOptions.default().with_timeout_ms(30000))?
+ if !scope_pair(mut a,x.0,x.1,mut b,y.0,y.1)?{return 1};0
+}
+priv fn scope_port(s:str)->Option<u16>{
+ if s.len()==0||s.len()>5{return .None};let n:u64=0;for i in 0..s.len(){let c=s.byte(i);if c<48||c>57{return .None};n=n*10+(c-48).to_u64()}
+ if n<1024||n>65535{return .None};.Some(n.to_u16())
+}
+pub fn main()->u8 needs {std.sys.Env}{
+ let .Some(op)=std.sys.Env.arg(0) else{return 3};let .Some(x)=std.sys.Env.arg(1) else{return 3};let .Some(y)=std.sys.Env.arg(2) else{return 3}
+ provide{std.sys.Host,http.LiteralLookup}{try{
+ if op=="server"{if y!="--archive-tx-scope-only"||std.sys.Env.arg(3).is_some()||(x!="0"&&x!="1"){return 3};scope_serve(if x=="0"{0}else{1})?}
+ else if op=="client"{if std.sys.Env.arg(3)!=.Some("--archive-tx-scope-only")||std.sys.Env.arg(4).is_some(){return 3};let .Some(a)=scope_port(x) else{return 3};let .Some(b)=scope_port(y) else{return 3};scope_client(a,b)?}else{3}
+ }catch{grpc.Status{message,..}=>{std.sys.Stdio.eprintln("archive tx scope grpc: ${message}");1},_=>{std.sys.Stdio.eprintln("archive tx scope I/O");1}}}
+}

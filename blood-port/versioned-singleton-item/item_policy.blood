@@ -1,0 +1,106 @@
+// Original singleton key/fallback/action ordering only. Values are
+// caller-supplied canonical codec results, not parsed/validated here.
+// A Plan is a read-only intent; no physical writer/cache publication.
+namespace kaspa.singleton_item
+pub const MAX_ROWS:u64=64
+pub const MAX_VALUE:u64=262144
+@derive(Copy,Eq)pub enum Error{Bounds,Duplicate,CodecBinding,UpdateBinding}
+@derive(Copy,Eq)pub enum Failure{Missing,Decode}
+@derive(Copy,Eq)pub enum Origin{None,Cache,Live,Legacy}
+pub struct ItemLayout{priv live:Vec<u8>,priv legacy:Option<Vec<u8>>}
+pub struct Physical{pub key:Vec<u8>,pub raw:Vec<u8>}
+pub struct DecodeClaim{pub key:Vec<u8>,pub raw:Vec<u8>,pub canonical:Option<Vec<u8>>}
+pub struct Snapshot{pub cache:Option<Vec<u8>>,pub rows:Vec<Physical>,pub decodes:Vec<DecodeClaim>}
+// kind0 put current physical key; kind1 delete exact physical key;
+// kind2 set (Some) or clear (None) cache. Cache steps describe original
+// chronology, not a recommendation for production publication.
+pub struct Step{pub kind:u8,pub key:Vec<u8>,pub value:Option<Vec<u8>>}
+pub struct Report{pub reads:Vec<Vec<u8>>,pub origin:Origin,pub failure:Option<Failure>,pub value:Option<Vec<u8>>,pub steps:Vec<Step>}
+pub struct Plan{priv report:Report}
+priv fn cp(b:[u8])->Vec<u8>{let out:Vec<u8>=[];out.push_bytes(b);move out}
+pub fn plain(prefix:[u8])->Option<ItemLayout>{if prefix.len()>64{return .None};.Some(ItemLayout{live:cp(prefix),legacy:.None})}
+pub fn versioned(prefix:[u8],current:u8,previous:Option<u8>)->Option<ItemLayout>{
+ if prefix.len()>64{return .None}
+ let live=cp(prefix);live.push(current)
+ let legacy=cp(prefix);if previous is .Some(v){legacy.push(v)}
+ .Some(ItemLayout{live:move live,legacy:.Some(move legacy)})
+}
+pub fn virtual_state_layout()->ItemLayout{ItemLayout{live:[28u8,1],legacy:.Some([28u8])}}
+pub fn live_key(l:ItemLayout)->Vec<u8>{l.live.clone()}
+pub fn legacy_key(l:ItemLayout)->Option<Vec<u8>>{l.legacy.clone()}
+priv fn bounded(x:Option<Vec<u8>>)->bool{if x is .Some(b){return b.len()<=MAX_VALUE};true}
+priv fn validate(s:Snapshot)->Result<(),Error>{
+ if s.rows.len()>MAX_ROWS||s.decodes.len()>MAX_ROWS||!bounded(s.cache){return .Err(.Bounds)}
+ let names:Vec<Vec<u8>>=[]
+ for x in s.rows{
+  if x.key.len()>65||x.raw.len()>MAX_VALUE{return .Err(.Bounds)}
+  if names.contains(x.key){return .Err(.Duplicate)};names.push(x.key.clone())
+ }
+ let claims:Vec<Vec<u8>>=[]
+ for x in s.decodes{
+  if x.key.len()>65||x.raw.len()>MAX_VALUE||!bounded(x.canonical){return .Err(.Bounds)}
+  if claims.contains(x.key){return .Err(.Duplicate)};claims.push(x.key.clone())
+  let found:u64=0
+  for y in s.rows{if y.key==x.key&&y.raw==x.raw{found+=1}}
+  if found!=1{return .Err(.CodecBinding)}
+ };.Ok(())
+}
+priv fn get(s:Snapshot,k:[u8])->Option<Vec<u8>>{for r in s.rows{if r.key==k{return .Some(r.raw.clone())}};.None}
+priv fn decode(s:Snapshot,k:[u8],raw:[u8])->Result<Option<Vec<u8>>,Error>{
+ for c in s.decodes{if c.key==k&&c.raw==raw{return .Ok(c.canonical.clone())}}
+ .Err(.CodecBinding)
+}
+struct Lookup{priv reads:Vec<Vec<u8>>,priv origin:Origin,priv value:Option<Vec<u8>>,priv failure:Option<Failure>}
+priv fn classify(s:Snapshot,k:[u8],raw:[u8],o:Origin,reads:Vec<Vec<u8>>)->Result<Lookup,Error>{
+ let v=decode(s,k,raw)?
+ let f:Option<Failure>=if v.is_none(){.Some(.Decode)}else{.None}
+ .Ok(Lookup{reads:reads.clone(),origin:o,value:move v,failure:f})
+}
+priv fn lookup(l:ItemLayout,s:Snapshot)->Result<Lookup,Error>{
+ if s.cache is .Some(v){return .Ok(Lookup{reads:[],origin:.Cache,value:.Some(v.clone()),failure:.None})}
+ let reads:Vec<Vec<u8>>=[l.live.clone()]
+ if get(s,l.live) is .Some(raw){return classify(s,l.live,raw,.Live,reads)}
+ // Presence of a malformed live row is NEVER a reason to try legacy.
+ if l.legacy is .Some(k){reads.push(k.clone());if get(s,k) is .Some(raw){return classify(s,k,raw,.Legacy,reads)}}
+ .Ok(Lookup{reads:reads.clone(),origin:.None,value:.None,failure:.Some(.Missing)})
+}
+priv fn put(k:[u8],v:[u8])->Step{Step{kind:0,key:cp(k),value:.Some(cp(v))}}
+priv fn del(k:[u8])->Step{Step{kind:1,key:cp(k),value:.None}}
+priv fn cache(v:Option<Vec<u8>>)->Step{Step{kind:2,key:[],value:v.clone()}}
+priv fn plan(x:Lookup,steps:Vec<Step>,value:Option<Vec<u8>>)->Plan{Plan{report:Report{reads:x.reads.clone(),origin:x.origin,failure:x.failure,value:value.clone(),steps:steps.clone()}}}
+pub fn read_plan(l:ItemLayout,s:Snapshot)->Result<Plan,Error>{
+ validate(s)?;let x=lookup(l,s)?;let steps:Vec<Step>=[]
+ if x.value is .Some(v){
+  if x.origin==.Legacy{
+   let .Some(k)=l.legacy else{return .Err(.CodecBinding)}
+   // Original eager migration: current put, legacy delete, cache set.
+   steps.push(put(l.live,v));steps.push(del(k));steps.push(cache(.Some(v.clone())))
+  }else if x.origin==.Live{steps.push(cache(.Some(v.clone())))}
+ }
+ .Ok(plan(x,steps,x.value))
+}
+pub fn write_plan(l:ItemLayout,s:Snapshot,encoded:[u8])->Result<Plan,Error>{
+ validate(s)?;if encoded.len()>MAX_VALUE{return .Err(.Bounds)}
+ // Original write first updates cache, then writes current key only.
+ let out:Vec<Step>=[cache(.Some(cp(encoded))),put(l.live,encoded)]
+ .Ok(plan(Lookup{reads:[],origin:.None,value:.None,failure:.None},out,.None))
+}
+pub fn remove_plan(l:ItemLayout,s:Snapshot)->Result<Plan,Error>{
+ validate(s)?;let out:Vec<Step>=[cache(.None),del(l.live)]
+ if l.legacy is .Some(k){out.push(del(k))}
+ .Ok(plan(Lookup{reads:[],origin:.None,value:.None,failure:.None},out,.None))
+}
+// The caller's update codec/operation results must be bound to the
+// selected canonical old input. This does not validate operation semantics.
+// Original update on legacy fallback writes current only, leaving legacy.
+pub fn update_plan(l:ItemLayout,s:Snapshot,expected_before:Option<Vec<u8>>,encoded_after:Option<Vec<u8>>)->Result<Plan,Error>{
+ validate(s)?;if !bounded(expected_before)||!bounded(encoded_after){return .Err(.Bounds)}
+ let x=lookup(l,s)?
+ if x.value!=expected_before{return .Err(.UpdateBinding)}
+ if x.failure.is_some(){if encoded_after.is_some(){return .Err(.UpdateBinding)};return .Ok(plan(x,[],.None))}
+ let .Some(v)=encoded_after else{return .Err(.UpdateBinding)}
+ let out:Vec<Step>=[cache(.Some(v.clone())),put(l.live,v)]
+ .Ok(plan(x,out,.Some(v.clone())))
+}
+pub fn report(p:Plan)->Report{p.report.clone()}
+priv fn hex(b:[u8])->Vec<u8>{let out:Vec<u8>=[];for i in 0..b.len()/2{let a=b[2*i];let z=b[2*i+1];let q=if a<=57{a-48}else{a-87};let r=if z<=57{z-48}else{z-87};out.push((q<<4)|r)};move out}

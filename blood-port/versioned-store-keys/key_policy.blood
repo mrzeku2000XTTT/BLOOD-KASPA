@@ -1,0 +1,99 @@
+// Exact bounded Rust DbKey byte layout and immutable version-aware
+// CachedDbAccess row-key policy. No DB/value decoding/cache/writer effects.
+namespace kaspa.versioned_keys
+pub const MAX_KEY:u64=256
+pub const MAX_ROWS:u64=512
+@derive(Copy,Eq)
+pub enum Error{Bounds,WrongLogicalWidth,DuplicatePhysicalKey,Missing,Version,Length,Ambiguous,AlreadyExists}
+@derive(Copy,Eq)
+pub enum RowLayout{Legacy,Current}
+pub struct DbKey{priv raw:Vec<u8>,priv path_len:u64}
+pub struct Layout{priv prefix:Vec<u8>,priv width:u64,priv suffix:Option<u8>}
+pub struct Bounds{pub lower:Vec<u8>,pub upper:Option<Vec<u8>>}
+priv fn cp(b:[u8])->Vec<u8>{let a:Vec<u8>=[];a.push_bytes(b);move a}
+priv fn join(a:[u8],b:[u8])->Option<Vec<u8>>{if a.len()>MAX_KEY||b.len()>MAX_KEY-a.len(){return .None};let out=cp(a);out.push_bytes(b);.Some(move out)}
+pub fn new_key(prefix:[u8],key:[u8])->Option<DbKey>{let .Some(raw)=join(prefix,key) else{return .None};.Some(DbKey{raw:move raw,path_len:prefix.len()})}
+pub fn prefix_only(prefix:[u8])->Option<DbKey>{new_key(prefix,[])}
+// Both add_bucket AND add_key increase prefix_len in pinned upstream.
+// add_suffix appends bytes without increasing prefix_len.
+pub fn add_bucket(a:DbKey,bucket:[u8])->Option<DbKey>{let .Some(raw)=join(a.raw,bucket) else{return .None};.Some(DbKey{raw:move raw,path_len:a.path_len+bucket.len()})}
+pub fn add_key(a:DbKey,key:[u8])->Option<DbKey>{add_bucket(a,key)}
+pub fn add_suffix(a:DbKey,suffix:[u8])->Option<DbKey>{let .Some(raw)=join(a.raw,suffix) else{return .None};.Some(DbKey{raw:move raw,path_len:a.path_len})}
+pub fn new_with_bucket(prefix:[u8],bucket:[u8],key:[u8])->Option<DbKey>{let a=prefix_only(prefix)?;let b=add_bucket(a,bucket)?;add_key(b,key)}
+pub fn new_with_suffix(prefix:[u8],key:[u8],suffix:[u8])->Option<DbKey>{let a=new_key(prefix,key)?;add_suffix(a,suffix)}
+pub fn bytes(a:DbKey)->Vec<u8>{a.raw.clone()}
+pub fn prefix_len(a:DbKey)->u64{a.path_len}
+pub fn row_bytes(a:DbKey)->Vec<u8>{cp(a.raw[a.path_len..])}
+// Pure mathematical exclusive upper prefix bound. No finite bound for
+// empty/all-ff prefix (never wrap to zero or append an arbitrary byte).
+pub fn prefix_bounds(prefix:[u8])->Option<Bounds>{
+ if prefix.len()>MAX_KEY{return .None}
+ let lower=cp(prefix);let upper:Option<Vec<u8>>=.None
+ for i in 0..prefix.len(){
+  let j=prefix.len()-1-i
+  if prefix[j]!=255{let b=cp(prefix[0..j+1]);b[j]+=1;upper=.Some(move b);break}
+ }
+ .Some(Bounds{lower:move lower,upper:move upper})
+}
+// Version suffix is valid for fixed-width row identities. Bound the
+// generic lab store prefix to 1..32 and logical key width to 1..64.
+pub fn layout(prefix:[u8],width:u64,suffix:Option<u8>)->Option<Layout>{
+ if prefix.len()==0||prefix.len()>32||width==0||width>64{return .None}
+ .Some(Layout{prefix:cp(prefix),width,suffix})
+}
+pub fn utxo_diffs_layout()->Layout{Layout{prefix:[25u8],width:32,suffix:.Some(1u8)}}
+priv fn key_base(s:Layout,key:[u8])->Result<DbKey,Error>{
+ if key.len()!=s.width{return .Err(.WrongLogicalWidth)}
+ let .Some(a)=new_key(s.prefix,key) else{return .Err(.Bounds)};.Ok(move a)
+}
+pub fn scan_bounds(s:Layout,key:[u8])->Result<Bounds,Error>{
+ let a=key_base(s,key)?;let .Some(b)=prefix_bounds(a.raw) else{return .Err(.Bounds)};.Ok(move b)
+}
+pub fn write_key(s:Layout,key:[u8])->Result<DbKey,Error>{
+ let a=key_base(s,key)?
+ if s.suffix is .Some(v){let .Some(b)=add_suffix(a,[v]) else{return .Err(.Bounds)};return .Ok(move b)}
+ .Ok(move a)
+}
+// Exact original delete_both_layouts order (known current then legacy).
+// Unknown future suffixes are NOT deleted. Only emit byte-key intent.
+pub fn delete_keys(s:Layout,key:[u8])->Result<Vec<Vec<u8>>,Error>{
+ let a=key_base(s,key)?;let out:Vec<Vec<u8>>=[]
+ if s.suffix.is_some(){out.push(bytes(write_key(s,key)?))}
+ out.push(bytes(a));.Ok(move out)
+}
+priv fn begins(b:[u8],p:[u8])->bool{b.len()>=p.len()&&b[0..p.len()]==p}
+priv fn physical_matches(s:Layout,key:[u8],rows:[Vec<u8>])->Result<Vec<Vec<u8>>,Error>{
+ let a=key_base(s,key)?;if rows.len()>MAX_ROWS{return .Err(.Bounds)}
+ let seen:Vec<Vec<u8>>=[];let m:Vec<Vec<u8>>=[]
+ for b in rows{
+  if b.len()>MAX_KEY{return .Err(.Bounds)}
+  if seen.contains(b){return .Err(.DuplicatePhysicalKey)};seen.push(b.clone())
+  if if s.suffix.is_some(){begins(b,a.raw)}else{b==a.raw}{m.push(b.clone())}
+ };.Ok(move m)
+}
+// Exactly as original version-aware has: any physical prefix match,
+// including corrupted or unknown tail, counts as occupied. Plain store
+// uses exact point-get. This does not decode, validate or migrate values.
+pub fn has(s:Layout,key:[u8],rows:[Vec<u8>])->Result<bool,Error>{let m=physical_matches(s,key,rows)?;.Ok(m.len()!=0)}
+// On valid invariant-one physical row this selects the exact original
+// legacy/current decoder. Strictly refuse multiplicity rather than the
+// original's first-only scan assumption (no silent legacy shadow).
+pub fn classify(s:Layout,key:[u8],rows:[Vec<u8>])->Result<RowLayout,Error>{
+ let m=physical_matches(s,key,rows)?
+ if m.len()==0{return .Err(.Missing)}
+ if m.len()!=1{return .Err(.Ambiguous)}
+ let .Some(v)=s.suffix else{return .Ok(.Current)}
+ let n=s.prefix.len()+s.width
+ let x=m[0]
+ if x.len()==n{return .Ok(.Legacy)}
+ if x.len()!=n+1{return .Err(.Length)}
+ if x[n]!=v{return .Err(.Version)}
+ .Ok(.Current)
+}
+// Owning DbUtxoDiffsStore insert/insert_batch must check has first. No
+// migration on legacy read, no shadowing or overwrite, no writer here.
+pub fn insert_key(s:Layout,key:[u8],rows:[Vec<u8>])->Result<DbKey,Error>{
+ if has(s,key,rows)?{return .Err(.AlreadyExists)}
+ write_key(s,key)
+}
+priv fn hex(b:[u8])->Vec<u8>{let out:Vec<u8>=[];for i in 0..b.len()/2{let a=b[2*i];let z=b[2*i+1];let q=if a<=57{a-48}else{a-87};let r=if z<=57{z-48}else{z-87};out.push((q<<4)|r)};move out}

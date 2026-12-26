@@ -1,0 +1,77 @@
+namespace kaspa.mempool_validation
+// Bounded local archival protocol scheduling only. Payloads are exact
+// existing codec messages; no mining manager, admission, or forwarding.
+pub const TX_SCOPE_WAIT_MS:u64=1000
+pub const TX_SCOPE_PEERS:u8=2
+pub const TX_SCOPE_OBSERVED:u64=64
+@derive(Copy,Eq) pub enum TxScheduleError{Bounds,Clock,Peer,Busy,Inventory,Stale,WrongPeer,WrongResponse,Malformed,Incomplete,Extra,NotExpired}
+pub struct TxLease{priv peer:u8,priv epoch:u64,priv started:u64,priv ids:Vec<[u8;32]>,priv wire:Vec<u8>}
+priv struct TxPending{priv lease:TxLease,priv replies:Vec<RelayResponse>}
+pub struct TxRequestSchedule{priv known:Vec<[u8;32]>,priv observed:Vec<RelayTx>,priv active:Vec<TxPending>,priv epoch:u64,priv now:u64,priv retired:u64,priv completed:u64,priv absent:u64}
+pub struct TxScheduleReport{pub active:u64,pub outstanding:Vec<[u8;32]>,pub observed:Vec<[u8;32]>,pub full_hashes:Vec<[u8;32]>,pub epochs:u64,pub retired:u64,pub completed:u64,pub notfound:u64,pub archived_fixture_only:bool,pub contextual_admission:bool,pub current_admission:bool,pub broadcast_allowed:bool}
+pub struct TxBatchReceipt{pub peer:u8,pub epoch:u64,pub found:Vec<[u8;32]>,pub missing:Vec<[u8;32]>,pub archival_observation_only:bool,pub admitted:bool}
+pub fn new_tx_request_schedule(known:[[u8;32]],now:u64)->Result<TxRequestSchedule,TxScheduleError>{
+ if known.len()>TX_SCOPE_OBSERVED{return .Err(.Bounds)}
+ let k:Vec<[u8;32]>=[];for id in known{if k.contains(id){return .Err(.Inventory)};k.push(id)}
+ .Ok(TxRequestSchedule{known:move k,observed:[],active:[],epoch:0,now:now,retired:0,completed:0,absent:0})
+}
+priv fn tx_lease_index(s:TxRequestSchedule,l:TxLease)->Option<u64>{
+ for i in 0..s.active.len(){let a=s.active[i].lease;if a.peer==l.peer&&a.epoch==l.epoch&&a.started==l.started&&a.ids==l.ids&&a.wire==l.wire{return .Some(i)}};.None
+}
+priv fn tx_seen(s:TxRequestSchedule,id:[u8;32])->bool{
+ if s.known.contains(id){return true};for t in s.observed{if t.id==id{return true}};false
+}
+priv fn tx_claimed(s:TxRequestSchedule,id:[u8;32])->bool{for a in s.active{if a.lease.ids.contains(id){return true}};false}
+pub fn tx_schedule_inventory(mut s:TxRequestSchedule,peer:u8,raw:[u8],now:u64)->Result<Option<TxLease>,TxScheduleError>{
+ if peer>=TX_SCOPE_PEERS{return .Err(.Peer)};if now<s.now{return .Err(.Clock)}
+ for a in s.active{if a.lease.peer==peer{return .Err(.Busy)}}
+ let .Ok(ids)=decode_relay_ids(raw,15) else{return .Err(.Inventory)}
+ let take:Vec<[u8;32]>=[];for id in ids{if !tx_seen(s,id)&&!tx_claimed(s,id){take.push(id)}}
+ if take.len()==0{s.now=now;return .Ok(.None)}
+ if s.active.len()>=TX_SCOPE_PEERS.to_u64()||s.epoch>=18446744073709551614{return .Err(.Bounds)}
+ let outstanding:u64=0;for a in s.active{outstanding+=a.lease.ids.len()};if s.observed.len()+outstanding+take.len()>TX_SCOPE_OBSERVED{return .Err(.Bounds)}
+ let .Ok(wire)=encode_relay_ids(12,take) else{return .Err(.Inventory)}
+ s.epoch+=1;s.now=now;let l=TxLease{peer:peer,epoch:s.epoch,started:now,ids:move take,wire:move wire};s.active.push(TxPending{lease:l.clone(),replies:[]});.Ok(.Some(l))
+}
+pub fn tx_lease_wire(l:TxLease)->Vec<u8>{l.wire.clone()}
+pub fn tx_lease_ids(l:TxLease)->Vec<[u8;32]>{l.ids.clone()}
+pub fn tx_lease_epoch(l:TxLease)->u64{l.epoch}
+pub fn tx_lease_started(l:TxLease)->u64{l.started}
+pub fn tx_schedule_receive(mut s:TxRequestSchedule,peer:u8,l:TxLease,wire:[u8],now:u64)->Result<(),TxScheduleError>{
+ if peer!=l.peer{return .Err(.WrongPeer)};if now<s.now{return .Err(.Clock)}
+ let .Some(i)=tx_lease_index(s,l) else{return .Err(.Stale)};let n=s.active[i].replies.len()
+ if n>=l.ids.len(){return .Err(.Extra)}
+ let want=l.ids[n]
+ let r=match decode_relay_response(wire,want){.Ok(v)=>v.clone(),.Err(.WrongResponse)=>return .Err(.WrongResponse),.Err(_)=>return .Err(.Malformed)}
+ s.active[i].replies.push(move r);s.now=now;.Ok(())
+}
+priv fn tx_remove(mut s:TxRequestSchedule,i:u64){let xs:Vec<TxPending>=[];for n in 0..s.active.len(){if n!=i{xs.push(s.active[n].clone())}};s.active=move xs}
+pub fn tx_schedule_finish(mut s:TxRequestSchedule,l:TxLease,now:u64)->Result<TxBatchReceipt,TxScheduleError>{
+ if now<s.now{return .Err(.Clock)};let .Some(i)=tx_lease_index(s,l) else{return .Err(.Stale)};let a=s.active[i]
+ if a.replies.len()!=l.ids.len(){return .Err(.Incomplete)}
+ let found:Vec<[u8;32]>=[];let missing:Vec<[u8;32]>=[];let new:Vec<RelayTx>=[]
+ for r in a.replies{
+  match r{.Found(t)=>{if tx_seen(s,t.id)||found.contains(t.id){return .Err(.WrongResponse)};found.push(t.id);new.push(t.clone())},.NotFound(id)=>missing.push(id)}
+ }
+ if s.observed.len()+new.len()>TX_SCOPE_OBSERVED||s.completed>=18446744073709551614||s.absent>18446744073709551615-missing.len(){return .Err(.Bounds)}
+ for t in new{s.observed.push(t.clone())};s.absent+=missing.len();s.completed+=1;s.now=now;tx_remove(mut s,i)
+ .Ok(TxBatchReceipt{peer:l.peer,epoch:l.epoch,found:move found,missing:move missing,archival_observation_only:true,admitted:false})
+}
+// Rust uses RequestScope Drop for the shared reservation and permits an
+// occupied entry after strictly >1000ms. This bounded transport asks the
+// caller to retire/close that untagged old stream first; an old capability
+// can never retire or complete its replacement. A partial batch is not
+// a committed observation and is discarded when the lease is retired.
+pub fn tx_schedule_abort(mut s:TxRequestSchedule,l:TxLease,now:u64)->Result<u64,TxScheduleError>{
+ if now<s.now{return .Err(.Clock)};let .Some(i)=tx_lease_index(s,l) else{return .Err(.Stale)};if s.retired>=18446744073709551614{return .Err(.Bounds)}
+ let n=s.active[i].replies.len();tx_remove(mut s,i);s.retired+=1;s.now=now;.Ok(n)
+}
+pub fn tx_schedule_expire(mut s:TxRequestSchedule,l:TxLease,now:u64)->Result<u64,TxScheduleError>{
+ if now<s.now||now<l.started{return .Err(.Clock)}
+ if tx_lease_index(s,l).is_none(){return .Err(.Stale)}
+ if now-l.started<=TX_SCOPE_WAIT_MS{return .Err(.NotExpired)};tx_schedule_abort(mut s,l,now)
+}
+pub fn tx_schedule_report(s:TxRequestSchedule)->TxScheduleReport{
+ let a:Vec<[u8;32]>=[];let b:Vec<[u8;32]>=[];let c:Vec<[u8;32]>=[];for x in s.active{for id in x.lease.ids{a.push(id)}};for t in s.observed{b.push(t.id);c.push(t.full_hash)}
+ TxScheduleReport{active:s.active.len(),outstanding:move a,observed:move b,full_hashes:move c,epochs:s.epoch,retired:s.retired,completed:s.completed,notfound:s.absent,archived_fixture_only:true,contextual_admission:false,current_admission:false,broadcast_allowed:false}
+}

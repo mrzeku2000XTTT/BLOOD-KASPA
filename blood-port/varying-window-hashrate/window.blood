@@ -1,0 +1,125 @@
+// Exact conditional uncached WindowType::VaryingWindow and network
+// hash-rate arithmetic. Caller supplies already-verified GHOSTDAG
+// metadata; no status, mining, PoW search, or live network capability.
+namespace kaspa.varying_window
+pub struct Record{
+ pub id:Vec<u8>,pub work_be:Vec<u8>,pub score:u64,pub timestamp:u64,pub daa:u64,pub selected:u64,pub mergeset:Vec<u64>
+}
+@derive(Copy,Eq)pub enum WindowError{Bounds,ResourceLimit,Malformed,MissingHistory,InsufficientWindowData(u64),UnderMinWindowSizeAllowed(u64,u64),EmptyTimestampRange,SafeRpcMaximum(u64,u64),PruningDepthMaximum(u64,u64)}
+@derive(Copy,Eq)pub enum Stop{Zero,Genesis,FullAtOrigin,WorkCutoff}
+pub struct Window{pub rows:Vec<u64>,pub visited:u64,pub processed:u64,pub stop:Stop}
+pub struct Estimate{pub count:u64,pub minimum_timestamp:u64,pub maximum_timestamp:u64,pub duration_seconds:u64,pub work_delta_be:Vec<u8>,pub hashes_per_second_low_u64:u64}
+pub fn origin()->u64{65535}
+pub fn missing()->u64{65534}
+pub fn max_size()->u64{10000}
+pub fn rpc_size(request:u64,pruning_depth:u64,unsafe_rpc:bool)->Result<u64,WindowError>{
+ if request>4294967295{return .Err(.Bounds)}
+ if !unsafe_rpc&&request>10000{return .Err(.SafeRpcMaximum(request,10000))}
+ if request>pruning_depth{return .Err(.PruningDepthMaximum(request,pruning_depth))}
+ if request>max_size(){return .Err(.ResourceLimit)}
+ .Ok(request)
+}
+pub fn normalize_rpc_start(start:Option<Vec<u8>>)->Result<Option<Vec<u8>>,WindowError>{
+ let .Some(id)=start else{return .Ok(.None)}
+ if id.len()!=32{return .Err(.Malformed)}
+ if id==Vec.filled(32,255u8){return .Ok(.None)}
+ .Ok(.Some(id.clone()))
+}
+priv fn valid(r:Record)->bool{r.id.len()==32&&r.work_be.len()==24&&r.id!=Vec.filled(32,254u8)}
+priv fn compare(m:[Record],a:u64,b:u64)->std.Ordering{
+ for i in 0..24{if m[a].work_be[i]<m[b].work_be[i]{return .Less};if m[a].work_be[i]>m[b].work_be[i]{return .Greater}}
+ for i in 0..32{if m[a].id[i]<m[b].id[i]{return .Less};if m[a].id[i]>m[b].id[i]{return .Greater}}
+ .Equal
+}
+priv fn lower(m:[Record],a:u64,b:u64)->bool{compare(m,a,b)==.Less}
+priv fn sw(mut h:Vec<u64>,a:u64,b:u64){let t=h[a];h[a]=h[b];h[b]=t}
+priv fn sift_down(m:[Record],mut heap:Vec<u64>){
+ let j:u64=0
+ loop{
+  let l=j*2+1;if l>=heap.len(){break}
+  let low=if l+1<heap.len()&&lower(m,heap[l+1],heap[l]){l+1}else{l}
+  if !lower(m,heap[low],heap[j]){break}
+  sw(mut heap,low,j);j=low
+ }
+}
+priv fn can_push(m:[Record],h:[u64],n:u64,cap:u64)->bool{h.len()<cap||!lower(m,n,h[0])}
+priv fn push(m:[Record],mut h:Vec<u64>,n:u64,cap:u64)->bool{
+ if h.len()==cap{
+  if lower(m,n,h[0]){return false}
+  h[0]=n;sift_down(m,mut h);return true
+ }
+ h.push(n);let j=h.len()-1
+ while j>0{let parent=(j-1)/2;if !lower(m,h[j],h[parent]){break};sw(mut h,j,parent);j=parent}
+ true
+}
+priv fn done(m:[Record],h:[u64],v:u64,p:u64,s:Stop)->Window{
+ let r:Vec<u64>=[];for x in h{r.push(x)}
+ r.sort_by {a,b=>compare(m,a,b)}
+ Window{rows:r,visited:v,processed:p,stop:s}
+}
+// Genesis index is explicit. A missing parent context is not ORIGIN.
+// The selected parent and all mergeset members of visited context must
+// have independently verified GHOSTDAG metadata before using this API.
+pub fn reconstruct(m:[Record],start:u64,genesis:u64,capacity:u64,daa_full:u64)->Result<Window,WindowError>{
+ if capacity>max_size()||m.len()>32768{return .Err(.ResourceLimit)}
+ if m.len()==0||start>=m.len()||genesis>=m.len()||daa_full==0{return .Err(.Bounds)}
+ if !valid(m[start])||!valid(m[genesis])||m[genesis].score!=0||m[genesis].daa!=0||m[genesis].work_be!=Vec.filled(24,0u8){return .Err(.Malformed)}
+ let seen=Set.new<Vec<u8>>();let h:Vec<u64>=[];let row=start;let visits:u64=0;let processed:u64=0
+ if capacity==0{return .Ok(done(m,h,0,0,.Zero))}
+ while visits<m.len(){
+  let r=m[row];if !valid(r){return .Err(.Malformed)}
+  visits+=1;let sp=r.selected
+  if sp==origin(){
+   if visits>1&&h.len()==capacity{return .Ok(done(m,h,visits,processed,.FullAtOrigin))}
+   return .Err(.InsufficientWindowData(h.len()))
+  }
+  if sp==missing()||sp>=m.len(){return .Err(.MissingHistory)}
+  if sp==genesis{
+   if row==genesis||r.mergeset!=[genesis]||r.daa!=m[genesis].daa{return .Err(.Malformed)}
+   return .Ok(done(m,h,visits,processed,.Genesis))
+  }
+  if sp>=row||!valid(m[sp])||r.score<=m[sp].score||!lower(m,sp,row){return .Err(.Malformed)}
+  if visits>1&&!can_push(m,h,sp,capacity){return .Ok(done(m,h,visits,processed,.WorkCutoff))}
+  if r.mergeset.len()==0||r.mergeset.len()>2048||r.mergeset[0]!=sp{return .Err(.Malformed)}
+  if processed>262144-r.mergeset.len(){return .Err(.ResourceLimit)}
+  let floor=r.score.saturating_sub(daa_full);let eligible:u64=0
+  for i in 0..r.mergeset.len(){
+   let x=r.mergeset[i]
+   if x>=row||x==genesis||!valid(m[x])||(i>0&&!lower(m,x,r.mergeset[i-1]))||!seen.insert(m[x].id.clone()){return .Err(.Malformed)}
+   if m[x].score>=floor{eligible+=1;let _=push(m,mut h,x,capacity)}
+  }
+  if m[sp].daa>18446744073709551615u64-eligible||m[sp].daa+eligible!=r.daa{return .Err(.Malformed)}
+  processed+=r.mergeset.len();row=sp
+ }
+ .Err(.MissingHistory)
+}
+priv fn big_be(bytes:[u8])->std.bigint.BigInt{
+ let v=std.bigint.BigInt.zero();for b in bytes{v=std.bigint.BigInt.add(v.shl(8),std.bigint.BigInt.from_u64(b.to_u64()))};v
+}
+priv fn bytes_be(v:std.bigint.BigInt)->Vec<u8>{
+ let out:Vec<u8>=[];for i in 0..24{out.push((v.shr(8*(23-i)).to_u64_wrapping()&255).to_u8())};out
+}
+priv fn estimate_extrema(count:u64,min:u64,max:u64,low:[u8],high:[u8])->Result<Estimate,WindowError>{
+ if count<1000{return .Err(.UnderMinWindowSizeAllowed(count,1000))}
+ if count>max_size(){return .Err(.ResourceLimit)}
+ if low.len()!=24||high.len()!=24||min>max{return .Err(.Malformed)}
+ if min==max{return .Err(.EmptyTimestampRange)}
+ let a=big_be(low);let b=big_be(high);if a>b{return .Err(.Malformed)}
+ let d=std.bigint.BigInt.sub(b,a);let duration=(max-min)/1000
+ let rate=if duration==0{0}else{let q=try {std.bigint.BigInt.div(d,std.bigint.BigInt.from_u64(duration))?} catch {std.DivByZero {}=>std.bigint.BigInt.zero()};q.to_u64_wrapping()}
+ .Ok(Estimate{count,minimum_timestamp:min,maximum_timestamp:max,duration_seconds:duration,work_delta_be:bytes_be(d),hashes_per_second_low_u64:rate})
+}
+pub fn estimate(m:[Record],rows:[u64])->Result<Estimate,WindowError>{
+ if rows.len()<1000{return .Err(.UnderMinWindowSizeAllowed(rows.len(),1000))}
+ if rows.len()>max_size(){return .Err(.ResourceLimit)}
+ if m.len()>32768{return .Err(.ResourceLimit)}
+ let mn=18446744073709551615u64;let mx:u64=0;let lo=rows[0];let hi=rows[0]
+ let seen=Set.new<Vec<u8>>()
+ for r in rows{
+  if r>=m.len()||lo>=m.len()||hi>=m.len()||!valid(m[r])||!seen.insert(m[r].id.clone()){return .Err(.Malformed)}
+  if m[r].timestamp<mn{mn=m[r].timestamp}
+  if m[r].timestamp>mx{mx=m[r].timestamp}
+  if lower(m,r,lo){lo=r};if lower(m,hi,r){hi=r}
+ }
+ estimate_extrema(rows.len(),mn,mx,m[lo].work_be,m[hi].work_be)
+}

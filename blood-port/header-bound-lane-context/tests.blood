@@ -1,0 +1,83 @@
+namespace kaspa.header_bound_lane
+fn hex_bytes(s:str)->Vec<u8>{
+    let b:Vec<u8>=[]
+    for i in 0..s.len()/2{let a=s.byte(2*i);let c=s.byte(2*i+1);b.push((if a>=97{a-87}else{a-48})*16+(if c>=97{c-87}else{c-48}))};move b
+}
+fn named(n:str)->Option<Case>{for c in cases(){if c.name==n{return .Some(c.clone())}};.None}
+fn bind_case(c:Case)->Result<Bound,Error>{bind(c.header,c.id,c.raw,kaspa.covenant_lane_body.default_limits())}
+fn compare(c:Case)->bool{
+    let .Ok(b)=bind_case(c) else{return false}
+    let s=summary(b)
+    if s.id!=c.id||s.hash_merkle_root!=c.root||s.declared_accepted_id_root!=c.seq||s.declared_utxo_root!=c.utxo||s.daa!=c.daa||
+        !s.header_hash_verified||!s.body.body_isolated||s.topology_verified||s.pow_verified||s.accepted_past_authenticated||s.current_authority{return false}
+    let r=review_finality(b,c.pmt)
+    match r{
+        .Ok(x)=>c.status=="OK"&&x.transaction_count==c.raw.len()&&x.time_lock_count==c.time_count&&x.original_header_daa==c.daa&&!x.median_time_authenticated,
+        .Err(.MissingMedianTime(j,id))=>c.status=="MISSING_PMT"&&j==c.ordinal&&id==c.txid,
+        .Err(.NotFinalized(j,id,i))=>c.status=="NOT_FINALIZED"&&j==c.ordinal&&id==c.txid&&i==c.idx,
+        _=>false
+    }
+}
+fn supplied()->Vec<kaspa.context_validation.UtxoEntry>{
+    let spk:Vec<u8>=Vec.filled(135,0x61u8);spk[134]=0x51
+    [kaspa.context_validation.UtxoEntry{transaction_id:[7u8;32],index:3,unspent:true,amount:10000000000,script_version:0,script:move spk,block_daa_score:0,is_coinbase:true,covenant_id:.Some([7u8;32])}]
+}
+test "full header hash and body Merkle identity exact original and synthetic finality gates" {
+    for c in cases(){assert compare(c)}
+}
+test "actual header mismatch and stale body Merkle refuse before context"{
+    let .Some(c)=named("budget1_own_source") else{assert false;return}
+    let .Some(other)=named("budget0_own_source") else{assert false;return}
+    let raw=c.header.clone();raw[raw.len()-1]^=1
+    assert bind(raw,c.id,c.raw,kaspa.covenant_lane_body.default_limits()) is .Err(.HeaderIdentity)
+    assert bind(c.header,c.id,other.raw,kaspa.covenant_lane_body.default_limits()) is .Err(.Body(.Rejected(.BadMerkleRoot(_,_))))
+    assert bind(c.header,[0],c.raw,kaspa.covenant_lane_body.default_limits()) is .Err(.MalformedHeader)
+}
+test "same header-bound body explicit isolation vs contextual committed script budget"{
+    let .Some(c0)=named("budget0_own_source") else{assert false;return}
+    let .Some(c1)=named("budget1_own_source") else{assert false;return}
+    let .Ok(b0)=bind_case(c0) else{assert false;return}
+    let .Ok(b1)=bind_case(c1) else{assert false;return}
+    let s0=summary(b0);let s1=summary(b1)
+    assert s0.body.body_isolated&&s1.body.body_isolated&&s1.body.totals.compute==s0.body.totals.compute+100
+    let v=supplied()
+    assert review_own_lane(b0,1,v,true,.None) is .Err(.Lane(.Script(0,.ExceededCommittedScriptUnits(10000,9999))))
+    let .Ok(r)=review_own_lane(b1,1,v,true,.None) else{assert false;return}
+    assert r.header_id==c1.id&&r.header_daa==1000&&r.own_pov_daa==1000&&r.lane.runtime[0].used_script_units==10000
+    assert r.lane.fee==1000000000&&r.lane.storage==0&&!r.current_authority&&!r.accepted_past_authenticated
+    assert review_own_lane(b1,1,v,false,.None) is .Err(.Lane(.Context(.ActivationNotEstablished)))
+    assert review_own_lane(b1,0,v,true,.None) is .Err(.NoOrdinaryTransaction)
+}
+test "own POV derived from header, maturity sequence and full-body finality not spoofable"{
+    let v=supplied()
+    let .Some(c)=named("same_body_header_999") else{assert false;return}
+    let .Ok(b)=bind_case(c) else{assert false;return}
+    assert review_own_lane(b,1,v,true,.None) is .Err(.Lane(.Context(.ImmatureCoinbase(0))))
+    let .Some(s)=named("relative_lock_only_header_pass") else{assert false;return}
+    let .Ok(x)=bind_case(s) else{assert false;return}
+    assert review_finality(x,.None) is .Ok(_)
+    assert review_own_lane(x,1,v,true,.None) is .Err(.Lane(.Context(.SequenceLock(0))))
+    let .Some(q)=named("later_body_tx_blocks_first_review") else{assert false;return}
+    let .Ok(y)=bind_case(q) else{assert false;return}
+    assert review_own_lane(y,1,v,true,.None) is .Err(.NotFinalized(2,_,0))
+}
+test "time locks require supplied PMT rather than using header timestamp and no authority"{
+    let .Some(c)=named("time_lock_less_pass") else{assert false;return}
+    let .Ok(b)=bind_case(c) else{assert false;return}
+    let v=supplied()
+    assert review_own_lane(b,1,v,true,.None) is .Err(.MissingMedianTime(1,_))
+    assert review_own_lane(b,1,v,true,.Some(500000000000)) is .Err(.NotFinalized(1,_,0))
+    let .Ok(r)=review_own_lane(b,1,v,true,.Some(500000000001)) else{assert false;return}
+    assert r.finality.time_lock_count==1&&r.finality.caller_median_time==.Some(500000000001)&&!r.finality.median_time_authenticated
+    assert r.lane.runtime[0].used_script_units==10000&&!r.current_authority
+}
+test "actual original archive row212 header/source body identity, not state authority"{
+    let .Some(c)=named("original_Custom450_row212_header_body") else{assert false;return}
+    let .Ok(b)=bind_case(c) else{assert false;return}
+    let r=summary(b)
+    assert r.id==hex_bytes("e34f25e4ee6a8d6568e011b21d1add6c1c90ad708c93ea1fcda8ecf97d7dd7b2")
+    assert r.declared_utxo_root==hex_bytes("bb50eae8c724445d5dcbab5df505b986d47fbdec9b4339d4e8315dc547e9023a")
+    assert r.daa==210&&r.body.totals.compute==2036&&!r.topology_verified&&!r.pow_verified&&!r.accepted_past_authenticated
+    assert review_finality(b,.None) is .Ok(_)
+    assert review_own_lane(b,1,[],true,.None) is .Err(.UnsupportedVersion(0))
+}

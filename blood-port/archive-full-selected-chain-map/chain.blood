@@ -1,0 +1,323 @@
+// Full selected-chain physical maps in the SAME generation as existing
+// 64-partition UTXO state. File formats are local Blood, not RocksDB.
+// All authority is exact sealed original skip-PoW Custom450 archive.
+namespace kaspa.archive_indexed_disk
+pub const CHAIN_FORWARD:u64=40
+pub const CHAIN_REVERSE:u64=64
+pub const CHAIN_PAGES:u64=104
+pub const CHAIN_CAP:u64=5001
+pub const CHAIN_MANIFEST_LEN:u64=5008
+pub struct ChainRef{pub row:u64,pub id:Vec<u8>}
+pub struct ChainWitness{priv state:FullWitness,priv chain:Vec<ChainRef>,priv groups:Vec<Vec<kaspa.persist.Row>>,priv path_hash:Vec<u8>}
+pub struct ChainMarker{pub revision:u64,pub row:u64,pub source:Vec<u8>,pub state_generation:Vec<u8>,pub state_digest:Vec<u8>,
+ pub path_hash:Vec<u8>,pub previous:Vec<u8>,pub highest:u64,pub entries:Vec<Entry>}
+pub struct ChainActive{priv marker:ChainMarker,priv bytes:Vec<u8>,priv pages:Vec<kaspa.persist.Snapshot>,priv state:FullActive,priv witness:ChainWitness}
+pub struct ChainPlan{priv before:Option<Vec<u8>>,priv old:Option<ChainWitness>,priv next:ChainWitness,
+ priv state:Plan,priv marker:ChainMarker,priv bytes:Vec<u8>,priv objects:Vec<Option<Vec<u8>>>,priv removes:Vec<u64>,priv adds:Vec<u64>}
+pub struct ChainReport{pub marker:ChainMarker,pub generation:Vec<u8>,pub state:FullReport,
+ pub archive_only:bool,pub current_admission_allowed:bool,pub live_adoption_allowed:bool}
+priv fn chain_key(prefix:u8,v:[u8])->Vec<u8>{let a:Vec<u8>=[prefix];a.push_bytes(v);a}
+priv fn chain_index_bytes(n:u64)->Vec<u8>{let a:Vec<u8>=[];le(mut a,n,8);a}
+priv fn chain_path_pin(v:[ChainRef])->Vec<u8>{
+ let a=cp(b"KBCHPATH");le(mut a,v.len(),8)
+ for x in v{le(mut a,x.row,8);put(mut a,x.id)}
+ sha(a)
+}
+// Partitioning bounds each strict snapshot and WAL side. Numeric indices
+// are little endian database keys, but the partition is numeric, not
+// lexicographic. Highest index shares page0, separate from reverse map.
+priv fn chain_groups(v:[ChainRef])->Option<Vec<Vec<kaspa.persist.Row>>>{
+ if v.len()==0||v.len()>CHAIN_CAP||v[0].row!=0{return .None}
+ let g:Vec<Vec<kaspa.persist.Row>>=[];for _ in 0..CHAIN_PAGES{g.push([])}
+ for i in 0..v.len(){
+   let r=v[i];if r.id.len()!=32||(i>0&&r.row<=v[i-1].row){return .None}
+   let a=i/128;let b=CHAIN_FORWARD+(r.id[0]>>2).to_u64();let n=chain_index_bytes(i)
+   if g[b].len()>=kaspa.persist.MAX_ROWS{return .None}
+   g[a].push(kaspa.persist.Row{key:chain_key(20,n),value:r.id.clone()})
+   g[b].push(kaspa.persist.Row{key:chain_key(21,r.id),value:move n})
+ }
+ g[0].push(kaspa.persist.Row{key:[22],value:chain_index_bytes(v.len()-1)})
+ for j in 0..CHAIN_PAGES{
+    let a=g[j].clone();a.sort_by(order)
+    if !(kaspa.persist.initial(a) is .Ok){return .None}
+    g[j]=move a
+ }
+ .Some(move g)
+}
+priv fn chain_refs(p:kaspa.archive_full.Proof,row:u64)->Option<Vec<ChainRef>>{
+ let .Some(seed)=kaspa.genesis_bootstrap.bootstrap(.Devnet) else{return .None}
+ let gen=kaspa.genesis_bootstrap.metadata(seed).genesis_hash
+ if kaspa.archive_full.source(p)!=full_source()||row==0||row>=CHAIN_CAP||gen.len()!=32{return .None}
+ let r:Vec<ChainRef>=[];let at=row
+ while at>0{
+   if r.len()>=CHAIN_CAP-1{return .None}
+   let c=kaspa.archive_full.context_at(p,at)?
+   if c.row!=at||c.id.len()!=32||c.window.selected>=at||c.pow_meets_target{return .None}
+   if at>=321{
+     let f=kaspa.archive_full.at(p,at)?
+     if !f.body_context_checked||f.id!=c.id||f.selected!=c.window.selected{return .None}
+   }
+   r.push(ChainRef{row:at,id:c.id.clone()});at=c.window.selected
+ }
+ let out:Vec<ChainRef>=[ChainRef{row:0,id:move gen}]
+ for i in 0..r.len(){out.push(r[r.len()-1-i].clone())}
+ .Some(move out)
+}
+pub fn bind_chain(p:kaspa.archive_full.Proof,row:u64)->Result<ChainWitness,Error>{
+ let state=bind_full(p,row)?
+ let .Some(r)=chain_refs(p,row) else{return .Err(.Authority)}
+ let .Some(g)=chain_groups(r) else{return .Err(.Bounds)}
+ if r[r.len()-1].id!=state.receipt.id{return .Err(.Identity)}
+ let pin=chain_path_pin(r)
+ .Ok(ChainWitness{state:move state,chain:move r,groups:move g,path_hash:move pin})
+}
+priv fn chain_exact(w:ChainWitness)->bool{
+ exact_full(w.state)&&w.chain.len()>0&&w.chain.len()<=CHAIN_CAP&&w.chain[w.chain.len()-1].row==w.state.receipt.row&&
+ w.chain[w.chain.len()-1].id==w.state.receipt.id&&w.path_hash==chain_path_pin(w.chain)&&w.groups.len()==CHAIN_PAGES
+}
+priv fn chain_marker_bytes(m:ChainMarker)->Vec<u8>{
+ let a=cp(b"KBCHMAP1");le(mut a,m.revision,8);le(mut a,m.row,8)
+ put(mut a,m.source);put(mut a,m.state_generation);put(mut a,m.state_digest);put(mut a,m.path_hash);put(mut a,m.previous)
+ le(mut a,m.highest,8)
+ for e in m.entries{le(mut a,e.revision,8);le(mut a,e.count,2);put(mut a,e.digest);le(mut a,e.length,4)}
+ let d=sha(a);put(mut a,d);a
+}
+priv fn chain_parse(a:[u8])->Option<ChainMarker>{
+ if a.len()!=CHAIN_MANIFEST_LEN||a[0..8]!=b"KBCHMAP1"||sha(a[0..CHAIN_MANIFEST_LEN-32])!=a[CHAIN_MANIFEST_LEN-32..CHAIN_MANIFEST_LEN]{return .None}
+ let rev=get(a,8,8);let row=get(a,16,8);let h=get(a,184,8);let prev=cp(a[152..184]);let src=cp(a[24..56])
+ if src!=full_source()||row==0||row>=CHAIN_CAP||h>=CHAIN_CAP||h>row||(rev==0)!=(prev==zero())||a[56..88]==zero(){return .None}
+ let e:Vec<Entry>=[];let forward:u64=0;let reverse:u64=0
+ for i in 0..CHAIN_PAGES{
+   let p=192+i*46;let r=get(a,p,8);let c=get(a,p+8,2);let n=get(a,p+42,4)
+   if r>rev||c>kaspa.persist.MAX_ROWS||n<65||n>MAX_OBJECT{return .None}
+   if i<CHAIN_FORWARD{
+     let start=i*128;let exact=if start>h{0u64}else{let remain=h-start+1;if remain<128{remain}else{128u64}}
+     if c!=exact+(if i==0{1u64}else{0u64}){return .None};forward+=c
+   }else{reverse+=c}
+   e.push(Entry{revision:r,count:c,digest:cp(a[p+10..p+42]),length:n})
+ }
+ if forward!=h+2||reverse!=h+1{return .None}
+ .Some(ChainMarker{revision:rev,row:row,source:move src,state_generation:cp(a[56..88]),state_digest:cp(a[88..120]),path_hash:cp(a[120..152]),previous:move prev,highest:h,entries:move e})
+}
+priv fn chain_matches(m:ChainMarker,w:ChainWitness)->bool{
+ if !chain_exact(w)||m.source!=w.state.source||m.row!=w.state.receipt.row||m.state_digest!=w.state.receipt.digest||
+   m.path_hash!=w.path_hash||m.highest+1!=w.chain.len()||m.entries.len()!=CHAIN_PAGES{return false}
+ for i in 0..CHAIN_PAGES{if m.entries[i].count!=w.groups[i].len(){return false}}
+ true
+}
+// Proof-derived suffix legality: removed reverse-tip first, additions
+// common-child first. Both complete authoritative paths are checked,
+// including unchanged prefix, not merely UTXO root equality.
+priv fn chain_relation(t:kaspa.full_archive_evidence.Transition,old:ChainWitness,next:ChainWitness)->bool{
+ if !full_relation(t,old.state.storage,next.state.storage){return false}
+ let r=kaspa.full_archive_evidence.transition_report(t)
+ if !full_receipt_equal(r.before,old.state.receipt)||!full_receipt_equal(r.after,next.state.receipt){return false}
+ if r.removed.len()>=old.chain.len()||r.added.len()>=next.chain.len(){return false}
+ let n=old.chain.len()-r.removed.len()
+ if n!=next.chain.len()-r.added.len()||old.chain[n-1].row!=r.common{return false}
+ for i in 0..n{if old.chain[i].row!=next.chain[i].row||old.chain[i].id!=next.chain[i].id{return false}}
+ for i in 0..r.removed.len(){if old.chain[old.chain.len()-1-i].row!=r.removed[i]{return false}}
+ for i in 0..r.added.len(){if next.chain[n+i].row!=r.added[i]{return false}}
+ true
+}
+priv fn chain_object(dir:str,e:Entry)->Result<Vec<u8>,Error> needs {std.sys.Fs}{
+ let .Some(p)=path(dir,"chain-page-",e.digest) else{return .Err(.Path)}
+ let a=read(p,MAX_OBJECT)?
+ if a.len()!=e.length||sha(a)!=e.digest{return .Err(.Corrupt)}
+ .Ok(move a)
+}
+priv fn chain_snapshot_rows(s:kaspa.persist.Snapshot)->Option<Vec<kaspa.persist.Row>>{
+ // s already passed strict original decoder. Re-extract canonical rows
+ // for exact WAL comparison, not a second permissive parser.
+ let a=kaspa.persist.encode(s);let at:u64=21;let end=a.len()-4
+ let out:Vec<kaspa.persist.Row>=[]
+ for _ in 0..kaspa.persist.count(s){
+   if end-at<6{return .None}
+   let k=get(a,at,2);let n=get(a,at+2,4);at+=6
+   if k>end-at||n>end-at-k{return .None}
+   out.push(kaspa.persist.Row{key:cp(a[at..at+k]),value:cp(a[at+k..at+k+n])});at+=k+n
+ }
+ if at!=end{return .None};.Some(move out)
+}
+priv fn chain_load(dir:str,a:[u8],w:ChainWitness)->Result<ChainActive,Error> needs {std.sys.Fs}{
+ let .Some(m)=chain_parse(a) else{return .Err(.Corrupt)}
+ if !chain_matches(m,w){return .Err(.Identity)}
+ let .Some(gp)=path(dir,"chain-manifest-",sha(a)) else{return .Err(.Path)}
+ if read(gp,CHAIN_MANIFEST_LEN)?!=a{return .Err(.Corrupt)}
+ let .Some(up)=path(dir,"manifest-",m.state_generation) else{return .Err(.Path)}
+ let ub=read(up,MANIFEST_LEN)?
+ if sha(ub)!=m.state_generation{return .Err(.Corrupt)}
+ let base=load(dir,ub,w.state.storage)?
+ if base.marker.revision!=m.revision{return .Err(.Identity)}
+ let state=full_view(base,w.state)?
+ let prior:Option<ChainMarker>=.None
+ if m.revision>0{
+    let .Some(pp)=path(dir,"chain-manifest-",m.previous) else{return .Err(.Path)}
+    let pb=read(pp,CHAIN_MANIFEST_LEN)?
+    let .Some(pm)=chain_parse(pb) else{return .Err(.Corrupt)}
+    if sha(pb)!=m.previous||pm.revision==std.u64.MAX||pm.revision+1!=m.revision||pm.state_generation!=base.marker.previous||pm.source!=m.source{return .Err(.Corrupt)}
+    prior=.Some(move pm)
+ }else if base.marker.previous!=zero(){return .Err(.Identity)}
+ let pages:Vec<kaspa.persist.Snapshot>=[]
+ for i in 0..CHAIN_PAGES{
+   let e=m.entries[i];let raw=chain_object(dir,e)?
+   let .Some(s)=recover(raw,e.revision) else{return .Err(.Journal)}
+   if kaspa.persist.count(s)!=e.count{return .Err(.Corrupt)}
+   if prior is .Some(p){
+      let q=p.entries[i]
+      if !same(q,e){
+         if q.revision==std.u64.MAX||q.revision+1!=e.revision{return .Err(.Corrupt)}
+         let before=chain_object(dir,q)?
+         let .Some(b)=recover(before,q.revision) else{return .Err(.Journal)}
+         let n=get(raw,8,4)
+         if kaspa.persist.count(b)!=q.count||kaspa.persist.encode(b)!=raw[16..16+n]{return .Err(.Corrupt)}
+         let .Some(rows)=chain_snapshot_rows(b) else{return .Err(.Corrupt)}
+         let diff=batch(rows,w.groups[i])
+         if diff.remove.len()+diff.add.len()==0{return .Err(.Corrupt)}
+         let .Ok(frame)=kaspa.journal.encode_frame(b,q.revision,diff) else{return .Err(.Journal)}
+         let wal=kaspa.journal.wal_header(b);put(mut wal,frame.frame)
+         if bundle(b,wal)!=raw{return .Err(.Corrupt)}
+      }
+   }else if bundle(s,kaspa.journal.wal_header(s))!=raw{return .Err(.Corrupt)}
+   let .Some(exact)=image(w.groups[i],e.revision) else{return .Err(.Row)}
+   if kaspa.persist.encode(s)!=kaspa.persist.encode(exact){return .Err(.Identity)}
+   pages.push(move s)
+ }
+ .Ok(ChainActive{marker:move m,bytes:cp(a),pages:move pages,state:move state,witness:w.clone()})
+}
+pub fn reopen_chain(dir:str,w:ChainWitness)->Result<ChainActive,Error> needs {std.sys.Fs}{
+ let .Some(f)=pointer(dir) else{return .Err(.Path)}
+ let a=read(f,CHAIN_MANIFEST_LEN)?;chain_load(dir,a,w)
+}
+pub fn reopen_chain_generation(dir:str,pin:[u8],w:ChainWitness)->Result<ChainActive,Error> needs {std.sys.Fs}{
+ if pin.len()!=32||pin==zero(){return .Err(.Identity)}
+ let .Some(f)=path(dir,"chain-manifest-",pin) else{return .Err(.Path)}
+ let a=read(f,CHAIN_MANIFEST_LEN)?;if sha(a)!=pin{return .Err(.Corrupt)}
+ chain_load(dir,a,w)
+}
+// Same strict snapshot, batch, WAL frame and redo recovery as existing
+// indexed UTXO store. No second journal codec.
+priv fn chain_build(old:Option<ChainWitness>,active:Option<ChainActive>,next:ChainWitness,st:Plan)->Result<ChainPlan,Error>{
+ if !chain_exact(next)||!matches(st.mark,next.state.storage){return .Err(.Authority)}
+ let previous=zero();let before:Option<Vec<u8>>=.None
+ if active is .Some(a){
+   let .Some(w)=old else{return .Err(.Authority)}
+   if !chain_matches(a.marker,w)||a.marker.revision==std.u64.MAX||st.mark.revision!=a.marker.revision+1||
+      st.mark.previous!=a.marker.state_generation||st.before!=.Some(a.state.storage.bytes.clone()){return .Err(.Identity)}
+   previous=sha(a.bytes);before=.Some(a.bytes.clone())
+ }else if old.is_some()||st.before.is_some()||st.mark.revision!=0{return .Err(.Authority)}
+ let objects:Vec<Option<Vec<u8>>>=[];let entries:Vec<Entry>=[];let removes:Vec<u64>=[];let adds:Vec<u64>=[]
+ for i in 0..CHAIN_PAGES{
+   let local:u64=0;let raw:Vec<u8>=[]
+   if active is .Some(a){
+     let .Some(w)=old else{return .Err(.Authority)}
+     let d=batch(w.groups[i],next.groups[i]);let e=a.marker.entries[i];let base=a.pages[i]
+     removes.push(d.remove.len());adds.push(d.add.len())
+     if d.remove.len()==0&&d.add.len()==0{
+       let .Some(exact)=image(next.groups[i],e.revision) else{return .Err(.Row)}
+       if kaspa.persist.encode(base)!=kaspa.persist.encode(exact){return .Err(.Identity)}
+       entries.push(e.clone());objects.push(.None);continue
+     }
+     if e.revision==std.u64.MAX{return .Err(.Bounds)}
+     local=e.revision+1
+     let .Ok(f)=kaspa.journal.encode_frame(base,e.revision,d) else{return .Err(.Journal)}
+     let wal=kaspa.journal.wal_header(base);put(mut wal,f.frame);raw=bundle(base,wal)
+   }else{
+     removes.push(0);adds.push(0)
+     let .Some(base)=image(next.groups[i],0) else{return .Err(.Row)}
+     raw=bundle(base,kaspa.journal.wal_header(base))
+   }
+   let .Some(s)=recover(raw,local) else{return .Err(.Journal)}
+   let .Some(exact)=image(next.groups[i],local) else{return .Err(.Row)}
+   if kaspa.persist.encode(s)!=kaspa.persist.encode(exact){return .Err(.Identity)}
+   entries.push(Entry{revision:local,count:next.groups[i].len(),digest:sha(raw),length:raw.len()})
+   objects.push(.Some(move raw))
+ }
+ let m=ChainMarker{revision:st.mark.revision,row:next.state.receipt.row,source:next.state.source.clone(),state_generation:sha(st.manifest),
+ state_digest:next.state.receipt.digest.clone(),path_hash:next.path_hash.clone(),previous:move previous,highest:next.chain.len()-1,entries:move entries}
+ let bytes=chain_marker_bytes(m)
+ if !(chain_parse(bytes) is .Some){return .Err(.Corrupt)}
+ .Ok(ChainPlan{before:move before,old:old.clone(),next:next.clone(),state:st.clone(),marker:move m,bytes:move bytes,objects:move objects,removes:move removes,adds:move adds})
+}
+pub fn prepare_chain(t:kaspa.full_archive_evidence.Transition,old:ChainWitness,a:ChainActive,next:ChainWitness)->Result<ChainPlan,Error>{
+ if !chain_exact(old)||!chain_exact(next)||!chain_relation(t,old,next)||!chain_matches(a.marker,old){return .Err(.Authority)}
+ let p=prepare_full(t,old.state,a.state,next.state)?
+ chain_build(.Some(old.clone()),.Some(a.clone()),next,p.storage)
+}
+priv fn chain_stage(dir:str,p:ChainPlan)->Result<(),Error> needs {std.sys.Fs}{
+ // Existing UTXO object staging includes immutable KBBIDX64 manifest,
+ // but deliberately DOES NOT publish its legacy active pointer.
+ stage(dir,p.state,p.state.changed)?
+ for i in 0..CHAIN_PAGES{
+   if p.objects[i] is .Some(a){
+     let .Some(f)=path(dir,"chain-page-",p.marker.entries[i].digest) else{return .Err(.Path)}
+     immutable(f,a)?
+   }
+ }
+ let .Some(f)=path(dir,"chain-manifest-",sha(p.bytes)) else{return .Err(.Path)}
+ immutable(f,p.bytes)
+}
+priv fn chain_activate(dir:str,p:ChainPlan)->Result<ChainActive,Error> needs {std.sys.Fs}{
+ chain_stage(dir,p)?
+ let _=chain_load(dir,p.bytes,p.next)?
+ let .Some(f)=pointer(dir) else{return .Err(.Path)}
+ if (try std.sys.Fs.write_durable(f,p.bytes.clone(),std.os.SyncMode.Stable)) is .Err{return .Err(.CommitUnknown)}
+ let .Ok(a)=reopen_chain(dir,p.next) else{return .Err(.CommitUnknown)}
+ if a.bytes!=p.bytes{return .Err(.CommitUnknown)}
+ .Ok(move a)
+}
+pub fn initialize_chain(dir:str,w:ChainWitness)->Result<ChainActive,Error> needs {std.sys.Fs}{
+ if !chain_exact(w){return .Err(.Authority)}
+ let st=initial(w.state.storage)?
+ let p=chain_build(.None,.None,w,st)?
+ let .Some(f)=pointer(dir) else{return .Err(.Path)}
+ let x=try std.sys.Fs.lstat(f)
+ if x is .Ok{
+   let .Ok(a)=reopen_chain(dir,w) else{return .Err(.Existing)}
+   if a.bytes!=p.bytes{return .Err(.Existing)}
+   return .Ok(move a)
+ }
+ if x is .Err(e){if !(e.kind is .NotFound){return .Err(.Missing)}}
+ chain_activate(dir,p)
+}
+pub fn commit_chain(dir:str,p:ChainPlan)->Result<ChainActive,Error> needs {std.sys.Fs}{
+ let .Some(expected)=p.before else{return .Err(.Authority)}
+ let .Some(old)=p.old else{return .Err(.Authority)}
+ let .Some(f)=pointer(dir) else{return .Err(.Path)}
+ let a=read(f,CHAIN_MANIFEST_LEN)?
+ if a==p.bytes{return reopen_chain(dir,p.next)}
+ if a!=expected{return .Err(.Stale)}
+ let _=chain_load(dir,a,old)?
+ chain_activate(dir,p)
+}
+pub fn chain_report(a:ChainActive)->ChainReport{
+ ChainReport{marker:a.marker.clone(),generation:sha(a.bytes),state:full_report(a.state),archive_only:true,current_admission_allowed:false,live_adoption_allowed:false}
+}
+pub fn chain_path(a:ChainActive)->Vec<ChainRef>{a.witness.chain.clone()}
+pub fn chain_hash(a:ChainActive,index:u64)->Option<Vec<u8>>{
+ if index>a.marker.highest{return .None}
+ kaspa.persist.get(a.pages[index/128],chain_key(20,chain_index_bytes(index)))
+}
+pub fn chain_index(a:ChainActive,id:[u8])->Option<u64>{
+ if id.len()!=32{return .None}
+ let x=kaspa.persist.get(a.pages[CHAIN_FORWARD+(id[0]>>2).to_u64()],chain_key(21,id))?
+ if x.len()!=8{return .None};let i=get(x,0,8)
+ if chain_hash(a,i)!=.Some(cp(id)){return .None};.Some(i)
+}
+pub fn chain_highest(a:ChainActive)->Option<u64>{
+ let x=kaspa.persist.get(a.pages[0],[22])?
+ if x.len()!=8{return .None};let n=get(x,0,8);if n!=a.marker.highest{return .None};.Some(n)
+}
+pub fn chain_restored_rows(a:ChainActive)->Result<Vec<kaspa.utxostate.Record>,Error>{full_restore_rows(a.state)}
+pub fn chain_plan_pin(p:ChainPlan)->Vec<u8>{sha(p.bytes)}
+pub fn chain_plan_ops(p:ChainPlan)->[Vec<u64>;2]{[p.removes.clone(),p.adds.clone()]}
+pub fn chain_plan_state_changed(p:ChainPlan)->u64{p.state.changed}
+pub fn chain_plan_marker(p:ChainPlan)->ChainMarker{p.marker.clone()}
+pub fn chain_page_image_pins(a:ChainActive)->Vec<Vec<u8>>{let out:Vec<Vec<u8>>=[];for s in a.pages{out.push(sha(kaspa.persist.encode(s)))};out}
+// A caller that retained a generation pin can detect rollback to an older
+// valid same-tip image; structural reopen alone cannot infer latest age.
+pub fn reopen_chain_expected(dir:str,w:ChainWitness,expected:[u8])->Result<ChainActive,Error> needs {std.sys.Fs}{
+ if expected.len()!=32||expected==zero(){return .Err(.Identity)}
+ let a=reopen_chain(dir,w)?
+ if sha(a.bytes)!=expected{return .Err(.Stale)};.Ok(move a)
+}

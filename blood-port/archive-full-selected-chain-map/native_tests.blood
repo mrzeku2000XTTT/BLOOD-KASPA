@@ -1,0 +1,141 @@
+namespace kaspa.full_archive_joint
+priv fn good(a:kaspa.archive_indexed_disk.ChainActive,step:u64)->bool{
+ let .Some(w)=kaspa.archive_selected_oracle.state_pin(step) else{return false}
+ let .Some(ids)=kaspa.archive_selected_oracle.chain_ids(w.row) else{return false}
+ let .Some(rows)=kaspa.archive_selected_oracle.chain_rows(w.row) else{return false}
+ let .Some(maps)=kaspa.archive_selected_oracle.map_pins(step) else{return false}
+ let .Some(utxo)=kaspa.archive_selected_oracle.utxo_pins(step) else{return false}
+ let r=kaspa.archive_indexed_disk.chain_report(a)
+ if r.marker.revision!=step||r.marker.row!=w.row||r.marker.highest+1!=w.chain_len||r.state.state.id!=w.id||
+    r.state.state.root!=w.root||r.state.state.sequence!=w.sequence||r.state.state.count!=w.count||r.state.generation!=w.utxo_manifest_sha256||
+    r.state.marker.previous!=w.utxo_manifest_previous||r.marker.state_generation!=w.utxo_manifest_sha256||
+    r.generation!=w.joint_generation||r.marker.previous!=w.joint_previous||r.marker.state_digest!=w.state_digest||r.marker.path_hash!=w.path_digest||
+    r.marker.entries.len()!=104||r.state.marker.entries.len()!=64||!r.archive_only||r.current_admission_allowed||r.live_adoption_allowed{return false}
+ let p=kaspa.archive_indexed_disk.chain_path(a)
+ let images=kaspa.archive_indexed_disk.chain_page_image_pins(a)
+ if p.len()!=w.chain_len||p.len()!=ids.len()||p.len()!=rows.len()||images.len()!=maps.len()||
+    kaspa.archive_indexed_disk.chain_highest(a)!=.Some(w.chain_len-1){return false}
+ for i in 0..p.len(){
+    if p[i].id!=ids[i]||p[i].row!=rows[i]||kaspa.archive_indexed_disk.chain_hash(a,i)!=.Some(ids[i].clone())||
+      kaspa.archive_indexed_disk.chain_index(a,ids[i])!=.Some(i){return false}
+ }
+ if kaspa.archive_indexed_disk.chain_hash(a,p.len()).is_some(){return false}
+ for i in 0..104{
+   let m=maps[i];let e=r.marker.entries[i]
+   if m.slot!=i||m.revision!=e.revision||m.count!=e.count||m.object_sha256!=e.digest||m.object_bytes!=e.length||m.image_sha256!=images[i]{return false}
+ }
+ for i in 0..64{
+   let m=utxo[i];let e=r.state.marker.entries[i]
+   if m.slot!=i||m.revision!=e.revision||m.count!=e.count||m.object_sha256!=e.digest||m.object_bytes!=e.length{return false}
+ }
+ true
+}
+priv fn ops(p:kaspa.archive_indexed_disk.ChainPlan,step:u64)->bool{
+ let .Some(m)=kaspa.archive_selected_oracle.map_pins(step) else{return false}
+ let .Some(s)=kaspa.archive_selected_oracle.state_pin(step) else{return false}
+ let x=kaspa.archive_indexed_disk.chain_plan_ops(p)
+ if x[0].len()!=104||x[1].len()!=104||kaspa.archive_indexed_disk.chain_plan_state_changed(p)!=s.changed_utxo_pages.len(){return false}
+ for i in 0..104{if x[0][i]!=m[i].removes||x[1][i]!=m[i].adds{return false}}
+ kaspa.archive_indexed_disk.chain_plan_pin(p)==s.joint_generation
+}
+priv fn own_bytes(x:[u8])->Vec<u8>{let a:Vec<u8>=[];a.push_bytes(x);a}
+priv fn hex_bytes(x:[u8])->Option<str>{
+ let s=std.bytes.Bytes.new();let digits="0123456789abcdef"
+ for b in x{s.push_byte(digits.byte((b>>4).to_u64()));s.push_byte(digits.byte((b&15).to_u64()))}
+ try {.Some(s.to_str()?)} catch {std.Malformed{..}=>.None}
+}
+test "actual archived 692 to 691 to 695 joint map WAL, inverses, stale same-root and page 255 to 256"{
+ provide {std.sys.Host}{
+    let dir=std.test.TempDir.new()?
+    defer std.test.TempDir.close_quiet(move dir)
+    let path=dir.join("archive")?
+    let pointer=dir.join("archive-active.manifest")?
+    let .Some(seed)=kaspa.genesis_bootstrap.bootstrap(.Devnet) else{assert false;return}
+    let .Some(source)=fixture() else{assert false;return}
+    let .Ok(p)=kaspa.archive_full.replay_with_retained(seed,source,[691u64,692,695]) else{assert false;return}
+    assert kaspa.archive_full.retained(p).len()==49&&kaspa.archive_full.peak(p)[0]<=64
+    let .Ok(w692)=kaspa.archive_indexed_disk.bind_chain(p,692) else{assert false;return}
+    let .Ok(w691)=kaspa.archive_indexed_disk.bind_chain(p,691) else{assert false;return}
+    let .Ok(w695)=kaspa.archive_indexed_disk.bind_chain(p,695) else{assert false;return}
+    let .Ok(w802)=kaspa.archive_indexed_disk.bind_chain(p,802) else{assert false;return}
+    assert kaspa.archive_indexed_disk.bind_chain(p,690) is .Err(.Authority)
+    let w=[w692.clone(),w691.clone(),w695.clone(),w802.clone()]
+    let route=kaspa.archive_selected_oracle.route()
+    let which=[0u64,1,2,1,0,3]
+    let .Ok(a)=kaspa.archive_indexed_disk.initialize_chain(path,w692) else{assert false;return}
+    assert good(a,0)
+    let pin0=kaspa.archive_indexed_disk.chain_report(a).generation
+    let .Ok(legacy)=kaspa.archive_indexed_disk.bind_full(p,692) else{assert false;return}
+    let pointer_before=std.sys.Fs.read(pointer)?
+    assert kaspa.archive_indexed_disk.reopen_full(path,legacy) is .Err
+    assert kaspa.archive_indexed_disk.initialize_full(path,legacy) is .Err(.Existing)
+    let pointer_after=std.sys.Fs.read(pointer)?;assert pointer_before.view_of()==pointer_after.view_of()
+    let .Ok(_)=kaspa.archive_indexed_disk.initialize_chain(path,w692) else{assert false;return}
+    // Separate prefix: verified staging failure after underlying UTXO
+    // objects are eligible to stage, but before joint pointer publication.
+    let refused=dir.join("refused")?
+    let .Ok(prior)=kaspa.archive_indexed_disk.initialize_chain(refused,w692) else{assert false;return}
+    let .Some(t_reorg)=kaspa.full_archive_evidence.prove_transition(p,692,691) else{assert false;return}
+    let .Ok(legacy_next)=kaspa.archive_indexed_disk.bind_full(p,691) else{assert false;return}
+    let lgen=kaspa.archive_indexed_disk.chain_report(a).state.generation
+    let .Ok(lold)=kaspa.archive_indexed_disk.reopen_full_generation(path,lgen,legacy) else{assert false;return}
+    let .Ok(lplan)=kaspa.archive_indexed_disk.prepare_full(t_reorg,legacy,lold,legacy_next) else{assert false;return}
+    assert kaspa.archive_indexed_disk.commit_full(path,lplan) is .Err(.Missing)
+    let pointer_again=std.sys.Fs.read(pointer)?;assert pointer_before.view_of()==pointer_again.view_of()
+    let .Ok(blocked)=kaspa.archive_indexed_disk.prepare_chain(t_reorg,w692,prior,w691) else{assert false;return}
+    let op=kaspa.archive_indexed_disk.chain_plan_ops(blocked);let slot:u64=104
+    for i in 0..104{if op[0][i]+op[1][i]>0{slot=i;break}}
+    assert slot<104
+    let bmark=kaspa.archive_indexed_disk.chain_plan_marker(blocked)
+    let .Some(bname)=hex_bytes(bmark.entries[slot].digest) else{assert false;return};let badpath=dir.join("refused-chain-page-${bname}")?
+    std.sys.Fs.write(badpath,[1u8,2,3])?
+    assert kaspa.archive_indexed_disk.commit_chain(refused,blocked) is .Err(.Existing)
+    let .Ok(unmoved)=kaspa.archive_indexed_disk.reopen_chain_expected(refused,w692,pin0) else{assert false;return}
+    assert good(unmoved,0)
+    let .Some(t_direct)=kaspa.full_archive_evidence.prove_transition(p,692,695) else{assert false;return}
+    let .Ok(stale)=kaspa.archive_indexed_disk.prepare_chain(t_direct,w692,a,w695) else{assert false;return}
+    let pins:Vec<Vec<u8>>=[pin0.clone()]
+    for i in 1..route.len(){
+      let old=w[which[i-1]];let next=w[which[i]]
+      let .Some(t)=kaspa.full_archive_evidence.prove_transition(p,route[i-1],route[i]) else{assert false;return}
+      assert kaspa.archive_indexed_disk.prepare_chain(t,old,a,old) is .Err(.Authority)
+      let .Ok(plan)=kaspa.archive_indexed_disk.prepare_chain(t,old,a,next) else{assert false;return}
+      assert ops(plan,i)
+      let .Ok(b)=kaspa.archive_indexed_disk.commit_chain(path,plan) else{assert false;return}
+      assert good(b,i)
+      let now=kaspa.archive_indexed_disk.chain_report(b)
+      let .Ok(retry)=kaspa.archive_indexed_disk.commit_chain(path,plan) else{assert false;return}
+      assert kaspa.archive_indexed_disk.chain_report(retry).generation==now.generation
+      let .Ok(cold)=kaspa.archive_indexed_disk.reopen_chain_expected(path,next,now.generation) else{assert false;return}
+      assert good(cold,i)
+      assert kaspa.archive_indexed_disk.reopen_chain(path,old) is .Err(.Identity)
+      assert kaspa.archive_indexed_disk.reopen_chain_expected(path,next,pins[i-1]) is .Err(.Stale)
+      let .Ok(prior)=kaspa.archive_indexed_disk.reopen_chain_generation(path,pins[i-1],old) else{assert false;return}
+      assert good(prior,i-1)
+      if i==1{
+        let raw=std.sys.Fs.read(pointer)?
+        assert kaspa.archive_indexed_disk.commit_chain(path,stale) is .Err(.Stale)
+        let raw2=std.sys.Fs.read(pointer)?;assert raw.view_of()==raw2.view_of()
+      }
+      if i==2{
+        let .Some(x692)=kaspa.archive_selected_oracle.state_pin(0) else{assert false;return}
+        let .Some(x691)=kaspa.archive_selected_oracle.state_pin(1) else{assert false;return}
+        assert kaspa.archive_indexed_disk.chain_index(b,x692.id).is_none()&&kaspa.archive_indexed_disk.chain_index(b,x691.id)==.Some(233u64)
+        assert kaspa.archive_indexed_disk.chain_highest(b)==.Some(234u64)
+      }
+      pins.push(now.generation.clone());a=move b
+    }
+    let last=kaspa.archive_indexed_disk.chain_report(a)
+    assert last.marker.highest==267&&kaspa.archive_indexed_disk.chain_hash(a,255).is_some()&&kaspa.archive_indexed_disk.chain_hash(a,256).is_some()
+    let .Ok(raw_rows)=kaspa.archive_indexed_disk.chain_restored_rows(a) else{assert false;return}
+    assert raw_rows.len()==last.state.state.count
+    // Corrupt actual page object and verify no valid pointer advances.
+    let .Some(suffix)=hex_bytes(last.marker.entries[2].digest) else{assert false;return};let name=dir.join("archive-chain-page-${suffix}")?
+    let goodbytes=std.sys.Fs.read(name)?;let changed=own_bytes(goodbytes.view_of());changed[16]^=1
+    std.sys.Fs.write(name,changed)?
+    assert kaspa.archive_indexed_disk.reopen_chain(path,w802) is .Err(.Corrupt)
+    std.sys.Fs.write(name,own_bytes(goodbytes.view_of()))?
+    let .Ok(end)=kaspa.archive_indexed_disk.reopen_chain_expected(path,w802,last.generation) else{assert false;return}
+    assert good(end,5)
+ }
+}

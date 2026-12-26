@@ -76,7 +76,15 @@ blood test --engine native
 blood lint
 ```
 
-Use `python3 blood-port/cli-replay/fetch_public_corpus.py` from the repository root to retrieve checksum-pinned public reference fixtures and test-oracle inputs. The Rust opcode source and protobuf files are reference inputs only, never execution dependencies. See [CLI replay instructions](blood-port/cli-replay/README-v0.9.md). For corpus replay, obtain the public `testing/integration/testdata` fixtures from the [pinned upstream repository](https://github.com/kaspanet/rusty-kaspa/tree/2607c4629fe3eddad4e957247c6955358fc96e04). The source-only snapshot omits personal test receipts, compiler caches and compiled artifacts; the unrelated historical test receipt case is excluded. The verified private v0.9 checkpoint passed 494 tests in each of VM and native Linux, including coverage reused across packages. The updated public core passed 332/332 VM and native Linux cases, with zero lint findings. The separately published v0.10 development modules have their own verification and explicit limitations.
+Run `python3 blood-port/cli-replay/fetch_public_corpus.py` to prepare the pinned public fixtures and reference inputs. For offline setup with a local Rusty Kaspa v2.3.0 checkout, use the same checksums and pass the checkout root.
+
+```sh
+python3 blood-port/cli-replay/fetch_public_corpus.py --reference /path/to/rusty-kaspa
+```
+
+Both modes restore the public address codec from `blood-port/core-workspace/address/address.blood` to `blood-port/wallet/address.blood` for the frozen [populated archive RPC stage](blood-port/archive-dynamic-joint-rpc-populated/README.md). The script refuses to overwrite mismatched files. It never needs a wallet or signing keys. Run `python3 blood-port/cli-replay/test_fetch_public_corpus.py` for offline setup regression tests.
+
+The Rust opcode source and protobuf files are reference inputs only, never execution dependencies. See [CLI replay instructions](blood-port/cli-replay/README-v0.9.md). For corpus replay, obtain the public `testing/integration/testdata` fixtures from the [pinned upstream repository](https://github.com/kaspanet/rusty-kaspa/tree/2607c4629fe3eddad4e957247c6955358fc96e04). The source-only snapshot omits personal test receipts, compiler caches and compiled artifacts; the unrelated historical test receipt case is excluded. The verified private v0.9 checkpoint passed 494 tests in each of VM and native Linux, including coverage reused across packages. The updated public core passed 332/332 VM and native Linux cases, with zero lint findings. The separately published v0.10 development modules have their own verification and explicit limitations.
 
 ## Current v0.10 development modules
 

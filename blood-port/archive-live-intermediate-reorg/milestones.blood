@@ -1,0 +1,140 @@
+// Scope4: original verified archival IBD milestone state sequence.
+// Reuse existing native 16-shard immutable redo/checkpoint primitives.
+// No arbitrary target rows, external source or current-state capability.
+namespace kaspa.archive_shards
+pub struct MilestonePath{
+ pub row:u64,pub pin:Vec<u8>,pub common:u64,pub removed:Vec<u64>,pub added:Vec<u64>,pub local_complement:bool
+}
+pub struct VirtualMilestones{
+ priv witnesses:Vec<Witness>,priv plans:Vec<Plan>,priv checkpoint_pins:Vec<Vec<u8>>,priv paths:Vec<MilestonePath>,priv receipt:Vec<u8>
+}
+pub struct MilestoneStatus{pub physical:IbdStatus,pub path:MilestonePath}
+pub struct VirtualMilestoneCurrent{priv impossible:Vec<u8>}
+priv fn milestone_route()->Vec<u64>{[206,256,257,319,320]}
+priv fn milestone_path_pin(h:kaspa.archive_history.History,chain:[u64])->Option<Vec<u8>>{
+ if chain.len()==0||chain[0]!=0{return .None}
+ let b=cp(b"KBVMAP01");le(mut b,chain.len(),8)
+ for i in 0..chain.len(){
+  let row=chain[i];let r=kaspa.archive_history.block(h,row)?
+  if r.id.len()!=32||r.row!=row||(i>0&&r.selected_row!=.Some(chain[i-1])){return .None}
+  le(mut b,row,8);put(mut b,r.id)
+ };.Some(sha(b))
+}
+priv fn milestone_path(row:u64,pin:Vec<u8>,prior:[u64],next:[u64])->Option<MilestonePath>{
+ if next.len()==0||next[next.len()-1]!=row{return .None}
+ if prior.len()==0{return .Some(MilestonePath{row:row,pin:pin.clone(),common:row,removed:[],added:[],local_complement:false})}
+ let j:u64=0;let bound=if prior.len()<next.len(){prior.len()}else{next.len()}
+ while j<bound&&prior[j]==next[j]{j+=1}
+ if j==0{return .None}
+ let del:Vec<u64>=[];let add:Vec<u64>=[]
+ for i in 0..prior.len()-j{del.push(prior[prior.len()-1-i])}
+ for i in j..next.len(){add.push(next[i])}
+ if row==257&&(prior[prior.len()-1]!=256||prior[j-1]!=241||del!=[256u64,253,250,247,243]||add!=[246u64,249,252,254,257]){return .None}
+ if row==320&&(prior[prior.len()-1]!=319||prior[j-1]!=316||del!=[319u64]||add!=[320u64]){return .None}
+ .Some(MilestonePath{row:row,pin:pin.clone(),common:prior[j-1],removed:move del,added:move add,local_complement:row==319})
+}
+// Sole issuer of scope4 archive witnesses. Prior verified original Proof
+// internally seals complete actual low snapshot, body source and high
+// state. No caller supplies a row table, root, selected path or validity.
+pub fn virtual_milestones(p:kaspa.archive_ibd_gate.Proof,base:IbdRange)->Result<VirtualMilestones,Error>{
+ let r=kaspa.archive_ibd_gate.report(p)
+ if !r.archival_reference_evidence_complete||!r.reconstructed_from_received_bodies||!r.skip_pow_archive||
+ r.actual_current_history_authenticated||r.current_admission_allowed||r.active_state_write_allowed||
+ r.application_events!=139||r.received_rows!=115||r.low_count!=198||r.high_count!=422||
+ r.receipt!=base.receipt||r.low_snapshot_pin!=base.low_pin||r.high_checkpoint_pin!=base.high_pin||
+ base.low.scope!=3||base.high.scope!=3||base.low.id!=r.low_id||base.high.id!=r.high_id||
+ base.low.root!=r.low_root||base.high.root!=r.high_root{return .Err(.Authority)}
+ let h=kaspa.archive_ibd_gate.verified_history(p)
+ if !(kaspa.archive_history.proof_scope(h) is .CustomArchiveSkipPowOnly)||kaspa.archive_history.count(h)!=321{return .Err(.Authority)}
+ let lo=kaspa.archive_ibd_gate.verified_low(p);let l=kaspa.archive_pruning_body.summary(lo)
+ if l.point!=206||l.id!=r.low_id||l.root!=r.low_root||l.sequence!=r.low_sequence||l.digest!=r.low_snapshot_pin||
+ l.source!=r.source_pin||l.network_adoption_allowed||!l.skip_pow{return .Err(.Authority)}
+ let route=milestone_route();let witnesses:Vec<Witness>=[];let pins:Vec<Vec<u8>>=[];let paths:Vec<MilestonePath>=[]
+ let prev:Vec<u64>=[]
+ for i in 0..route.len(){
+  let row=route[i];let .Some(b)=kaspa.archive_history.block(h,row) else{return .Err(.Authority)}
+  let .Some(chain)=kaspa.archive_history.selected_chain(h,row) else{return .Err(.Authority)}
+  let .Some(path_pin)=milestone_path_pin(h,chain) else{return .Err(.Authority)}
+  let .Some(path)=milestone_path(row,path_pin,prev,chain) else{return .Err(.Authority)}
+  if row!=206&&!chain.contains(206){return .Err(.Authority)}
+  let rec:Vec<kaspa.utxostate.Record>=[];let pin:Vec<u8>=[]
+  if i==0{
+   if b.id!=l.id||b.utxo_root!=l.root||b.sequence!=l.sequence{return .Err(.Authority)}
+   rec=kaspa.archive_pruning_body.rows(lo);pin=l.digest.clone()
+  }else{
+   let .Ok(c)=kaspa.archive_history.checkpoint(h,row) else{return .Err(.Authority)}
+   let bb=kaspa.archive_history.checkpoint_block(c)
+   if bb.id!=b.id||bb.utxo_root!=b.utxo_root||bb.sequence!=b.sequence||!bb.complete_state_available{return .Err(.Authority)}
+   rec=kaspa.archive_history.checkpoint_rows(c);pin=kaspa.archive_history.checkpoint_id(c)
+   if i==4&&(b.id!=r.high_id||b.utxo_root!=r.high_root||b.sequence!=r.high_sequence||pin!=r.high_checkpoint_pin){return .Err(.Authority)}
+  }
+  let counts=[198u64,292,295,421,422]
+  if rec.len()!=counts[i]||pin.len()!=32{return .Err(.Root)}
+  let w=seal(4,row,b.id,b.utxo_root,b.sequence,rec)?
+  witnesses.push(w);pins.push(pin);paths.push(path);prev=chain
+ }
+ let plans:Vec<Plan>=[]
+ for i in 0..witnesses.len(){
+  let p0=if i==0{initial(witnesses[i])?}else{make(.Some(witnesses[i-1].clone()),.Some(plans[i-1].manifest.clone()),witnesses[i])?}
+  if p0.mark.scope!=4||p0.mark.row!=route[i]||p0.mark.revision!=i{return .Err(.Authority)}
+  plans.push(p0)
+ }
+ .Ok(VirtualMilestones{witnesses:move witnesses,plans:move plans,checkpoint_pins:move pins,paths:move paths,receipt:r.receipt.clone()})
+}
+priv fn milestone_disk(m:VirtualMilestones,a:Active,rev:u64)->Result<MilestoneStatus,Error>{
+ if rev>=m.plans.len()||a.marker.scope!=4||a.marker.revision!=rev||a.bytes!=m.plans[rev].manifest{return .Err(.Identity)}
+ let w=m.witnesses[rev];if !bind(a.marker,w){return .Err(.Identity)}
+ let acc=kaspa.utxocommitment.empty();let count:u64=0;let images:Vec<Vec<u8>>=[]
+ for i in 0..SHARDS{
+  let state=a.states[i];let want=w.groups[i]
+  if kaspa.persist.count(state)!=want.len(){return .Err(.Corrupt)}
+  images.push(sha(kaspa.persist.encode(state)))
+  for expected in want{
+   let .Some(value)=kaspa.persist.get(state,expected.key) else{return .Err(.Missing)}
+   if value!=expected.value{return .Err(.Identity)}
+   let .Some(row)=logical(kaspa.persist.Row{key:expected.key.clone(),value:move value}) else{return .Err(.Row)}
+   let .Some(next)=kaspa.utxocommitment.insert_utxo(acc,row) else{return .Err(.Root)}
+   acc=move next;count+=1
+  }
+ }
+ let .Some(root)=kaspa.utxocommitment.finalize(acc) else{return .Err(.Root)}
+ if root!=w.root||count!=w.count||images!=plan_image_digests(m.plans[rev]){return .Err(.Root)}
+ .Ok(MilestoneStatus{path:m.paths[rev].clone(),physical:IbdStatus{marker:a.marker.clone(),digest:active_digest(a),proof_receipt:m.receipt.clone(),checkpoint_pin:m.checkpoint_pins[rev].clone(),
+ verified_disk_root:root,canonical_rows:count,image_digests:images,archival_only:true,current_admission_allowed:false,active_current_state_write_allowed:false}})
+}
+// Full prefix cold recovery: every exact immutable manifest, each shard
+// and full native root confirmed for each committed generation, not merely
+// the active pointer and its immediate predecessor.
+pub fn milestone_reopen(prefix:str,m:VirtualMilestones)->Result<Vec<MilestoneStatus>,Error> needs {std.sys.Fs}{
+ let .Some(ptr)=pointer(prefix) else{return .Err(.Path)}
+ let st=try std.sys.Fs.lstat(ptr)
+ if st is .Err(e){if e.kind is .NotFound{return .Ok([])};return .Err(.Missing)}
+ let raw=read(ptr,MANIFEST_LEN)?
+ let .Some(mark)=parse(raw) else{return .Err(.Corrupt)}
+ if mark.scope!=4||mark.revision>=m.plans.len()||raw!=m.plans[mark.revision].manifest{return .Err(.Identity)}
+ let out:Vec<MilestoneStatus>=[]
+ for i in 0..mark.revision+1{
+  let a=load(prefix,m.plans[i].manifest,m.witnesses[i])?
+  out.push(milestone_disk(m,a,i)?)
+ };.Ok(out)
+}
+pub fn milestone_seed(prefix:str,m:VirtualMilestones)->Result<MilestoneStatus,Error> needs {std.sys.Fs}{
+ let a=initialize(prefix,m.plans[0],m.witnesses[0])?
+ milestone_disk(m,a,0)
+}
+pub fn milestone_commit(prefix:str,m:VirtualMilestones,rev:u64)->Result<MilestoneStatus,Error> needs {std.sys.Fs}{
+ if rev==0||rev>=m.plans.len(){return .Err(.Bounds)}
+ let a=commit(prefix,m.plans[rev],m.witnesses[rev-1],m.witnesses[rev])?
+ milestone_disk(m,a,rev)
+}
+// Controlled lab barrier, not a separate writer. Only immutable first two
+// g2 redo objects are durably staged; active g1 is verified unchanged.
+pub fn milestone_stage_reorg(prefix:str,m:VirtualMilestones)->Result<MilestoneStatus,Error> needs {std.sys.Fs}{
+ let before=milestone_reopen(prefix,m)?
+ if before.len()!=2||before[1].physical.marker.row!=256{return .Err(.Stale)}
+ stage(prefix,m.plans[2],2)?
+ let after=milestone_reopen(prefix,m)?
+ if after.len()!=2||after[1].physical.digest!=before[1].physical.digest{return .Err(.Stale)}
+ .Ok(after[1].clone())
+}
+pub fn milestone_request_current(_m:VirtualMilestones)->Result<VirtualMilestoneCurrent,Error>{.Err(.Authority)}

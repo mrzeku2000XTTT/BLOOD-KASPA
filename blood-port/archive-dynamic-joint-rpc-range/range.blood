@@ -1,0 +1,138 @@
+// Bounded ORIGINAL archive GetBlocks range. Mirrors pinned Rust
+// get_blocks_call / antipast_hashes_between, with explicit archive coverage
+// tips, NOT actual current virtual state or pruning/status authority.
+namespace kaspa.archive_dynamic
+priv const RANGE_MERGE:u64=64
+priv const RANGE_BUDGET:u64=65
+priv struct RangeRank{row:u64,work:Vec<u8>,id:Vec<u8>}
+priv struct RangeRow{rank:RangeRank,parents:Vec<u64>,selected:Option<u64>,merge:Vec<u64>}
+priv struct ArchiveRange{priv rows:Vec<RangeRow>,priv past:Vec<Vec<bool>>,priv chain:Vec<u64>,priv tip:u64,priv tips:Vec<u64>,priv anticone:Vec<u64>}
+priv struct RangePage{rows:Vec<u64>,highest:u64,terminal:bool,tail:u64}
+priv struct RangeOp{low:Option<Vec<u8>>,blocks:bool,transactions:bool}
+priv fn range_rank(a:RangeRank,b:RangeRank)->std.Ordering{
+ for i in 0..24{if a.work[i]<b.work[i]{return .Less};if a.work[i]>b.work[i]{return .Greater}}
+ for i in 0..32{if a.id[i]<b.id[i]{return .Less};if a.id[i]>b.id[i]{return .Greater}}
+ .Equal
+}
+priv fn range_find(rows:[RangeRow],id:[u8])->Option<u64>{if id.len()!=32{return .None};for r in rows{if r.rank.id==id{return .Some(r.rank.row)}};.None}
+priv fn range_anticone(rows:[RangeRow],past:[Vec<bool>],tip:u64,tips:[u64])->Option<Vec<u64>>{
+ if tip>=rows.len()||past.len()!=rows.len(){return .None}
+ let seen=Vec.filled(rows.len(),false);let queue:Vec<u64>=[];let out:Vec<u64>=[]
+ for i in tips{if i>=rows.len()||seen[i]{return .None};seen[i]=true;queue.push(i)}
+ if !seen[tip]{return .None};let pos:u64=0
+ // traversal_manager.rs antipast_traversal with return_anticone_only=true
+ while pos<queue.len(){let current=queue[pos];pos+=1;if past[tip][current]{continue}
+  if !past[current][tip]{out.push(current)}
+  for p in rows[current].parents{if !seen[p]{seen[p]=true;queue.push(p)}}
+ }
+ // Complete bounded original prefix: every row is sink ancestor OR
+ // reachable from an explicitly scoped terminal tip and in its anticone.
+ for i in 0..rows.len(){if out.contains(i)==past[tip][i]{return .None}}
+ .Some(move out)
+}
+priv fn range_open(v:QView)->Result<ArchiveRange,QError>{
+ let st=kaspa.dynamic_store.joint_view_status(v.joint);let tip=st.marker.row
+ if tip!=211&&tip!=320{return .Err(.Identity)};if !st.archival_only||st.current_admission_allowed||kaspa.archive_history.count(v.history)!=321{return .Err(.Identity)}
+ let n=tip+1;let rows:Vec<RangeRow>=[];let past:Vec<Vec<bool>>=[];let live=Vec.filled(n,false)
+ for i in 0..n{
+  let .Some(b)=kaspa.archive_history.block(v.history,i) else{return .Err(.Identity)}
+  if b.row!=i||b.id.len()!=32||b.blue_work_be.len()!=24||range_find(rows,b.id).is_some()||!kaspa.header.matches_preimage_hash(b.header_preimage,b.id){return .Err(.Identity)}
+  let parents:Vec<u64>=[];let bits=Vec.filled(n,false);bits[i]=true
+  for id in b.direct_parents{let .Some(p)=range_find(rows,id) else{return .Err(.Identity)};if p>=i||parents.contains(p){return .Err(.Identity)};parents.push(p);live[p]=false;for x in 0..i{bits[x]=bits[x]||past[p][x]}}
+  let merged:Vec<u64>=[]
+  if i==0{if parents.len()!=0||b.selected_row.is_some(){return .Err(.Identity)}}
+  else{
+   let .Some(sp)=b.selected_row else{return .Err(.Identity)}
+   if !parents.contains(sp)||b.selected_id!=.Some(rows[sp].rank.id.clone()){return .Err(.Identity)}
+   merged.push(sp);let work:Vec<RangeRank>=[]
+   for j in 0..i{if bits[j]&&!past[sp][j]{work.push(rows[j].rank.clone())}}
+   work.sort_by(range_rank);for r in work{merged.push(r.row)}
+   if merged.len()>RANGE_MERGE{return .Err(.Bounds)}
+  }
+  if b.merge_rows is .Some(m){if m!=merged{return .Err(.Identity)}}
+  live[i]=true;rows.push(RangeRow{rank:RangeRank{row:i,work:b.blue_work_be.clone(),id:b.id.clone()},parents:move parents,selected:b.selected_row,merge:move merged});past.push(bits)
+ }
+ let chain:Vec<u64>=[];if st.marker.highest>=n{return .Err(.Identity)}
+ for k in 0..st.marker.highest+1{
+  let .Some(id)=kaspa.dynamic_store.joint_by_height(v.joint,k) else{return .Err(.Identity)}
+  let .Some(r)=range_find(rows,id) else{return .Err(.Identity)}
+  if kaspa.dynamic_store.joint_by_id(v.joint,id)!=.Some(k)||(k==0&&r!=0)||(k>0&&rows[r].selected!=.Some(chain[k-1]))||chain.contains(r){return .Err(.Identity)}
+  chain.push(r)
+ }
+ if chain[chain.len()-1]!=tip||kaspa.archive_history.selected_chain(v.history,tip)!=.Some(chain.clone()){return .Err(.Identity)}
+ // Scope-specific complete original prefix graph tips, deterministic
+ // selected sink then descending work/raw-hash. These are explicit BFS
+ // coverage inputs, NOT a forged actual Rust current virtual parent set.
+ let ranked:Vec<RangeRank>=[];for i in 0..n{if live[i]{ranked.push(rows[i].rank.clone())}}
+ ranked.sort_by(range_rank);if ranked.len()==0||ranked[ranked.len()-1].row!=tip{return .Err(.Identity)}
+ let tips:Vec<u64>=[];for k in 0..ranked.len(){tips.push(ranked[ranked.len()-1-k].row)}
+ let .Some(a)=range_anticone(rows,past,tip,tips) else{return .Err(.Identity)}
+ .Ok(ArchiveRange{rows:move rows,past:move past,chain:move chain,tip:tip,tips:move tips,anticone:move a})
+}
+// Rust sync/mod.rs: whole unfiltered mergeset length compared with budget
+// before filtering original low DAG past, include highest reached once.
+priv fn range_page(g:ArchiveRange,low:u64)->Result<RangePage,QError>{
+ if low>=g.rows.len(){return .Err(.Identity)}
+ let common=low;let common_idx:Option<u64>=.None
+ for _ in 0..g.rows.len(){
+  for i in 0..g.chain.len(){if g.chain[i]==common{common_idx=.Some(i);break}}
+  if common_idx.is_some(){break}
+  let .Some(p)=g.rows[common].selected else{return .Err(.Identity)};if p>=common{return .Err(.Identity)};common=p
+ }
+ let .Some(ci)=common_idx else{return .Err(.Identity)}
+ let high=common;let blocks:Vec<u64>=[]
+ for k in ci+1..g.chain.len(){let cur=g.chain[k];let m=g.rows[cur].merge
+  if blocks.len()+m.len()>RANGE_BUDGET{break}
+  for r in m{if !g.past[low][r]{if blocks.contains(r){return .Err(.Identity)};blocks.push(r)}}
+  high=cur
+ }
+ if high!=common{if blocks.contains(high){return .Err(.Identity)};blocks.push(high)}
+ let result:Vec<u64>=[low];for r in blocks{if result.contains(r){return .Err(.Identity)};result.push(r)}
+ let tail:u64=0
+ if high==g.tip{for r in g.anticone{if !result.contains(r){result.push(r);tail+=1}}}
+ if result.len()>RANGE_BUDGET+2+g.anticone.len()||result.len()>g.rows.len()||(high!=g.tip&&high==common){return .Err(.Bounds)}
+ .Ok(RangePage{rows:move result,highest:high,terminal:high==g.tip,tail:tail})
+}
+priv fn range_op(raw:[u8])->Option<RangeOp>{
+ let p:u64=0;let seen:u64=0;let low:Option<Vec<u8>>=.None;let blocks=false;let transactions=false
+ while p<raw.len(){let k=qvar(raw,p)?;let v=qvar(raw,k.end)?;p=v.end
+  if k.n==10{if seen&1!=0||v.n>raw.len()-p{return .None};seen=seen|1;if v.n!=0{low=.Some(qhash(raw[p..p+v.n])?)};p+=v.n}
+  else if k.n==16{if seen&2!=0||v.n>1{return .None};seen=seen|2;blocks=v.n==1}
+  else if k.n==24{if seen&4!=0||v.n>1{return .None};seen=seen|4;transactions=v.n==1}
+  else{return .None}
+ }
+ .Some(RangeOp{low:move low,blocks:blocks,transactions:transactions})
+}
+priv fn qproject(b:kaspa.archive_history.Block,full:bool)->Result<Vec<u8>,QBodyError>{
+ let .Some(header)=qheader(b) else{return .Err(.Identity)}
+ let block:Vec<u8>=[];qbytes(mut block,1,header)
+ if full{let txs=qbody_block(b,b.body_wire)?;for tx in txs{if block.len()+tx.len()+10>QUERY_LIMIT{return .Err(.Bounds)};qbytes(mut block,2,tx)}}
+ .Ok(move block)
+}
+priv fn qblocks(v:QView,r:QReq)->Result<Vec<u8>,QError>{
+ let .Some(op)=range_op(r.payload) else{return .Err(.Malformed)}
+ if !op.blocks&&op.transactions{return .Ok(qfailure(r,"If includeTransactions is set, then includeBlockVerboseData must be set as well."))}
+ let g=range_open(v)?;let low:u64=0
+ if op.low is .Some(id){
+  let .Some(b)=kaspa.archive_history.by_id(v.history,id) else{return .Ok(qfailure(r,"block not found in bounded archive"))}
+  if b.row>g.tip{return .Ok(qfailure(r,"low block outside active archival coverage"))}
+  let .Some(i)=range_find(g.rows,id) else{return .Err(.Identity)};if i!=b.row{return .Err(.Identity)};low=i
+ }
+ let page=range_page(g,low)?;let body:Vec<u8>=[]
+ if op.blocks{
+  for row in page.rows{
+   let .Some(b)=kaspa.archive_history.block(v.history,row) else{return .Err(.Identity)}
+   let block=match qproject(b,op.transactions){
+    .Ok(items)=>items.clone(),.Err(.Missing)=>{return .Ok(qfailure(r,"full body unavailable in bounded archive"))},.Err(.Unsupported)=>{return .Ok(qfailure(r,"archival body version or covenant projection unsupported"))},.Err(.Identity)=>{return .Err(.Identity)},.Err(.Bounds)=>{return .Err(.Bounds)}
+   }
+   if body.len()+block.len()+10>QUERY_LIMIT{return .Err(.Bounds)};qbytes(mut body,3,block)
+  }
+ }
+ for row in page.rows{if body.len()+74>QUERY_LIMIT{return .Err(.Bounds)};qtext(mut body,4,hex(g.rows[row].rank.id))}
+ .Ok(qwrap(r,body))
+}
+test "archival GetBlocks canonical request parser"{
+ let .Some(defaults)=range_op([]) else{assert false;return};assert defaults.low.is_none()&&!defaults.blocks&&!defaults.transactions
+ let .Some(m)=range_op([10,0,16,1,24,1]) else{assert false;return};assert m.low.is_none()&&m.blocks&&m.transactions
+ assert range_op([16,1,16,0]).is_none();assert range_op([24,2]).is_none();assert range_op([10,1,97]).is_none();assert range_op([10,0,10,0]).is_none();assert range_op([32,1]).is_none()
+}

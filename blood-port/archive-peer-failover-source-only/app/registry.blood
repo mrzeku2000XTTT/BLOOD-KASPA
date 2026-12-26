@@ -1,0 +1,63 @@
+namespace kaspa.archive_dynamic
+@derive(Copy,Eq) priv enum RegisterError{Busy,DuplicateAddress,DuplicateIdentity,Bounds}
+priv struct PeerEntry{port:u16,id:Vec<u8>,nonce:u64,retired:bool}
+priv struct Registry{entries:Vec<PeerEntry>=[],active:Option<u64>=.None}
+priv fn register(mut r:Registry,p:u16,id:[u8],nonce:u64)->Result<(),RegisterError>{
+ if r.active.is_some(){return .Err(.Busy)}
+ if p<1024||id.len()!=16||nonce==0||r.entries.len()>=2{return .Err(.Bounds)}
+ for e in r.entries{if e.port==p{return .Err(.DuplicateAddress)};if e.id==id||e.nonce==nonce{return .Err(.DuplicateIdentity)}}
+ r.entries.push(PeerEntry{port:p,id:cp(id),nonce:nonce,retired:false});r.active=.Some(r.entries.len()-1);.Ok(())
+}
+priv fn release_peer(mut r:Registry,p:u16,retire:bool)->bool{
+ let .Some(i)=r.active else{return true};if r.entries[i].port!=p{return false};r.entries[i].retired=retire;r.active=.None;true
+}
+priv fn registry_label(e:RegisterError)->str{match e{.Busy=>"Busy",.DuplicateAddress=>"DuplicateAddress",.DuplicateIdentity=>"DuplicateIdentity",.Bounds=>"Bounds"}}
+priv fn failover_handshake(mut ch:grpc.Channel,tx:grpc.CallSender,rx:grpc.CallReceiver,mut c:Transient)->Option<Vec<u8>> needs {std.sys.Net,std.sys.Poll,std.sys.Clock} fails {grpc.Status}{
+ let .Some(v)=kaspa.archive_on_demand.version(false,std.sys.Clock.wall().ns/1000000) else{return .None};grpc.Channel.send(mut ch,tx,v)?;let vv=false;let aa=false;let id:Vec<u8>=[]
+ for i in 0..2{let .Some(m)=kaspa.peerhandshake.decode_message(recv(mut ch,rx)?) else{return .None}
+  if m is .Version(r){if vv||!kaspa.archive_on_demand.failover_gate(r){return .None};id=r.peer_id.clone();vv=true;grpc.Channel.send(mut ch,tx,kaspa.peerhandshake.encode_verack())?}
+  else if m is .Verack{if aa{return .None};aa=true}else{return .None}
+ }
+ if !vv||!aa||!(kaspa.peerhandshake.decode_message(recv(mut ch,rx)?) is .Some(.Ready)){return .None};grpc.Channel.send(mut ch,tx,kaspa.peerhandshake.encode_ready())?
+ let .Some(q)=kaspa.p2pcodec.decode_keepalive(recv(mut ch,rx)?) else{return .None};if q.pong||!accept_challenge(mut c,q.nonce){return .None};grpc.Channel.send(mut ch,tx,kaspa.archive_on_demand.ping(true,q.nonce))?;.Some(id)
+}
+priv fn failover_run(mut m:kaspa.peer_addresses.Manager,path:str,mode:str)->u8 needs {std.sys.Fs,std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Random,http.HostLookup,std.sys.Stdio,std.sys.Process} fails {std.sys.IoError}{
+ if kaspa.peer_addresses.report(m).candidates!=2{return 2}
+ let .Ok(raw)=try std.sys.Fs.read_regular_bounded_nofollow(path,MAX_SOURCE) else{return 2};let .Ok(l)=open_local(raw.view_of()) else{return 2};let z=local_report(l)
+ mark("LOCAL PREFIX count=${z.count} point=${hex(z.point)} tip=${hex(z.tip)} root=${hex(z.root)} sequence=${hex(z.sequence)} source=${hex(z.source)} archivalOnly=true currentAdmission=false\n")?
+ let c=Transient{};let peers=Registry{};let previous:u16=0
+ for i in 0..2{
+  let .Some(p)=kaspa.peer_addresses.choose(mut m) else{return 2};if p==previous||kaspa.peer_addresses.choose(mut m).is_some(){return 2}
+  mark("FAILOVER SELECT attempt=${i+1} port=${p} activeCapacity=1 duplicateChooseRefused=true metadataOnly=true\n")?
+  let ch:grpc.Channel=try{let cfg=grpc.ChannelConfig.cleartext("127.0.0.1",p)?.with_private_ips().with_connect_timeout_ms(3000).with_default_timeout_ms(60000).with_envelope_limits(grpc.EnvelopeLimits{max_send_message_bytes:kaspa.archive_on_demand.LIMIT,max_recv_message_bytes:kaspa.archive_on_demand.LIMIT}).with_queue_limits(128,4194304);grpc.Channel.open(move cfg)?}catch{e=>{std.sys.Stdio.eprintln("failover channel: ${e.message}");return 2}}
+  let result=try{reconnect_exchange(mut ch,l,mut c,mut peers,p)?}catch{grpc.Status{message,..}=>{std.sys.Stdio.eprintln("failover transport: ${message}");.Refused(.Terminal)},_=>{std.sys.Stdio.eprintln("failover local I/O");.Refused(.Terminal)}};grpc.Channel.close(move ch)
+  if !release_peer(mut peers,p,result!=.Complete){return 2};let out=if result is .Complete{kaspa.peer_addresses.Outcome.Complete}else if result is .Interrupted{kaspa.peer_addresses.Outcome.Unavailable}else{kaspa.peer_addresses.Outcome.Rejected}
+  if !kaspa.peer_addresses.note(mut m,p,out){return 2}
+  if i==0{
+   if result!=.Interrupted||c.blocks.len()==0||!kaspa.peer_addresses.retire_failed(mut m,p){return 2};previous=p
+   mark("FAILOVER RETIRED port=${p} retained=${c.blocks.len()} nextRoute=${c.next_route} currentAdmission=false\n")?;continue
+  }
+  let q=kaspa.peer_addresses.report(m)
+  mark("FAILOVER MANAGER attempts=${q.attempts} failures=${q.failures} retired=${q.retired} completed=${q.completed} registered=${peers.entries.len()} active=0 candidateAuthority=false\n")?
+  if result is .Complete{
+   if mode!="full"||peers.entries.len()!=2{return 1};let .Ok(a)=finish_transient(c) else{return 1};let r=report(a)
+   mark("FAILOVER ACQUIRED point=${hex(r.point)} known=${hex(r.known)} high=${hex(r.high)} scoreAnchor=${hex(r.score_anchor)} zoom=${r.zoom} scoreHashes=${r.score_hashes} headers=${r.headers} localEcho=${r.local_echo} missing=${r.missing} bodies=${r.bodies} transactions=${r.transactions} batches=${r.batches} graph=${hex(r.graph_pin)} body=${hex(r.body_pin)} currentAdmission=false archiveStateApplied=false PID ${std.sys.Process.pid()}\n")?;return 0
+  }
+  let ok=(mode=="wrong-network"&&result==.Refused(.Terminal))||(mode=="duplicate-identity"&&result==.Refused(.Malformed))||(mode=="stale-range"&&result==.Refused(.Graph))
+  if !ok{return 1};mark("FAILOVER REFUSED mode=${mode} retained=${c.blocks.len()} candidate=false currentAdmission=false PID ${std.sys.Process.pid()}\n")?;return 0
+ };1
+}
+priv fn failover_main()->u8 needs {std.sys.Env,std.sys.Fs,std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Random,http.HostLookup,std.sys.Stdio,std.sys.Process} fails {std.sys.IoError}{
+ let .Some(p)=std.sys.Env.arg(0) else{return 3};let .Some(path)=std.sys.Env.arg(1) else{return 3};let .Some(mode)=std.sys.Env.arg(2) else{return 3};if std.sys.Env.arg(3).is_some(){return 3};let .Some(seed)=kaspa.peer_addresses.parse_port(p) else{return 3}
+ let x=discover(seed,11)
+ if x is .Err(.Duplicate){if mode!="duplicate-address"{return 1};mark("FAILOVER DISCOVERY REFUSED DuplicateAddress archiveDial=false candidateAuthority=false\n")?;return 0}
+ let .Ok(m)=x else{return 1};if mode!="full"&&mode!="wrong-network"&&mode!="duplicate-identity"&&mode!="stale-range"{return 1}
+ let r=kaspa.peer_addresses.report(m);mark("FAILOVER DISCOVERED seed=${seed} candidates=${r.candidates} response=${hex(r.response_pin)} candidateAuthority=false\n")?
+ failover_run(mut m,path,mode)?
+}
+pub fn main()->u8 needs {std.sys.Env}{provide{http.LiteralLookup,std.sys.Host}{try{failover_main()?}catch{e=>{std.sys.Stdio.eprintln("failover requester: $e");1}}}}
+test "bounded exact peer registration refuses busy duplicate address identity and overflow"{
+ let r=Registry{};let a=Vec.filled(16,232u8);let b=Vec.filled(16,233u8);assert register(mut r,41001,a,594)is .Ok(());assert register(mut r,41002,b,694)is .Err(.Busy)
+ assert release_peer(mut r,41001,true);assert register(mut r,41001,b,694)is .Err(.DuplicateAddress);assert register(mut r,41002,a,694)is .Err(.DuplicateIdentity);assert register(mut r,41002,b,694)is .Ok(())
+ assert release_peer(mut r,41002,false);assert register(mut r,41003,Vec.filled(16,6u8),700)is .Err(.Bounds)
+}

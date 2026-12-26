@@ -93,6 +93,7 @@ On every relevant assignment: map exact source feature and network-specific acti
 - Prepared, not scored: every staged revision-0 shard replay parses as a complete row image with the child descriptor's row count. Native 81/81. The VM still refuses that host test. This is not the append commit. See `../next-tn10-nonzero-append-image/README.md`.
 - Prepared, not scored: each staged parent revision-0 shard parses to the parent descriptor's row count, and those rows equal the child before-image. Native 81/81. The VM still refuses that host test. This is not the append commit. See `../next-tn10-nonzero-append-image/README.md`.
 - Prepared, not scored: the staged row 691 and row 695 manifests name their block ids, utxo roots, and declared sequence fields. The sequence bytes are not authenticated. The VM binding check names the same fields. Native 81/81. The VM still refuses the host test. This is not the append commit. See `../next-tn10-nonzero-append-image/README.md`.
+- Prepared, not scored: the last 32 bytes of each staged manifest are the SHA-256 of its first 3104 bytes. The VM binding check requires the same trailer. Native 81/81. The VM still refuses the host test. This is not the append commit. See `../next-tn10-nonzero-append-image/README.md`.
 - Main remains owner-controlled. No real funds or mainnet testing without separate scope.
 
 This register does not change the protocol or assign completion to Rust-backed wrappers. Read it alongside `../NORTH_STAR.md`.

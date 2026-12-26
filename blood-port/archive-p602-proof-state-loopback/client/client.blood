@@ -1,0 +1,74 @@
+namespace kaspa.archive_p602_client
+priv fn read(path:str)->Option<Vec<u8>> needs {std.sys.Fs}{
+    if path.len()==0||path.len()>2048{return .None};let .Ok(x)=try std.sys.Fs.read_regular_bounded_nofollow(path,kaspa.archive_p602_bundle.MAX_SOURCE) else{return .None}
+    let a:Vec<u8>=[];a.push_bytes(x.view_of());.Some(move a)
+}
+priv fn mark(s:str) needs {std.sys.Stdio} fails {std.sys.IoError}{std.sys.Stdio.write_out(s)?}
+priv fn hex(a:[u8])->str{let b=std.text.Builder.new();for x in a{b.push_hex(x.to_u64(),2,.Lower)};b.finish()}
+priv fn now()->u64 needs {std.sys.Clock}{std.sys.Clock.now()/1000000}
+priv fn recv(mut ch:grpc.Channel,rx:grpc.CallReceiver)->Vec<u8> needs {std.sys.Net,std.sys.Poll,std.sys.Clock} fails {grpc.Status}{let .Some(r)=grpc.Channel.recv(mut ch,rx)? else{fail grpc.Status.internal("archive stream ended early")};move r}
+priv fn handshake(mut ch:grpc.Channel,tx:grpc.CallSender,rx:grpc.CallReceiver,p:u32)->bool needs {std.sys.Net,std.sys.Poll,std.sys.Clock} fails {grpc.Status}{
+    let .Some(v)=kaspa.archive_p602_bundle.version(p,false,std.sys.Clock.wall().ns/1000000) else{return false};grpc.Channel.send(mut ch,tx,v)?
+    let vv=false;let aa=false
+    for i in 0..2{
+        let .Some(m)=kaspa.peerhandshake.decode_message(recv(mut ch,rx)?) else{return false}
+        if m is .Version(r){if vv||!kaspa.archive_p602_bundle.gate(r,true,p){return false};vv=true;grpc.Channel.send(mut ch,tx,kaspa.peerhandshake.encode_verack())?}
+        else if m is .Verack{if aa{return false};aa=true}else{return false}
+    }
+    if !vv||!aa||!(kaspa.peerhandshake.decode_message(recv(mut ch,rx)?) is .Some(.Ready)){return false}
+    grpc.Channel.send(mut ch,tx,kaspa.peerhandshake.encode_ready())?
+    if recv(mut ch,rx)?!=kaspa.archive_p602_bundle.ping(false,kaspa.archive_p602_bundle.CHALLENGE){return false};grpc.Channel.send(mut ch,tx,kaspa.archive_p602_bundle.ping(true,kaspa.archive_p602_bundle.CHALLENGE))?;true
+}
+priv fn send(mut ch:grpc.Channel,tx:grpc.CallSender,m:kaspa.peerstream.Envelope) needs {std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Stdio} fails {grpc.Status,std.sys.IoError}{
+    let .Some(w)=kaspa.archive_p602_bundle.encode(m) else{fail grpc.Status.internal("archive request encode")}
+    grpc.Channel.send(mut ch,tx,w)?;mark("EVENT send ${hex(w)}\n")?
+}
+priv fn transcript(mut ch:grpc.Channel,tx:grpc.CallSender,rx:grpc.CallReceiver,plan:kaspa.archive_p602_bundle.Prepared,p:u32,mode:str)->bool needs {std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Stdio} fails {grpc.Status,std.sys.IoError}{
+    if p!=11{return false}
+    let .Ok(a)=kaspa.archive_p602_bundle.start(plan,now()) else{return false};let state=a.state.clone()
+    if mode=="early"{
+        // Valid exact point UTXO request, but forbidden before compact proof.
+        let b:Vec<u8>=[10,34,10,32];b.push_bytes(kaspa.archive_p602_bundle.point(plan))
+        send(mut ch,tx,kaspa.peerstream.Envelope{payload_field:44,request_id:0,response_id:0,payload:move b})?
+        let e:Option<grpc.Status>=try{let _=grpc.Channel.recv(mut ch,rx)?;.None}catch{err=>.Some(err)}
+        grpc.Channel.release(mut ch,rx)
+        let .Some(x)=e else{return false};if x.code!=.InvalidArgument||kaspa.archive_p602_bundle.review(state).is_some(){return false}
+        mark("P602 EARLY UTXO REFUSED review=false\n")?;return true
+    }
+    send(mut ch,tx,a.request)?
+    for i in 0..260{
+        let raw=recv(mut ch,rx)?;mark("EVENT recv ${hex(raw)}\n")?
+        let v=kaspa.archive_p602_bundle.consume(mut state,raw,now())
+        if v is .Err(_){
+            if mode=="tamper"&&i==259&&v is .Err(.Crypto)&&kaspa.archive_p602_bundle.crypto_failure(state) is .Some(.RootMismatch)&&kaspa.archive_p602_bundle.review(state).is_none(){
+                mark("P602 TAMPER REFUSED crypto=RootMismatch review=false\n")?
+                grpc.Channel.half_close(mut ch,tx)?;let done=grpc.Channel.recv(mut ch,rx)?;grpc.Channel.release(mut ch,rx);return done.is_none()
+            }
+            std.sys.Stdio.eprintln("p602 bundle wire refused frame ${i}");return false
+        }
+        let .Ok(next)=v else{return false}
+        if next is .Some(q){send(mut ch,tx,q)?}
+        if kaspa.archive_p602_bundle.phase(state) is .Done{break}
+    }
+    if mode!="full"{return false}
+    let .Some(r)=kaspa.archive_p602_bundle.review(state) else{return false};let x=kaspa.archive_p602_bundle.report(r)
+    if x.proof_frames!=256||x.utxo_rows!=987||x.smt_lanes!=2||x.app_events!=263||x.current_admission||x.historical_peer_capture||x.trusted_history_authenticated||!x.actual_context_and_crypto_checked{return false}
+    mark("P602 BUNDLE REVIEW transcript=${hex(x.transcript)} point=${hex(x.point)} root=${hex(x.root)} state=${hex(x.utxo_state)} smt=${hex(x.smt_root)} shortcut=${hex(x.shortcut)} snapshot=${hex(x.snapshot)} proofs=256 utxo=987 lanes=2 current=false\n")?
+    grpc.Channel.half_close(mut ch,tx)?;let done=grpc.Channel.recv(mut ch,rx)?;grpc.Channel.release(mut ch,rx);done.is_none()
+}
+priv fn exchange(mut ch:grpc.Channel,p:u32,mode:str,plan:kaspa.archive_p602_bundle.Prepared)->bool needs {std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Stdio} fails {grpc.Status,std.sys.IoError}{
+    let pair=grpc.Channel.bidi_stream(mut ch,kaspa.archive_p602_bundle.PATH,grpc.CallOptions.default().with_timeout_ms(300000))?;let tx=pair.0;let rx=pair.1
+    if !handshake(mut ch,tx,rx,p)?{return false};mark("ARCHIVE HANDSHAKE protocol=${p} matched_pong=true\n")?;transcript(mut ch,tx,rx,plan,p,mode)?
+}
+priv fn port_arg(s:str)->Option<u16>{if s.len()==0||s.len()>5{return .None};let n:u64=0;for i in 0..s.len(){let c=s.byte(i);if c<48||c>57{return .None};n=n*10+(c-48).to_u64()};if n<1024||n>65535{return .None};.Some(n.to_u16())}
+priv fn run(port:u16,p:u32,mode:str,headers:str,meta:str)->u8 needs {std.sys.Fs,std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Random,http.HostLookup,std.sys.Stdio,std.sys.Process} fails {std.sys.IoError}{
+    let .Some(a)=read(headers) else{return 1};let .Some(b)=read(meta) else{return 1};let .Ok(plan)=kaspa.archive_p602_bundle.prepare(a,b) else{std.sys.Stdio.eprintln("independent archive authority refused");return 1}
+    let ch:grpc.Channel=try{let cfg=grpc.ChannelConfig.cleartext("127.0.0.1",port)?.with_private_ips().with_connect_timeout_ms(2000).with_default_timeout_ms(300000).with_envelope_limits(grpc.EnvelopeLimits{max_send_message_bytes:kaspa.archive_p602_bundle.LIMIT,max_recv_message_bytes:kaspa.archive_p602_bundle.LIMIT}).with_queue_limits(128,4194304);grpc.Channel.open(move cfg)?}catch{e=>{std.sys.Stdio.eprintln("archive channel: $e");return 1}}
+    let ok=try{exchange(mut ch,p,mode,plan)?}catch{grpc.Status{message,..}=>{std.sys.Stdio.eprintln("archive exchange: ${message}");false},_=>{std.sys.Stdio.eprintln("archive exchange IO failure");false}};grpc.Channel.close(move ch);if !ok{return 1}
+    mark("P602 CLIENT CLOSED protocol=${p} mode=${mode} PID ${std.sys.Process.pid()}\n")?;0
+}
+pub fn main()->u8 needs {std.sys.Env}{
+    let .Some(port)=std.sys.Env.arg(0) else{return 3};let .Some(s)=std.sys.Env.arg(1) else{return 3};let .Some(mode)=std.sys.Env.arg(2) else{return 3};let .Some(h)=std.sys.Env.arg(3) else{return 3};let .Some(m)=std.sys.Env.arg(4) else{return 3}
+    if std.sys.Env.arg(5).is_some()||(mode!="full"&&mode!="early"&&mode!="tamper"){return 3};let .Some(v)=port_arg(port) else{return 3};let p:u32=if s=="11"{11}else{return 3}
+    provide{http.LiteralLookup,std.sys.Host}{try{run(v,p,mode,h,m)?}catch{e=>{std.sys.Stdio.eprintln("archive bundle client: $e");1}}}
+}

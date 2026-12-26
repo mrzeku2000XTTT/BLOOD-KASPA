@@ -1,0 +1,101 @@
+namespace kaspa.import_retention
+priv fn inventory(rev:u64,adjacent:bool)->Vec<Artifact>{
+ let out:Vec<Artifact>=[];let cm=(1u64<<(rev+1))-1
+ for x in specs(){if mask(x.mask,cm)||adjacent&&mask(x.mask,1u64<<(rev+1)){out.push(artifact(x))}}
+ move out
+}
+priv fn check(rev:u64,k:u64,obs:[Artifact])->Result<Review,Error>{
+ let g=generations()[rev];let c=candidates()[k];let .Some(pin)=candidate_claim_pin(c) else{return .Err(.Bounds)}
+ preflight(marker_fixture(rev),g.active,g.archive_candidate,g.proof,c,pin,obs)
+}
+test "nine exact archival lineage and independently observed TN10 candidate receipt pairs are review only"{
+ let gs=generations();let cs=candidates();let counts=[82u64,151,203]
+ for i in 0..3{
+  let obs=inventory(i,false)
+  for j in 0..3{
+   let .Ok(v)=check(i,j,obs) else{assert false;return}
+   let r=report(v);let g=gs[i];let c=cs[j]
+   assert r.review_pin==expected_review(i,c.profile)
+   assert r.old_generation==g.active&&r.previous==g.previous&&r.archive_root==g.root&&r.archive_sequence==g.sequence&&r.current_source==c.source&&r.current_generation==c.generation&&r.current_target==c.target&&r.current_declared_pruning==c.pruning&&r.current_declared_root==c.root
+   assert r.protected_count==counts[i]&&r.retained_claims.len()==counts[i]&&r.staged_observed==0&&r.source_receipts_match
+   assert !r.physical_bytes_checked&&!r.current_predecessor_authenticated&&!r.current_import_allowed&&!r.current_write_allowed&&!r.discard_allowed
+   assert authorize_current_import(v) is .Err(.MissingCurrentPredecessorAuthority)
+   for x in r.retained_claims{assert authorize_discard(v,x) is .Err(.ProtectedRollback)}
+   assert recheck(v,marker_fixture(i),c,obs) is .Ok
+  }
+ }
+ assert gs[0].root==gs[2].root&&gs[0].sequence==gs[2].sequence&&gs[0].active!=gs[2].active
+ assert cs[1].source==cs[2].source&&cs[1].target==cs[2].target&&cs[1].generation!=cs[2].generation
+}
+test "adjacent unpublished stage claims do not become current discard authority"{
+ for i in 0..2{
+  let obs=inventory(i,true);let old=inventory(i,false)
+  let .Ok(v)=check(i,2,obs) else{assert false;return}
+  let .Ok(before)=check(i,2,old) else{assert false;return}
+  let r=report(v);let b=report(before)
+  assert r.staged_observed==[69u64,52][i]&&r.protected_count==b.protected_count&&r.protected_bytes==b.protected_bytes
+  for x in obs{
+   let retained=false
+   for y in r.retained_claims{if same(x,y){retained=true;break}}
+   if retained{assert authorize_discard(v,x) is .Err(.ProtectedRollback)}else{assert authorize_discard(v,x) is .Err(.ArchiveScope)}
+  }
+  assert recheck(v,marker_fixture(i),candidates()[2],old) is .Err(.InventoryChanged)
+  let rev:Vec<Artifact>=[];for k in 0..obs.len(){rev.push(obs[obs.len()-1-k].clone())}
+  assert recheck(v,marker_fixture(i),candidates()[2],rev) is .Ok
+ }
+}
+test "old exact equal root, corrupt and unknown active marker refusals"{
+ let g=generations()[2];let c=candidates()[2];let .Some(pin)=candidate_claim_pin(c) else{assert false;return}
+ let obs=inventory(2,false)
+ assert preflight(marker_fixture(0),g.active,g.archive_candidate,g.proof,c,pin,obs) is .Err(.Stale)
+ assert preflight(marker_fixture(1),g.active,g.archive_candidate,g.proof,c,pin,obs) is .Err(.Stale)
+ assert preflight([],g.active,g.archive_candidate,g.proof,c,pin,obs) is .Err(.CorruptMarker)
+ let b=marker_fixture(2);b[216]=b[216]^1
+ assert preflight(b,g.active,g.archive_candidate,g.proof,c,pin,obs) is .Err(.CorruptMarker)
+ let f=cp(b[0..588]);put(mut f,sha(f))
+ assert preflight(f,sha(f),g.archive_candidate,g.proof,c,pin,obs) is .Err(.UnknownGeneration)
+ assert preflight(marker_fixture(2),g.active,c.generation,g.proof,c,pin,obs) is .Err(.ArchiveBinding)
+ assert preflight(marker_fixture(2),g.active,g.archive_candidate,c.review,c,pin,obs) is .Err(.ArchiveBinding)
+ assert preflight(marker_fixture(2),[1u8],g.archive_candidate,g.proof,c,pin,obs) is .Err(.Bounds)
+}
+test "current evidence exact profile source root and generation identities cannot be substituted"{
+ let g=generations()[2];let c=candidates()[2];let .Some(pin)=candidate_claim_pin(c) else{assert false;return}
+ let obs=inventory(2,false)
+ let .Ok(v)=check(2,2,obs) else{assert false;return}
+ assert recheck(v,marker_fixture(2),candidates()[1],obs) is .Err(.CandidateBinding)
+ let f=c.clone();f.generation=g.archive_candidate.clone()
+ assert preflight(marker_fixture(2),g.active,g.archive_candidate,g.proof,f,pin,obs) is .Err(.CandidateBinding)
+ let .Some(fake)=candidate_claim_pin(f) else{assert false;return}
+ assert preflight(marker_fixture(2),g.active,g.archive_candidate,g.proof,f,fake,obs) is .Err(.UnknownCandidate)
+ let x=c.clone();x.root=g.root.clone()
+ let .Some(rp)=candidate_claim_pin(x) else{assert false;return}
+ assert preflight(marker_fixture(2),g.active,g.archive_candidate,g.proof,x,rp,obs) is .Err(.UnknownCandidate)
+ let y=c.clone();y.source=[]
+ assert preflight(marker_fixture(2),g.active,g.archive_candidate,g.proof,y,pin,obs) is .Err(.Bounds)
+ assert preflight(marker_fixture(2),g.active,g.archive_candidate,g.proof,c,zero(),obs) is .Err(.CandidateBinding)
+}
+test "full rollback reference closure, duplicate, corrupted, unknown and future inventory refusals"{
+ let all=inventory(2,false);let low=inventory(0,false)
+ // Inverse has same root as low but still protects every high-generation
+ // immutable reference; equal-root-only inventory is invalid.
+ assert check(2,0,low) is .Err(.MissingRollback)
+ let x=all.clone();let _=x.remove(0u64)?
+ assert check(2,1,x) is .Err(.MissingRollback)
+ let x=low.clone();x.push(low[0].clone())
+ assert check(0,0,x) is .Err(.Duplicate)
+ let x=low.clone();x[0].digest=Vec.filled(32,77u8)
+ assert check(0,0,x) is .Err(.CorruptArtifact)
+ let x=low.clone();x[0].length+=1
+ assert check(0,0,x) is .Err(.CorruptArtifact)
+ let x=low.clone();x[0].name="joint-shard-ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+ assert check(0,0,x) is .Err(.UnknownArtifact)
+ let x=low.clone();for z in specs(){if z.mask==4{x.push(artifact(z));break}}
+ assert check(0,0,x) is .Err(.FutureArtifact)
+ let x=all.clone();x.push(all[0].clone())
+ assert check(2,2,x) is .Err(.Bounds)
+ let .Ok(v)=check(2,2,all) else{assert false;return}
+ let y=all[0].clone();y.digest=zero()
+ assert authorize_discard(v,y) is .Err(.CorruptArtifact)
+ let z=all[0].clone();z.name="joint-shard-ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+ assert authorize_discard(v,z) is .Err(.UnknownArtifact)
+}

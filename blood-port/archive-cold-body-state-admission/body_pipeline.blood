@@ -1,0 +1,137 @@
+// Same immutable archive owner overlay; no actual status, P2P or state writes.
+namespace kaspa.archive_virtual_selection
+@derive(Copy,Eq) pub enum BodyGate{HeaderBlocked,Dependency,KnownBody,NoTransactions,BadMerkle,Isolation,Unsupported,MissingParents,CoinbasePayload,CoinbaseBlue,CoinbaseSubsidy,NotFinalized,MissingState,StateMismatch,RewardMismatch,SequenceMismatch,ArchiveStateChecked,WrongScope}
+pub struct BodyFacts{priv raw:Vec<Vec<u8>>,priv txs:Vec<kaspa.txlab.Tx>,priv ids:Vec<Vec<u8>>,priv full:Vec<Vec<u8>>,priv totals:kaspa.block_body_validation.Totals}
+pub struct BodyLab{priv p:PostContext,priv bodies:Vec<BodyFacts>,priv branches:Vec<Option<kaspa.active_sequence.Branch>>,priv pin:Vec<u8>}
+pub struct Predecessor{priv bound:kaspa.sibling_transactions.Bound,priv row:u64,priv source:Vec<u8>,priv transition:bool}
+pub struct Processed{priv predecessor:Predecessor,priv proof:kaspa.sibling_transactions.ChildProof,priv seq:kaspa.active_sequence.Branch,priv rewards:Vec<u64>}
+pub struct BodyQueue{priv rows:Vec<u64>,priv source:Vec<u8>}
+pub struct StateReview{pub row:u64,pub id:Vec<u8>,pub selected:u64,pub order:Vec<u64>,pub root:Vec<u8>,pub count:u64,pub sequence:Vec<u8>,pub accepted:u64,pub declined:u64,pub own:u64,pub fees:u64,pub masses:[u64;3],pub reward_values:Vec<u64>,pub archive_only:bool,pub current_admission:bool,pub actual_state_write:bool}
+pub struct PipelineReview{pub header:AdmissionReview,pub gate:BodyGate,pub body_isolation_checked:bool,pub merkle_stage_model:bool,pub totals:Option<kaspa.block_body_validation.Totals>,pub missing_bodies:Vec<Vec<u8>>,pub blocked_on:Option<Vec<u8>>,pub coinbase_checked:bool,pub locks_checked:bool,pub lock_count:u64,pub would_mark_invalid_model:bool,pub would_commit_body_model:bool,pub body_pending_model:bool,pub would_forward_virtual_model:bool,pub state:Option<StateReview>,pub prior_status_source_only:bool,pub current_admission:bool,pub actual_status_write:bool,pub actual_state_write:bool}
+pub struct PipelineResult{pub review:PipelineReview,pub processed:Option<Processed>}
+priv fn body_base(h:AdmissionReview)->PipelineReview{PipelineReview{header:h.clone(),gate:.HeaderBlocked,body_isolation_checked:false,merkle_stage_model:false,totals:.None,missing_bodies:[],blocked_on:.None,coinbase_checked:false,locks_checked:false,lock_count:0,would_mark_invalid_model:false,would_commit_body_model:false,body_pending_model:false,would_forward_virtual_model:false,state:.None,prior_status_source_only:h.archive_source_model,current_admission:false,actual_status_write:false,actual_state_write:false}}
+priv fn done(z:PipelineReview)->PipelineResult{PipelineResult{review:z.clone(),processed:.None}}
+priv fn body_limits()->kaspa.block_body_validation.Limits{let l=kaspa.block_body_validation.default_limits();l.tx_limits.ghostdag_k=20;l}
+priv fn body_gate(q:kaspa.block_body_validation.Outcome)->BodyGate{match q{.Accepted(_)=>.ArchiveStateChecked,.Rejected(.NoTransactions)=>.NoTransactions,.Rejected(.BadMerkleRoot(_,_))=>.BadMerkle,.Rejected(_)=>.Isolation,.MalformedOrUnsupported=>.Unsupported}}
+priv fn parse_body(raw:[Vec<u8>],totals:kaspa.block_body_validation.Totals)->Option<BodyFacts>{
+ let b:Vec<Vec<u8>>=[];let txs:Vec<kaspa.txlab.Tx>=[];let ids:Vec<Vec<u8>>=[];let full:Vec<Vec<u8>>=[]
+ for pre in raw{let t=kaspa.body.parse_full(pre)?;let id=if t.version==0{kaspa.txhash.txid_v0(t)?}else{kaspa.txhash3.txid_v1(t)?};let hash=kaspa.txhash.full_hash(t)?;b.push(pre.clone());txs.push(t);ids.push(id);full.push(hash)}
+ .Some(BodyFacts{raw:move b,txs:move txs,ids:move ids,full:move full,totals:totals})
+}
+priv fn coinbase_context(h:kaspa.header.Header,b:BodyFacts)->BodyGate{
+ let .Valid(payload)=kaspa.coinbase_reward.deserialize_payload(.Devnet,b.txs[0].payload) else{return .CoinbasePayload};if payload.blue_score!=h.blue_score{return .CoinbaseBlue}
+ // Original source config: activated at0, custom1bps, deflation starts0.
+ // Only first subsidy month exists in this sealed 660-row source.
+ if h.daa_score>=2629800||payload.subsidy!=44000000000{return .CoinbaseSubsidy};.ArchiveStateChecked
+}
+priv fn lock_context(h:kaspa.header.Header,b:BodyFacts,pmt:u64)->bool{
+ for tx in b.txs{
+  if tx.lock_time==0{continue};for i in tx.inputs{if !kaspa.context_validation.absolute_finalized(tx.lock_time,i.sequence,h.daa_score,pmt){return false}}
+ };true
+}
+priv fn canon(p:PostContext,bodies:[BodyFacts],row:u64)->Option<kaspa.sibling_transactions.ArchiveBlock>{
+ if row>=bodies.len(){return .None};let h=p.headers[row];let pre=kaspa.header.preimage_override(h,h.timestamp,h.nonce)?;if !kaspa.header.matches_preimage_hash(pre,p.c.history[row].id){return .None};.Some(kaspa.sibling_transactions.ArchiveBlock{row:row,header:pre,body:bodies[row].raw.clone()})
+}
+priv fn acc(b:BodyFacts,j:u64)->kaspa.active_sequence.Accepted{kaspa.active_sequence.Accepted{ordinal:j,id:b.ids[j].clone(),version:b.txs[j].version,lane_id:b.txs[j].subnet.clone()}}
+priv fn all_sources(p:PostContext,bs:[BodyFacts],row:u64)->Option<Vec<kaspa.active_sequence.Source>>{
+ let m=p.c.history[row].merges;let out:Vec<kaspa.active_sequence.Source>=[]
+ for i in 0..m.len(){let k=m[i];if k>=row{return .None};let f=bs[k];let accepted:Vec<kaspa.active_sequence.Accepted>=[];if i==0{accepted.push(acc(f,0))};for j in 1..f.txs.len(){accepted.push(acc(f,j))};out.push(kaspa.active_sequence.Source{id:p.c.history[k].id.clone(),blue_work_be:p.c.history[k].work.clone(),miner_payload:f.txs[0].payload.clone(),accepted:move accepted})};.Some(out)
+}
+priv fn seq_step(p:PostContext,e:kaspa.active_sequence.Engine,parent:kaspa.active_sequence.Branch,row:u64,sources:[kaspa.active_sequence.Source])->Option<kaspa.active_sequence.Branch>{
+ let h=p.headers[row];let sp=p.c.history[row].selected;let .Ok(t)=kaspa.active_sequence.advance(e,parent,kaspa.active_sequence.Block{id:p.c.history[row].id.clone(),selected:p.c.history[sp].id.clone(),timestamp:h.timestamp,daa:h.daa_score,blue:h.blue_score},sources) else{return .None};let .Ok(br)=kaspa.active_sequence.require_commit(t,h.accepted_id_merkle_root) else{return .None};.Some(br)
+}
+// Preceding lane history is reconstructed from exact original accepted-body
+// roster already verified by prior full archive receipts; verify EVERY
+// original sequence commitment afresh. This does NOT rerun prior UTXO spends.
+pub fn open_body_lab(p:PostContext,wire:[u8])->Result<BodyLab,BodyGate>{
+ if wire.len()!=body_wire_size()||sha(wire)!=body_wire_pin()||wire[0..8]!=b"KBCBODY1"||uint(wire,8,8)!=.Some(POST_ROWS){return .Err(.WrongScope)}
+ let pos:u64=16;let bs:Vec<BodyFacts>=[];let lim=body_limits()
+ for row in 0..POST_ROWS{
+  if pos>wire.len()||wire.len()-pos<40||wire[pos..pos+32]!=p.c.history[row].id{return .Err(.WrongScope)};let n=uint(wire,pos+32,8)??0;if n==0||n>128{return .Err(.Unsupported)};pos+=40;let body:Vec<Vec<u8>>=[]
+  for _ in 0..n{let len=uint(wire,pos,8)??0;if len==0||len>65536||pos>wire.len()||wire.len()-pos<8||len>wire.len()-pos-8{return .Err(.Unsupported)};body.push(cp(wire[pos+8..pos+8+len]));pos+=8+len}
+  let q=kaspa.block_body_validation.validate_body(body,p.headers[row].hash_merkle_root,lim);let .Accepted(t)=q else{return .Err(body_gate(q))};let .Some(b)=parse_body(body,t) else{return .Err(.Unsupported)}
+  if row>0{let g=coinbase_context(p.headers[row],b);if g!=.ArchiveStateChecked{return .Err(g)};for tx in b.txs{if tx.lock_time!=0{return .Err(.NotFinalized)}}};bs.push(b)
+ };if pos!=wire.len(){return .Err(.WrongScope)}
+ let .Some(e)=kaspa.active_sequence.engine(200) else{return .Err(.SequenceMismatch)};let .Some(g)=kaspa.active_sequence.chain_origin(e,p.c.history[0].id,p.headers[0].timestamp,p.headers[0].accepted_id_merkle_root) else{return .Err(.SequenceMismatch)}
+ let branches:Vec<Option<kaspa.active_sequence.Branch>>=[.Some(g)];let last=Vec.filled(POST_ROWS,0u64)
+ for row in 1..POST_ROWS{let sp=p.c.history[row].selected;last[sp]=row}
+ let keep:Vec<u64>=[602,603,604,650,651,652,653,654,655,656]
+ for row in 1..POST_ROWS{let sp=p.c.history[row].selected;let .Some(parent)=branches[sp] else{return .Err(.SequenceMismatch)};let .Some(sources)=all_sources(p,bs,row) else{return .Err(.SequenceMismatch)};let .Some(next)=seq_step(p,e,parent,row,sources) else{return .Err(.SequenceMismatch)};branches.push(.Some(next));if last[sp]==row&&!keep.contains(sp){branches[sp]=.None};if last[row]==0&&!keep.contains(row){branches[row]=.None}}
+ .Ok(BodyLab{p:p.clone(),bodies:move bs,branches:move branches,pin:body_wire_pin()})
+}
+priv fn parse_state(wire:[u8])->Option<Vec<kaspa.utxostate.Record>>{
+ if wire.len()<88||wire[0..8]!=b"KBANCH01"{return .None};let n=uint(wire,80,8)?;if n==0||n>8192{return .None};let pos:u64=88;let vals:Vec<kaspa.utxostate.Record>=[]
+ for _ in 0..n{let size=uint(wire,pos,8)?;if size<63||size>65600||pos>wire.len()||wire.len()-pos<8||size>wire.len()-pos-8{return .None};pos+=8;let x=wire[pos..pos+size];let sl=uint(x,55,8)?;if sl>65536||size!=63+sl||x[52]>1{return .None};let r=kaspa.utxostate.Record{tx_id:cp(x[0..32]),index:uint(x,32,4)?.to_u32(),daa_score:uint(x,36,8)?,amount:uint(x,44,8)?,coinbase:x[52]==1,script_version:uint(x,53,2)?.to_u16(),script:cp(x[63..]),covenant_id:.None};if kaspa.utxocommitment.utxo_bytes(r)!=.Some(cp(x)){return .None};vals.push(r);pos+=size}
+ if pos!=wire.len(){return .None};.Some(vals)
+}
+priv fn bind_base(l:BodyLab,row:u64,rs:[kaspa.utxostate.Record])->Option<Predecessor>{
+ let input=canon(l.p,l.bodies,row)?;let .Ok(b)=kaspa.sibling_transactions.bind_source(.Custom450,input,rs) else{return .None};let .Ok(sp)=kaspa.sibling_transactions.verify_own_all(b) else{return .None};if sp.len()+1!=l.bodies[row].txs.len(){return .None};.Some(Predecessor{bound:move b,row:row,source:l.pin.clone(),transition:false})
+}
+priv fn find_pre(l:BodyLab,vals:[Predecessor],row:u64)->Option<Predecessor>{
+ for v in vals{if v.row==row&&v.source==l.pin&&kaspa.sibling_transactions.block_id(v.bound)==l.p.c.history[row].id{return .Some(v.clone())}};.None
+}
+priv fn narrow_transition(l:BodyLab,row:u64,vals:[Predecessor],body:BodyFacts)->Result<Processed,BodyGate>{
+ let order=l.p.c.history[row].merges;let sp=l.p.c.history[row].selected;let .Some(parent)=find_pre(l,vals,sp) else{return .Err(.MissingState)};for q in l.p.c.history[row].direct{if find_pre(l,vals,q).is_none(){return .Err(.MissingState)}};let merges:Vec<kaspa.sibling_transactions.ArchiveBlock>=[]
+ for i in 1..order.len(){let k=order[i];if find_pre(l,vals,k).is_none(){return .Err(.MissingState)};let .Some(x)=canon(l.p,l.bodies,k) else{return .Err(.WrongScope)};merges.push(x)}
+ let h=l.p.headers[row];let .Some(header)=kaspa.header.preimage_override(h,h.timestamp,h.nonce) else{return .Err(.WrongScope)};let child=kaspa.sibling_transactions.ArchiveBlock{row:row,header:move header,body:body.raw.clone()}
+ let .Ok(q)=kaspa.sibling_transactions.accept_child(parent.bound,merges,child) else{return .Err(.StateMismatch)}
+ let next=kaspa.sibling_transactions.child_bound(q);if kaspa.sibling_transactions.block_id(next)!=l.p.c.history[row].id||kaspa.sibling_transactions.root(next)!=h.utxo_commitment||kaspa.sibling_transactions.declined_count(q)!=0||kaspa.sibling_transactions.source_count(q)!=order.len(){return .Err(.StateMismatch)}
+ let own=kaspa.sibling_transactions.own_spends(q);if own.len()+1!=body.txs.len(){return .Err(.StateMismatch)};for j in 0..own.len(){if own[j].ordinal!=j+1||own[j].id!=body.ids[j+1]||own[j].full_hash!=body.full[j+1]{return .Err(.StateMismatch)}}
+ let sources:Vec<kaspa.active_sequence.Source>=[];let reward:Vec<kaspa.coinbase_reward.RewardRecord>=[];let expected_scripts:Vec<kaspa.coinbase_reward.Payload>=[]
+ let count:u64=0;let fee:u64=0;let floor=if h.blue_score>64{h.blue_score-64}else{0}
+ for i in 0..order.len(){
+  let k=order[i];let f=l.bodies[k];if k==0||l.p.headers[k].blue_score<floor{return .Err(.RewardMismatch)}
+  let .Some(s)=kaspa.sibling_transactions.source_receipt(q,i) else{return .Err(.StateMismatch)};if s.row!=k||s.id!=l.p.c.history[k].id||s.declined.len()!=0||s.accepted.len()+1!=f.txs.len(){return .Err(.StateMismatch)}
+  let accepted:Vec<kaspa.active_sequence.Accepted>=[];if i==0{accepted.push(acc(f,0))};for j in 0..s.accepted.len(){let t=s.accepted[j];if t.ordinal!=j+1||t.id!=f.ids[j+1]||t.full_hash!=f.full[j+1]{return .Err(.StateMismatch)};accepted.push(acc(f,j+1));count+=1}
+  let .Valid(pay)=kaspa.coinbase_reward.deserialize_payload(.Devnet,f.txs[0].payload) else{return .Err(.RewardMismatch)};if pay.subsidy!=44000000000||s.fees>std.u64.MAX-fee{return .Err(.RewardMismatch)};fee+=s.fees
+  sources.push(kaspa.active_sequence.Source{id:l.p.c.history[k].id.clone(),blue_work_be:l.p.c.history[k].work.clone(),miner_payload:f.txs[0].payload.clone(),accepted:move accepted})
+  reward.push(kaspa.coinbase_reward.RewardRecord{block_id:l.p.c.history[k].id.clone(),subsidy:pay.subsidy,total_fees:s.fees,non_daa:false});expected_scripts.push(pay)
+ }
+ if count!=kaspa.sibling_transactions.accepted_count(q)||fee!=kaspa.sibling_transactions.fees(q){return .Err(.StateMismatch)}
+ let .Some(r)=kaspa.coinbase_reward.account_rewards(.Devnet,h.daa_score,reward,[]) else{return .Err(.RewardMismatch)};let cb=body.txs[0]
+ if r.has_red_reward||r.ordered_nonzero_blues.len()!=order.len()||cb.outputs.len()!=order.len(){return .Err(.RewardMismatch)}
+ let values:Vec<u64>=[];for i in 0..order.len(){let o=cb.outputs[i];let pay=expected_scripts[i];let b=r.ordered_nonzero_blues[i];if b.block_id!=l.p.c.history[order[i]].id||o.has_covenant||o.value!=b.amount||o.script!=pay.script_public_key||o.script_version!=pay.script_version{return .Err(.RewardMismatch)};values.push(o.value)}
+ let .Some(e)=kaspa.active_sequence.engine(200) else{return .Err(.SequenceMismatch)};let .Some(br)=l.branches[sp] else{return .Err(.SequenceMismatch)};let .Some(s)=seq_step(l.p,e,br,row,sources) else{return .Err(.SequenceMismatch)}
+ .Ok(Processed{predecessor:Predecessor{bound:next,row:row,source:l.pin.clone(),transition:true},proof:q,seq:s,rewards:move values})
+}
+pub fn processed_predecessor(x:Processed)->Predecessor{x.predecessor.clone()}
+pub fn predecessor_row(x:Predecessor)->u64{x.row}
+pub fn predecessor_is_transition(x:Predecessor)->bool{x.transition}
+pub struct PredecessorReview{pub row:u64,pub id:Vec<u8>,pub root:Vec<u8>,pub count:u64,pub derived_transition:bool,pub archive_only:bool,pub actual_status_authenticated:bool,pub current_admission:bool}
+pub fn predecessor_review(x:Predecessor)->PredecessorReview{PredecessorReview{row:x.row,id:cp(kaspa.sibling_transactions.block_id(x.bound)),root:kaspa.sibling_transactions.root(x.bound),count:kaspa.sibling_transactions.count(x.bound),derived_transition:x.transition,archive_only:true,actual_status_authenticated:false,current_admission:false}}
+pub fn derive_body_predecessors(l:BodyLab,w602:[u8],w651:[u8])->Result<Vec<Predecessor>,BodyGate>{
+ let rc=anchor_context(l.p.c);let .Ok(a)=kaspa.archive_relative_anchor.seal(rc,602,w602) else{return .Err(.WrongScope)};let .Ok(b)=kaspa.archive_relative_anchor.seal(rc,651,w651) else{return .Err(.WrongScope)}
+ let .Some(rs)=parse_state(w602) else{return .Err(.WrongScope)};let .Some(xs)=parse_state(w651) else{return .Err(.WrongScope)};let .Some(x)=bind_base(l,602,rs) else{return .Err(.StateMismatch)};let .Some(y)=bind_base(l,651,xs) else{return .Err(.StateMismatch)}
+ // Exact same complete UTXO commitment for distinct original650/651.
+ // Re-bind full rows and verify original650's own spend, never use651's ID.
+ if l.p.headers[650].utxo_commitment!=kaspa.archive_relative_anchor.receipt(b).root||kaspa.archive_relative_anchor.receipt(a).root!=kaspa.sibling_transactions.root(x.bound){return .Err(.StateMismatch)};let .Some(z)=bind_base(l,650,xs) else{return .Err(.StateMismatch)}
+ let all:Vec<Predecessor>=[x,y,z]
+ for row in [603u64,604,652,653,654,655,656]{let q=narrow_transition(l,row,all,l.bodies[row])?;all.push(processed_predecessor(q))}
+ .Ok(all)
+}
+pub fn queue_body_tasks(l:BodyLab,rows:[u64])->Result<BodyQueue,BodyGate>{
+ if rows.len()>16{return .Err(.WrongScope)};let out:Vec<u64>=[];for i in rows{if i==0||i>=POST_ROWS||out.contains(i){return .Err(.WrongScope)};out.push(i)};.Ok(BodyQueue{rows:move out,source:l.pin.clone()})
+}
+priv fn state_view(l:BodyLab,p:Processed)->StateReview{
+ let row=p.predecessor.row;let b=p.predecessor.bound;let q=p.proof
+ StateReview{row:row,id:l.p.c.history[row].id.clone(),selected:l.p.c.history[row].selected,order:l.p.c.history[row].merges.clone(),root:kaspa.sibling_transactions.root(b),count:kaspa.sibling_transactions.count(b),sequence:kaspa.active_sequence.tip(p.seq).sequence.clone(),accepted:kaspa.sibling_transactions.accepted_count(q),declined:kaspa.sibling_transactions.declined_count(q),own:kaspa.sibling_transactions.own_spends(q).len(),fees:kaspa.sibling_transactions.fees(q),masses:kaspa.sibling_transactions.masses(q),reward_values:p.rewards.clone(),archive_only:true,current_admission:false,actual_state_write:false}
+}
+pub fn review_full_archive_task(l:BodyLab,old:kaspa.archive_relative_anchor.Anchor,edges:[kaspa.archive_relative_anchor.Edge],row:u64,pre:[u8],body:[Vec<u8>],available:[Predecessor],queue:BodyQueue,known:Option<Processed>,policy:ArchiveProofPolicy)->PipelineResult{
+ if (row!=605&&row!=606&&row!=607&&row!=657&&row!=658&&row!=659)||queue.source!=l.pin{let z=body_base(admission_base([],false));z.gate=.WrongScope;return done(z)}
+ let prev=if known is .Some(k){policy==.OriginalSkipPowDiagnostic&&k.predecessor.row==row&&k.predecessor.source==l.pin&&kaspa.sibling_transactions.block_id(k.predecessor.bound)==l.p.c.history[row].id}else{false}
+ let parents:Vec<ModelParent>=[];for q in l.p.c.history[row].direct{parents.push(ModelParent{row:q,status:if find_pre(l,available,q).is_some(){.Pending}else{.HeaderOnly},queued:false})}
+ let t=ArchiveTask{row:row,cutoff:if row<650{604}else{656},processing_point:0,candidate_status:if prev{.Pending}else{.Absent},parents:move parents,payload:.BodyPresentModel,clock_ms:l.p.headers[row].timestamp,proof_policy:policy}
+ let h=review_archived_task(l.p,old,edges,t,pre);let z=body_base(h)
+ if !h.body_forward_model{return done(z)}
+ // Body-worker dependency queue is distinct from the header-worker queue.
+ for q in l.p.c.history[row].direct{if queue.rows.contains(q){z.gate=.Dependency;z.blocked_on=.Some(l.p.c.history[q].id.clone());return done(z)}}
+ if prev{z.gate=.KnownBody;z.body_pending_model=true;z.would_forward_virtual_model=true;return done(z)}
+ let r=kaspa.block_body_validation.validate_body(body,l.p.headers[row].hash_merkle_root,body_limits());z.body_isolation_checked=true;z.merkle_stage_model=body.len()!=0&&r!=.MalformedOrUnsupported;let .Accepted(tot)=r else{z.gate=body_gate(r);z.would_mark_invalid_model=z.gate!=.BadMerkle&&z.gate!=.Unsupported;return done(z)};z.totals=.Some(tot)
+ // Parent bodies derived from actual sealed body/state proofs, not booleans.
+ for q in l.p.c.history[row].direct{if find_pre(l,available,q).is_none(){z.missing_bodies.push(l.p.c.history[q].id.clone())}}
+ if z.missing_bodies.len()!=0{z.gate=.MissingParents;return done(z)}
+ let .Some(b)=parse_body(body,tot) else{z.gate=.Unsupported;return done(z)};let c=coinbase_context(l.p.headers[row],b);if c!=.ArchiveStateChecked{z.gate=c;z.would_mark_invalid_model=true;return done(z)};z.coinbase_checked=true
+ let .Some(post)=h.post else{z.gate=.WrongScope;return done(z)};if !lock_context(l.p.headers[row],b,post.expected_pmt){z.gate=.NotFinalized;z.would_mark_invalid_model=true;return done(z)};z.locks_checked=true;z.lock_count=b.txs.len();z.would_commit_body_model=true;z.body_pending_model=true;z.would_forward_virtual_model=true
+ let r=narrow_transition(l,row,available,b);let .Ok(p)=r else{let .Err(e)=r else{z.gate=.StateMismatch;return done(z)};z.gate=e;return done(z)};z.gate=.ArchiveStateChecked;z.state=.Some(state_view(l,p));PipelineResult{review:move z,processed:.Some(p.clone())}
+}
+pub fn review_current_full_task(pre:[u8],id:[u8],clock:u64,_body:[Vec<u8>])->PipelineResult{done(body_base(review_current_candidate(pre,id,clock)))}

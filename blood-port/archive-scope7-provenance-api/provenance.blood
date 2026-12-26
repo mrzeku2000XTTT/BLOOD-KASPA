@@ -1,0 +1,72 @@
+namespace kaspa.archive_dynamic
+// Read-only unified coordinator boundary. The public request/report are not
+// proof issuers. Only exact recorded cold source + independently validated
+// archival history + active scope7 joint state can produce this sealed view.
+@derive(Copy,Eq) pub enum Scope7Origin{RecordedMixedArchive,LiveAcquisition,CurrentNetwork}
+@derive(Copy,Eq) pub enum Scope7Error{Scope,Origin,Revision,Anchor,Stale,Source,Physical,CurrentUnavailable}
+pub struct Scope7Paths{pub local:str,pub old:str,pub fresh:str,pub complement:str,pub joint:str}
+pub struct Scope7Expected{pub scope:u64,pub origin:Scope7Origin,pub revision:u64,pub old:Vec<u8>,pub fresh:Vec<u8>,pub identity:Vec<u8>,pub source_receipt:Vec<u8>,pub active:Vec<u8>}
+pub struct Scope7Report{
+ pub scope:u64,pub origin:Scope7Origin,pub revision:u64,pub point:Vec<u8>,pub row:u64,pub block:Vec<u8>,pub root:Vec<u8>,pub sequence:Vec<u8>,pub checkpoint:Vec<u8>,pub utxos:u64,pub height:u64,pub path:Vec<u8>,
+ pub active:Vec<u8>,pub state:Vec<u8>,pub joint_previous:Vec<u8>,pub old:Vec<u8>,pub fresh:Vec<u8>,pub identity:Vec<u8>,pub original_identity:Vec<u8>,pub source_receipt:Vec<u8>,pub route:Vec<u8>,pub local:Vec<u8>,pub complement:Vec<u8>,pub graph:Vec<u8>,pub body:Vec<u8>,pub provenance:Vec<u8>,
+ pub old_observations:u64,pub fresh_observations:u64,pub old_recorded_bodies:u64,pub newly_recorded_bodies:u64,pub full_original_context:bool,pub archival_only:bool,pub original_skip_pow:bool,pub all_live_receive:bool,pub no_redial:bool,pub public_network:bool,pub trusted_pruning_adopted:bool,pub current_admission:bool,pub active_current_write:bool
+}
+pub struct ColdArchiveProvenance{priv report:Scope7Report,priv mixed:MixedArchiveReport,priv route:kaspa.dynamic_store.JointMilestones,priv paths:Scope7Paths,priv expected:Scope7Expected,priv audit:ColdQueryAudit}
+pub struct Scope7CurrentAuthority{priv impossible:Vec<u8>}
+priv fn valid_pin(p:[u8])->bool{p.len()==32&&p!=Vec.filled(32,0u8)}
+priv fn scope7_preflight(e:Scope7Expected)->Result<(),Scope7Error>{
+ if e.scope!=7{return .Err(.Scope)};if e.origin!=.RecordedMixedArchive{return .Err(.Origin)};if e.revision!=1&&e.revision!=2{return .Err(.Revision)}
+ for p in [e.old.clone(),e.fresh.clone(),e.identity.clone(),e.source_receipt.clone(),e.active.clone()]{if !valid_pin(p){return .Err(.Anchor)}};.Ok(())
+}
+priv fn scope7_pin(r:Scope7Report)->Vec<u8>{
+ let b=cp(b"KBDPRV01")
+ for x in [r.old.clone(),r.fresh.clone(),r.identity.clone(),r.original_identity.clone(),r.source_receipt.clone(),r.route.clone(),r.local.clone(),r.complement.clone(),r.graph.clone(),r.body.clone(),r.point.clone(),r.block.clone(),r.root.clone(),r.sequence.clone(),r.checkpoint.clone(),r.active.clone(),r.state.clone(),r.joint_previous.clone(),r.path.clone()]{b.push_bytes(x)}
+ for n in [r.scope,r.revision,r.row,r.utxos,r.height,r.old_observations,r.fresh_observations,r.old_recorded_bodies,r.newly_recorded_bodies]{put64(mut b,n)};sha(b)
+}
+priv fn scope7_state_binding(e:Scope7Expected,m:MixedArchiveReport,s:kaspa.dynamic_store.JointStatus)->Result<(),Scope7Error>{
+ if s.generation!=e.active{return .Err(.Stale)}
+ let v=s.state.physical;let marker=v.marker
+ if marker.scope!=7{return .Err(.Scope)}
+ if !joint_ok(s,e.revision)||marker.revision!=e.revision||m.identity!=e.identity||m.source_receipt!=e.source_receipt||m.recorded_pin!=e.old||!m.full_original_context||!m.archival_only||!m.skip_pow||m.trusted_pruning_adoption||m.current_admission||m.active_current_write||m.recorded_count!=11||m.new_count!=97||m.received_bodies!=108||m.complement_in_high_past||v.proof_receipt!=m.identity{return .Err(.Physical)}
+ if e.revision==1{
+  if marker.row!=320||marker.id!=m.high||marker.root!=m.high_root||marker.sequence!=m.high_sequence||v.checkpoint_pin!=m.high_checkpoint||marker.count!=422||s.marker.highest!=108{return .Err(.Physical)}
+ }else{
+  if marker.row!=211||marker.id!=m.local_tip||marker.root!=m.local_root||marker.sequence!=m.local_sequence||v.checkpoint_pin!=m.local_checkpoint||marker.count!=203||s.marker.highest!=68{return .Err(.Physical)}
+ };.Ok(())
+}
+priv fn scope7_active_bytes(raw:[u8],pin:[u8])->bool{raw.len()==5040&&raw[0..8]==b"KBDMJMP1"&&valid_pin(pin)&&sha(raw)==pin}
+priv fn scope7_active(paths:Scope7Paths,pin:[u8])->bool needs {std.sys.Fs}{
+ let .Some(f)=c_path(paths.joint,"active.manifest",[]) else{return false};let .Ok(raw)=c_read(f,5040) else{return false};scope7_active_bytes(raw,pin)
+}
+priv fn scope7_snapshot(paths:Scope7Paths,e:Scope7Expected,a:ColdQueryAudit,m:MixedArchiveReport,j:kaspa.dynamic_store.JointMilestones)->Result<Scope7Report,Scope7Error> needs {std.sys.Fs}{
+ if !scope7_active(paths,e.active){return .Err(.Stale)};if !cold_audit_ok(a,m){return .Err(.Source)}
+ let .Ok(s)=kaspa.dynamic_store.joint_reopen(paths.joint,j) else{return .Err(.Physical)};if s.len()!=e.revision+1||s[s.len()-1].generation!=e.active{return .Err(.Stale)}
+ for i in 0..s.len(){if !joint_ok(s[i],i){return .Err(.Physical)}};let z=s[s.len()-1];scope7_state_binding(e,m,z)?
+ let .Ok(v)=kaspa.dynamic_store.joint_archive_view(paths.joint,j,e.revision,e.active,true) else{return .Err(.Stale)}
+ let q=z.state.physical;let marker=q.marker;let side=arc_hex(b"2a62fb77adffb5f7563a27e6262e60e16de81f10e4d09a5add56571253dbd456")
+ if kaspa.dynamic_store.joint_by_height(v,z.marker.highest)!=.Some(marker.id.clone())||kaspa.dynamic_store.joint_by_id(v,marker.id)!=.Some(z.marker.highest)||kaspa.dynamic_store.joint_by_id(v,side).is_some()||!cold_audit_ok(a,m){return .Err(.Source)}
+ if !scope7_active(paths,e.active){return .Err(.Stale)};if !(kaspa.dynamic_store.joint_request_current(j) is .Err(.Authority)){return .Err(.CurrentUnavailable)}
+ let r=Scope7Report{scope:7,origin:.RecordedMixedArchive,revision:e.revision,point:m.point.clone(),row:marker.row,block:marker.id.clone(),root:marker.root.clone(),sequence:marker.sequence.clone(),checkpoint:q.checkpoint_pin.clone(),utxos:marker.count,height:z.marker.highest,path:z.marker.path_pin.clone(),active:z.generation.clone(),state:q.digest.clone(),joint_previous:z.marker.previous.clone(),old:e.old.clone(),fresh:e.fresh.clone(),identity:m.identity.clone(),original_identity:m.original_identity.clone(),source_receipt:m.source_receipt.clone(),route:m.route_pin.clone(),local:m.local_source.clone(),complement:m.complement.clone(),graph:m.graph.clone(),body:m.body.clone(),provenance:[],old_observations:61,fresh_observations:a.events,old_recorded_bodies:m.recorded_count,newly_recorded_bodies:m.new_count,full_original_context:true,archival_only:true,original_skip_pow:true,all_live_receive:false,no_redial:true,public_network:false,trusted_pruning_adopted:false,current_admission:false,active_current_write:false}
+ r.provenance=scope7_pin(r);.Ok(r)
+}
+pub fn open_scope7_provenance(paths:Scope7Paths,e:Scope7Expected)->Result<ColdArchiveProvenance,Scope7Error> needs {std.sys.Fs}{
+ scope7_preflight(e)?
+ // Early exact active pointer check is only a refusal optimization; it
+ // never grants authority. Full verified journal and receipt reopen follows.
+ if !scope7_active(paths,e.active){return .Err(.Stale)}
+ let .Ok(raw)=c_read(paths.local,MAX_SOURCE) else{return .Err(.Source)};let .Ok(l)=open_local(raw) else{return .Err(.Source)}
+ let .Ok(old)=sparse_reopen(paths.old,l,e.old) else{return .Err(.Source)};let .Ok(fresh)=cold_reopen(paths.fresh,l,old,e.fresh) else{return .Err(.Source)}
+ let .Ok(comp)=c_read(paths.complement,MAX_SOURCE) else{return .Err(.Source)};let .Ok(p)=bind_mixed_archival(l,fresh.source,raw,comp) else{return .Err(.Source)}
+ if !(mixed_request_current(p) is .Err(.CurrentUnavailable))||fresh.old!=e.old||fresh.digest!=e.fresh||fresh.events!=158{return .Err(.Source)}
+ let m=mixed_archive_report(p);if m.identity!=e.identity||m.source_receipt!=e.source_receipt{return .Err(.Anchor)}
+ let .Ok(j)=kaspa.dynamic_store.joint_milestones(p) else{return .Err(.Physical)}
+ let a=ColdQueryAudit{local:paths.local.clone(),old:paths.old.clone(),fresh:paths.fresh.clone(),supplement:paths.complement.clone(),old_pin:e.old.clone(),fresh_pin:e.fresh.clone(),events:fresh.events}
+ let r=scope7_snapshot(paths,e,a,m,j)?;.Ok(ColdArchiveProvenance{report:r,mixed:m,route:j,paths:paths.clone(),expected:e.clone(),audit:a})
+}
+// Read-only immutable snapshot summary. Revalidate before each coordinated
+// use if the backing selected pointer or receipt might have changed.
+pub fn scope7_provenance_report(v:ColdArchiveProvenance)->Scope7Report{v.report.clone()}
+pub fn recheck_scope7_provenance(v:ColdArchiveProvenance)->Result<Scope7Report,Scope7Error> needs {std.sys.Fs}{
+ let r=scope7_snapshot(v.paths,v.expected,v.audit,v.mixed,v.route)?;if r.provenance!=v.report.provenance{return .Err(.Stale)};.Ok(r)
+}
+pub fn scope7_request_current(_v:ColdArchiveProvenance)->Result<Scope7CurrentAuthority,Scope7Error>{.Err(.CurrentUnavailable)}

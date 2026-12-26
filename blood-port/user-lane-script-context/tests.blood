@@ -1,0 +1,140 @@
+namespace kaspa.user_lane_script
+fn hex_bytes(s:str)->Vec<u8>{
+    let b:Vec<u8>=[]
+    for i in 0..s.len()/2{let a=s.byte(2*i);let c=s.byte(2*i+1);b.push((if a>=97{a-87}else{a-48})*16+(if c>=97{c-87}else{c-48}))};move b
+}
+fn ctx()->kaspa.v1_context.V1Context{
+    kaspa.v1_context.V1Context{post_toccata:true,header:kaspa.context_validation.HeaderContext{header_daa_score:5000000000000,past_median_time_ms:5000000000000,pov_daa_score:5000000000000}}
+}
+fn subnet(b:[u8])->[u8;20]{let a:[u8;20]=[0u8;20];for i in 0..20{a[i]=b[i]};a}
+fn base(spk:[u8],sig:[u8])->(kaspa.validation.Tx,Vec<kaspa.context_validation.UtxoEntry>){
+    let l:[u8;20]=[0u8;20];l[3]=1
+    let t=kaspa.validation.Tx{version:1,inputs:[kaspa.validation.Input{transaction_id:[7u8;32],index:3,signature_script:vecbytes(sig),sequence:std.u64.MAX,commit:.Budget(300)}],
+        outputs:[kaspa.validation.Output{value:9000000000,script_version:0,script:[0x51],covenant:.None}],lock_time:0,subnet:l,gas:0,payload:[],storage_mass:11}
+    let v:Vec<kaspa.context_validation.UtxoEntry>=[kaspa.context_validation.UtxoEntry{transaction_id:[7u8;32],index:3,unspent:true,amount:10000000000,script_version:0,
+        script:vecbytes(spk),block_daa_score:0,is_coinbase:false,covenant_id:.None}]
+    (move t,move v)
+}
+fn push(a:[u8])->Vec<u8>{let b:Vec<u8>=[a.len().to_u8()];b.push_bytes(a);move b}
+fn shape(c:ShapeCase)->bool{
+    let (t,_)=base([0x51],[]);t.subnet=subnet(c.subnet);t.gas=c.gas;t.version=c.version
+    if t.version==0{t.inputs[0].commit=.Sigops(1)}
+    if c.subnet[0]==1&&c.subnet[1..20]==Vec.filled(19,0u8){t.inputs.clear();t.storage_mass=0}
+    let r=kaspa.validation.validate(t,kaspa.validation.default_limits())
+    if r is .Ok(_){return c.expected=="OK"}
+    let .Err(e)=r else{return false}
+    match e{
+        .GasBeforeToccata=>c.expected=="GAS_BEFORE",
+        .GasOnSystemSubnet=>c.expected=="GAS_SYSTEM",
+        .SubnetworksDisabled=>c.expected=="SUBNET_DISABLED",
+        .UnknownTxVersion(_)=>c.expected=="VERSION",
+        _=>false
+    }
+}
+test "exact original user-lane gas subnet version isolation priority"{
+    for c in shape_cases(){assert shape(c)}
+}
+test "v1 user lane only; prior native context stays strict; exact gas isolation errors first"{
+    let (t,v)=base([0x51],[])
+    let .Ok(r)=review_lane(t,v,ctx(),.None) else{assert false;return}
+    assert r.fee==1000000000&&r.storage==11&&r.gas==0&&!r.root_authenticated&&!r.block_lane_occupancy_verified&&!r.current_authority
+    assert execute_input(t,v,ctx(),0) is .Err(.Covenant(.UnsupportedSubnet))
+    t.gas=250
+    assert execute_input(t,v,ctx(),0) is .Err(.Covenant(.UnsupportedGas))
+    let .Ok(g)=review_lane(t,v,ctx(),.None) else{assert false;return}
+    assert g.gas==250
+    t.subnet=[0u8;20]
+    assert review_lane(t,v,ctx(),.None) is .Err(.Context(.Isolation(.GasOnSystemSubnet)))
+    t.gas=0
+    assert review_lane(t,v,ctx(),.None) is .Err(.Context(.UnsupportedSubnet))
+    assert execute_input(t,v,ctx(),0) is .Ok(_)
+    t.subnet[4]=1;t.subnet[1]=2
+    assert review_lane(t,v,ctx(),.None) is .Err(.Context(.Isolation(.SubnetworksDisabled)))
+    t.subnet[4]=0;t.version=0;t.inputs[0].commit=.Sigops(1);t.gas=1
+    assert review_lane(t,v,ctx(),.None) is .Err(.Context(.Isolation(.GasBeforeToccata)))
+    t.version=1;t.inputs[0].commit=.Budget(300)
+    let c=ctx();c.post_toccata=false
+    assert review_lane(t,v,c,.None) is .Err(.Context(.ActivationNotEstablished))
+}
+test "actual nonnative gas subnet payload VM opcodes and original signed-magnitude values"{
+    for c in gas_cases(){
+        let (t,v)=base([0xb7,0x87],push(c.stack));t.gas=c.gas
+        let r=review_lane(t,v,ctx(),.None)
+        if c.invalid{
+            assert r is .Err(.Script(0,.Pure(.NumberEncoding)))||r is .Err(.Script(0,.NumberEncoding))
+        }else{
+            let .Ok(a)=r else{assert false;return}
+            assert a.gas==c.gas&&a.runtime[0].used_script_units==c.stack.len()+1&&!a.block_lane_occupancy_verified
+        }
+    }
+    let (t,v)=base([0xb6,0x87],push(hex_bytes("0102030400000000000000000000000000000000")))
+    t.subnet=subnet(hex_bytes("0102030400000000000000000000000000000000"));t.gas=250
+    let .Ok(r)=review_lane(t,v,ctx(),.None) else{assert false;return}
+    assert r.runtime[0].used_script_units==21
+    t.inputs[0].signature_script=push([0x22,0x33]);t.payload=[0x11,0x22,0x33,0x44]
+    v[0].script=[0x51,0x53,0xb8,0x87]
+    let .Ok(q)=review_lane(t,v,ctx(),.None) else{assert false;return}
+    assert q.payload_bytes==4&&q.runtime[0].used_script_units==3
+    t.payload[2]=0x34
+    assert review_lane(t,v,ctx(),.None) is .Err(.Script(0,.EvalFalse))
+}
+test "v1 lane digest all six modes, namespace/gas/payload/covenant mutations independently exact"{
+    for c in digest_cases(){
+        let (t,v)=base([0x51],[])
+        t.subnet=subnet(c.subnet);t.gas=c.gas;t.payload=c.payload.clone()
+        if c.covenant{v[0].covenant_id=.Some([7u8;32]);t.outputs[0].covenant=.Some(kaspa.validation.Covenant{authorizing_input:0,id:[7u8;32]})}
+        let .Ok(r)=lane_digest(t,v,ctx(),0,c.mode) else{assert false;return}
+        assert r==c.digest
+    }
+}
+test "actual user lane covenant authorization and gas policy precedence"{
+    let (t,v)=base([0,0xcb,0x51,0x87],[])
+    t.gas=250;v[0].covenant_id=.Some([7u8;32]);t.outputs[0].covenant=.Some(kaspa.validation.Covenant{authorizing_input:0,id:[7u8;32]})
+    let .Ok(r)=review_lane(t,v,ctx(),.None) else{assert false;return}
+    assert r.runtime[0].used_script_units==2&&r.fee==1000000000
+    t.outputs[0].covenant=.Some(kaspa.validation.Covenant{authorizing_input:0,id:[8u8;32]})
+    assert review_lane(t,v,ctx(),.None) is .Err(.Context(.WrongGenesisCovenantId(0,_,_)))
+    t.storage_mass=12
+    assert review_lane(t,v,ctx(),.None) is .Err(.Context(.WrongMass(11,12)))
+}
+test "user lane unsupported deprecated ZK and prior chain accessor unchanged"{
+    let (t,v)=base([0xa6],[1,0x20]);t.gas=250;t.inputs[0].commit=.Budget(1399)
+    assert review_lane(t,v,ctx(),.None) is .Err(.Script(0,.ExceededCommittedScriptUnits(14000000,13999999)))
+    t.inputs[0].commit=.Budget(1400)
+    assert review_lane(t,v,ctx(),.None) is .Err(.Script(0,.ZkVerifierUnavailable(32,14000000)))
+    let (u,w)=base([0xd4],[]);assert review_lane(u,w,ctx(),.None) is .Err(.Script(0,.ChainAccessorUnavailable))
+}
+test "original public native TXSUBNETID and TXGAS script vectors still pass old API"{
+    let spk:Vec<u8>=[0x63,0xb6,20];spk.push_bytes([0u8;20]);spk.push_bytes([0x87,0x67,0x51,0x68])
+    let (t,v)=base(spk,[0x51]);t.subnet=[0u8;20]
+    let .Ok(a)=execute_input(t,v,ctx(),0) else{assert false;return}
+    assert a.used_script_units==21
+    v[0].script=[0x63,0xb7,0,0x87,0x67,0x51,0x68]
+    let .Ok(b)=execute_input(t,v,ctx(),0) else{assert false;return}
+    assert b.used_script_units==1
+}
+test "lane payload length and exact range errors"{
+    let (t,v)=base([0xc4,0x87],push([4]))
+    t.gas=250;t.payload=[0x11,0x22,0x33,0x44]
+    let .Ok(r)=review_lane(t,v,ctx(),.None) else{assert false;return}
+    assert r.runtime[0].used_script_units==2
+    t.inputs[0].signature_script.clear()
+    v[0].script=[0x53,0x51,0xb8]
+    assert review_lane(t,v,ctx(),.None) is .Err(.Script(0,.InvalidRange(3,1)))
+    v[0].script=[0x51,0x55,0xb8]
+    assert review_lane(t,v,ctx(),.None) is .Err(.Script(0,.OutOfBoundsSubstring(1,5,4)))
+    v[0].script=[0x4f,0x52,0xb8]
+    assert review_lane(t,v,ctx(),.None) is .Err(.Script(0,.NegativeIndex))
+}
+test "lane script uses actual archived declared sequence commitment only"{
+    let raw=kaspa.archive_pruning.small_source()
+    let .Ok(a)=kaspa.archive_seq_accessor.open_original(raw) else{assert false;return}
+    let .Ok(acc)=kaspa.archive_seq_accessor.for_child(a,31) else{assert false;return}
+    let .Some(h)=kaspa.header.parse_preimage(raw[27].preimage) else{assert false;return}
+    let w=push(h.accepted_id_merkle_root);w.push_bytes(push(raw[27].id))
+    let (t,v)=base([0xd4,0x87],w);t.gas=250;t.payload=[1,2,3]
+    let .Ok(r)=review_lane(t,v,ctx(),.Some(acc)) else{assert false;return}
+    assert r.runtime[0].used_script_units==33&&!r.root_authenticated&&!r.current_authority&&!r.block_lane_occupancy_verified
+    v[0].script=[0,0x63,0x60,0xae,0x68,0x51];t.inputs[0].signature_script.clear()
+    assert review_lane(t,v,ctx(),.None) is .Err(.Static(0,.OriginalOp16Panic))
+}

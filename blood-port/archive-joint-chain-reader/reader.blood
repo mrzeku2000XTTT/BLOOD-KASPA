@@ -1,0 +1,102 @@
+// Archive-only sealed read handle. Selection and state were already bound
+// to an actual full archive Proof by ChainWitness and chain_load. For each
+// read recheck exact immutable joint/state metadata and (active mode only)
+// the live archive pointer; use at most requested physical map pages.
+namespace kaspa.archive_indexed_disk
+@derive(Copy)
+pub enum ChainReadMode{ActiveArchive,HistoricalArchive}
+pub const CHAIN_READ_LIMIT:u64=128
+pub struct ChainReadRef{pub height:u64,pub id:Vec<u8>}
+pub struct ChainReadPage{pub generation:Vec<u8>,pub offset:u64,pub total:u64,pub next:Option<u64>,pub entries:Vec<ChainReadRef>}
+pub struct ChainReadStatus{pub generation:Vec<u8>,pub state_generation:Vec<u8>,pub source:Vec<u8>,pub row:u64,pub revision:u64,pub highest:u64,pub count:u64,pub root:Vec<u8>,pub sequence:Vec<u8>,pub id:Vec<u8>,pub path_hash:Vec<u8>,pub mode:ChainReadMode,pub archive_only:bool,pub current_admission_allowed:bool,pub live_adoption_allowed:bool}
+priv struct ChainReadPhysical{priv prefix:str,priv marker:ChainMarker,priv bytes:Vec<u8>,priv generation:Vec<u8>,priv mode:ChainReadMode}
+pub struct ChainReader{priv physical:ChainReadPhysical,priv status:ChainReadStatus}
+// This private physical anchor can only be retained by a sealed typed
+// reader after a successful prior chain_load, never given public raw bytes.
+priv fn reader_physical(dir:str,m:ChainMarker,b:[u8],mode:ChainReadMode)->Result<ChainReadPhysical,Error>{
+ if chain_marker_bytes(m)!=b{return .Err(.Corrupt)}
+ .Ok(ChainReadPhysical{prefix:dir.clone(),marker:m.clone(),bytes:cp(b),generation:sha(b),mode:mode})
+}
+priv fn reader_guard(v:ChainReadPhysical,pin:[u8])->Result<(),Error> needs {std.sys.Fs}{
+ if pin.len()!=32||pin!=v.generation||sha(v.bytes)!=pin{return .Err(.Stale)}
+ if v.mode is .ActiveArchive{
+  let .Some(f)=pointer(v.prefix) else{return .Err(.Path)}
+  if read(f,CHAIN_MANIFEST_LEN)?!=v.bytes{return .Err(.Stale)}
+ }
+ let .Some(j)=path(v.prefix,"chain-manifest-",pin) else{return .Err(.Path)}
+ if read(j,CHAIN_MANIFEST_LEN)?!=v.bytes{return .Err(.Corrupt)}
+ let .Some(s)=path(v.prefix,"manifest-",v.marker.state_generation) else{return .Err(.Path)}
+ let b=read(s,MANIFEST_LEN)?
+ if sha(b)!=v.marker.state_generation{return .Err(.Corrupt)}
+ let .Some(m)=parse(b) else{return .Err(.Corrupt)}
+ if m.row!=v.marker.row||m.revision!=v.marker.revision{return .Err(.Identity)}
+ .Ok(())
+}
+priv fn reader_map(v:ChainReadPhysical,n:u64)->Result<kaspa.persist.Snapshot,Error> needs {std.sys.Fs}{
+ if n>=CHAIN_PAGES||v.marker.entries.len()!=CHAIN_PAGES{return .Err(.Bounds)}
+ let e=v.marker.entries[n];let b=chain_object(v.prefix,e)?
+ let .Some(s)=recover(b,e.revision) else{return .Err(.Journal)}
+ if kaspa.persist.count(s)!=e.count{return .Err(.Corrupt)}
+ .Ok(move s)
+}
+priv fn reader_forward(v:ChainReadPhysical,n:u64)->Result<Option<Vec<u8>>,Error> needs {std.sys.Fs}{
+ if n>v.marker.highest{return .Ok(.None)}
+ let s=reader_map(v,n/128)?
+ let .Some(id)=kaspa.persist.get(s,chain_key(20,chain_index_bytes(n))) else{return .Err(.Corrupt)}
+ if id.len()!=32{return .Err(.Corrupt)};.Ok(.Some(move id))
+}
+priv fn reader_reverse(v:ChainReadPhysical,id:[u8])->Result<Option<u64>,Error> needs {std.sys.Fs}{
+ if id.len()!=32{return .Err(.Bounds)}
+ let s=reader_map(v,CHAIN_FORWARD+(id[0]>>2).to_u64())?
+ let .Some(x)=kaspa.persist.get(s,chain_key(21,id)) else{return .Ok(.None)}
+ if x.len()!=8{return .Err(.Corrupt)}
+ let n=get(x,0,8);if n>v.marker.highest{return .Err(.Corrupt)}
+ .Ok(.Some(n))
+}
+priv fn reader_lookup_height(v:ChainReadPhysical,pin:[u8],height:u64)->Result<Option<Vec<u8>>,Error> needs {std.sys.Fs}{
+ reader_guard(v,pin)?
+ let result=reader_forward(v,height)?
+ if result is .Some(id){if reader_reverse(v,id)?!=.Some(height){return .Err(.Corrupt)}}
+ reader_guard(v,pin)?;.Ok(move result)
+}
+priv fn reader_lookup_id(v:ChainReadPhysical,pin:[u8],id:[u8])->Result<Option<u64>,Error> needs {std.sys.Fs}{
+ reader_guard(v,pin)?
+ let result=reader_reverse(v,id)?
+ if result is .Some(n){if reader_forward(v,n)?!=.Some(cp(id)){return .Err(.Corrupt)}}
+ reader_guard(v,pin)?;.Ok(result)
+}
+// Numeric page order, no selected-path replay/full scan or second index.
+// Load only one or two contiguous forward pages, already bound by full
+// chain_load and exact joint content hashes. At most 128 entries.
+priv fn reader_page(v:ChainReadPhysical,pin:[u8],offset:u64,limit:u64)->Result<ChainReadPage,Error> needs {std.sys.Fs}{
+ reader_guard(v,pin)?
+ let total=v.marker.highest+1
+ if offset>total||limit==0||limit>CHAIN_READ_LIMIT{return .Err(.Bounds)}
+ let end=offset+(if limit>total-offset{total-offset}else{limit})
+ let entries:Vec<ChainReadRef>=[];let n=offset
+ while n<end{
+  let slot=n/128;let image=reader_map(v,slot)?
+  let stop=if (slot+1)*128<end{(slot+1)*128}else{end}
+  while n<stop{
+   let .Some(id)=kaspa.persist.get(image,chain_key(20,chain_index_bytes(n))) else{return .Err(.Corrupt)}
+   if id.len()!=32{return .Err(.Corrupt)}
+   entries.push(ChainReadRef{height:n,id:move id});n+=1
+  }
+ }
+ reader_guard(v,pin)?
+ .Ok(ChainReadPage{generation:cp(pin),offset:offset,total:total,next:if end==total{.None}else{.Some(end)},entries:move entries})
+}
+pub fn open_chain_reader(dir:str,w:ChainWitness,pin:[u8],mode:ChainReadMode)->Result<ChainReader,Error> needs {std.sys.Fs}{
+ if pin.len()!=32||pin==zero(){return .Err(.Identity)}
+ let a=if mode is .ActiveArchive{reopen_chain_expected(dir,w,pin)?}else{reopen_chain_generation(dir,pin,w)?}
+ let r=chain_report(a)
+ if r.generation!=pin||!r.archive_only||r.current_admission_allowed||r.live_adoption_allowed||!r.state.archive_only||r.state.current_admission_allowed||r.state.live_adoption_allowed||!r.state.state.skip_pow||r.state.state.live_adoption_allowed||r.state.state.row!=r.marker.row||r.state.generation!=r.marker.state_generation{return .Err(.Authority)}
+ let status=ChainReadStatus{generation:r.generation.clone(),state_generation:r.state.generation.clone(),source:r.marker.source.clone(),row:r.marker.row,revision:r.marker.revision,highest:r.marker.highest,count:r.state.state.count,root:r.state.state.root.clone(),sequence:r.state.state.sequence.clone(),id:r.state.state.id.clone(),path_hash:r.marker.path_hash.clone(),mode:mode,archive_only:true,current_admission_allowed:false,live_adoption_allowed:false}
+ let v=reader_physical(dir,a.marker,a.bytes,mode)?
+ reader_guard(v,pin)?
+ .Ok(ChainReader{physical:move v,status:move status})
+}
+pub fn chain_reader_status(v:ChainReader,pin:[u8])->Result<ChainReadStatus,Error> needs {std.sys.Fs}{reader_guard(v.physical,pin)?;.Ok(v.status.clone())}
+pub fn chain_reader_by_height(v:ChainReader,pin:[u8],height:u64)->Result<Option<Vec<u8>>,Error> needs {std.sys.Fs}{reader_lookup_height(v.physical,pin,height)}
+pub fn chain_reader_by_id(v:ChainReader,pin:[u8],id:[u8])->Result<Option<u64>,Error> needs {std.sys.Fs}{reader_lookup_id(v.physical,pin,id)}
+pub fn chain_reader_page(v:ChainReader,pin:[u8],offset:u64,limit:u64)->Result<ChainReadPage,Error> needs {std.sys.Fs}{reader_page(v.physical,pin,offset,limit)}

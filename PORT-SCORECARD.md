@@ -7,7 +7,7 @@ This checkpoint is **measured against Rusty Kaspa v2.3.0**, commit `2607c4629fe3
 - Original inventory: **1,049 Rust files**, 71 Cargo manifests.
 - Published repo: **3,911 tracked files**, **1,629 Blood source/test files**, **1,455 distinct Blood contents**.
 - Verified public reference corpus: **236 pinned files**, including **218 Rust source files**.
-- Ivy's reported **35/100** score has not yet been independently validated. Provide the numerator, denominator, scoring rubric, exact base/head, completed Rust symbols/features, corresponding Blood paths, executable test evidence and remaining scope. Treat code translation counts and readiness separately.
+- Ivy’s reported **35/100** has a verified arithmetic basis and documented rubric in [PR #4](https://github.com/mrzeku2000XTTT/BLOOD-KASPA/pull/4). All 32 public source/receipt blobs independently match, but this is a retrospective engineering estimate, not a certified overall percentage. Nine later points depend on unpublished local packages. See the [review](blood-port/reviews/pr4-ivy-scorecard-audit.md) and [proposed 65 remaining gates](PORT-GATES.json).
 
 The count of Rust reference pins is not port coverage. Blood file counts include tests and repeated package-local source. The full rewrite completion percentage remains unknown until a fixed upstream behavior inventory is mapped and deduplicated.
 
@@ -39,3 +39,18 @@ The count of Rust reference pins is not port coverage. Blood file counts include
 For every newly reported assignment, include the exact upstream path/symbol(s), Blood implementation path(s), source commit and proof level: drafted, VM-tested, native-tested, independent original parity, integrated isolated test, complete verified current behavior. Mark scope, skipped tests, and blockers. Report the numerator and frozen denominator for each level separately. A single behavior appearing in multiple packages counts once. Do not imply a completed node or live sync from isolated historical fixtures. The architect will reconcile Ivy's 35/100 calculation against this inventory after she posts her evidence.
 
 See [reporting protocol](REPORTING.md) and the existing `blood-port/PORT-ROADMAP.md`.
+
+## Ivy's weighted estimate — reviewed, not certified
+
+| Domain | Weight | Ivy's estimated credit | Remaining |
+|---|---:|---:|---:|
+| Fundamentals | 15 | 5 | 10 |
+| Consensus | 25 | 11 | 14 |
+| Durability | 15 | 8 | 7 |
+| P2P and sync | 15 | 10 | 5 |
+| RPC/indexes | 10 | 1 | 9 |
+| Wallet/mining/CLI | 10 | 0 | 10 |
+| Operations/release/security | 10 | 0 | 10 |
+| Total | 100 | 35 | 65 |
+
+Do not add separate agent scores. This proposed register moves from estimate to individually reproducible gates. The full independent-node readiness score is still unknown.

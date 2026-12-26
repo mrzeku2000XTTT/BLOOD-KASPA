@@ -1,0 +1,152 @@
+// Public extended keys and non-hardened BIP32 CKDpub only. Public-group
+// operations use the earlier verified secp256k1 public arithmetic. No
+// private extended key, scalar import/export, mnemonic, recovery or signer.
+namespace kaspa.wallet_hd_public
+@derive(Copy,Eq)
+pub enum Version{Kpub,Ktub,Xpub,Tpub,Ypub,Zpub}
+@derive(Copy,Eq)
+pub enum Network{Mainnet,Testnet,Devnet,Simnet}
+@derive(Copy,Eq)
+pub enum Branch{Receive,Change}
+@derive(Copy,Eq)
+pub enum Error{Encoding,Checksum,Version,PublicKey,RootMetadata,Hardened,Depth,Path,Tweak,Infinity,Address,Range}
+pub struct ExtendedPub{
+    priv version:Version,priv depth:u8,priv parent:[u8;4],priv child:u32,priv chain:[u8;32],priv key:[u8;33]
+}
+pub struct PublicInfo{version:Version,depth:u8,parent_fingerprint:[u8;4],child_number:u32,chain_code:[u8;32],compressed:[u8;33]}
+pub struct DerivedAddress{key:ExtendedPub,address:str,network:Network,ecdsa:bool}
+pub const MAX_PATH:u64=16
+pub const MAX_RANGE:u64=64
+pub fn version_name(v:Version)->str{
+    match v{.Kpub=>"kpub",.Ktub=>"ktub",.Xpub=>"xpub",.Tpub=>"tpub",.Ypub=>"ypub",.Zpub=>"zpub"}
+}
+priv fn version_number(v:Version)->u32{
+    match v{.Kpub=>0x038f332e,.Ktub=>0x0390a241,.Xpub=>0x0488b21e,.Tpub=>0x043587cf,.Ypub=>0x049d7cb2,.Zpub=>0x04b24746}
+}
+pub fn version_from_name(s:str)->Option<Version>{
+    match s{ "kpub"=>.Some(.Kpub),"ktub"=>.Some(.Ktub),"xpub"=>.Some(.Xpub),"tpub"=>.Some(.Tpub),"ypub"=>.Some(.Ypub),"zpub"=>.Some(.Zpub),_=>.None}
+}
+priv fn prefix_of(s:str)->Option<Version>{
+    if s.len()<4{return .None};for v in [Version.Kpub,.Ktub,.Xpub,.Tpub,.Ypub,.Zpub]{let p=version_name(v);let ok=for j in 0..4{if s.byte(j)!=p.byte(j){break false}}else{true};if ok{return .Some(v)}};.None
+}
+priv fn be4(data:[u8],at:u64)->u32{
+    let n:u32=0;for j in 0..4{n=(n<<8)|data[at+j].to_u32()};n
+}
+priv fn be_bytes(x:u32)->[u8;4]{[((x>>24)&255).to_u8(),((x>>16)&255).to_u8(),((x>>8)&255).to_u8(),(x&255).to_u8()]}
+priv fn alphabet()->str{"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"}
+priv fn base_digit(b:u8)->Option<u64>{let a=alphabet();for j in 0..58{if a.byte(j)==b{return .Some(j)}};.None}
+priv fn base_decode(text:str)->Option<[u8;82]>{
+    if text.len()<111||text.len()>112{return .None}
+    let out:[u8;82]=[0u8;82]
+    for j in 0..text.len(){
+        let carry=base_digit(text.byte(j))?
+        for u in 0..82{
+            let p=81-u;let n=out[p].to_u64()*58+carry;out[p]=(n&255).to_u8();carry=n>>8
+        }
+        if carry!=0{return .None}
+    }
+    if out[0]==0{return .None}
+    .Some(out)
+}
+priv fn base_encode(data:[u8])->Option<str>{
+    if data.len()!=82||data[0]==0{return .None}
+    let d:Vec<u8>=[];d.push_bytes(data);let rev:Vec<u8>=[];let a=alphabet()
+    let first:u64=0
+    while first<82{
+        let rem:u64=0
+        for j in first..82{let n=rem*256+d[j].to_u64();d[j]=(n/58).to_u8();rem=n%58}
+        rev.push(a.byte(rem));while first<82&&d[first]==0{first+=1}
+    }
+    let out=std.bytes.Bytes.new();for j in 0..rev.len(){out.push_byte(rev[rev.len()-1-j])}
+    try{.Some(out.to_str()?)}catch{std.Malformed{..}=>.None}
+}
+priv fn point(key:[u8])->Option<Point> fails {std.DivByZero}{
+    if key.len()!=33||(key[0]!=2&&key[0]!=3){return .None}
+    let p=field();lift_x(parse_num(key[1..33]),key[0]==3,p)?
+}
+priv fn info_key(p:Point)->[u8;33]{
+    let out:[u8;33]=[0u8;33];out[0]=if odd(p.y){3}else{2}
+    for j in 0..32{out[j+1]=(p.x.shr(8*(31-j)).to_u64_wrapping()&255).to_u8()}
+    out
+}
+// Only reachable through private CKDpub path, using the public HMAC tweak
+// from the chain code and compressed parent key. Invalid tweak/infinity
+// fails rather than silently changing the requested address index.
+priv fn tweak(key:[u8],delta:[u8])->Result<[u8;33],Error> fails {std.DivByZero}{
+    if delta.len()!=32{return .Err(.Tweak)}
+    let .Some(q)=point(key)? else{return .Err(.PublicKey)}
+    let a=parse_num(delta);let n=order();if a>=n{return .Err(.Tweak)}
+    let p=field();let v=combine(a,small(1),q,p)?
+    if v.z.is_zero(){return .Err(.Infinity)}
+    let inv=pow_mod(v.z,p.sub(small(2)),p)?
+    let inv2=square(inv,p)?;let x=mod_mul(v.x,inv2,p)?;let y=mod_mul(v.y,mod_mul(inv2,inv,p)?,p)?
+    .Ok(info_key(Point{x:move x,y:move y}))
+}
+priv fn check4(payload:[u8])->[u8;4]{
+    let h=std.crypto.sha256(std.crypto.sha256(payload))
+    [h[0],h[1],h[2],h[3]]
+}
+pub fn parse(s:str)->Result<ExtendedPub,Error> fails {std.DivByZero}{
+    if s.len()<111||s.len()>112{return .Err(.Encoding)}
+    let .Some(ver)=prefix_of(s) else{return .Err(.Version)}
+    let .Some(raw)=base_decode(s) else{return .Err(.Encoding)}
+    if be4(raw,0)!=version_number(ver)||base_encode(raw)!=.Some(s.clone()){return .Err(.Encoding)}
+    if check4(raw[0..78])!=raw[78..82]{return .Err(.Checksum)}
+    let depth=raw[4];let child=be4(raw,9);let parent:[u8;4]=[raw[5],raw[6],raw[7],raw[8]]
+    if depth==0&&(child!=0||parent!=[0u8;4]){return .Err(.RootMetadata)}
+    let chain:[u8;32]=[0u8;32];for j in 0..32{chain[j]=raw[13+j]}
+    let key:[u8;33]=[0u8;33];for j in 0..33{key[j]=raw[45+j]}
+    if (point(key)?).is_none(){return .Err(.PublicKey)}
+    .Ok(ExtendedPub{version:ver,depth:depth,parent:parent,child:child,chain:chain,key:key})
+}
+pub fn inspect(k:ExtendedPub)->PublicInfo{
+    PublicInfo{version:k.version,depth:k.depth,parent_fingerprint:k.parent,child_number:k.child,chain_code:k.chain,compressed:k.key}
+}
+// Optional public version conversion is explicit; no inference of balance,
+// wallet ownership or authority from a textual prefix.
+pub fn encode_public(k:ExtendedPub,v:Version)->Option<str>{
+    let b:Vec<u8>=[];b.push_bytes(be_bytes(version_number(v)));b.push(k.depth);b.push_bytes(k.parent);b.push_bytes(be_bytes(k.child))
+    b.push_bytes(k.chain);b.push_bytes(k.key);if b.len()!=78{return .None}
+    b.push_bytes(check4(b));base_encode(b)
+}
+pub fn serialize(k:ExtendedPub)->Option<str>{encode_public(k,k.version)}
+pub fn derive(k:ExtendedPub,index:u32)->Result<ExtendedPub,Error> fails {std.DivByZero}{
+    if index>=0x80000000{return .Err(.Hardened)};if k.depth==255{return .Err(.Depth)}
+    let data:Vec<u8>=[];data.push_bytes(k.key);data.push_bytes(be_bytes(index))
+    let h=std.crypto.hmac_sha512(k.chain,data)
+    let result=tweak(k.key,h[0..32])?;if result is .Err(e){return .Err(e)};let .Ok(key)=result else{return .Err(.Tweak)}
+    let .Some(p)=key_fingerprint(k.key) else{return .Err(.PublicKey)}
+    let chain:[u8;32]=[0u8;32];for j in 0..32{chain[j]=h[32+j]}
+    .Ok(ExtendedPub{version:k.version,depth:k.depth+1,parent:p,child:index,chain:chain,key:key})
+}
+pub fn derive_path(k:ExtendedPub,path:[u32])->Result<ExtendedPub,Error> fails {std.DivByZero}{
+    if path.len()>MAX_PATH{return .Err(.Path)}
+    if path.len()>255-k.depth.to_u64(){return .Err(.Depth)}
+    for x in path{if x>=0x80000000{return .Err(.Hardened)}}
+    let cur=k.clone();for x in path{let result=derive(cur,x)?;if result is .Err(e){return .Err(e)};let .Ok(next)=result else{return .Err(.Path)};cur=move next};.Ok(move cur)
+}
+pub fn network_prefix(n:Network)->str{
+    match n{.Mainnet=>"kaspa",.Testnet=>"kaspatest",.Devnet=>"kaspadev",.Simnet=>"kaspasim"}
+}
+pub fn address(k:ExtendedPub,n:Network,ecdsa:bool)->Result<str,Error>{
+    let p=network_prefix(n)
+    let value=if ecdsa{kaspa.address.encode(p,1,k.key)}else{kaspa.address.encode(p,0,k.key[1..33])}
+    let .Some(s)=value else{return .Err(.Address)};.Ok(move s)
+}
+pub fn derive_address(k:ExtendedPub,path:[u32],n:Network,ecdsa:bool)->Result<DerivedAddress,Error> fails {std.DivByZero}{
+    let result=derive_path(k,path)?;if result is .Err(e){return .Err(e)};let .Ok(c)=result else{return .Err(.Path)}
+    let result=address(c,n,ecdsa);if result is .Err(e){return .Err(e)};let .Ok(a)=result else{return .Err(.Address)}
+    .Ok(DerivedAddress{key:move c,address:move a,network:n,ecdsa:ecdsa})
+}
+// SDK Gen1 public branch choice, with optional public cosigner subtree.
+// This is address display only, not multisig construction or signing.
+pub fn account_address(k:ExtendedPub,cosigner:Option<u32>,branch:Branch,index:u32,n:Network,ecdsa:bool)->Result<DerivedAddress,Error> fails {std.DivByZero}{
+    let path:Vec<u32>=[];if cosigner is .Some(x){path.push(x)};path.push(if branch==Branch.Receive{0}else{1});path.push(index)
+    derive_address(k,path,n,ecdsa)?
+}
+pub fn account_range(k:ExtendedPub,branch:Branch,start:u32,count:u64,n:Network,ecdsa:bool)->Result<Vec<DerivedAddress>,Error> fails {std.DivByZero}{
+    if count==0||count>MAX_RANGE||start.to_u64()+count>0x80000000{return .Err(.Range)}
+    let result=derive(k,if branch==Branch.Receive{0}else{1})?;if result is .Err(e){return .Err(e)};let .Ok(root)=result else{return .Err(.Range)}
+    let out:Vec<DerivedAddress>=[];for j in 0..count{let result=derive_address(root,[(start.to_u64()+j).to_u32()],n,ecdsa)?;if result is .Err(e){return .Err(e)};let .Ok(v)=result else{return .Err(.Range)};out.push(v)}
+    .Ok(move out)
+}

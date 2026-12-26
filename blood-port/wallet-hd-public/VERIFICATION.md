@@ -1,0 +1,12 @@
+# Actual verification
+
+Blood 0.0.22, native LLVM/Clang 19; pinned Rusty Kaspa v2.3.0 official public sources and public upstream test fixtures. Source-only, no secret/private test material, new signing, current balances, network or publication.
+
+- Independent Python affine public CKDpub and standard-library hash oracle generated and reproduced 19 public derivation cases, six public version round-trips, six standard/public RIPEMD160 known-answer cases, HMAC-SHA512 known answer and six malformed public xpub cases. Exact pinned SDK testnet receive address and Go-compatible mainnet receive address match. Original public root xpub is validated; all fixture hashes are pinned.
+- Blood check and zero lint findings. VM **2/2**: hash/Base58Check primitives and actual one-step CKDpub from independently derived public branch reproducing the pinned SDK address, metadata and extended key. Initial two-step VM attempt exceeded the fixed 64 MiB byte cap; retained diagnostic, not treated as pass.
+- Actual release-native **5/5**: same pure and one-step checks, all 19 exact public path cases with child compressed points, parent fingerprint, HMAC chain code, serialization and Kaspa Schnorr/ECDSA address; six public prefix round-trips, hardened/path/depth/range refusals, zero public tweak identity, out-of-order tweak and infinity failures, exact three-address range and cosigner branch.
+- Actual native release CLI **46** separate subprocess checks: 19 exact fixture-derived public outputs, three public range entries, two public account outputs, malformed public extended points/checksums, relative/hardened/depth/range/network/mode failures and no current/sign/import-private commands. Every read-only process leaves filesystem unchanged.
+- Positive public dependency control compiled; **4/4** external compiler failures: forged ExtendedPub, direct sealed field read and private tweak/public point helper access.
+- Independent fresh staged source recreation: exact nine source/manifests pinned. The separate check, VM, native build/test, CLI and privacy phases passed; the consolidated script reproduces them but was not executed as one uninterrupted command.
+
+There is no private-key or mnemonic derivation, secret scalar input/output, secret-key recovery, signing, spendability, current wallet or live state. All values used are public official test fixtures; the independent oracle has no private-key or signing implementation.

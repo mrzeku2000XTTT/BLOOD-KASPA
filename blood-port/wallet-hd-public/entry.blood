@@ -1,0 +1,68 @@
+// Offline public-only display CLI. No files, network, custody or signing.
+namespace kaspa.wallet_hd_public
+priv fn num_path(s:str)->Option<u32>{
+    if s.len()==0||s.len()>10{return .None}
+    if s.len()>1&&s.byte(0)==48{return .None}
+    let n:u64=0;for j in 0..s.len(){let b=s.byte(j);if b<48||b>57{return .None};n=n*10+(b-48).to_u64();if n>=0x80000000{return .None}}
+    .Some(n.to_u32())
+}
+priv fn relpath(s:str)->Option<Vec<u32>>{
+    if s=="."{return .Some([])};if s.len()==0||s.len()>180{return .None}
+    let parts=s.split("/");if parts.len()>MAX_PATH{return .None}
+    let out:Vec<u32>=[];for t in parts{out.push(num_path(t)?)};.Some(move out)
+}
+priv fn net(s:str)->Option<Network>{match s{"mainnet"=>.Some(.Mainnet),"testnet"=>.Some(.Testnet),"devnet"=>.Some(.Devnet),"simnet"=>.Some(.Simnet),_=>.None}}
+priv fn mode(s:str)->Option<bool>{if s=="ecdsa"{.Some(true)}else if s=="schnorr"{.Some(false)}else{.None}}
+priv fn hex_pub(x:[u8])->str{
+    let b=std.bytes.Bytes.new();let d=b"0123456789abcdef"
+    for v in x{b.push_byte(d[(v>>4).to_u64()]);b.push_byte(d[(v&15).to_u64()])}
+    try{b.to_str()?}catch{std.Malformed{..}=>"invalid"}
+}
+priv fn err(e:Error)->u8 needs {std.sys.Stdio}{
+    let text=match e{.Encoding=>"Malformed public extended key",.Checksum=>"Public extended key checksum mismatch",.Version=>"Unsupported public extended-key version",
+      .PublicKey=>"Invalid compressed public key",.RootMetadata=>"Invalid root metadata",.Hardened=>"Hardened derivation requires private data and is unavailable",
+      .Depth=>"Extended public key depth overflow",.Path=>"Invalid relative public path",.Tweak=>"Invalid public derivation tweak",.Infinity=>"Invalid child public point",
+      .Address=>"Invalid display address",.Range=>"Invalid bounded public range"}
+    std.sys.Stdio.eprintln(text);2
+}
+priv fn emit(s:str)->u8 needs {std.sys.Stdio}{
+    try{std.sys.Stdio.write_out("${s}\n")?;0}catch{std.sys.IoError{..}=>2}
+}
+priv fn json_address(a:DerivedAddress)->Option<str>{
+    let i=inspect(a.key);let x=serialize(a.key)?;let v=version_name(i.version);let f=hex_pub(i.parent_fingerprint);let k=hex_pub(i.compressed)
+    let network=network_prefix(a.network);let kind=if a.ecdsa{"ecdsa"}else{"schnorr"}
+    .Some("{\"extendedPublicKey\":\"${x}\",\"version\":\"${v}\",\"depth\":${i.depth},\"parentFingerprint\":\"${f}\",\"childNumber\":${i.child_number},\"compressedPublicKey\":\"${k}\",\"address\":\"${a.address}\",\"addressPrefix\":\"${network}\",\"addressMode\":\"${kind}\",\"watchOnly\":true,\"ownershipVerified\":false,\"signingAvailable\":false,\"currentBalance\":null}")
+}
+priv fn command()->u8 needs {std.sys.Env,std.sys.Stdio} fails {std.DivByZero}{
+    let a:Vec<str>=[];for i in 0..8{let .Some(s)=std.sys.Env.arg(i) else{break};a.push(s)}
+    if std.sys.Env.arg(8).is_some(){return err(.Path)}
+    if a.len()==1&&a[0]=="--help"{return emit("Public-only HD derivation. No private key, signer or balance.\nderive XPUB RELATIVE_PATH_OR_DOT NETWORK schnorr|ecdsa\nrange XPUB receive|change START COUNT NETWORK schnorr|ecdsa\naccount XPUB receive|change INDEX NETWORK schnorr|ecdsa [COSIGNER_OR_none]")}
+    if a.len()<2||a.len()>7{return err(.Path)}
+    if a[0]!="derive"&&a[0]!="range"&&a[0]!="account"{return err(.Path)}
+    let input=parse(a[1])?;if input is .Err(e){return err(e)};let .Ok(k)=input else{return err(.Encoding)}
+    if a[0]=="derive"&&a.len()==5{
+        let .Some(path)=relpath(a[2]) else{return err(.Path)}
+        let .Some(n)=net(a[3]) else{return err(.Address)}
+        let .Some(e)=mode(a[4]) else{return err(.Address)}
+        let result=derive_address(k,path,n,e)?;if result is .Err(x){return err(x)};let .Ok(v)=result else{return err(.Path)}
+        let .Some(s)=json_address(v) else{return err(.Encoding)};return emit(s)
+    }
+    if a[0]=="account"&&(a.len()==6||a.len()==7){
+        let b:Branch=if a[2]=="receive"{.Receive}else if a[2]=="change"{.Change}else{return err(.Path)}
+        let .Some(index)=num_path(a[3]) else{return err(.Range)}
+        let .Some(n)=net(a[4]) else{return err(.Address)};let .Some(e)=mode(a[5]) else{return err(.Address)}
+        let co:Option<u32>=.None;if a.len()==7&&a[6]!="none"{let .Some(c)=num_path(a[6]) else{return err(.Range)};co=.Some(c)}
+        let r=account_address(k,co,b,index,n,e)?;if r is .Err(x){return err(x)};let .Ok(v)=r else{return err(.Path)}
+        let .Some(s)=json_address(v) else{return err(.Encoding)};return emit(s)
+    }
+    if a[0]=="range"&&a.len()==7{
+        let b:Branch=if a[2]=="receive"{.Receive}else if a[2]=="change"{.Change}else{return err(.Path)}
+        let .Some(start)=num_path(a[3]) else{return err(.Range)};let .Some(count)=num_path(a[4]) else{return err(.Range)}
+        let .Some(n)=net(a[5]) else{return err(.Address)};let .Some(e)=mode(a[6]) else{return err(.Address)}
+        let r=account_range(k,b,start,count.to_u64(),n,e)?;if r is .Err(x){return err(x)};let .Ok(values)=r else{return err(.Range)}
+        let text="[";for j in 0..values.len(){if j!=0{text="${text},"};let .Some(v)=json_address(values[j]) else{return err(.Encoding)};text="${text}${v}"}
+        return emit("${text}]")
+    }
+    err(.Path)
+}
+pub fn main()->u8{provide{std.sys.Host}{try{command()?}catch{_=>{std.sys.Stdio.eprintln("Public derivation arithmetic refused");2}}}}

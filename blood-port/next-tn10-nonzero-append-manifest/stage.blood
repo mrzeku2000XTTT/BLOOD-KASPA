@@ -1,0 +1,205 @@
+// Stage the row 695 state manifest under its store name.
+// The active pointer is not published and no generation marker is written.
+namespace kaspa.nonzero_append_manifest
+
+@derive(Copy, Eq)
+pub enum StageError {
+    Identity
+    Path
+    Refused
+    Missing
+    Existing
+    NotPublished
+    CommitUnknown
+}
+
+pub struct ManifestView {
+    pub revision: u64,
+    pub row: u64,
+    pub previous: Vec<u8>,
+}
+
+priv fn stage_hx(s: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..s.len() / 2 {
+        let hi = stage_nibble(s[2 * i])
+        let lo = stage_nibble(s[2 * i + 1])
+        out.push(hi * 16 + lo)
+    }
+    move out
+}
+
+priv fn stage_nibble(c: u8) -> u8 {
+    if c >= 'a' {
+        return c - 'a' + 10
+    }
+    c - '0'
+}
+
+priv fn le_at(bytes: [u8], at: u64, width: u64) -> u64 {
+    let n: u64 = 0
+    for i in 0..width {
+        n = n | (bytes[at + i].to_u64() << (8 * i))
+    }
+    n
+}
+
+priv fn copy_bytes(bytes: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_bytes(bytes)
+    move out
+}
+
+priv fn hex_lower(bytes: [u8]) -> str {
+    let b = std.text.Builder.new()
+    for i in 0..bytes.len() {
+        b.push_hex(bytes[i].to_u64(), 2, .Lower)
+    }
+    b.finish()
+}
+
+pub fn manifest_store_name(digest: [u8]) -> Option<str> {
+    if digest.len() != 32 { return .None }
+    let hex = hex_lower(digest)
+    .Some("state-manifest-${hex}")
+}
+
+pub fn manifest_stage_allowed(path: str) -> bool {
+    if path.contains("reorg-active.marker") { return false }
+    if path.contains("reorg-generation-") { return false }
+    if path.contains("state-active") { return false }
+    if path.contains("blood-archive-reorg-") { return false }
+    true
+}
+
+priv fn file_name_is(path: str, name: str) -> bool {
+    if path.len() < name.len() || !path.ends_with(name) { return false }
+    if path.len() == name.len() { return true }
+    let sep = path.byte(path.len() - name.len() - 1)
+    sep == 47 || sep == 92
+}
+
+pub fn staged_manifest_view(bytes: [u8]) -> Option<ManifestView> {
+    if bytes.len() != 3136 { return .None }
+    if !(bytes[0..8] == b"KBBIDX64") { return .None }
+    if !std.crypto.sha256(bytes[0..3104]).eq(bytes[3104..3136]) { return .None }
+    let previous = copy_bytes(bytes[128..160])
+    .Some(ManifestView { revision: le_at(bytes, 8, 8), row: le_at(bytes, 16, 8), previous: move previous })
+}
+
+priv fn read_exact(path: str, n: u64) -> Result<Vec<u8>, StageError> needs { std.sys.Fs } {
+    let .Ok(v) = try std.sys.Fs.read_regular_bounded_nofollow(path, n) else { return .Err(.Missing) }
+    let out = copy_bytes(v.view_of())
+    if out.len() != n { return .Err(.Missing) }
+    .Ok(move out)
+}
+
+priv fn read_bounded(path: str) -> Result<Vec<u8>, StageError> needs { std.sys.Fs } {
+    let .Ok(v) = try std.sys.Fs.read_regular_bounded_nofollow(path, 8388608) else { return .Err(.Missing) }
+    .Ok(copy_bytes(v.view_of()))
+}
+
+pub fn load_staged_manifest(path: str, expect: [u8]) -> Result<Vec<u8>, StageError> needs { std.sys.Fs } {
+    if !manifest_stage_allowed(path) || expect.len() != 32 { return .Err(.Path) }
+    let .Some(name) = manifest_store_name(expect) else { return .Err(.Identity) }
+    if !file_name_is(path, name) { return .Err(.Identity) }
+    let st = try std.sys.Fs.lstat(path)
+    if st is .Err(e) {
+        if e.kind is .NotFound { return .Err(.Missing) }
+        return .Err(.Path)
+    }
+    let out = read_bounded(path)?
+    if !std.crypto.sha256(out).eq(expect) { return .Err(.Identity) }
+    .Ok(move out)
+}
+
+pub fn stage_manifest_file(path: str, bytes: [u8], expect: [u8]) -> Result<(), StageError> needs { std.sys.Fs } {
+    if !manifest_stage_allowed(path) { return .Err(.Path) }
+    let .Some(name) = manifest_store_name(expect) else { return .Err(.Refused) }
+    if !file_name_is(path, name) { return .Err(.Identity) }
+    if !std.crypto.sha256(bytes).eq(expect) { return .Err(.Identity) }
+    let st = try std.sys.Fs.lstat(path)
+    if st is .Ok {
+        let .Ok(found) = read_exact(path, bytes.len()) else { return .Err(.Existing) }
+        if found != bytes { return .Err(.Existing) }
+        return .Ok(())
+    }
+    if st is .Err(e) {
+        if !(e.kind is .NotFound) { return .Err(.Path) }
+    }
+    if (try std.sys.Fs.write_durable(path, copy_bytes(bytes), std.os.SyncMode.Stable)) is .Err {
+        return .Err(.CommitUnknown)
+    }
+    let .Ok(back) = read_exact(path, bytes.len()) else { return .Err(.CommitUnknown) }
+    if back != bytes { return .Err(.CommitUnknown) }
+    .Ok(())
+}
+
+pub fn publish_manifest_append(active_path: str) -> Result<(), StageError> needs { std.sys.Fs } {
+    if active_path.contains("blood-archive-reorg-") { return .Err(.Path) }
+    if !file_name_is(active_path, "reorg-active.marker") { return .Err(.Path) }
+    let st = try std.sys.Fs.lstat(active_path)
+    if st is .Ok { return .Err(.Existing) }
+    if st is .Err(e) {
+        if e.kind is .NotFound { return .Err(.NotPublished) }
+    }
+    .Err(.Path)
+}
+
+priv fn absent(path: str) -> bool needs { std.sys.Fs } {
+    let st = try std.sys.Fs.lstat(path)
+    if st is .Err(e) { return e.kind is .NotFound }
+    false
+}
+
+test "manifest store name is state-manifest-fa3581e4" {
+    let digest = stage_hx(b"fa3581e4d54bf30e6ead827c9b0f7a48afb7876b393a5e09b637abfda8bbe0e1")
+    let .Some(name) = manifest_store_name(digest) else { assert false; return }
+    assert name == "state-manifest-fa3581e4d54bf30e6ead827c9b0f7a48afb7876b393a5e09b637abfda8bbe0e1"
+    assert file_name_is("/store/${name}", name)
+    assert !file_name_is("xx${name}", name)
+    assert !manifest_stage_allowed("reorg-active.marker")
+    assert !manifest_stage_allowed("reorg-generation-fa3581e4d54bf30e6ead827c9b0f7a48afb7876b393a5e09b637abfda8bbe0e1")
+    assert !manifest_stage_allowed("/tmp/blood-archive-reorg-token/state-manifest-aa")
+}
+
+test "staged manifest view is revision 2 at row 695" {
+    let .Some(bytes) = child_manifest() else { assert false; return }
+    let .Some(view) = staged_manifest_view(bytes) else { assert false; return }
+    assert view.revision == 2
+    assert view.row == 695
+    assert view.previous.eq(stage_hx(b"2ebb13b40052977b8d0c39ce9a2c8734442bfd696a5c9326a5fd835ec7f6b8b1"))
+}
+
+test "stage the row 695 manifest and refuse the active pointer" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = std.test.TempDir.path(dir)
+        assert !root.contains("blood-archive-reorg-")
+        assert !root.contains("reorg-active.marker")
+        let .Some(bytes) = child_manifest() else { assert false; return }
+        let digest = stage_hx(b"fa3581e4d54bf30e6ead827c9b0f7a48afb7876b393a5e09b637abfda8bbe0e1")
+        let .Some(name) = manifest_store_name(digest) else { assert false; return }
+        let path = dir.join(name)?
+        assert stage_manifest_file(path, bytes, digest) is .Ok(())
+        assert stage_manifest_file(path, bytes, digest) is .Ok(())
+        let .Ok(back) = load_staged_manifest(path, digest) else { assert false; return }
+        assert back == bytes
+        let .Some(view) = staged_manifest_view(back) else { assert false; return }
+        assert view.row == 695
+        assert view.revision == 2
+        let active = dir.join("reorg-active.marker")?
+        assert publish_manifest_append(active) is .Err(.NotPublished)
+        assert absent(active)
+        assert absent(dir.join("state-active.manifest")?)
+        assert absent(dir.join("reorg-generation-fa3581e4d54bf30e6ead827c9b0f7a48afb7876b393a5e09b637abfda8bbe0e1")?)
+        assert absent(dir.join("reorg-generation-480095a2a705331e1734ded0984acb14e77f8d84fe3cc75503804681bc204e87")?)
+        let corrupt = back.clone()
+        corrupt[40] = corrupt[40] ^ 1
+        std.sys.Fs.write(path, corrupt)?
+        assert stage_manifest_file(path, bytes, digest) is .Err(.Existing)
+        assert std.sys.Fs.read(path)? == corrupt
+        assert absent(active)
+    }
+}

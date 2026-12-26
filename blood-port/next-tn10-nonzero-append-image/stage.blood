@@ -1,0 +1,1004 @@
+// Stage the row 695 immutable objects under the store names.
+// The active pointer is not published and no generation marker is written.
+namespace kaspa.nonzero_append_image
+
+@derive(Copy, Eq)
+pub enum Error {
+    Identity
+    Path
+    Refused
+    Missing
+    Existing
+    NotPublished
+    CommitUnknown
+}
+
+priv fn le_at(bytes: [u8], at: u64, width: u64) -> u64 {
+    let n: u64 = 0
+    for i in 0..width {
+        n = n | (bytes[at + i].to_u64() << (8 * i))
+    }
+    n
+}
+
+priv fn copy_bytes(bytes: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_bytes(bytes)
+    move out
+}
+
+priv fn hex_lower(bytes: [u8]) -> str {
+    let b = std.text.Builder.new()
+    for i in 0..bytes.len() {
+        b.push_hex(bytes[i].to_u64(), 2, .Lower)
+    }
+    b.finish()
+}
+
+pub fn store_file_name(tag: str, digest: [u8]) -> Option<str> {
+    if digest.len() != 32 { return .None }
+    if tag != "reorg-forward-" && tag != "reorg-reverse-" && tag != "state-shard-" && tag != "state-manifest-" {
+        return .None
+    }
+    let hex = hex_lower(digest)
+    let name = "${tag}${hex}"
+    .Some(name)
+}
+
+pub fn stage_path_allowed(path: str) -> bool {
+    if path.contains("reorg-active.marker") { return false }
+    if path.contains("reorg-generation-") { return false }
+    if path.contains("state-active") { return false }
+    if path.contains("blood-archive-reorg-") { return false }
+    true
+}
+
+priv fn file_name_is(path: str, name: str) -> bool {
+    if path.len() < name.len() || !path.ends_with(name) { return false }
+    if path.len() == name.len() { return true }
+    let sep = path.byte(path.len() - name.len() - 1)
+    sep == 47 || sep == 92
+}
+
+pub fn staged_redo_base(bytes: [u8]) -> Option<Vec<u8>> {
+    if bytes.len() < 24 { return .None }
+    if !(bytes[0..8] == b"KBBREDO1") { return .None }
+    let before = le_at(bytes, 8, 4)
+    let log = le_at(bytes, 12, 4)
+    if before < 13 || bytes.len() < 16 + before { return .None }
+    if log == 0 || bytes.len() != 16 + before + log { return .None }
+    if !(bytes[16..24] == b"KBP10DB!") { return .None }
+    let base = copy_bytes(bytes[16..16 + before])
+    let sum = std.hash.crc32(base[0..base.len() - 4]).to_u64()
+    if sum != le_at(base, base.len() - 4, 4) { return .None }
+    .Some(move base)
+}
+
+priv const MAX_OBJECT: u64 = 8388608
+
+priv fn read_exact(path: str, n: u64) -> Result<Vec<u8>, Error> needs { std.sys.Fs } {
+    let .Ok(v) = try std.sys.Fs.read_regular_bounded_nofollow(path, n) else { return .Err(.Missing) }
+    let out = copy_bytes(v.view_of())
+    if out.len() != n { return .Err(.Missing) }
+    .Ok(move out)
+}
+
+priv fn read_bounded(path: str) -> Result<Vec<u8>, Error> needs { std.sys.Fs } {
+    let .Ok(v) = try std.sys.Fs.read_regular_bounded_nofollow(path, MAX_OBJECT) else { return .Err(.Missing) }
+    .Ok(copy_bytes(v.view_of()))
+}
+
+priv fn named(path: str, tag: str, expect: [u8]) -> bool {
+    let .Some(name) = store_file_name(tag, expect) else { return false }
+    file_name_is(path, name)
+}
+
+priv fn name_matches(path: str, expect: [u8]) -> bool {
+    if named(path, "reorg-forward-", expect) { return true }
+    if named(path, "reorg-reverse-", expect) { return true }
+    if named(path, "state-shard-", expect) { return true }
+    if named(path, "state-manifest-", expect) { return true }
+    false
+}
+
+pub fn load_staged_object(path: str, expect: [u8]) -> Result<Vec<u8>, Error> needs { std.sys.Fs } {
+    if !stage_path_allowed(path) || expect.len() != 32 { return .Err(.Path) }
+    if !name_matches(path, expect) { return .Err(.Identity) }
+    let st = try std.sys.Fs.lstat(path)
+    if st is .Err(e) {
+        if e.kind is .NotFound { return .Err(.Missing) }
+        return .Err(.Path)
+    }
+    let out = read_bounded(path)?
+    if !std.crypto.sha256(out).eq(expect) { return .Err(.Identity) }
+    .Ok(move out)
+}
+
+pub fn stage_store_object(path: str, tag: str, bytes: [u8], expect: [u8]) -> Result<(), Error> needs { std.sys.Fs } {
+    if !stage_path_allowed(path) { return .Err(.Path) }
+    let .Some(name) = store_file_name(tag, expect) else { return .Err(.Refused) }
+    if !file_name_is(path, name) { return .Err(.Identity) }
+    if !std.crypto.sha256(bytes).eq(expect) { return .Err(.Identity) }
+    let st = try std.sys.Fs.lstat(path)
+    if st is .Ok {
+        let .Ok(found) = read_exact(path, bytes.len()) else { return .Err(.Existing) }
+        if found != bytes { return .Err(.Existing) }
+        return .Ok(())
+    }
+    if st is .Err(e) {
+        if !(e.kind is .NotFound) { return .Err(.Path) }
+    }
+    if (try std.sys.Fs.write_durable(path, copy_bytes(bytes), std.os.SyncMode.Stable)) is .Err {
+        return .Err(.CommitUnknown)
+    }
+    let .Ok(back) = read_exact(path, bytes.len()) else { return .Err(.CommitUnknown) }
+    if back != bytes { return .Err(.CommitUnknown) }
+    .Ok(())
+}
+
+pub fn publish_staged_append(active_path: str) -> Result<(), Error> needs { std.sys.Fs } {
+    if active_path.contains("blood-archive-reorg-") { return .Err(.Path) }
+    if !file_name_is(active_path, "reorg-active.marker") { return .Err(.Path) }
+    let st = try std.sys.Fs.lstat(active_path)
+    if st is .Ok { return .Err(.Existing) }
+    if st is .Err(e) {
+        if e.kind is .NotFound { return .Err(.NotPublished) }
+    }
+    .Err(.Path)
+}
+
+priv fn absent(path: str) -> bool needs { std.sys.Fs } {
+    let st = try std.sys.Fs.lstat(path)
+    if st is .Err(e) { return e.kind is .NotFound }
+    false
+}
+
+test "store names are the physical object names" {
+    let forward = hx(b"13acb9e975f4621a78d5b669a1f579d4644db50360fb3821b3f270d4cce4dbef")
+    let reverse = hx(b"ebcb5691bfab1997e86ddffaaf7b24bb31f67b560fa67d1a352e8e383ec8dd37")
+    let shard = hx(b"22bece3b3aca4bed4ab6295271c3dd1a01060db92e33e595faeca6d5173800aa")
+    let .Some(f) = store_file_name("reorg-forward-", forward) else { assert false; return }
+    let .Some(r) = store_file_name("reorg-reverse-", reverse) else { assert false; return }
+    let .Some(s) = store_file_name("state-shard-", shard) else { assert false; return }
+    assert f == "reorg-forward-13acb9e975f4621a78d5b669a1f579d4644db50360fb3821b3f270d4cce4dbef"
+    assert r == "reorg-reverse-ebcb5691bfab1997e86ddffaaf7b24bb31f67b560fa67d1a352e8e383ec8dd37"
+    assert s == "state-shard-22bece3b3aca4bed4ab6295271c3dd1a01060db92e33e595faeca6d5173800aa"
+    let manifest_digest = hx(b"fa3581e4d54bf30e6ead827c9b0f7a48afb7876b393a5e09b637abfda8bbe0e1")
+    let .Some(m) = store_file_name("state-manifest-", manifest_digest) else { assert false; return }
+    assert m == "state-manifest-fa3581e4d54bf30e6ead827c9b0f7a48afb7876b393a5e09b637abfda8bbe0e1"
+    assert file_name_is("/store/${f}", f)
+    assert !file_name_is("xx${f}", f)
+}
+
+test "marker generation and archive prefixes are refused" {
+    let digest = hx(b"13acb9e975f4621a78d5b669a1f579d4644db50360fb3821b3f270d4cce4dbef")
+    assert store_file_name("reorg-generation-", digest) is .None
+    assert store_file_name("reorg-active.marker", digest) is .None
+    assert store_file_name("state-active.manifest", digest) is .None
+    assert !stage_path_allowed("reorg-active.marker")
+    assert !stage_path_allowed("reorg-generation-fa3581e4d54bf30e6ead827c9b0f7a48afb7876b393a5e09b637abfda8bbe0e1")
+    assert !stage_path_allowed("state-active.manifest")
+    assert !stage_path_allowed("/tmp/blood-archive-reorg-token/reorg-forward-aa")
+    assert stage_path_allowed("reorg-forward-13acb9e975f4621a78d5b669a1f579d4644db50360fb3821b3f270d4cce4dbef")
+}
+
+test "revision 0 shard 0 frames as a redo snapshot" {
+    let obj = shard_0_object()
+    assert obj.len() == 2207
+    let .Some(base) = staged_redo_base(obj) else { assert false; return }
+    assert base[0..8] == b"KBP10DB!"
+}
+
+test "seven changed shard objects frame as redo snapshots" {
+    let objects: Vec<Vec<u8>> = [
+        kaspa.nonzero_append_image.shard_19_object(),
+        kaspa.nonzero_append_image.shard_22_object(),
+        kaspa.nonzero_append_image.shard_26_object(),
+        kaspa.nonzero_append_image.shard_28_object(),
+        kaspa.nonzero_append_image.shard_30_object(),
+        kaspa.nonzero_append_image.shard_42_object(),
+        kaspa.nonzero_append_image.shard_44_object(),
+    ]
+    let lengths: Vec<u64> = [7453, 8575, 7351, 4495, 8473, 6331, 4087]
+    let digests: Vec<Vec<u8>> = [
+        hx(b"22bece3b3aca4bed4ab6295271c3dd1a01060db92e33e595faeca6d5173800aa"),
+        hx(b"493d09615e7f0f0b69850c25032b9bd8c349465c20db5e8c720b9f30b22c82f4"),
+        hx(b"cb838441261fdaf1f1d660a92108d6caa6bd6fdfaa18eaefe75844dbd3a4be97"),
+        hx(b"e75172abc385cc92822089cf2dec61c67c55899afee346a02fbf0068d5be6f9d"),
+        hx(b"ee18a80530c50c77d6b2e99a11c6f60f4797447d199b541b17bca337785c6cb9"),
+        hx(b"56cfe917846248d071fe084ae762c8d4de76b6e93901e8febc21272c1b272a36"),
+        hx(b"14a9021a230ba28c0e99cdfd7bc3627133aab372f554c3bf6e20f63ac8f8677f"),
+    ]
+    for i in 0..7 {
+        assert objects[i].len() == lengths[i]
+        assert std.crypto.sha256(objects[i]).eq(digests[i])
+        let .Some(base) = staged_redo_base(objects[i]) else { assert false; return }
+        assert base[0..8] == b"KBP10DB!"
+        let .Some(name) = store_file_name("state-shard-", digests[i]) else { assert false; return }
+        assert name.starts_with("state-shard-")
+    }
+}
+
+priv fn rows_differ_by(before: [Row], after: [Row], removes: u64, adds: u64) -> bool {
+    let dropped: u64 = 0
+    for i in 0..before.len() {
+        let same: u64 = 0
+        for j in 0..after.len() {
+            if before[i].key == after[j].key && before[i].value == after[j].value {
+                same = same + 1
+            }
+        }
+        if same == 0 {
+            dropped = dropped + 1
+        } else if same != 1 {
+            return false
+        }
+    }
+    let inserted: u64 = 0
+    for j in 0..after.len() {
+        let same: u64 = 0
+        for i in 0..before.len() {
+            if before[i].key == after[j].key && before[i].value == after[j].value {
+                same = same + 1
+            }
+        }
+        if same == 0 {
+            inserted = inserted + 1
+        } else if same != 1 {
+            return false
+        }
+    }
+    dropped == removes && inserted == adds
+}
+
+priv fn count_row(rows: [Row], key: [u8], value: [u8]) -> u64 {
+    let n: u64 = 0
+    for i in 0..rows.len() {
+        if rows[i].key == key && rows[i].value == value {
+            n = n + 1
+        }
+    }
+    n
+}
+
+priv struct FrameChange {
+    removed: Vec<Row>,
+    added: Vec<Row>,
+}
+
+priv fn frame_change(object: [u8]) -> Option<FrameChange> {
+    if object.len() < 24 || !(object[0..8] == b"KBBREDO1") { return .None }
+    let before_len = le_at(object, 8, 4)
+    let log_len = le_at(object, 12, 4)
+    if object.len() != 16 + before_len + log_len || log_len <= 24 { return .None }
+    let log = object[16 + before_len..object.len()]
+    let .Some(raw) = unphysical(log[24..log.len()]) else { return .None }
+    if raw.len() < 16 || !(raw[0..4] == b"FRM1") { return .None }
+    let body_len = le_at(raw, 4, 4)
+    if raw.len() != 12 + body_len + 4 { return .None }
+    let body = raw[12..12 + body_len]
+    if body.len() < 32 { return .None }
+    let removes = le_at(body, 24, 2)
+    let adds = le_at(body, 26, 2)
+    let image_len = le_at(body, 28, 4)
+    if image_len > body.len() - 32 { return .None }
+    let end = body.len() - image_len
+    let .Some(removed) = read_rows(body, 32, removes, end) else { return .None }
+    let .Some(added) = read_rows(body, removed.end, adds, end) else { return .None }
+    if added.end != end { return .None }
+    let gone = removed.rows
+    let extra = added.rows
+    .Some(FrameChange { removed: move gone, added: move extra })
+}
+
+priv fn frame_lists_gap(object: [u8], before: [Row], after: [Row]) -> bool {
+    let .Some(change) = frame_change(object) else { return false }
+    for i in 0..change.removed.len() {
+        if count_row(before, change.removed[i].key, change.removed[i].value) != 1 { return false }
+        if count_row(after, change.removed[i].key, change.removed[i].value) != 0 { return false }
+        if count_row(change.removed, change.removed[i].key, change.removed[i].value) != 1 { return false }
+    }
+    let dropped: u64 = 0
+    for i in 0..before.len() {
+        if count_row(after, before[i].key, before[i].value) == 0 {
+            if count_row(change.removed, before[i].key, before[i].value) != 1 { return false }
+            dropped = dropped + 1
+        }
+    }
+    if dropped != change.removed.len() { return false }
+    for i in 0..change.added.len() {
+        if count_row(after, change.added[i].key, change.added[i].value) != 1 { return false }
+        if count_row(before, change.added[i].key, change.added[i].value) != 0 { return false }
+        if count_row(change.added, change.added[i].key, change.added[i].value) != 1 { return false }
+    }
+    let inserted: u64 = 0
+    for i in 0..after.len() {
+        if count_row(before, after[i].key, after[i].value) == 0 {
+            if count_row(change.added, after[i].key, after[i].value) != 1 { return false }
+            inserted = inserted + 1
+        }
+    }
+    inserted == change.added.len()
+}
+
+priv fn shard_key_slot(rows: [Row], index: u64) -> bool {
+    for i in 0..rows.len() {
+        if rows[i].key.len() != 34 { return false }
+        if rows[i].key[0] != 27 { return false }
+        if (rows[i].key[1].to_u64() >> 2) != index { return false }
+    }
+    true
+}
+
+priv fn shard_value_record(rows: [Row]) -> bool {
+    for i in 0..rows.len() {
+        if rows[i].value.len() < 28 { return false }
+        let script_len = le_at(rows[i].value, 10, 8)
+        let span = rows[i].value.len() - 28
+        if span != script_len { return false }
+        let end = rows[i].value.len() - 1
+        if rows[i].value[end] != 0 { return false }
+        let flag = end - 1
+        if rows[i].value[flag].to_u64() > 1 { return false }
+    }
+    true
+}
+
+priv fn shard_keys_increase(rows: [Row]) -> bool {
+    if rows.len() < 2 { return true }
+    for i in 1..rows.len() {
+        let previous = i - 1
+        let cmp = order(copy_row(rows[previous]), copy_row(rows[i]))
+        if cmp is .Equal { return false }
+        if cmp is .Greater { return false }
+    }
+    true
+}
+
+priv fn shard_script_same(rows: [Row]) -> bool {
+    let script = hx(b"20faf635b55a0dfd8344370b504d282c8dbdf585b0a77ac04cec49229f39a7aa89ac")
+    for i in 0..rows.len() {
+        if rows[i].value.len() < 52 { return false }
+        let script_len = le_at(rows[i].value, 10, 8)
+        if script_len != 34 { return false }
+        if !(rows[i].value[18..52] == script) { return false }
+    }
+    true
+}
+
+priv fn shard_value_header(rows: [Row]) -> bool {
+    for i in 0..rows.len() {
+        if rows[i].value.len() < 10 { return false }
+        if le_at(rows[i].value, 0, 8) == 0 { return false }
+        if le_at(rows[i].value, 8, 2) != 0 { return false }
+    }
+    true
+}
+
+priv fn shard_daa_bound(rows: [Row]) -> bool {
+    for i in 0..rows.len() {
+        if rows[i].value.len() < 60 { return false }
+        let script_len = le_at(rows[i].value, 10, 8)
+        if script_len != 34 { return false }
+        let at = 18 + script_len
+        let daa = le_at(rows[i].value, at, 8)
+        if daa < 36 { return false }
+        if daa > 694 { return false }
+    }
+    true
+}
+
+priv fn must_stage(dir: std.test.TempDir, tag: str, bytes: Vec<u8>, digest: Vec<u8>) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(name) = store_file_name(tag, digest) else { return false }
+    let path = dir.join(name)?
+    if !(stage_store_object(path, tag, bytes.clone(), digest) is .Ok(())) { return false }
+    if !(stage_store_object(path, tag, bytes.clone(), digest) is .Ok(())) { return false }
+    let .Ok(back) = load_staged_object(path, digest) else { return false }
+    back == bytes
+}
+
+test "row 691 and row 695 manifests bind the shard objects" {
+    let parent = parent_manifest()
+    let child = child_manifest()
+    assert parent.len() == 3136
+    assert child.len() == 3136
+    assert parent[0..8] == b"KBBIDX64"
+    assert child[0..8] == b"KBBIDX64"
+    assert le_at(parent, 8, 8) == 1
+    assert le_at(parent, 16, 8) == 691
+    assert le_at(parent, 120, 8) == 1164
+    assert parent[128..160] == hx(b"d532b50dd3cb3e0af907c37df960559f5febeba9bd0b007349854cb127580982")
+    assert le_at(child, 8, 8) == 2
+    assert le_at(child, 16, 8) == 695
+    assert le_at(child, 120, 8) == 1172
+    assert child[128..160] == hx(b"2ebb13b40052977b8d0c39ce9a2c8734442bfd696a5c9326a5fd835ec7f6b8b1")
+    assert parent[24..56] == hx(b"b221a50c0b328911a37f0b776dcae610db3bf3340922164b74c0e3e390d617a5")
+    assert parent[56..88] == hx(b"e43a9b9d0da32c5c445b8b22ff56647b021c179ce2f1b6dff974a3b4fa45a022")
+    assert parent[88..120] == hx(b"3ad961c6af6bed2ba2d9e249d8af58e563722fcf6be1c02086f427376dae3349")
+    assert child[24..56] == hx(b"c490e1883e118a260ba4f9a761f6c237156d574199373125315837010d489eb8")
+    assert child[56..88] == hx(b"bc200127f74e8ffbda9d3567a8bdf380bdc04e5614cfed2d13512117be585812")
+    assert child[88..120] == hx(b"ca6d9bbabc8f098501efff6ebc2fb3c5db60bbcdc9f5f5c3b0d78ac98989bd9d")
+    assert std.crypto.sha256(parent).eq(hx(b"2ebb13b40052977b8d0c39ce9a2c8734442bfd696a5c9326a5fd835ec7f6b8b1"))
+    assert std.crypto.sha256(child).eq(hx(b"fa3581e4d54bf30e6ead827c9b0f7a48afb7876b393a5e09b637abfda8bbe0e1"))
+    assert std.crypto.sha256(parent[0..3104]).eq(parent[3104..3136])
+    assert std.crypto.sha256(child[0..3104]).eq(child[3104..3136])
+    let rows = child_shard_entries()
+    assert rows.len() == 64
+    let total: u64 = 0
+    let parent_total: u64 = 0
+    let revised: u64 = 0
+    for i in 0..64 {
+        let at = 160 + i * 46
+        assert le_at(child, at, 8) == rows[i].revision
+        assert child[at + 10..at + 42] == rows[i].digest
+        assert le_at(child, at + 42, 4) == rows[i].length
+        let child_count = le_at(child, at + 8, 2)
+        let parent_count = le_at(parent, at + 8, 2)
+        total = total + child_count
+        parent_total = parent_total + parent_count
+        assert le_at(parent, at, 8) == 0
+        if rows[i].revision == 0 {
+            assert parent_count == child_count
+            assert parent[at + 10..at + 42] == child[at + 10..at + 42]
+        } else {
+            revised = revised + 1
+            let child_object = shard_object(i)
+            let .Some(opened) = open_journal(child_object) else { assert false; return }
+            assert opened.frames == 1
+            assert opened.base_revision == 0
+            assert opened.next_revision == 1
+            assert parent_count - opened.removes + opened.adds == child_count
+            let .Some(base) = staged_redo_base(child_object) else { assert false; return }
+            assert le_at(base, 9, 8) == 0
+            assert le_at(base, 17, 4) == parent_count
+            assert le_at(opened.after, 9, 8) == 1
+            assert le_at(opened.after, 17, 4) == child_count
+        }
+    }
+    assert total == 1172
+    assert parent_total == 1164
+    assert revised == 7
+    let parent_changed = 160 + 19 * 46
+    assert le_at(parent, parent_changed, 8) == 0
+    assert le_at(child, parent_changed, 8) == 1
+    assert parent[parent_changed + 10..parent_changed + 42] != child[parent_changed + 10..parent_changed + 42]
+}
+
+test "stage row 695 store files and refuse the active pointer" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = std.test.TempDir.path(dir)
+        assert !root.contains("blood-archive-reorg-")
+        assert !root.contains("reorg-active.marker")
+        let forward_digest = hx(b"13acb9e975f4621a78d5b669a1f579d4644db50360fb3821b3f270d4cce4dbef")
+        let reverse_digest = hx(b"ebcb5691bfab1997e86ddffaaf7b24bb31f67b560fa67d1a352e8e383ec8dd37")
+        assert must_stage(dir, "reorg-forward-", forward_object(), forward_digest)?
+        assert must_stage(dir, "reorg-reverse-", reverse_object(), reverse_digest)?
+        let rows = child_shard_entries()
+        assert rows.len() == 64
+        for i in 0..64 {
+            assert rows[i].index == i
+            assert must_stage(dir, "state-shard-", shard_object(i), rows[i].digest.clone())?
+        }
+        let parent_digest = hx(b"2ebb13b40052977b8d0c39ce9a2c8734442bfd696a5c9326a5fd835ec7f6b8b1")
+        let child_digest = hx(b"fa3581e4d54bf30e6ead827c9b0f7a48afb7876b393a5e09b637abfda8bbe0e1")
+        assert must_stage(dir, "state-manifest-", parent_manifest(), parent_digest)?
+        assert must_stage(dir, "state-manifest-", child_manifest(), child_digest)?
+        let .Some(parent_name) = store_file_name("state-manifest-", parent_digest) else { assert false; return }
+        let .Ok(saved_parent) = load_staged_object(dir.join(parent_name)?, parent_digest) else { assert false; return }
+        let .Some(child_name) = store_file_name("state-manifest-", child_digest) else { assert false; return }
+        let .Ok(saved_child) = load_staged_object(dir.join(child_name)?, child_digest) else { assert false; return }
+        assert saved_parent.len() == 3136
+        assert saved_child.len() == 3136
+        assert saved_parent[0..8] == b"KBBIDX64"
+        assert saved_child[0..8] == b"KBBIDX64"
+        assert le_at(saved_parent, 8, 8) == 1
+        assert le_at(saved_parent, 16, 8) == 691
+        assert le_at(saved_parent, 120, 8) == 1164
+        assert saved_parent[128..160] == hx(b"d532b50dd3cb3e0af907c37df960559f5febeba9bd0b007349854cb127580982")
+        assert le_at(saved_child, 8, 8) == 2
+        assert le_at(saved_child, 16, 8) == 695
+        assert le_at(saved_child, 120, 8) == 1172
+        assert std.crypto.sha256(saved_parent).eq(saved_child[128..160])
+        assert saved_parent[24..56] == hx(b"b221a50c0b328911a37f0b776dcae610db3bf3340922164b74c0e3e390d617a5")
+        assert saved_parent[56..88] == hx(b"e43a9b9d0da32c5c445b8b22ff56647b021c179ce2f1b6dff974a3b4fa45a022")
+        assert saved_parent[88..120] == hx(b"3ad961c6af6bed2ba2d9e249d8af58e563722fcf6be1c02086f427376dae3349")
+        assert saved_child[24..56] == hx(b"c490e1883e118a260ba4f9a761f6c237156d574199373125315837010d489eb8")
+        assert saved_child[56..88] == hx(b"bc200127f74e8ffbda9d3567a8bdf380bdc04e5614cfed2d13512117be585812")
+        assert saved_child[88..120] == hx(b"ca6d9bbabc8f098501efff6ebc2fb3c5db60bbcdc9f5f5c3b0d78ac98989bd9d")
+        assert std.crypto.sha256(saved_parent[0..3104]).eq(saved_parent[3104..3136])
+        assert std.crypto.sha256(saved_child[0..3104]).eq(saved_child[3104..3136])
+        let staged_parent_rows: u64 = 0
+        let staged_child_rows: u64 = 0
+        for i in 0..64 {
+            let at = 160 + i * 46
+            staged_parent_rows = staged_parent_rows + le_at(saved_parent, at + 8, 2)
+            staged_child_rows = staged_child_rows + le_at(saved_child, at + 8, 2)
+            assert le_at(saved_child, at, 8) == rows[i].revision
+            assert saved_child[at + 10..at + 42] == rows[i].digest
+            assert le_at(saved_child, at + 42, 4) == rows[i].length
+            if rows[i].revision == 0 {
+                assert saved_parent[at + 10..at + 42] == saved_child[at + 10..at + 42]
+                assert le_at(saved_parent, at, 8) == 0
+                assert le_at(saved_parent, at + 8, 2) == le_at(saved_child, at + 8, 2)
+            } else {
+                assert saved_parent[at + 10..at + 42] != saved_child[at + 10..at + 42]
+                assert le_at(saved_parent, at, 8) == 0
+                assert le_at(saved_child, at, 8) == 1
+            }
+        }
+        assert staged_parent_rows == le_at(saved_parent, 120, 8)
+        assert staged_child_rows == le_at(saved_child, 120, 8)
+        assert staged_parent_rows == 1164
+        assert staged_child_rows == 1172
+        let .Some(forward_name) = store_file_name("reorg-forward-", forward_digest) else { assert false; return }
+        let forward_path = dir.join(forward_name)?
+        let .Ok(saved_forward) = load_staged_object(forward_path, forward_digest) else { assert false; return }
+        assert saved_forward.len() == 33498
+        let .Some(saved_base) = staged_redo_base(saved_forward) else { assert false; return }
+        assert saved_base[0..8] == b"KBP10DB!"
+        let .Some(reverse_name) = store_file_name("reorg-reverse-", reverse_digest) else { assert false; return }
+        let .Ok(saved_reverse) = load_staged_object(dir.join(reverse_name)?, reverse_digest) else { assert false; return }
+        assert saved_reverse.len() == 33393
+        let .Some(reverse_base) = staged_redo_base(saved_reverse) else { assert false; return }
+        assert reverse_base[0..8] == b"KBP10DB!"
+        let .Some(forward_replay) = replay_image(saved_forward) else { assert false; return }
+        assert le_at(forward_replay, 9, 8) == 2
+        assert le_at(forward_replay, 17, 4) == 236
+        assert std.crypto.sha256(forward_replay).eq(hx(b"0121b7533b4378621d0f6115fbbfb3100b4da5b3bd5c4cbadd5315292ecfb4b8"))
+        let .Some(forward_open) = open_journal(saved_forward) else { assert false; return }
+        assert forward_open.frames == 1
+        assert forward_open.base_revision == 1
+        assert forward_open.next_revision == 2
+        assert le_at(saved_base, 17, 4) - forward_open.removes + forward_open.adds == 236
+        let .Some(reverse_replay) = replay_image(saved_reverse) else { assert false; return }
+        assert le_at(reverse_replay, 9, 8) == 2
+        assert le_at(reverse_replay, 17, 4) == 235
+        assert std.crypto.sha256(reverse_replay).eq(hx(b"526ef25bbeed267cc15912c5f7b03e945be01104bf61418679e1aa8ad9cc48aa"))
+        let .Some(reverse_open) = open_journal(saved_reverse) else { assert false; return }
+        assert reverse_open.frames == 1
+        assert reverse_open.base_revision == 1
+        assert reverse_open.next_revision == 2
+        assert le_at(reverse_base, 17, 4) - reverse_open.removes + reverse_open.adds == 235
+        let .Some(forward_rows) = image_rows(forward_replay) else { assert false; return }
+        assert forward_rows.len() == 236
+        let highest: u64 = 0
+        let chain: u64 = 0
+        for i in 0..forward_rows.len() {
+            if forward_rows[i].key.len() == 1 && forward_rows[i].key[0] == 22 {
+                assert forward_rows[i].value.len() == 8
+                assert le_at(forward_rows[i].value, 0, 8) == 234
+                highest = highest + 1
+            } else if forward_rows[i].key.len() == 9 && forward_rows[i].key[0] == 20 {
+                chain = chain + 1
+            }
+        }
+        assert highest == 1
+        assert chain == 235
+        assert chain + highest == forward_rows.len()
+        let .Some(reverse_rows) = image_rows(reverse_replay) else { assert false; return }
+        assert reverse_rows.len() == 235
+        let linked: u64 = 0
+        for i in 0..reverse_rows.len() {
+            if reverse_rows[i].key.len() == 33 && reverse_rows[i].key[0] == 21 {
+                linked = linked + 1
+            }
+        }
+        assert linked == 235
+        let seen: Vec<u64> = []
+        for n in 0..235 {
+            seen.push(0)
+        }
+        for i in 0..forward_rows.len() {
+            if forward_rows[i].key.len() == 9 && forward_rows[i].key[0] == 20 {
+                let index = le_at(forward_rows[i].key, 1, 8)
+                assert index < 235
+                assert seen[index] == 0
+                seen[index] = 1
+                assert forward_rows[i].value.len() == 32
+                if index == 233 {
+                    assert forward_rows[i].value == saved_parent[24..56]
+                }
+                if index == 234 {
+                    assert forward_rows[i].value == saved_child[24..56]
+                }
+            }
+        }
+        for n in 0..235 {
+            assert seen[n] == 1
+        }
+        let parent_hits: u64 = 0
+        let child_hits: u64 = 0
+        for i in 0..forward_rows.len() {
+            if forward_rows[i].key.len() == 9 && forward_rows[i].key[0] == 20 {
+                if forward_rows[i].value == saved_parent[24..56] {
+                    assert le_at(forward_rows[i].key, 1, 8) == 233
+                    parent_hits = parent_hits + 1
+                }
+                if forward_rows[i].value == saved_child[24..56] {
+                    assert le_at(forward_rows[i].key, 1, 8) == 234
+                    child_hits = child_hits + 1
+                }
+            }
+        }
+        assert parent_hits == 1
+        assert child_hits == 1
+        for i in 0..reverse_rows.len() {
+            let index = le_at(reverse_rows[i].value, 0, 8)
+            assert index < 235
+            let hash = reverse_rows[i].key[1..33]
+            let found: u64 = 0
+            for j in 0..forward_rows.len() {
+                if forward_rows[j].key.len() == 9 && forward_rows[j].key[0] == 20 && le_at(forward_rows[j].key, 1, 8) == index {
+                    assert forward_rows[j].value == hash
+                    found = found + 1
+                }
+            }
+            assert found == 1
+        }
+        let .Some(prior_rows) = image_rows(saved_base) else { assert false; return }
+        assert prior_rows.len() == 235
+        assert le_at(saved_base, 9, 8) == 1
+        let prior_highest: u64 = 0
+        let prior_seen: Vec<u64> = []
+        for n in 0..234 {
+            prior_seen.push(0)
+        }
+        for i in 0..prior_rows.len() {
+            if prior_rows[i].key.len() == 1 && prior_rows[i].key[0] == 22 {
+                assert le_at(prior_rows[i].value, 0, 8) == 233
+                prior_highest = prior_highest + 1
+            } else if prior_rows[i].key.len() == 9 && prior_rows[i].key[0] == 20 {
+                let index = le_at(prior_rows[i].key, 1, 8)
+                assert index < 234
+                assert prior_seen[index] == 0
+                prior_seen[index] = 1
+                let matched: u64 = 0
+                for j in 0..forward_rows.len() {
+                    if forward_rows[j].key.len() == 9 && forward_rows[j].key[0] == 20 && le_at(forward_rows[j].key, 1, 8) == index {
+                        assert forward_rows[j].value == prior_rows[i].value
+                        matched = matched + 1
+                    }
+                }
+                assert matched == 1
+            }
+        }
+        assert prior_highest == 1
+        for n in 0..234 {
+            assert prior_seen[n] == 1
+        }
+        let prior_parent_hits: u64 = 0
+        let prior_child_hits: u64 = 0
+        for i in 0..prior_rows.len() {
+            if prior_rows[i].key.len() == 9 && prior_rows[i].key[0] == 20 {
+                if prior_rows[i].value == saved_parent[24..56] {
+                    assert le_at(prior_rows[i].key, 1, 8) == 233
+                    prior_parent_hits = prior_parent_hits + 1
+                }
+                if prior_rows[i].value == saved_child[24..56] {
+                    prior_child_hits = prior_child_hits + 1
+                }
+            }
+        }
+        assert prior_parent_hits == 1
+        assert prior_child_hits == 0
+        let extra: u64 = 0
+        let missing: u64 = 0
+        for j in 0..forward_rows.len() {
+            if forward_rows[j].key.len() == 9 && forward_rows[j].key[0] == 20 && le_at(forward_rows[j].key, 1, 8) == 234 {
+                extra = extra + 1
+            }
+        }
+        for i in 0..prior_rows.len() {
+            if prior_rows[i].key.len() == 9 && prior_rows[i].key[0] == 20 && le_at(prior_rows[i].key, 1, 8) == 234 {
+                missing = missing + 1
+            }
+        }
+        assert extra == 1
+        assert missing == 0
+        let .Some(prior_reverse) = image_rows(reverse_base) else { assert false; return }
+        assert prior_reverse.len() == 234
+        assert le_at(reverse_base, 9, 8) == 1
+        let rev_seen: Vec<u64> = []
+        for n in 0..234 {
+            rev_seen.push(0)
+        }
+        for i in 0..prior_reverse.len() {
+            assert prior_reverse[i].key.len() == 33
+            assert prior_reverse[i].key[0] == 21
+            let index = le_at(prior_reverse[i].value, 0, 8)
+            assert index < 234
+            assert rev_seen[index] == 0
+            rev_seen[index] = 1
+            let hash = prior_reverse[i].key[1..33]
+            let matched: u64 = 0
+            for j in 0..prior_rows.len() {
+                if prior_rows[j].key.len() == 9 && prior_rows[j].key[0] == 20 && le_at(prior_rows[j].key, 1, 8) == index {
+                    assert prior_rows[j].value == hash
+                    matched = matched + 1
+                }
+            }
+            assert matched == 1
+        }
+        for n in 0..234 {
+            assert rev_seen[n] == 1
+        }
+        let replay_seen: Vec<u64> = []
+        for n in 0..234 {
+            replay_seen.push(0)
+        }
+        let added_reverse: u64 = 0
+        for i in 0..reverse_rows.len() {
+            let index = le_at(reverse_rows[i].value, 0, 8)
+            let hash = reverse_rows[i].key[1..33]
+            if index < 234 {
+                assert replay_seen[index] == 0
+                replay_seen[index] = 1
+                let matched: u64 = 0
+                for j in 0..prior_reverse.len() {
+                    if le_at(prior_reverse[j].value, 0, 8) == index {
+                        assert prior_reverse[j].key[1..33] == hash
+                        matched = matched + 1
+                    }
+                }
+                assert matched == 1
+            } else {
+                assert index == 234
+                added_reverse = added_reverse + 1
+                let matched: u64 = 0
+                for j in 0..forward_rows.len() {
+                    if forward_rows[j].key.len() == 9 && forward_rows[j].key[0] == 20 && le_at(forward_rows[j].key, 1, 8) == 234 {
+                        assert forward_rows[j].value == hash
+                        matched = matched + 1
+                    }
+                }
+                assert matched == 1
+            }
+        }
+        assert added_reverse == 1
+        for n in 0..234 {
+            assert replay_seen[n] == 1
+        }
+        let dropped: u64 = 0
+        for i in 0..prior_rows.len() {
+            let same: u64 = 0
+            for j in 0..forward_rows.len() {
+                if prior_rows[i].key == forward_rows[j].key && prior_rows[i].value == forward_rows[j].value {
+                    same = same + 1
+                }
+            }
+            if same == 0 {
+                assert prior_rows[i].key.len() == 1
+                assert prior_rows[i].key[0] == 22
+                assert le_at(prior_rows[i].value, 0, 8) == 233
+                dropped = dropped + 1
+            } else {
+                assert same == 1
+            }
+        }
+        assert dropped == 1
+        let inserted: u64 = 0
+        let inserted_highest: u64 = 0
+        let inserted_chain: u64 = 0
+        for j in 0..forward_rows.len() {
+            let same: u64 = 0
+            for i in 0..prior_rows.len() {
+                if prior_rows[i].key == forward_rows[j].key && prior_rows[i].value == forward_rows[j].value {
+                    same = same + 1
+                }
+            }
+            if same == 0 {
+                inserted = inserted + 1
+                if forward_rows[j].key.len() == 1 && forward_rows[j].key[0] == 22 {
+                    assert le_at(forward_rows[j].value, 0, 8) == 234
+                    inserted_highest = inserted_highest + 1
+                } else {
+                    assert forward_rows[j].key.len() == 9
+                    assert forward_rows[j].key[0] == 20
+                    assert le_at(forward_rows[j].key, 1, 8) == 234
+                    inserted_chain = inserted_chain + 1
+                }
+            } else {
+                assert same == 1
+            }
+        }
+        assert inserted == 2
+        assert inserted_highest == 1
+        assert inserted_chain == 1
+        let reverse_kept: u64 = 0
+        for i in 0..prior_reverse.len() {
+            let same: u64 = 0
+            for j in 0..reverse_rows.len() {
+                if prior_reverse[i].key == reverse_rows[j].key && prior_reverse[i].value == reverse_rows[j].value {
+                    same = same + 1
+                }
+            }
+            assert same == 1
+            reverse_kept = reverse_kept + 1
+        }
+        assert reverse_kept == 234
+        let reverse_new: u64 = 0
+        for j in 0..reverse_rows.len() {
+            let same: u64 = 0
+            for i in 0..prior_reverse.len() {
+                if prior_reverse[i].key == reverse_rows[j].key && prior_reverse[i].value == reverse_rows[j].value {
+                    same = same + 1
+                }
+            }
+            if same == 0 {
+                assert le_at(reverse_rows[j].value, 0, 8) == 234
+                assert reverse_rows[j].key.len() == 33
+                assert reverse_rows[j].key[0] == 21
+                let matched: u64 = 0
+                for k in 0..forward_rows.len() {
+                    if forward_rows[k].key.len() == 9 && forward_rows[k].key[0] == 20 && le_at(forward_rows[k].key, 1, 8) == 234 {
+                        assert forward_rows[k].value == reverse_rows[j].key[1..33]
+                        matched = matched + 1
+                    }
+                }
+                assert matched == 1
+                reverse_new = reverse_new + 1
+            } else {
+                assert same == 1
+            }
+        }
+        assert reverse_new == 1
+        assert frame_lists_gap(saved_forward, prior_rows, forward_rows)
+        assert frame_lists_gap(saved_reverse, prior_reverse, reverse_rows)
+        let active = dir.join("reorg-active.marker")?
+        assert publish_staged_append(active) is .Err(.NotPublished)
+        assert absent(active)
+        assert absent(dir.join("state-active.manifest")?)
+        assert absent(dir.join("reorg-generation-480095a2a705331e1734ded0984acb14e77f8d84fe3cc75503804681bc204e87")?)
+        assert absent(dir.join("reorg-generation-fa3581e4d54bf30e6ead827c9b0f7a48afb7876b393a5e09b637abfda8bbe0e1")?)
+        let .Some(shard_name) = store_file_name("state-shard-", hx(b"22bece3b3aca4bed4ab6295271c3dd1a01060db92e33e595faeca6d5173800aa")) else { assert false; return }
+        let shard_path = dir.join(shard_name)?
+        let .Ok(original) = load_staged_object(shard_path, hx(b"22bece3b3aca4bed4ab6295271c3dd1a01060db92e33e595faeca6d5173800aa")) else { assert false; return }
+        assert original.len() == le_at(saved_child, 160 + 19 * 46 + 42, 4)
+        let .Some(shard_replay) = replay_image(original) else { assert false; return }
+        assert le_at(shard_replay, 9, 8) == 1
+        assert le_at(shard_replay, 17, 4) == le_at(saved_child, 160 + 19 * 46 + 8, 2)
+        assert std.crypto.sha256(shard_replay).eq(hx(b"4a5bc3b2c8604fc6389276bd46479f7972dee6027f7553e48502c85bb69bc706"))
+        let .Some(shard_open) = open_journal(original) else { assert false; return }
+        assert shard_open.frames == 1
+        assert shard_open.base_revision == 0
+        assert shard_open.next_revision == 1
+        assert le_at(saved_parent, 160 + 19 * 46 + 8, 2) - shard_open.removes + shard_open.adds == le_at(shard_replay, 17, 4)
+        let .Some(shard_before) = staged_redo_base(original) else { assert false; return }
+        let .Some(shard_old) = image_rows(shard_before) else { assert false; return }
+        let .Some(shard_new) = image_rows(shard_replay) else { assert false; return }
+        assert rows_differ_by(shard_old, shard_new, shard_open.removes, shard_open.adds)
+        assert shard_key_slot(shard_old, 19)
+        assert shard_key_slot(shard_new, 19)
+        assert shard_value_record(shard_old)
+        assert shard_value_record(shard_new)
+        assert shard_keys_increase(shard_old)
+        assert shard_keys_increase(shard_new)
+        assert shard_script_same(shard_old)
+        assert shard_script_same(shard_new)
+        assert shard_value_header(shard_old)
+        assert shard_value_header(shard_new)
+        assert shard_daa_bound(shard_old)
+        assert shard_daa_bound(shard_new)
+        assert frame_lists_gap(original, shard_old, shard_new)
+        let staged_removes: u64 = 0
+        let staged_adds: u64 = 0
+        staged_removes = shard_open.removes
+        staged_adds = shard_open.adds
+        let changed: Vec<u64> = [22, 26, 28, 30, 42, 44]
+        let images: Vec<Vec<u8>> = [
+            hx(b"42a71954592431eee1aa75120fccd5d6c0cb9f6ce1cc2f35a5287240900f4d78"),
+            hx(b"8188a70262e1999a07900e0d6e0b182f01a1c8619676df15ada30e5503ce5ba2"),
+            hx(b"d71d0fddd9805a39490ebe151bb846b457c9a6310df317b49efeb6a6e342acae"),
+            hx(b"855f2597024126aa297013c58e360a426b5ea8b704e5773f98a647013d8c55a4"),
+            hx(b"fd487854673f60b8a4b5ca22a8233b70e49f0da36675359d2e13e04307fee976"),
+            hx(b"4e9c7800aa90712062c0774015f8d918ea3d1e58bb0fcd66ca7d2c01ba53f3fe"),
+        ]
+        for n in 0..6 {
+            let index = changed[n]
+            assert rows[index].revision == 1
+            let .Some(name) = store_file_name("state-shard-", rows[index].digest) else { assert false; return }
+            let .Ok(saved) = load_staged_object(dir.join(name)?, rows[index].digest) else { assert false; return }
+            assert saved.len() == le_at(saved_child, 160 + index * 46 + 42, 4)
+            let .Some(replayed) = replay_image(saved) else { assert false; return }
+            assert le_at(replayed, 9, 8) == 1
+            assert le_at(replayed, 17, 4) == le_at(saved_child, 160 + index * 46 + 8, 2)
+            assert std.crypto.sha256(replayed).eq(images[n])
+            let .Some(opened) = open_journal(saved) else { assert false; return }
+            assert opened.frames == 1
+            assert opened.base_revision == 0
+            assert opened.next_revision == 1
+            let at = 160 + index * 46
+            assert le_at(saved_parent, at + 8, 2) - opened.removes + opened.adds == le_at(replayed, 17, 4)
+            let .Some(old_image) = staged_redo_base(saved) else { assert false; return }
+            let .Some(old_rows) = image_rows(old_image) else { assert false; return }
+            let .Some(new_rows) = image_rows(replayed) else { assert false; return }
+            assert rows_differ_by(old_rows, new_rows, opened.removes, opened.adds)
+            assert shard_key_slot(old_rows, index)
+            assert shard_key_slot(new_rows, index)
+            assert shard_value_record(old_rows)
+            assert shard_value_record(new_rows)
+            assert shard_keys_increase(old_rows)
+            assert shard_keys_increase(new_rows)
+            assert shard_script_same(old_rows)
+            assert shard_script_same(new_rows)
+            assert shard_value_header(old_rows)
+            assert shard_value_header(new_rows)
+            assert shard_daa_bound(old_rows)
+            assert shard_daa_bound(new_rows)
+            assert frame_lists_gap(saved, old_rows, new_rows)
+            staged_removes = staged_removes + opened.removes
+            staged_adds = staged_adds + opened.adds
+        }
+        assert staged_removes == 4
+        assert staged_adds == 12
+        let quiet: u64 = 0
+        for i in 0..64 {
+            if rows[i].revision == 0 {
+                let at = 160 + i * 46
+                let .Some(name) = store_file_name("state-shard-", rows[i].digest) else { assert false; return }
+                let .Ok(saved) = load_staged_object(dir.join(name)?, rows[i].digest) else { assert false; return }
+                assert saved.len() == le_at(saved_child, at + 42, 4)
+                assert saved.len() == le_at(saved_parent, at + 42, 4)
+                let .Some(replayed) = replay_image(saved) else { assert false; return }
+                assert le_at(replayed, 9, 8) == 0
+                assert le_at(replayed, 17, 4) == le_at(saved_child, at + 8, 2)
+                assert replayed[0..8] == b"KBP10DB!"
+                let .Some(parsed) = image_rows(replayed) else { assert false; return }
+                assert parsed.len() == le_at(replayed, 17, 4)
+                assert shard_key_slot(parsed, i)
+                assert shard_value_record(parsed)
+                assert shard_keys_increase(parsed)
+                assert shard_script_same(parsed)
+                assert shard_value_header(parsed)
+                assert shard_daa_bound(parsed)
+                quiet = quiet + 1
+            }
+        }
+        assert quiet == 57
+        let parents: Vec<u64> = [19, 22, 26, 28, 30, 42, 44]
+        for n in 0..7 {
+            let index = parents[n]
+            let prior = parent_shard_object(index)
+            let at = 160 + index * 46
+            let digest = copy_bytes(saved_parent[at + 10..at + 42])
+            assert le_at(saved_parent, at, 8) == 0
+            assert std.crypto.sha256(prior).eq(digest)
+            assert le_at(saved_parent, at + 42, 4) == prior.len()
+            let .Some(opened) = open_journal(prior) else { assert false; return }
+            assert opened.frames == 0
+            assert opened.base_revision == 0
+            let .Some(base) = staged_redo_base(prior) else { assert false; return }
+            assert le_at(base, 9, 8) == 0
+            assert le_at(base, 17, 4) == le_at(saved_parent, at + 8, 2)
+            let child = shard_object(index)
+            let .Some(child_base) = staged_redo_base(child) else { assert false; return }
+            assert child_base == base
+            assert must_stage(dir, "state-shard-", prior, digest)?
+            let .Some(name) = store_file_name("state-shard-", digest) else { assert false; return }
+            let .Ok(saved) = load_staged_object(dir.join(name)?, digest) else { assert false; return }
+            assert saved.len() == le_at(saved_parent, at + 42, 4)
+            let .Some(replayed) = replay_image(saved) else { assert false; return }
+            assert replayed == child_base
+            assert le_at(replayed, 9, 8) == 0
+            let .Some(parent_rows) = image_rows(replayed) else { assert false; return }
+            let .Some(child_rows) = image_rows(child_base) else { assert false; return }
+            assert parent_rows.len() == le_at(saved_parent, at + 8, 2)
+            assert shard_key_slot(parent_rows, index)
+            assert parent_rows.len() == child_rows.len()
+            for i in 0..parent_rows.len() {
+                assert parent_rows[i].key == child_rows[i].key
+                assert parent_rows[i].value == child_rows[i].value
+            }
+        }
+        let corrupt = original.clone()
+        corrupt[40] = corrupt[40] ^ 1
+        std.sys.Fs.write(shard_path, corrupt)?
+        assert stage_store_object(shard_path, "state-shard-", shard_19_object(), hx(b"22bece3b3aca4bed4ab6295271c3dd1a01060db92e33e595faeca6d5173800aa")) is .Err(.Existing)
+        assert std.sys.Fs.read(shard_path)? == corrupt
+        assert absent(active)
+        let .Ok(still) = load_staged_object(forward_path, forward_digest) else { assert false; return }
+        assert still == forward_object()
+    }
+}

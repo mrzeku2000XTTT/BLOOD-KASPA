@@ -1,0 +1,145 @@
+// Original source-only header staging model. No database status, current
+// PoW acceptance, network, actual staging header commit or adoption.
+namespace kaspa.archive_staged_headers
+pub const POINT:u64=206
+pub const RELAY:u64=657
+pub const N:u64=658
+pub const WORDS:u64=11
+@derive(Copy,Eq) pub enum Error{Pin,Source,Scope,Stage,MissingDependency,PruningViolation,WrongOrder,WrongHeader,Window,Reachability,OpenRange,CapturedBlocked,AdoptionForbidden}
+@derive(Copy,Eq) pub enum Gate{Pass,MissingCaptureHistory,IncompleteRange,PointVsHeaderTip,PointVsSyncerSink,PointedHistory,Timestamp,ProofPoint}
+priv fn cp(v:[u8])->Vec<u8>{let z:Vec<u8>=[];z.push_bytes(v);z}
+priv fn sha(v:[u8])->Vec<u8>{cp(std.crypto.sha256(v))}
+priv fn le(mut v:Vec<u8>,x:u64){for i in 0..8{v.push(((x>>(8*i))&255).to_u8())}}
+priv fn nums(mut v:Vec<u8>,rs:[u64]){le(mut v,rs.len());for x in rs{le(mut v,x)}}
+priv fn uint(v:[u8],p:u64,n:u64)->Option<u64>{if n>8||p>v.len()||n>v.len()-p{return .None};let x:u64=0;for j in 0..n{x|=v[p+j].to_u64()<<(8*j)};.Some(x)}
+priv fn inputs(data:[u8],headers:[u8])->Option<Vec<kaspa.archive_pruning.Input>>{
+ if sha(data)!=pin_archive()||sha(headers)!=pin_headers()||data.len()<16||headers.len()<16||data[0..8]!=b"KBSPS001"||headers[0..8]!=b"KBAIBH01"||uint(data,8,8)!=.Some(3056)||uint(headers,8,8)!=.Some(1200){return .None}
+ let out:Vec<kaspa.archive_pruning.Input>=[];let a:u64=16;let b:u64=16
+ for _ in 0..1200{
+  if a>data.len()||b>headers.len()||data.len()-a<37||headers.len()-b<40{return .None}
+  let n=uint(data,a+33,4)?;let m=uint(headers,b+32,8)?
+  if n==0||n!=m||n>16384||n>data.len()-a-37||n>headers.len()-b-40||data[a..a+32]!=headers[b..b+32]||data[a+37..a+37+n]!=headers[b+40..b+40+n]{return .None}
+  out.push(kaspa.archive_pruning.Input{id:cp(data[a..a+32]),preimage:cp(data[a+37..a+37+n])});a+=37+n;b+=40+n
+ };if b!=headers.len(){return .None};.Some(out)
+}
+priv struct Cache{d:Vec<u64>,p:Vec<u64>,pmt:u64}
+pub struct Source{priv a:kaspa.archive_pruning.Authority,priv rows:Vec<kaspa.archive_pruning.Row>,priv raw:Vec<kaspa.archive_pruning.Input>,priv m:Vec<kaspa.archive_windows.Meta>,priv caches:Vec<Cache>,priv windows_digest:Vec<u8>,priv seed:Vec<bool>,priv trusted:Vec<u64>}
+priv fn cmp(rows:[kaspa.archive_pruning.Row],a:u64,b:u64)->std.Ordering{
+ for j in 0..24{if rows[a].work[j]<rows[b].work[j]{return .Less};if rows[a].work[j]>rows[b].work[j]{return .Greater}}
+ for j in 0..32{if rows[a].id[j]<rows[b].id[j]{return .Less};if rows[a].id[j]>rows[b].id[j]{return .Greater}};.Equal
+}
+priv fn keep(rows:[kaspa.archive_pruning.Row],v:Vec<u64>,cap:u64)->Option<Vec<u64>>{
+ let q=v.clone();q.sort_by{a,b=>cmp(rows,a,b)};for j in 1..q.len(){if q[j]==q[j-1]{return .None}}
+ let s=if q.len()>cap{q.len()-cap}else{0};let z:Vec<u64>=[];for j in s..q.len(){z.push(q[j])};.Some(z)
+}
+// Re-derive complete sampled context from pinned original full topology.
+// Uses existing checked target/PMT arithmetic, not declared cache lists.
+priv fn windows(rows:[kaspa.archive_pruning.Row],m:[kaspa.archive_windows.Meta])->Option<(Vec<Cache>,Vec<u8>)>{
+ let c:Vec<Cache>=[Cache{d:[],p:[],pmt:m[0].timestamp}];let out=cp(b"KBSTWIN1")
+ let rule=kaspa.archive_windows.custom_1bps();le(mut out,N)
+ for j in 1..N{
+  let g=rows[j];let sp=g.selected;if sp>=j||g.merges.len()==0||g.merges[0]!=sp{return .None}
+  let dw=c[sp].d.clone();let pw=c[sp].p.clone();let rest:Vec<u64>=[];for i in 1..g.merges.len(){rest.push(g.merges[i])};rest.sort_by{a,b=>cmp(rows,b,a)}
+  let order:Vec<u64>=[sp];for i in rest{order.push(i)}
+  let min=if g.score>64{g.score-64}else{0};let eligible:u64=0
+  for r in order{if r>=j{return .None};if r==0||rows[r].score<min{continue};eligible+=1;let n=rows[sp].daa+eligible;if n%2==0{dw.push(r)};if n%10==0{pw.push(r)}}
+  if rows[sp].daa+eligible!=g.daa{return .None}
+  let d=keep(rows,dw,32)?;let p=keep(rows,pw,27)?;let t=kaspa.archive_windows.sampled_target(rule,m,d,sp)?;let pmt=kaspa.archive_windows.sampled_pmt(rule,m,p,sp)?
+  if t.bits!=m[j].bits||pmt>=m[j].timestamp{return .None}
+  for x in [j,sp,g.daa,t.bits.to_u64(),pmt]{le(mut out,x)};nums(mut out,d);nums(mut out,p)
+  c.push(Cache{d:move d,p:move p,pmt:pmt})
+ };.Some((move c,sha(out)))
+}
+pub fn open(data:[u8],headers:[u8])->Result<Source,Error>{
+ let .Some(raw)=inputs(data,headers) else{return .Err(.Pin)}
+ let .Ok(a)=kaspa.archive_pruning.open_original(raw) else{return .Err(.Source)}
+ if kaspa.archive_pruning.source(a)!=pin_authority()||kaspa.archive_pruning.count(a)!=1200{return .Err(.Source)}
+ let rows:Vec<kaspa.archive_pruning.Row>=[];let m:Vec<kaspa.archive_windows.Meta>=[]
+ for j in 0..N{let .Some(g)=kaspa.archive_pruning.at(a,j) else{return .Err(.Source)};let .Some(h)=kaspa.header.parse_preimage(raw[j].preimage) else{return .Err(.Source)}
+  if g.id!=raw[j].id||g.score!=h.blue_score||g.daa!=h.daa_score||g.work!=h.blue_work_be||(j>0&&(h.version!=2||g.direct.len()==0||g.direct.len()>81||g.merges.len()>64)){return .Err(.Source)}
+  m.push(kaspa.archive_windows.Meta{id:g.id.clone(),bits:h.bits,timestamp:h.timestamp,blue_score:g.score,blue_work_be:g.work.clone(),daa_score:g.daa});rows.push(move g)
+ }
+ let .Some((caches,digest))=windows(rows,m) else{return .Err(.Window)}
+ if digest!=pin_windows(){return .Err(.Window)}
+ let .Ok(c)=kaspa.scalable_proof.derive_archive_cover(data,pin_archive(),POINT,RELAY) else{return .Err(.Source)}
+ let cr=kaspa.scalable_proof.cover_report(c)
+ if cr.cover_digest!=pin_cover()||cr.retained_metadata.len()!=77||cr.anticone!=[206,204,205,207,208,210,209]||cr.current_history_authenticated||cr.current_import_allowed{return .Err(.Scope)}
+ let marks=Vec.filled(N,false);let count:u64=0
+ for j in 0..N{for p in cr.anticone{if kaspa.archive_pruning.dag_ancestor(a,j,p){marks[j]=true;break}};if marks[j]{count+=1}}
+ if count!=211{return .Err(.Source)};for j in cr.retained_metadata{if j>=N||!marks[j]{return .Err(.Source)}}
+ .Ok(Source{a:move a,rows:move rows,raw:move raw,m:move m,caches:move caches,windows_digest:move digest,seed:move marks,trusted:cr.retained_metadata.clone()})
+}
+priv fn marked(v:[u64],a:u64,d:u64)->bool{v[d*WORDS+a/64]&(1u64<<(a%64))!=0}
+priv fn reach_insert(rows:[kaspa.archive_pruning.Row],a:kaspa.archive_pruning.Authority,mut past:Vec<u64>,present:[bool],j:u64)->bool{
+ if j>=N||present[j]{return false};let row=rows[j]
+ for p in row.direct{if p>=j||!present[p]{return false};for w in 0..WORDS{past[j*WORDS+w]|=past[p*WORDS+w]}}
+ past[j*WORDS+j/64]|=1u64<<(j%64)
+ // Verify the independently accumulated direct-parent closure against the
+ // original complete canonical reconstructed reachability authority.
+ for i in 0..N{if marked(past,i,j)!=kaspa.archive_pruning.dag_ancestor(a,i,j){return false}}
+ true
+}
+priv fn roster(a:kaspa.archive_pruning.Authority,lower:u64,high:u64)->Vec<u64>{let out:Vec<u64>=[];for i in 0..N{if kaspa.archive_pruning.dag_ancestor(a,i,high)&&!kaspa.archive_pruning.dag_ancestor(a,i,lower){out.push(i)}};out}
+priv fn stage_scope(r:kaspa.archive_official_order.Report)->bool{r.original_source==pin_archive()&&r.original_authority==pin_authority()&&r.archive_point==pin_point()&&r.archive_relay==pin_relay()&&r.proof_frames==256&&r.trusted_frames==56&&r.trusted_metadata==77&&!r.current_adoption_allowed&&!r.official_staging_commit&&!r.state_write_allowed&&!r.transmission_allowed&&!r.smt_verified&&!r.utxo_verified}
+pub struct Ledger{priv s:Source,priv present:Vec<bool>,priv past:Vec<u64>,priv want:Vec<u64>,priv cursor:u64,priv range:u64,priv tip:u64,priv committed:u64,priv overlap:u64,priv tip_changes:u64,priv records:Vec<u8>,priv epoch:u64,priv high:u64}
+pub struct Report{pub epoch:u64,pub high:u64,pub header_tip:u64,pub header_tip_id:Vec<u8>,pub source_seed:u64,pub trusted_model:u64,pub expected:u64,pub processed:u64,pub ordinary_model:u64,pub already_trusted:u64,pub tip_changes:u64,pub numeric_contexts:u64,pub window_digest:Vec<u8>,pub ledger_digest:Vec<u8>,pub all_dependencies_checked:bool,pub archive_only:bool,pub actual_status_authenticated:bool,pub actual_staging_commit:bool,pub current_admission:bool}
+pub fn report(l:Ledger)->Report{Report{epoch:l.epoch,high:l.high,header_tip:l.tip,header_tip_id:l.s.rows[l.tip].id.clone(),source_seed:211,trusted_model:77,expected:l.want.len(),processed:l.cursor,ordinary_model:l.committed,already_trusted:l.overlap,tip_changes:l.tip_changes,numeric_contexts:l.s.caches.len()-1,window_digest:l.s.windows_digest.clone(),ledger_digest:sha(l.records),all_dependencies_checked:l.cursor==l.want.len(),archive_only:true,actual_status_authenticated:false,actual_staging_commit:false,current_admission:false}}
+// Only an opaque prior verified phase machine may establish proof/trusted
+// evidence, with *separate* independently complete archival source seed.
+pub fn start(s:Source,stage:kaspa.archive_official_order.State)->Result<Ledger,Error>{
+ let r=kaspa.archive_official_order.report(stage)
+ if !stage_scope(r){return .Err(.Scope)}
+ if r.mode is .Captured320{return .Err(.CapturedBlocked)}
+ if !(r.phase is .ArchiveBoundary)||r.archive_boundary_reviewed{return .Err(.Stage)}
+ let high=r.source_high;let range=roster(s.a,POINT,high);let anti=roster(s.a,high,RELAY)
+ if high!=655&&high!=657||range.len()!=r.independent_source_header_rows||anti.len()!=r.independent_source_antipast_rows||range.len()+anti.len()!=453{return .Err(.Stage)}
+ let n=range.len();for j in anti{range.push(j)}
+ let present=Vec.filled(N,false);let past=Vec.filled(N*WORDS,0u64)
+ for j in 0..N{if s.seed[j]{if !reach_insert(s.rows,s.a,mut past,present,j){return .Err(.Reachability)};present[j]=true}}
+ let rec=cp(b"KBSTHDR1");le(mut rec,high);le(mut rec,n)
+ // original apply.rs HST initialized at pruning point, not best trusted
+ // header; trusted commit never performs ordinary reachability tip update.
+ .Ok(Ledger{s:s.clone(),present:move present,past:move past,want:move range,cursor:0,range:n,tip:POINT,committed:0,overlap:0,tip_changes:0,records:move rec,epoch:r.epoch,high:high})
+}
+pub fn next_row(l:Ledger)->Option<u64>{if l.cursor>=l.want.len(){.None}else{.Some(l.want[l.cursor])}}
+pub fn canonical(s:Source,j:u64)->Option<kaspa.archive_pruning.Input>{if j>=N{.None}else{.Some(s.raw[j].clone())}}
+// Deterministic source roster order; a rejected call leaves state intact.
+// Admit only independently verified original header, after complete parent
+// dependencies and re-derived numeric predecessor caches/reachability.
+pub fn append(mut l:Ledger,epoch:u64,j:u64,input:kaspa.archive_pruning.Input)->Result<(),Error>{
+ if epoch!=l.epoch{return .Err(.Stage)};if j>=N||l.cursor>=l.want.len(){return .Err(.WrongOrder)}
+ if input.id!=l.s.raw[j].id||input.preimage!=l.s.raw[j].preimage{return .Err(.WrongHeader)}
+ let row=l.s.rows[j];for p in row.direct{if !l.present[p]{return .Err(.MissingDependency)}}
+ if l.want[l.cursor]!=j{return .Err(.WrongOrder)}
+ let old=l.tip;let already=l.present[j]
+ if already{if !l.s.trusted.contains(j){return .Err(.Scope)};l.overlap+=1}else{
+  let in_point_future=for p in row.direct{if marked(l.past,POINT,p){break true}}else{false}
+  if !in_point_future{return .Err(.PruningViolation)}
+  let g=l.s.caches[j];for p in g.d{if !l.present[p]{return .Err(.Window)}};for p in g.p{if !l.present[p]{return .Err(.Window)}}
+  let staged_past=l.past.clone();if !reach_insert(l.s.rows,l.s.a,mut staged_past,l.present,j){return .Err(.Reachability)}
+  l.past=move staged_past;l.present[j]=true;l.committed+=1
+  if cmp(l.s.rows,j,l.tip)==.Greater&&kaspa.archive_pruning.chain_ancestor(l.s.a,POINT,j){l.tip=j;l.tip_changes+=1}
+ }
+ for x in [j,old,l.tip,if already{1u64}else{0u64}]{le(mut l.records,x)};l.cursor+=1;.Ok(())
+}
+// Original is_valid_pruning_point does not require a sampling-epoch
+// boundary itself. Exact pointed history is independently stricter.
+priv fn valid(s:Source,p:u64,tip:u64)->bool{p<N&&tip<N&&(p==0||(kaspa.archive_pruning.chain_ancestor(s.a,p,tip)&&s.rows[tip].score>=s.rows[p].score&&s.rows[tip].score-s.rows[p].score>=450))}
+pub fn timestamp_gate(original:u64,staged:u64)->bool{staged>=original&&staged-original>=600000}
+pub struct Boundary{pub result:Gate,pub header_tip:u64,pub syncer_sink:u64,pub local_tip:u64,pub staged_time:u64,pub local_time:u64,pub processing_point:u64,pub proof_point:u64,pub depth_vs_tip:bool,pub depth_vs_sink:bool,pub history_checked:bool,pub timestamp_checked:bool,pub proof_point_checked:bool,pub archive_only:bool,pub actual_commit:bool,pub current_admission:bool}
+// Independent archived original local header-tip identity, never substitute
+// the live TN10 configured-genesis defender. No writer/token returned.
+pub fn qualify(l:Ledger,local_cutoff:u64,proof_point:u64,history:[u64])->Result<Boundary,Error>{
+ if local_cutoff>POINT||proof_point>=N||history.len()>N{return .Err(.Scope)}
+ let local_tip:u64=0;for j in 1..local_cutoff+1{if cmp(l.s.rows,j,local_tip)==.Greater{local_tip=j}}
+ let sink=l.high
+ let b=Boundary{result:.IncompleteRange,header_tip:l.tip,syncer_sink:sink,local_tip:local_tip,staged_time:l.s.m[l.tip].timestamp,local_time:l.s.m[local_tip].timestamp,processing_point:POINT,proof_point:proof_point,depth_vs_tip:false,depth_vs_sink:false,history_checked:false,timestamp_checked:false,proof_point_checked:false,archive_only:true,actual_commit:false,current_admission:false}
+ if l.cursor!=l.want.len(){return .Ok(b)}
+ if !valid(l.s,POINT,l.tip){b.result=.PointVsHeaderTip;return .Ok(b)};b.depth_vs_tip=true
+ if !l.present[sink]||!valid(l.s,POINT,sink){b.result=.PointVsSyncerSink;return .Ok(b)};b.depth_vs_sink=true
+ if kaspa.archive_pruning.validate_history(l.s.a,POINT,sink,history).is_err(){b.result=.PointedHistory;return .Ok(b)};b.history_checked=true
+ if !timestamp_gate(b.local_time,b.staged_time){b.result=.Timestamp;return .Ok(b)};b.timestamp_checked=true
+ if proof_point!=POINT{b.result=.ProofPoint;return .Ok(b)};b.proof_point_checked=true;b.result=.Pass;.Ok(b)
+}
+pub fn capture_gate(stage:kaspa.archive_official_order.State)->Result<Gate,Error>{let r=kaspa.archive_official_order.report(stage);if !stage_scope(r)||!(r.mode is .Captured320)||!(r.phase is .Failed)||r.captured_header_rows!=115||r.required_antipast_rows!=338||r.archive_boundary_reviewed{return .Err(.Scope)};.Ok(.MissingCaptureHistory)}
+pub fn request_adoption(_l:Ledger)->Result<(),Error>{.Err(.AdoptionForbidden)}

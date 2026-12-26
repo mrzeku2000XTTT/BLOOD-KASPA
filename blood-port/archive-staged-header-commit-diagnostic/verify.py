@@ -1,0 +1,24 @@
+"""Strict reproducible original source-only staging audit, no current writes."""
+from pathlib import Path
+import argparse,hashlib,json,runpy,os,tempfile,subprocess,sys,shutil
+H=Path(__file__).resolve().parent;P=H.parent;sys.dont_write_bytecode=True
+sha=lambda p:hashlib.sha256(p.read_bytes()).hexdigest()
+def main():
+ p=argparse.ArgumentParser();p.add_argument('--blood',type=Path,required=True);p.add_argument('--input-dir',type=Path);p.add_argument('--write-pins',action='store_true');p.add_argument('--receipt',type=Path,required=True);a=p.parse_args()
+ oracle=runpy.run_path(str(H/'generate.py'),run_name='oracle')['gen'](False);v=runpy.run_path(str(H/'stage.py'),run_name='stage');v['sources'](a.write_pins)
+ with tempfile.TemporaryDirectory(prefix='blood-staged-source-',dir=os.environ.get('TMPDIR')or H.parent.parent)as s:
+  t=Path(s);w=t/'ws';i=t/'input';i.mkdir();runpy.run_path(str(P/'archive-official-order-ibd-preparation/generate.py'),run_name='previous_exact_inputs')['gen'](i,False,a.input_dir);v['stage'](w,t/'cur',a.write_pins)
+  for x in i.glob('*.bin'):shutil.copyfile(x,w/x.name)
+  cmd=[str(a.blood.resolve(strict=True)),'--db',str(t/'db')];checks=[]
+  def step(args,isolated=False):
+   pre=['unshare','--user','--map-root-user','--net','--pid','--fork','--kill-child=KILL']if isolated else []
+   r=subprocess.run(pre+cmd+args,cwd=w,capture_output=True,text=True,timeout=600);out=(r.stdout+r.stderr).replace(str(w),'<fixture-workspace>').replace(str(t),'<temporary-test-root>');print(out.strip(),flush=True);assert r.returncode==0,(args,out);checks.append(dict(command=args,rc=r.returncode,output=out.strip(),private_net_namespace=isolated))
+  step(['check','staged']);step(['lint','staged']);rogue=w/'probe';rogue.mkdir();manifest=w/'workspace.blood';text=manifest.read_text();manifest.write_text(text.replace('"staged"','"staged","probe"'))
+  (rogue/'package.blood').write_text('Package{name:"kaspa_archive_staged_external_probe",src:".",caps:[.Fs],deps:[Dep{name:"kaspa_archive_staged_header_commit_diagnostic",caps:[.Fs]}]}\n')
+  for n,body,witness in [('read_private_ledger','pub fn fake(s:kaspa.archive_staged_headers.Ledger)->u64{s.tip}','sealed_field_read'),('write_fake_tip','pub fn fake(mut s:kaspa.archive_staged_headers.Ledger){s.tip=657}','sealed_field_write'),('read_private_source','pub fn fake(s:kaspa.archive_staged_headers.Source)->Vec<u8>{s.windows_digest.clone()}','sealed_field_read')]:
+   (rogue/'probe.blood').write_text('namespace external.forgery\n'+body+'\n');r=subprocess.run(cmd+['check','probe'],cwd=w,capture_output=True,text=True,timeout=180);out=(r.stdout+r.stderr).replace(str(w),'<fixture-workspace>').replace(str(t),'<temporary-test-root>');assert r.returncode!=0 and witness in out,(n,out);checks.append(dict(command=['external_privacy',n],rc=r.returncode,expected_denial=witness,output=out.strip()));print('privacy denial',n,flush=True)
+  manifest.write_text(text);shutil.rmtree(rogue)
+  step(['test','staged','--engine','vm','-k','pure','--timeout','180']);step(['test','staged','--engine','native','--release','--show-output','--timeout','300'],True)
+  out=dict(scope='Original skip-PoW complete local archival source only; modeled ordinary status and HST, actual previously received proof/trusted phases pinned through prior opaque phase state. No real staging DB or status writer, no current readiness. High655 fails distinct sink gate. Actual earlier captured320 fails antipast and lacks full history.',compiler='Blood 0.0.22',source_manifest_sha256=sha(H/'SOURCE-SHA256.txt'),staged_manifest_sha256=sha(H/'STAGED-SHA256.txt'),fixture_manifest_sha256=sha(H/'FIXTURES.json'),checks=checks,independent_original_oracle=oracle,verified_original_source_header_model=657,modeled_seed_rows=211,actual_prior_proof_responses=256,actual_prior_trusted_responses=56,ordinary_source_model=447,observed_already_trusted_overlap=6,prior_original_strict_cold_model_pass=0,prior_original_strict_cold_model_diagnostic_source='post-pruning-header-rust-differential/VERIFICATION.json',actual_official_order_network_capture=False,current_admission=False,actual_staging_commit=False,actual_db_mutation=False,state_writer=False,privacy_denials=3,negative_assertions=['wrong/missing exact original source','early proof/trusted phase','captured320 always blocked','wrong epoch','actual future row before direct parent','changed canonical header','source655 incomplete before antipast','separate source655 syncer sink pruning depth448<450 after selected tip657 depth453','source657 wrong pointed history','source657 prior original cutoff206 timestamp advance484894<600000','timestamp boundary600000 exact, 599999 rejects, negative/overflow boundaries','source657 proof point mismatch after prior gates','current adoption always refused'])
+  a.receipt.write_text(json.dumps(out,indent=2)+'\n')
+if __name__=='__main__':main()

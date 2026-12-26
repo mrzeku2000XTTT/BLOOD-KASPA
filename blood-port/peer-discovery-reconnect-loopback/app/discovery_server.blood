@@ -1,0 +1,67 @@
+namespace kaspa.peer_addresses
+priv const CASES:u64=13
+priv fn seed_response(k:u64,target:u16)->Option<Vec<u8>>{
+ let a=Address{timestamp_bits:0,ip:[127,0,0,1],port:target}
+ if k<4{return wire_addresses([a])}
+ if k==4||k==7{
+  let b:Vec<u8>=[];let ip:Vec<u8>=if k==4{[127,0,0,1,9]}else{[127,0,0,1]};msg(mut b,3,ip);var(mut b,32);var(mut b,if k==7{65536}else{target.to_u64()});let list:Vec<u8>=[];msg(mut list,1,b);return kaspa.archive_on_demand.encode(1,0,0,list)
+ }
+ if k==5{return wire_addresses([a.clone(),a])}
+ if k==6{return wire_addresses([Address{timestamp_bits:0,ip:[192,0,2,1],port:target}])}
+ if k==8{return wire_addresses([Address{timestamp_bits:0,ip:[0,0,0,0,0,0,0,0,0,0,255,255,127,0,0,1],port:target}])}
+ if k==9{return wire_addresses([Address{timestamp_bits:0,ip:[127,0,0,1],port:80}])}
+ if k==10{return .Some(empty_addresses())}
+ if k==11{return kaspa.archive_on_demand.encode(1,0,99,encode_addresses([a])?)}
+ if k==12{let list:Vec<Address>=[];for i in 0..17{list.push(Address{timestamp_bits:0,ip:[127,0,0,1],port:(20000+i).to_u16()})};return wire_addresses(list)}
+ .None
+}
+priv struct Handler{response:Vec<u8>,challenge:u64,wall:i64,protocol:u32=0,started:bool=false,acked:bool=false,ready_sent:bool=false,ready:bool=false,pong:bool=false,empty_seen:bool=false,responded:bool=false,rejected:bool=false,events:Vec<u8>=[],wires:Vec<Vec<u8>>=[]}
+impl grpc.ServerHandler for Handler{
+ fn start(mut h:Self,mut call:grpc.ServerCall) fails {grpc.Status}{
+  if h.started||!call.path_eq(PATH){fail grpc.Status.unimplemented("only local discovery stream")}
+  call.negotiate_response_encoding(.IdentityOnly);let .Some(v)=version(true,11,h.wall) else{fail grpc.Status.internal("discovery version")};call.send_message(v)?;h.started=true
+ }
+ fn message(mut h:Self,mut call:grpc.ServerCall,raw:Vec<u8>) fails {grpc.Status}{try{handle_discovery(mut h,mut call,raw)?}catch{e=>{h.rejected=true;fail e}}}
+ fn half_close(mut h:Self,mut call:grpc.ServerCall) fails {grpc.Status}{if !h.responded||!h.empty_seen||!h.pong{h.rejected=true;fail grpc.Status.failed_precondition("partial address exchange")};call.finish(grpc.Status.ok())}
+ fn cancel(mut h:Self,mut call:grpc.ServerCall,cause:grpc.CancelCause){if !h.responded{h.rejected=true}}
+}
+priv fn server_event(mut h:Handler,mut call:grpc.ServerCall,raw:[u8]) fails {grpc.Status}{call.send_message(cp(raw))?;h.wires.push(cp(raw));h.events.push(0)}
+priv fn handle_discovery(mut h:Handler,mut call:grpc.ServerCall,raw:Vec<u8>) fails {grpc.Status}{
+ if !h.ready_sent{
+  let .Some(m)=kaspa.peerhandshake.decode_message(raw) else{fail grpc.Status.invalid_argument("expected discovery identity")}
+  if m is .Version(v){if h.protocol!=0||!gate(v,false){fail grpc.Status.invalid_argument("discovery identity refused")};h.protocol=v.protocol_version;call.send_message(kaspa.peerhandshake.encode_verack())?}
+  else if m is .Verack{if h.acked{fail grpc.Status.invalid_argument("duplicate acknowledgment")};h.acked=true}else{fail grpc.Status.invalid_argument("early frame")}
+  if h.protocol!=0&&h.acked{h.ready_sent=true;call.send_message(kaspa.peerhandshake.encode_ready())?};return
+ }
+ if !h.ready{if !(kaspa.peerhandshake.decode_message(raw)is .Some(.Ready)){fail grpc.Status.invalid_argument("missing Ready")};h.ready=true;call.send_message(ping(false,h.challenge))?;return}
+ if !h.pong{if raw!=ping(true,h.challenge){fail grpc.Status.invalid_argument("wrong discovery Pong")};h.pong=true;server_event(mut h,mut call,default_request())?;return}
+ if h.responded{fail grpc.Status.failed_precondition("one bounded address exchange")}
+ h.wires.push(raw.clone());h.events.push(1)
+ if !h.empty_seen{if raw!=empty_addresses(){fail grpc.Status.invalid_argument("client must not advertise")};h.empty_seen=true;return}
+ if !is_default_request(raw){fail grpc.Status.invalid_argument("default address request only")}
+ server_event(mut h,mut call,h.response)?;h.responded=true
+}
+priv struct ServerReport{protocol:u32,pong:bool,empty:bool,responded:bool,rejected:bool,events:Vec<u8>,wires:Vec<Vec<u8>>}
+priv fn mark(s:str) needs {std.sys.Stdio} fails {std.sys.IoError}{std.sys.Stdio.write_out(s)?}
+priv fn wait_socket(l:std.os.Fd)->bool needs {std.sys.Poll} fails {std.sys.IoError}{
+ let p=std.sys.Poll.open()?;let r=try{std.sys.Poll.register_fd(mut p,l.borrow(),std.sys.Token{raw:1},std.sys.Interest.of(.Readable))?;let ev:Vec<std.sys.PollEvent>=[];let n=std.sys.Poll.wait(mut p,mut ev,.Some(90000000000))?;n>0&&ev.len()>0&&ev[0].readable};std.sys.Poll.close(mut p)?;match r{.Ok(x)=>x,.Err(e)=>fail e}
+}
+priv fn serve(target:u16)->u8 needs {std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Stdio,std.sys.Process} fails {std.sys.IoError}{
+ let l=std.sys.Net.listen(std.sys.SocketAddr.localhost(0),std.sys.ListenOptions{backlog:2,reuse_addr:false})?;defer std.sys.Net.close_quiet(move l)
+ let p=std.sys.Net.local_port(l)?;if p<1024||p==target{return 2};let pid=std.sys.Process.pid()
+ mark("DISCOVERY SEED READY 127.0.0.1 ${p} target=${target} PID ${pid} labOnly=true\n")?
+ for k in 0..CASES{
+  if !wait_socket(l)?{return 2};let .Some(response)=seed_response(k,target) else{return 2};let fd=std.sys.Net.accept_nonblocking(l)?
+  let cfg=http.H2Config{mode:.Streaming,max_streams:1,max_body:4194304,max_send_body:4194304,max_buffered:4194304,max_send_buffered:4194304}
+  let sock:http.H2Socket=try{http.H2Socket.accept(move fd,cfg)?}catch{_=>{std.sys.Stdio.eprintln("discovery h2 refused");return 2}}
+  let conn=grpc.ServerConnection.new_with_limits(move sock,Handler{response:move response,challenge:750+k,wall:std.sys.Clock.wall().ns/1000000},grpc.EnvelopeLimits{max_recv_message_bytes:262144,max_send_message_bytes:262144})
+  let start=std.sys.Clock.now();while !conn.is_closed()&&std.sys.Clock.now()-start<30000000000{conn.poll(std.sys.Clock.now()+2000000)}
+  let closed=conn.is_closed();let r=conn.dual_read<Handler,ServerReport>(|h:Handler|{ServerReport{protocol:h.protocol,pong:h.pong,empty:h.empty_seen,responded:h.responded,rejected:h.rejected,events:h.events.clone(),wires:h.wires.clone()}});conn.close()
+  if !closed||!r.pong||!r.empty||!r.responded||r.rejected||r.events.len()!=4||r.wires.len()!=4{return 2}
+  for i in 0..r.wires.len(){mark("DISCOVERY SERVER EVENT ${k} ${i} ${if r.events[i]==0{"send"}else{"recv"}} ${hex(r.wires[i])}\n")?}
+  mark("DISCOVERY SEED CLOSED ${k} protocol=${r.protocol} nonce=${750+k} clientAdvertised=0 PID ${pid}\n")?
+ };0
+}
+pub fn main()->u8 needs {std.sys.Env}{
+ let .Some(s)=std.sys.Env.arg(0) else{return 3};if std.sys.Env.arg(1).is_some(){return 3};let .Some(p)=parse_port(s) else{return 3};provide{std.sys.Host}{try{serve(p)?}catch{e=>{std.sys.Stdio.eprintln("discovery seed: $e");1}}}
+}

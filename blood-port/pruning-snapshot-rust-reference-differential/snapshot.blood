@@ -1,0 +1,133 @@
+// Pure snapshot cryptographic + versioned SMT layout. Conditional on
+// caller-supplied canonical header identities; no history/status authority.
+namespace kaspa.snapshot_math
+@derive(Copy,Eq)
+pub enum Error{Bounds,Binding,Metadata,Order,Proof,Score,Root,MuHash,Authority}
+pub struct HeaderPins{pub point:Vec<u8>,pub parent:Vec<u8>,pub shortcut:Vec<u8>,pub finality:u64}
+pub struct Branch{pub depth:u64,pub prefix:Vec<u8>,pub score:u64,pub tag:u8,pub value:Vec<u8>}
+pub struct ScoreIndex{pub score:u64,pub batch:u64,pub depth:u64,pub keys:Vec<Vec<u8>>}
+priv struct Leaf{key:Vec<u8>,tip:Vec<u8>,score:u64,hash:Vec<u8>}
+priv struct Layout{root:Vec<u8>,branches:Vec<Branch>,index:Vec<ScoreIndex>,lanes:Vec<Leaf>}
+pub struct Report{
+ pub point:Vec<u8>,pub sequence:Vec<u8>,pub utxo_root:Vec<u8>,pub smt_root:Vec<u8>,pub rows:u64,pub lanes:u64,
+ pub branches:u64,pub score_indices:u64,pub max_branch_depth:u64,pub layout_digest:Vec<u8>,pub exact_digest:Vec<u8>,pub typed_utxo_digest:Vec<u8>,
+ pub muhash_serialized:Vec<u8>,pub historical_shortcut_authority:bool,pub current_import_allowed:bool
+}
+pub struct Review{priv report:Report,priv plan:Layout}
+priv fn cp(b:[u8])->Vec<u8>{let v:Vec<u8>=[];v.push_bytes(b);v}
+priv fn le(mut b:Vec<u8>,x:u64){for i in 0..8{b.push(((x>>(i*8))&255).to_u8())}}
+priv fn blob(mut b:Vec<u8>,v:[u8]){le(mut b,v.len());b.push_bytes(v)}
+priv fn sha(v:[u8])->Vec<u8>{cp(std.crypto.sha256(v))}
+priv fn pair(tag:[u8],left:[u8],right:[u8])->Vec<u8>{
+ let k:[u8;32]=[0u8;32];for j in 0..tag.len(){k[j]=tag[j]}
+ let x=cp(left);x.push_bytes(right);cp(std.hash.blake3_keyed(k,x))
+}
+priv fn compare(a:[u8],b:[u8])->std.Ordering{
+ for j in 0..a.len(){if j>=b.len(){return .Greater};if a[j]<b[j]{return .Less};if a[j]>b[j]{return .Greater}};if a.len()<b.len(){.Less}else{.Equal}
+}
+priv fn bit(b:[u8],d:u64)->bool{b[d/8]&(128u8>>(d%8).to_u8())!=0}
+priv fn prefix(b:[u8],d:u64)->Vec<u8>{
+ let x=Vec.filled(32,0u8)
+ for j in 0..d/8{x[j]=b[j]}
+ if d%8!=0{x[d/8]=b[d/8]&(255u8<<(8-d%8).to_u8())}
+ x
+}
+priv fn build_sub(e:kaspa.kip21_smt.Engine,ls:[Leaf],a:u64,b:u64,d:u64,mut branches:Vec<Branch>,mut depths:Vec<u64>)->Result<(Vec<u8>,u64),Error>{
+ if d>256||a>b||b>ls.len()||branches.len()>65535{return .Err(.Bounds)}
+ if a==b{let .Some(h)=kaspa.kip21_smt.empty_at(e,256-d) else{return .Err(.Bounds)};return .Ok((h,0u64))}
+ if b-a==1{
+  let x=ls[a];let h=pair(b"SeqCommitActiveCollapsedNode",x.key,x.hash);depths[a]=if d==0{1}else if d>255{255}else{d}
+  if d<256{let v=x.key.clone();v.push_bytes(x.hash);branches.push(Branch{depth:d,prefix:prefix(x.key,d),score:x.score,tag:1u8,value:v})}
+  return .Ok((h,x.score))
+ }
+ if d==256{return .Err(.Order)}
+ let split=a;while split<b&&!bit(ls[split].key,d){split+=1}
+ let (l,x)=build_sub(e,ls,a,split,d+1,mut branches,mut depths)?
+ let (r,y)=build_sub(e,ls,split,b,d+1,mut branches,mut depths)?
+ let score=if x>y{x}else{y};let h=pair(b"SeqCommitActiveNode",l,r)
+ if branches.len()>=65536{return .Err(.Bounds)}
+ branches.push(Branch{depth:d,prefix:prefix(ls[a].key,d),score:score,tag:0u8,value:h.clone()})
+ .Ok((h,score))
+}
+priv fn layout(lanes:[kaspa.pruningwire.SmtLane],chunks:[u64])->Result<Layout,Error>{
+ if lanes.len()>1024||chunks.len()>1024{return .Err(.Bounds)}
+ let total:u64=0
+ for n in chunks{if n==0||n>4096||n>lanes.len()-total{return .Err(.Bounds)};total+=n}
+ if total!=lanes.len(){return .Err(.Bounds)}
+ let e=kaspa.kip21_smt.engine();let ls:Vec<Leaf>=[]
+ for j in 0..lanes.len(){
+  let v=lanes[j]
+  if v.key.len()!=32||v.tip.len()!=32{return .Err(.Bounds)}
+  if j>0&&!(compare(lanes[j-1].key,v.key) is .Less){return .Err(.Order)}
+  let .Some(h)=kaspa.kip21_smt.lane_leaf(v.tip,v.score) else{return .Err(.Bounds)}
+  ls.push(Leaf{key:v.key.clone(),tip:v.tip.clone(),score:v.score,hash:h})
+ }
+ let bs:Vec<Branch>=[];let ds=Vec.filled(ls.len(),0u64)
+ let (root,_)=build_sub(e,ls,0,ls.len(),0,mut bs,mut ds)?
+ bs.sort_by{a,b=>if a.depth<b.depth{.Less}else if a.depth>b.depth{.Greater}else{compare(a.prefix,b.prefix)}}
+ let idx:Vec<ScoreIndex>=[];let p:u64=0
+ for batch in 0..chunks.len(){
+  let start=idx.len()
+  for j in p..p+chunks[batch]{
+   let m=idx.len()
+   for k in start..idx.len(){if idx[k].score==lanes[j].score{m=k;break}}
+   if m==idx.len(){idx.push(ScoreIndex{score:lanes[j].score,batch:batch,depth:ds[j],keys:[lanes[j].key.clone()]})}
+   else{if ds[j]>idx[m].depth{idx[m].depth=ds[j]};idx[m].keys.push(lanes[j].key.clone())}
+  }
+  p+=chunks[batch]
+ }
+ idx.sort_by{a,b=>if a.score<b.score{.Less}else if a.score>b.score{.Greater}else if a.batch<b.batch{.Less}else if a.batch>b.batch{.Greater}else{.Equal}}
+ .Ok(Layout{root:root,branches:bs,index:idx,lanes:ls})
+}
+priv fn layout_bytes(l:Layout,point:[u8],payload:[u8],shortcut:[u8])->Vec<u8>{
+ let v:Vec<u8>=[]
+ le(mut v,l.lanes.len());for x in l.lanes{v.push_bytes(x.key);le(mut v,x.score);v.push_bytes(x.tip)}
+ le(mut v,l.branches.len());for b in l.branches{v.push(b.depth.to_u8());v.push_bytes(b.prefix);le(mut v,b.score);v.push(b.tag);v.push_bytes(b.value)}
+ le(mut v,l.index.len());for x in l.index{le(mut v,x.score);le(mut v,x.batch);v.push(x.depth.to_u8());le(mut v,x.keys.len());for k in x.keys{v.push_bytes(k)}}
+ le(mut v,1);v.push_bytes(point);v.push_bytes(payload);v.push_bytes(shortcut);le(mut v,l.lanes.len())
+ v
+}
+priv fn metadata_validate(m:kaspa.pruningwire.SmtMeta,e:kaspa.kip21_smt.Engine,point_seq:[u8],parent_seq:[u8],shortcut_seq:[u8],score:u64,finality:u64,lanes:[kaspa.pruningwire.SmtLane])->Result<(),Error>{
+ if m.count!=lanes.len()||lanes.len()>1024{return .Err(.Bounds)}
+ if !(kaspa.kip21_smt.verify_metadata(m,shortcut_seq,point_seq,parent_seq) is .Ok(_)){return .Err(.Metadata)}
+ let min=if score>finality{score-finality}else{0}
+ for j in 0..lanes.len(){
+  let x=lanes[j];if x.score<min||x.score>score{return .Err(.Score)}
+  if j%1048576==0{if !(kaspa.kip21_smt.verify_lane(e,x.key,x.tip,x.score,x.proof,m.lanes_root) is .Ok(true)){return .Err(.Proof)}}
+  else if x.proof.len()!=0{return .Err(.Proof)}
+ };.Ok(())
+}
+priv fn utxo_order(a:kaspa.utxostate.Record,b:kaspa.utxostate.Record)->std.Ordering{
+ let c=compare(a.tx_id,b.tx_id);if !(c is .Equal){return c}
+ for j in 0..4{let x=(a.index.to_u64()>>(j*8))&255;let y=(b.index.to_u64()>>(j*8))&255;if x<y{return .Less};if x>y{return .Greater}}
+ .Equal
+}
+pub fn review_snapshot(pins:HeaderPins,point_pre:[u8],parent_pre:[u8],shortcut_pre:[u8],md:kaspa.pruningwire.SmtMeta,lanes:[kaspa.pruningwire.SmtLane],chunks:[u64],rows:[kaspa.utxostate.Record])->Result<Review,Error>{
+ if pins.point.len()!=32||pins.parent.len()!=32||pins.shortcut.len()!=32||pins.finality==0||pins.finality>10000000||rows.len()>2048{return .Err(.Bounds)}
+ let .Some(p)=kaspa.header.parse_preimage(point_pre) else{return .Err(.Binding)}
+ let .Some(a)=kaspa.header.parse_preimage(parent_pre) else{return .Err(.Binding)}
+ let .Some(s)=kaspa.header.parse_preimage(shortcut_pre) else{return .Err(.Binding)}
+ if kaspa.hash.header_hash(p)!=.Some(pins.point.clone())||kaspa.hash.header_hash(a)!=.Some(pins.parent.clone())||
+    kaspa.hash.header_hash(s)!=.Some(pins.shortcut.clone())||p.level_counts.len()==0||p.level_counts[0]==0||p.parents[0..32]!=pins.parent.view_of()||
+    a.blue_score>=p.blue_score||p.blue_score<=pins.finality||s.blue_score>p.blue_score-pins.finality-1{return .Err(.Binding)}
+ // The real closest selected shortcut/accepted historical state is a
+ // separate prerequisite. This pure mathematical review does NOT assert it.
+ metadata_validate(md,kaspa.kip21_smt.engine(),p.accepted_id_merkle_root,a.accepted_id_merkle_root,s.accepted_id_merkle_root,p.blue_score,pins.finality,lanes)?
+ let plan=layout(lanes,chunks)?
+ if plan.root!=md.lanes_root{return .Err(.Root)}
+ let .Ok(u)=kaspa.utxocommitment.from_rows(rows) else{return .Err(.MuHash)}
+ let .Some(root)=kaspa.utxocommitment.root(u) else{return .Err(.MuHash)}
+ if root!=p.utxo_commitment{return .Err(.MuHash)}
+ let .Some(serial)=kaspa.utxocommitment.serialize(kaspa.utxocommitment.accumulator(u)) else{return .Err(.MuHash)}
+ let sorted:Vec<kaspa.utxostate.Record>=[];for r in rows{sorted.push(r.clone())};sorted.sort_by(utxo_order)
+ let typed:Vec<u8>=[];le(mut typed,sorted.len())
+ for r in sorted{let .Some(bytes)=kaspa.utxocommitment.utxo_bytes(r) else{return .Err(.MuHash)};blob(mut typed,bytes)}
+ let lay=layout_bytes(plan,pins.point,md.payload_and_context,pins.shortcut);let exact=cp(root);exact.push_bytes(plan.root);exact.push_bytes(p.accepted_id_merkle_root);exact.push_bytes(pins.shortcut);blob(mut exact,serial);exact.push_bytes(typed);exact.push_bytes(lay)
+ let max:u64=0;for b in plan.branches{if b.depth>max{max=b.depth}}
+ let report=Report{point:pins.point.clone(),sequence:p.accepted_id_merkle_root.clone(),utxo_root:root,smt_root:plan.root.clone(),rows:rows.len(),lanes:lanes.len(),branches:plan.branches.len(),score_indices:plan.index.len(),max_branch_depth:max,layout_digest:sha(lay),exact_digest:sha(exact),typed_utxo_digest:sha(typed),muhash_serialized:serial,historical_shortcut_authority:false,current_import_allowed:false}
+ .Ok(Review{report:report,plan:plan})
+}
+pub fn report(r:Review)->Report{r.report.clone()}
+pub fn branches(r:Review)->Vec<Branch>{r.plan.branches.clone()}
+pub fn score_indices(r:Review)->Vec<ScoreIndex>{r.plan.index.clone()}
+pub fn current_import(_r:Review)->Result<(),Error>{.Err(.Authority)}

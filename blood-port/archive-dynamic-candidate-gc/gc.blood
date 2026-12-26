@@ -1,0 +1,128 @@
+// Bounded explicit private-lab reclaim. No recursive remove, no arbitrary
+// path list, no current/live state, no publication. Original writer remains
+// a separate executable and must not run concurrently against this copy.
+namespace kaspa.archive_dynamic
+pub const GC_MAX_INVENTORY:u64=1024
+pub const GC_MAX_REMOVALS:u64=33
+priv struct GcItem{priv name:str,priv bytes:Vec<u8>,priv manifest:bool}
+pub struct GcReport{
+ pub source:Vec<u8>,pub active:Vec<u8>,pub staged:Vec<u8>,pub plan_pin:Vec<u8>,pub active_revision:u64,pub active_events:u64,pub committed_manifests:u64,pub committed_objects:u64,
+ pub protected_shared_objects:u64,pub eligible_objects:u64,pub eligible_manifest:bool,pub eligible_bytes:u64,pub eligible_names:Vec<str>,pub archival_only:bool,pub current_admission:bool,pub real_current_state_write:bool
+}
+pub struct GcPlan{priv dir:str,priv prefix:str,priv inode:u64,priv dev:u64,priv marker:Vec<u8>,priv items:Vec<GcItem>,priv report:GcReport}
+pub struct GcResult{pub before:GcReport,pub after:GcReport,pub removed:u64,pub removed_bytes:u64,pub active_unchanged:bool}
+priv fn gc_begins(s:str,p:str)->bool{
+ if s.len()<p.len(){return false};for i in 0..p.len(){if s.byte(i)!=p.byte(i){return false}};true
+}
+priv fn gc_leaf(tag:str,id:[u8])->str{
+ let s=std.text.Builder.new();s.push_str("record-");s.push_str(tag)
+ for x in id{s.push_hex(x.to_u64(),2,.Lower)};s.finish()
+}
+priv fn gc_marker(source:[u8],active:[u8],stage:[u8])->Vec<u8>{
+ let b=cp(b"KBDGCL01");b.push_bytes(source);b.push_bytes(active);b.push_bytes(stage);b.push_bytes(sha(b));move b
+}
+priv fn gc_pin(source:[u8],active:[u8],stage:[u8])->Vec<u8>{
+ let b=cp(b"KBDGCPL1");b.push_bytes(source);b.push_bytes(active);b.push_bytes(stage);sha(b)
+}
+priv fn gc_dir(dir:str)->Result<std.sys.Stat,CandidateError> needs {std.sys.Fs}{
+ if dir.len()<20||dir.len()>1700||dir.byte(0)!=47{return .Err(.Path)}
+ let p=std.path.OsPath.from_str(dir);if p.has_nul(){return .Err(.Path)}
+ let .Some(leaf)=p.file_name() else{return .Err(.Path)}
+ let .Ok(name)=try std.path.OsPath.from_bytes(leaf).to_str() else{return .Err(.Path)}
+ if !gc_begins(name,"candidate-gc-lab-")||name.len()<=17{return .Err(.Path)}
+ let .Ok(actual)=try std.sys.Fs.resolve(dir) else{return .Err(.Path)}
+ if actual!=dir{return .Err(.Path)}
+ let .Ok(st)=try std.sys.Fs.lstat(dir) else{return .Err(.Path)}
+ if !(st.kind is .Dir){return .Err(.Path)};.Ok(st)
+}
+priv fn gc_regular(path:str,want:[u8])->Result<(),CandidateError> needs {std.sys.Fs}{
+ let .Ok(st)=try std.sys.Fs.lstat(path) else{return .Err(.Missing)}
+ // Reject links, directories, non-regular files, and multiply linked
+ // deletion targets. No path outside the exact derived role/name set.
+ if !(st.kind is .File)||st.nlink!=1||st.len!=want.len(){return .Err(.Corrupt)}
+ let raw=c_read(path,want.len())?;if raw!=want{return .Err(.Corrupt)};.Ok(())
+}
+priv fn gc_guard(p:GcPlan)->Result<(),CandidateError> needs {std.sys.Fs}{
+ let st=gc_dir(p.dir)?;if st.inode!=p.inode||st.dev!=p.dev{return .Err(.Path)}
+ gc_regular(std.path.join(p.dir,"GC-LAB-AUTHORIZATION"),p.marker)?
+ if c_active(p.prefix)?!=.Some(p.report.active.clone()){return .Err(.Stale)};.Ok(())
+}
+pub fn gc_plan(dir:str,l:Local,active:[u8],observations:[Observation])->Result<GcPlan,CandidateError> needs {std.sys.Fs}{
+ if active.len()!=32||observations.len()==0||observations.len()>CANDIDATE_BATCH{return .Err(.Bounds)}
+ let st=gc_dir(dir)?;let prefix=std.path.join(dir,"record")
+ // Fully revalidate active and every prior immutable manifest/edge/object.
+ let v=candidate_reopen(prefix,l,active)?
+ let report=candidate_view_generation(v);let old=candidate_view_prefix(v)
+ if report.report.current_admission||report.report.actual_live_receive_claim||report.report.archival_state_applied||!(candidate_request_current(old)is .Err(.Authority)){return .Err(.Authority)}
+ // Exact next staged plan derived from valid observations, never a caller
+ // supplied path or arbitrary object digest. Active must still be predecessor.
+ let p=c_plan(old,report.revision+1,active,observations)?;let staged=sha(p.bytes)
+ let marker=gc_marker(l.source,active,staged)
+ gc_regular(std.path.join(dir,"GC-LAB-AUTHORIZATION"),marker)?
+ let reachable:Vec<str>=[];let committed_objects:u64=0
+ for e in candidate_edges(old){
+  let n=gc_leaf("candidate-object-",e.object);if !reachable.contains(n){reachable.push(n);committed_objects+=1}
+ }
+ let h=candidate_view_history(v);for g in h{reachable.push(gc_leaf("candidate-manifest-",g.digest))}
+ reachable.push("record-candidate-active")
+ // Candidate plan manifest first. Deduplicate exact repeated envelope objects.
+ let proposed:Vec<GcItem>=[GcItem{name:gc_leaf("candidate-manifest-",staged),bytes:p.bytes.clone(),manifest:true}]
+ let expected:Vec<str>=[proposed[0].name.clone()];let protected:u64=0
+ for i in 0..p.observations.len(){
+  let e=p.manifest.edges[i];let raw=c_object(p.observations[i].raw);if sha(raw)!=e.object{return .Err(.Binding)}
+  let n=gc_leaf("candidate-object-",e.object)
+  if expected.contains(n){continue};expected.push(n.clone())
+  if reachable.contains(n){protected+=1;continue}
+  proposed.push(GcItem{name:move n,bytes:move raw,manifest:false})
+ }
+ // Inventory ONLY the fixed candidate filename namespace. Other lab
+ // metadata (including actual restart anchor) is never considered for removal.
+ // Fs.list materializes the private lab directory; cap candidate processing.
+ let .Ok(entries)=try std.sys.Fs.list(dir) else{return .Err(.Path)}
+ if entries.len()>GC_MAX_INVENTORY{return .Err(.Bounds)}
+ let seen:Vec<str>=[]
+ for e in entries{
+  if !gc_begins(e.name,"record-candidate-"){continue}
+  if seen.contains(e.name)||!(e.kind is .File){return .Err(.Corrupt)};seen.push(e.name.clone())
+  if !reachable.contains(e.name)&&!expected.contains(e.name){return .Err(.Existing)}
+ }
+ for n in reachable{if !seen.contains(n){return .Err(.Missing)}}
+ let items:Vec<GcItem>=[];let names:Vec<str>=[];let object_count:u64=0;let manifest=false;let bytes:u64=0
+ for x in proposed{
+  if reachable.contains(x.name){return .Err(.Authority)}
+  if !seen.contains(x.name){continue}
+  gc_regular(std.path.join(dir,x.name),x.bytes)?
+  if x.manifest{manifest=true}else{object_count+=1}
+  bytes+=x.bytes.len();names.push(x.name.clone());items.push(x.clone())
+ }
+ if items.len()>GC_MAX_REMOVALS{return .Err(.Bounds)}
+ let g=GcPlan{dir:dir.clone(),prefix:move prefix,inode:st.inode,dev:st.dev,marker:move marker,items:move items,report:GcReport{source:l.source.clone(),active:cp(active),staged:staged.clone(),plan_pin:gc_pin(l.source,active,staged),active_revision:report.revision,active_events:report.report.events,committed_manifests:h.len(),committed_objects:committed_objects,protected_shared_objects:protected,eligible_objects:object_count,eligible_manifest:manifest,eligible_bytes:bytes,eligible_names:move names,archival_only:true,current_admission:false,real_current_state_write:false}}
+ gc_guard(g)?;.Ok(move g)
+}
+pub fn gc_plan_report(p:GcPlan)->GcReport{p.report.clone()}
+// Re-derive all authority and the inventory from disk before touching files.
+// Remove manifest first; directory sync after each pathname removal.
+// Only unreachable exact staged objects are ever removed, so process death
+// at any stable boundary cannot invalidate the committed pointer's graph.
+pub fn gc_reclaim(dir:str,l:Local,active:[u8],observations:[Observation],limit:u64)->Result<GcResult,CandidateError> needs {std.sys.Fs}{
+ if limit==0||limit>GC_MAX_REMOVALS{return .Err(.Bounds)}
+ let p=gc_plan(dir,l,active,observations)?;let before=p.report.clone();let n=if p.items.len()<limit{p.items.len()}else{limit};let removed:u64=0;let bytes:u64=0
+ for i in 0..n{
+  gc_guard(p)?;let x=p.items[i];let f=std.path.join(dir,x.name)
+  gc_regular(f,x.bytes)?
+  if (try std.sys.Fs.remove(f)) is .Err{return .Err(.CommitUnknown)}
+  if (try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))) is .Err{return .Err(.CommitUnknown)}
+  if c_exists(f)?{return .Err(.CommitUnknown)}
+  removed+=1;bytes+=x.bytes.len();gc_guard(p)?
+ }
+ let after=gc_plan(dir,l,active,observations)?
+ if after.report.plan_pin!=before.plan_pin||before.eligible_names.len()!=after.report.eligible_names.len()+removed||before.eligible_bytes!=after.report.eligible_bytes+bytes||after.report.committed_manifests!=before.committed_manifests||after.report.committed_objects!=before.committed_objects{return .Err(.Binding)}
+ .Ok(GcResult{before:move before,after:after.report.clone(),removed:removed,removed_bytes:bytes,active_unchanged:true})
+}
+test "candidate GC marker and plan are distinct exact roles"{
+ let a=Vec.filled(32,1u8);let b=Vec.filled(32,2u8);let c=Vec.filled(32,3u8);let m=gc_marker(a,b,c)
+ assert m.len()==136;assert m[0..8]==b"KBDGCL01";assert sha(m[0..104])==m[104..136]
+ assert gc_pin(a,b,c)!=gc_pin(a,c,b)
+ assert gc_begins("record-candidate-object-","record-candidate-")
+ assert !gc_begins("record-resume-anchor","record-candidate-")
+}

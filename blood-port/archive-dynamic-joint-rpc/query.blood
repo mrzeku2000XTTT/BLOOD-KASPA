@@ -1,0 +1,93 @@
+// Official pinned v2.3 protobuf *payloads* on explicitly archival private
+// route only. No normal Kaspa current RPC endpoint and no current authority.
+namespace kaspa.archive_dynamic
+priv const QUERY_LIMIT:u64=524288
+priv const REQ_LIMIT:u64=4096
+priv const QCOUNT:u64=16
+priv struct QView{priv history:kaspa.archive_history.History,priv joint:kaspa.dynamic_store.JointArchiveView}
+@derive(Copy,Eq)
+priv enum QError{Malformed,Unsupported,Identity,Bounds}
+@derive(Copy)
+priv struct QVar{n:u64,end:u64}
+priv struct QReq{id:u64,field:u64,payload:Vec<u8>}
+priv struct QOp{hash:Vec<u8>,large:bool,confirmation:bool}
+priv fn qvar(b:[u8],start:u64)->Option<QVar>{
+ let n:u64=0;let p=start
+ for k in 0..10{if p>=b.len(){return .None};let x=b[p].to_u64();p+=1;if k==9&&x>1{return .None};n=n|((x&127)<<(7*k));if x<128{if k!=0&&x==0{return .None};return .Some(QVar{n:n,end:p})}}
+ .None
+}
+priv fn qappend(mut b:Vec<u8>,x:u64){let n=x;while n>=128{b.push(((n&127)|128).to_u8());n=n>>7};b.push(n.to_u8())}
+priv fn qnum(mut b:Vec<u8>,field:u64,n:u64){if n!=0{qappend(mut b,field*8);qappend(mut b,n)}}
+priv fn qbytes(mut b:Vec<u8>,field:u64,raw:[u8]){qappend(mut b,field*8+2);qappend(mut b,raw.len());b.push_bytes(raw)}
+priv fn qtext(mut b:Vec<u8>,field:u64,s:str){let raw:Vec<u8>=[];for i in 0..s.len(){raw.push(s.byte(i))};qbytes(mut b,field,raw)}
+priv fn qparse(raw:[u8])->Option<QReq>{
+ if raw.len()==0||raw.len()>REQ_LIMIT{return .None};let pos:u64=0;let id:u64=0;let field:u64=0;let saw=false;let payload:Vec<u8>=[]
+ while pos<raw.len(){let t=qvar(raw,pos)?;pos=t.end;let v=qvar(raw,pos)?;pos=v.end
+  if t.n==808{if saw{return .None};saw=true;id=v.n}
+  else{let f=t.n>>3;if field!=0||f<1001||f>1124||t.n&7!=2||v.n>raw.len()-pos{return .None};field=f;payload=cp(raw[pos..pos+v.n]);pos+=v.n}
+ }
+ if field==0{return .None};.Some(QReq{id:id,field:field,payload:move payload})
+}
+priv fn qdigit(c:u8)->Option<u8>{if c>=48&&c<=57{return .Some(c-48)};if c>=97&&c<=102{return .Some(c-87)};if c>=65&&c<=70{return .Some(c-55)};.None}
+priv fn qhash(raw:[u8])->Option<Vec<u8>>{
+ if raw.len()!=64{return .None};let h:Vec<u8>=[];for i in 0..32{let a=qdigit(raw[2*i])?;let b=qdigit(raw[2*i+1])?;h.push(a*16+b)};.Some(move h)
+}
+priv fn qop(r:QReq)->Option<QOp>{
+ let raw=r.payload;let p:u64=0;let hash:Vec<u8>=[];let big=false;let seen=false;let conf=false;let boolfield=if r.field==1025{24u64}else{16u64}
+ while p<raw.len(){let k=qvar(raw,p)?;let v=qvar(raw,k.end)?;p=v.end
+  if k.n==10{if hash.len()!=0||v.n>raw.len()-p{return .None};hash=qhash(raw[p..p+v.n])?;p+=v.n}
+  else if k.n==boolfield{if seen||v.n>1{return .None};seen=true;big=v.n==1}
+  else if r.field==1029&&k.n==24{if conf{return .None};conf=true}
+  else{return .None}
+ }
+ if hash.len()!=32{return .None};.Some(QOp{hash:move hash,large:big,confirmation:conf})
+}
+priv fn qwrap(r:QReq,body:[u8])->Vec<u8>{let out:Vec<u8>=[];qnum(mut out,101,r.id);qbytes(mut out,r.field+1,body);out}
+priv fn qfailure(r:QReq,message:str)->Vec<u8>{let e:Vec<u8>=[];qtext(mut e,1,message);let body:Vec<u8>=[];qbytes(mut body,1000,e);qwrap(r,body)}
+// Upstream ToRpcHex for BlueWorkType uses lowercase unpadded hex, including
+// a single "0" for zero. Hash fields preserve each full 32-byte hash.
+priv fn qwork(a:[u8])->str{let out=std.text.Builder.new();let nonzero=false;for i in 0..a.len(){if nonzero{out.push_hex(a[i].to_u64(),2,.Lower)}else if a[i]!=0{out.push_hex(a[i].to_u64(),if a[i]<16{1u64}else{2u64},.Lower);nonzero=true}};if !nonzero{out.push_hex(0,1,.Lower)};out.finish()}
+priv fn qheader(b:kaspa.archive_history.Block)->Option<Vec<u8>>{
+ if !kaspa.header.matches_preimage_hash(b.header_preimage,b.id){return .None};let h=kaspa.header.parse_preimage(b.header_preimage)?
+ if h.utxo_commitment!=b.utxo_root||h.accepted_id_merkle_root!=b.sequence||h.timestamp>9223372036854775807||h.blue_work_be.len()!=24{return .None}
+ let out:Vec<u8>=[];qnum(mut out,1,h.version.to_u64());qtext(mut out,3,hex(h.hash_merkle_root));qtext(mut out,4,hex(h.accepted_id_merkle_root));qtext(mut out,5,hex(h.utxo_commitment))
+ qnum(mut out,6,h.timestamp);qnum(mut out,7,h.bits.to_u64());qnum(mut out,8,h.nonce);qnum(mut out,9,h.daa_score);qtext(mut out,10,qwork(h.blue_work_be))
+ let ofs:u64=0;for n in h.level_counts{if n>(h.parents.len()-ofs)/32{return .None};let lev:Vec<u8>=[];for _ in 0..n{qtext(mut lev,1,hex(h.parents[ofs..ofs+32]));ofs+=32};qbytes(mut out,12,lev)}
+ if ofs!=h.parents.len(){return .None};qnum(mut out,13,h.blue_score);qtext(mut out,14,hex(h.pruning_point));qtext(mut out,15,hex(b.id));if out.len()>QUERY_LIMIT/2{return .None};.Some(move out)
+}
+priv fn qblock(v:QView,r:QReq,op:QOp)->Result<Vec<u8>,QError>{
+ if op.large{return .Ok(qfailure(r,"archive header projection only; transaction RPC unavailable"))}
+ let .Some(b)=kaspa.archive_history.by_id(v.history,op.hash) else{return .Ok(qfailure(r,"block not found in bounded archive"))}
+ let st=kaspa.dynamic_store.joint_view_status(v.joint);let m=st.state.physical.marker
+ if b.row==m.row&&(b.id!=m.id||b.utxo_root!=st.state.physical.verified_disk_root||b.sequence!=m.sequence){return .Err(.Identity)}
+ let .Some(header)=qheader(b) else{return .Err(.Identity)}
+ // A deliberately header-only RpcBlock projection; no invented verbose
+ // current difficulty, children, status, transactions or timing claims.
+ let block:Vec<u8>=[];qbytes(mut block,1,header);let body:Vec<u8>=[];qbytes(mut body,3,block);.Ok(qwrap(r,body))
+}
+// Exact archived selected-parent path diff. Find common historical selected
+// ancestor using the actual physical reverse map, not chronological row.
+priv fn qchain(v:QView,r:QReq,op:QOp)->Result<Vec<u8>,QError>{
+ if op.large||op.confirmation{return .Ok(qfailure(r,"archive chain hashes only; acceptance IDs and confirmations unavailable"))}
+ let .Some(start)=kaspa.archive_history.by_id(v.history,op.hash) else{return .Ok(qfailure(r,"block not found in bounded archive"))}
+ let .Some(path)=kaspa.archive_history.selected_chain(v.history,start.row) else{return .Err(.Identity)}
+ let st=kaspa.dynamic_store.joint_view_status(v.joint);let highest=st.marker.highest;if highest>=321||path.len()>321||path.len()==0{return .Err(.Bounds)}
+ let body:Vec<u8>=[];let common:Option<u64>=.None
+ for k in 0..path.len(){let row=path[path.len()-1-k];let .Some(b)=kaspa.archive_history.block(v.history,row) else{return .Err(.Identity)}
+  if kaspa.dynamic_store.joint_by_id(v.joint,b.id) is .Some(n){if kaspa.dynamic_store.joint_by_height(v.joint,n)!=.Some(b.id.clone()){return .Err(.Identity)};common=.Some(n);break}
+  qtext(mut body,1,hex(b.id))
+ }
+ let .Some(n)=common else{return .Err(.Identity)};if n>highest{return .Err(.Identity)}
+ for k in n+1..highest+1{let .Some(id)=kaspa.dynamic_store.joint_by_height(v.joint,k) else{return .Err(.Identity)};if kaspa.dynamic_store.joint_by_id(v.joint,id)!=.Some(k){return .Err(.Identity)};qtext(mut body,3,hex(id))}
+ .Ok(qwrap(r,body))
+}
+priv fn qdispatch(v:QView,r:QReq)->Result<Vec<u8>,QError>{
+ if r.field!=1025&&r.field!=1029{return .Err(.Unsupported)};let .Some(op)=qop(r) else{return .Err(.Malformed)}
+ let out=if r.field==1025{qblock(v,r,op)?}else{qchain(v,r,op)?};if out.len()>QUERY_LIMIT{return .Err(.Bounds)};.Ok(move out)
+}
+test "archive official protobuf bounded parser and hex canonical"{
+ let full:Vec<u8>=[168,6,7,138,64,66,10,64];for _ in 0..64{full.push(97)}
+ let .Some(r)=qparse(full) else{assert false;return};assert r.field==1025&&r.id==7
+ let .Some(op)=qop(r) else{assert false;return};assert op.hash==Vec.filled(32,170u8)&&!op.large&&!op.confirmation
+ assert qparse([168,6,128,0,138,64,0]).is_none();assert qparse([138,64,1]).is_none();assert qhash(b"not a hash").is_none();assert qwork([0,0,3,9])=="309";assert qwork([0,0])=="0"
+}

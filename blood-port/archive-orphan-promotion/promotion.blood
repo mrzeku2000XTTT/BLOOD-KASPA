@@ -1,0 +1,349 @@
+// Actual original archived selected-child event -> root-bound mempool
+// promotion, not a live mempool, current authority, funds, or disk writes.
+namespace kaspa.mempool_validation
+pub const PROMOTION_TRACK_CAP:u64=32
+pub const PROMOTION_HISTORY_CAP:u64=4
+@derive(Copy,Eq)
+pub enum PromotionStatus{Ready,Orphan,WaitingRootedParent,Accepted,Rejected}
+@derive(Copy)
+pub enum PromotionError{WrongRoot,Bounds,Duplicate,Invariant,NoHistory,Conflict,Policy(Rule),Original(kaspa.historical_indexed.Error)}
+@derive(Copy,Eq)
+pub enum PromotionDirection{Forward,Rollback}
+@derive(Copy,Eq)
+pub enum InputChange{StillAbsent,StillPresent,Appeared,Consumed,ReorgRestored,ReorgRemoved}
+@derive(Copy,Eq)
+pub enum SourceKind{Ordinary,Coinbase}
+pub struct UtxoEventOrigin{pub kind:SourceKind,pub source_row:u64,pub source_block:[u8;32],pub txid:[u8;32],pub full_hash:Option<[u8;32]>}
+pub struct PopulatedEvidence{pub key:kaspa.utxo_availability.Key,pub record:kaspa.utxostate.Record,pub digest:Vec<u8>}
+pub struct PromotionView{
+ pub id:[u8;32],pub full_hash:[u8;32],pub status:PromotionStatus,pub missing:Vec<kaspa.utxo_availability.Key>,
+ pub population:Vec<PopulatedEvidence>,pub fee:Option<u64>,pub normalized_mass:Option<u64>,pub compute_mass:u64,pub transient_mass:u64,
+ pub storage_mass:u64,pub source_full_hash:Option<[u8;32]>,pub source_full_matches:bool,pub refusal:Option<Rule>,pub signature_verified:bool
+}
+priv struct ObservedCandidate{candidate:Candidate,view:PromotionView}
+@derive(Copy)
+priv struct AcceptedEvidence{ id:[u8;32],full:[u8;32] }
+pub struct PromotionSession{
+ priv base:kaspa.historical_indexed.Bound,priv head:kaspa.historical_indexed.Bound,priv full:kaspa.utxo_availability.FullState,
+ priv pool:Pool,priv tracks:Vec<ObservedCandidate>,priv history:Vec<kaspa.historical_indexed.ChildProof>,priv revision:u64
+}
+pub struct PromotionReport{
+ pub row:u64,pub block_id:[u8;32],pub daa:u64,pub root:Vec<u8>,pub utxos:u64,pub revision:u64,
+ pub ready:u64,pub orphan:u64,pub deferred:u64,pub accepted:u64,pub rejected:u64,pub observed_accepted:u64,pub history:u64,
+ pub ready_queue:Vec<Rank>,pub views:Vec<PromotionView>,pub current_admission:bool
+}
+pub struct PromotionDelta{
+ pub candidate:[u8;32],pub input:u64,pub key:kaspa.utxo_availability.Key,pub change:InputChange,
+ pub before:Option<kaspa.utxostate.Record>,pub after:Option<kaspa.utxostate.Record>,pub origin:Option<UtxoEventOrigin>
+}
+pub struct PromotionChange{pub id:[u8;32],pub old:PromotionStatus,pub next:PromotionStatus,pub deltas:Vec<PromotionDelta>}
+pub struct PromotionSource{pub row:u64,pub block:[u8;32],pub id:[u8;32],pub full_hash:[u8;32],pub fee:u64,pub storage:u64,pub compute:u64,pub transient:u64}
+pub struct PromotionReceipt{
+ pub direction:PromotionDirection,pub previous_row:u64,pub next_row:u64,pub previous_root:Vec<u8>,pub next_root:Vec<u8>,
+ pub previous_count:u64,pub next_count:u64,pub revision:u64,pub accepted_sources:Vec<PromotionSource>,pub own_verified_unapplied:Vec<[u8;32]>,
+ pub source_fees:u64,pub source_masses:[u64;3],pub added_records:u64,pub removed_records:u64,pub full_delta_matched:bool,
+ pub changes:Vec<PromotionChange>,pub promoted:Vec<[u8;32]>,pub current_admission:bool
+}
+pub struct PromotionStep{priv next:PromotionSession,pub receipt:PromotionReceipt}
+pub fn promotion_next(t:PromotionStep)->PromotionSession{t.next.clone()}
+priv fn promo_record_eq(a:kaspa.utxostate.Record,b:kaspa.utxostate.Record)->bool{
+ a.tx_id==b.tx_id&&a.index==b.index&&a.amount==b.amount&&a.script_version==b.script_version&&a.script==b.script&&a.daa_score==b.daa_score&&a.coinbase==b.coinbase&&a.covenant_id==b.covenant_id
+}
+priv fn promo_record_key(r:kaspa.utxostate.Record)->Option<Vec<u8>>{
+ if r.tx_id.len()!=32{return .None};let v=vb(r.tx_id);v.push_u32_le(r.index);.Some(v)
+}
+priv fn promo_exact_point(r:kaspa.utxostate.Record,k:kaspa.utxo_availability.Key)->bool{r.tx_id==vb(k.id)&&r.index==k.index}
+priv fn promo_bound_eq(a:kaspa.historical_indexed.Bound,b:kaspa.historical_indexed.Bound)->bool{
+ kaspa.historical_indexed.at(a)==kaspa.historical_indexed.at(b)&&kaspa.historical_indexed.block_id(a)==kaspa.historical_indexed.block_id(b)&&kaspa.historical_indexed.root(a)==kaspa.historical_indexed.root(b)&&kaspa.historical_indexed.daa(a)==kaspa.historical_indexed.daa(b)&&kaspa.historical_indexed.count(a)==kaspa.historical_indexed.count(b)
+}
+priv fn promo_registry(history:[kaspa.historical_indexed.ChildProof])->Result<Vec<AcceptedEvidence>,PromotionError>{
+ if history.len()>PROMOTION_HISTORY_CAP{return .Err(.Bounds)}
+ let seen:Vec<[u8;32]>=[];let out:Vec<AcceptedEvidence>=[]
+ for p in history{for i in 0..kaspa.historical_indexed.source_count(p){
+  let .Some(s)=kaspa.historical_indexed.source_receipt(p,i) else{return .Err(.Invariant)}
+  for x in s.accepted{
+   if seen.contains(x.id){return .Err(.Invariant)};seen.push(x.id);out.push(AcceptedEvidence{id:x.id,full:x.full_hash})
+  }
+ }}
+ .Ok(move out)
+}
+priv fn promo_accepted(r:[AcceptedEvidence],id:[u8;32])->Option<[u8;32]>{for x in r{if x.id==id{return .Some(x.full)}};.None}
+priv fn promo_new_pool(b:kaspa.historical_indexed.Bound,s:kaspa.utxo_availability.FullState,p:Policy,r:[AcceptedEvidence])->Result<Pool,PromotionError>{
+ let t=match new_fixture_pool(b,s,p){.Ok(v)=>v,.Err(e)=>return .Err(.Policy(e))}
+ for x in r{t.accepted.insert(vb(x.id),true)};.Ok(move t)
+}
+// Population receipt is only produced after the genuine root-bound
+// submit_fixture validator returns a rank. Every digest is independently
+// reconstructed from the ordered authenticated input records, no supplied
+// script/digest/fee. Signature verification happened in validate_fixture.
+priv fn promo_population(c:Candidate,s:kaspa.utxo_availability.FullState)->Result<Vec<PopulatedEvidence>,PromotionError>{
+ let ks:Vec<kaspa.utxo_availability.Key>=[];for i in c.tx.inputs{ks.push(key(i))}
+ let .Ok(a)=kaspa.utxo_availability.prove_available(s,ks) else{return .Err(.Invariant)}
+ if !a.fixture_authenticated||a.live_admission_allowed||a.inputs.len()!=c.tx.inputs.len(){return .Err(.Invariant)}
+ let ins:Vec<kaspa.script_crypto.PopulatedInput>=[];let outs:Vec<kaspa.script_crypto.Output>=[]
+ for j in 0..c.tx.inputs.len(){
+  let i=c.tx.inputs[j];let r=a.inputs[j]
+  if !promo_exact_point(r,ks[j]){return .Err(.Invariant)}
+  ins.push(kaspa.script_crypto.PopulatedInput{txid:i.transaction_id,index:i.index,sequence:i.sequence,commit:.Sigops(1),utxo_value:r.amount,utxo_script_version:r.script_version,utxo_script:r.script.clone()})
+ }
+ for o in c.tx.outputs{outs.push(kaspa.script_crypto.Output{value:o.value,script_version:o.script_version,script:o.script.clone(),covenant:.None})}
+ let ctx=kaspa.script_crypto.DigestTx{version:0,inputs:move ins,outputs:move outs,lock_time:0,subnet:c.tx.subnet,gas:0,payload:[]}
+ let out:Vec<PopulatedEvidence>=[]
+ for j in 0..c.tx.inputs.len(){
+  let r=a.inputs[j];let i=c.tx.inputs[j];let cls=script_class(r.script_version,r.script)
+  if i.signature_script.len()!=66{return .Err(.Invariant)}
+  let w=i.signature_script
+  let d=if cls==ScriptClass.PubKey{kaspa.script_crypto.schnorr_digest(ctx,j,w[65])}else if cls==ScriptClass.PubKeyEcdsa{kaspa.script_crypto.ecdsa_digest(ctx,j,w[65])}else{return .Err(.Invariant)}
+  let .Ok(h)=d else{return .Err(.Invariant)}
+  // Rebuild exact digest and actually verify it against the original
+  // witness, not just assert that a previously issued rank implies it.
+  let check=try{if cls==ScriptClass.PubKey{kaspa.sigverify.verify_schnorr(r.script[1..33],h,w[1..65])?}
+   else{kaspa.sigverify.verify_ecdsa(r.script[1..34],h,w[1..65])?}}catch{std.DivByZero{..}=>return .Err(.Invariant)}
+  if !(check is .Valid){return .Err(.Invariant)}
+  out.push(PopulatedEvidence{key:ks[j],record:r.clone(),digest:vb(h)})
+ }
+ .Ok(move out)
+}
+priv fn promo_view(c:Candidate)->PromotionView{
+ PromotionView{id:c.id,full_hash:c.full,status:.Rejected,missing:[],population:[],fee:.None,normalized_mass:.None,compute_mass:c.compute,transient_mass:c.transient,storage_mass:c.tx.storage_mass,source_full_hash:.None,source_full_matches:false,refusal:.None,signature_verified:false}
+}
+priv fn promo_pending_missing(c:Candidate,s:kaspa.utxo_availability.FullState)->Result<Vec<kaspa.utxo_availability.Key>,PromotionError>{
+ let v:Vec<kaspa.utxo_availability.Key>=[]
+ for i in c.tx.inputs{let .Ok(p)=kaspa.utxo_availability.prove_presence(s,key(i)) else{return .Err(.Invariant)}
+  if p.authenticated_absence{v.push(key(i))}else if !p.authenticated_membership{return .Err(.Invariant)}
+ };.Ok(move v)
+}
+priv struct Eval{pool:Pool,view:PromotionView}
+priv fn promo_eval(p:Pool,b:kaspa.historical_indexed.Bound,s:kaspa.utxo_availability.FullState,c:Candidate,registry:[AcceptedEvidence])->Result<Eval,PromotionError>{
+ let v=promo_view(c)
+ if promo_accepted(registry,c.id) is .Some(full){
+  if !p.accepted.contains(vb(c.id)){return .Err(.Invariant)}
+  v.status=.Accepted;v.source_full_hash=.Some(full);v.source_full_matches=full==c.full
+  return .Ok(Eval{pool:p.clone(),view:move v})
+ }
+ let result=submit_fixture(p,b,s,c,Options{allow_orphan:true,rbf:.Forbidden})
+ match result{
+  .Ok(t)=>{
+   let o=outcome(t)
+   if o.live_admission_allowed{return .Err(.Invariant)}
+   if o.disposition==Disposition.ReadyFixture{
+    let .Some(rank)=o.rank else{return .Err(.Invariant)}
+    v.status=.Ready;v.fee=.Some(rank.fee);v.normalized_mass=.Some(rank.mass);v.population=promo_population(c,s)?;v.signature_verified=true
+   }else{
+    if o.rank.is_some()||o.missing.len()==0{return .Err(.Invariant)}
+    v.status=.Orphan;v.missing=o.missing.clone()
+   }
+   .Ok(Eval{pool:next_pool(t),view:move v})
+  },
+  .Err(.AwaitingParentContext)=>{
+   let missing=promo_pending_missing(c,s)?
+   if missing.len()==0{return .Err(.Invariant)}
+   let real=false
+   for k in missing{if p.ready.get_cloned(vb(k.id)) is .Some(parent){if k.index.to_u64()>=parent.candidate.tx.outputs.len(){return .Err(.Invariant)};real=true}}
+   if !real{return .Err(.Invariant)}
+   // Explicit deferred local queue; no provisional UNACCEPTED_DAA input,
+   // cannot turn a staged parent's output into authenticated availability.
+   v.status=.WaitingRootedParent;v.missing=move missing
+   .Ok(Eval{pool:p.clone(),view:move v})
+  },
+  .Err(e)=>{v.refusal=.Some(e);.Ok(Eval{pool:p.clone(),view:move v})}
+ }
+}
+priv fn promo_active(s:PromotionStatus)->bool{s==PromotionStatus.Ready||s==PromotionStatus.Orphan||s==PromotionStatus.WaitingRootedParent}
+priv fn promo_invariant(s:PromotionSession)->bool{
+ if s.tracks.len()>PROMOTION_TRACK_CAP||s.history.len()>PROMOTION_HISTORY_CAP||!anchor_ok(s.head,s.full)||s.pool.anchor_id!=kaspa.historical_indexed.block_id(s.head)||s.pool.root!=kaspa.historical_indexed.root(s.head){return false}
+ if s.history.len()==0{if !promo_bound_eq(s.base,s.head){return false}}else{if !promo_bound_eq(kaspa.historical_indexed.child_bound(s.history[s.history.len()-1]),s.head){return false}}
+ if kaspa.utxo_availability.full_count(s.full)!=kaspa.historical_indexed.count(s.head){return false}
+ let .Ok(reg)=promo_registry(s.history) else{return false}
+ if reg.len()!=s.pool.accepted.len(){return false}
+ for x in reg{if !s.pool.accepted.contains(vb(x.id)){return false}}
+ let ids:Vec<[u8;32]>=[];let ready:u64=0;let orphan:u64=0;let bytes:u64=0;let own:u64=0;let oo:u64=0;let tracked_bytes:u64=0
+ for t in s.tracks{
+  let v=t.view;let id=vb(t.candidate.id)
+  if t.candidate.raw.len()>MAX_POOL_BYTES-tracked_bytes{return false};tracked_bytes+=t.candidate.raw.len()
+  if ids.contains(t.candidate.id)||v.id!=t.candidate.id||v.full_hash!=t.candidate.full{return false};ids.push(t.candidate.id)
+  if v.status==PromotionStatus.Ready{
+   let .Some(r)=s.pool.ready.get_cloned(id) else{return false}
+   if r.candidate.full!=v.full_hash||r.candidate.raw!=t.candidate.raw||v.fee!=.Some(r.rank.fee)||v.normalized_mass!=.Some(r.rank.mass)||!v.signature_verified||v.population.len()!=t.candidate.tx.inputs.len()||v.missing.len()!=0||s.pool.orphans.contains(id)||s.pool.accepted.contains(id){return false}
+   for i in t.candidate.tx.inputs{if s.pool.owners.get_cloned(key_bytes(i))!=.Some(id.clone()){return false};own+=1};ready+=1;bytes+=t.candidate.raw.len()
+  }else if v.status==PromotionStatus.Orphan{
+   let .Some(r)=s.pool.orphans.get_cloned(id) else{return false}
+   if r.candidate.full!=v.full_hash||r.candidate.raw!=t.candidate.raw||v.missing!=r.missing||v.missing.len()==0||v.signature_verified||v.fee.is_some()||v.population.len()!=0||s.pool.ready.contains(id)||s.pool.accepted.contains(id){return false}
+   for i in t.candidate.tx.inputs{if s.pool.orphan_owners.get_cloned(key_bytes(i))!=.Some(id.clone()){return false};oo+=1};orphan+=1;bytes+=t.candidate.raw.len()
+  }else{
+   if s.pool.ready.contains(id)||s.pool.orphans.contains(id)||v.signature_verified||v.fee.is_some()||v.population.len()!=0{return false}
+   if v.status==PromotionStatus.Accepted{
+    if !s.pool.accepted.contains(id)||v.source_full_hash!=promo_accepted(reg,v.id)||v.source_full_hash.is_none()||v.source_full_matches!=(v.source_full_hash==.Some(v.full_hash)){return false}
+   }else{
+    if s.pool.accepted.contains(id)||v.source_full_hash.is_some(){return false}
+    if v.status==PromotionStatus.WaitingRootedParent{
+     if v.missing.len()==0||v.refusal.is_some(){return false}
+    }else if v.refusal.is_none(){return false}
+   }
+  }
+ }
+ ready==s.pool.ready.len()&&orphan==s.pool.orphans.len()&&own==s.pool.owners.len()&&oo==s.pool.orphan_owners.len()&&bytes==s.pool.bytes
+}
+pub fn open_promotion(b:kaspa.historical_indexed.Bound,s:kaspa.utxo_availability.FullState,p:Policy)->Result<PromotionSession,PromotionError>{
+ if !anchor_ok(b,s){return .Err(.WrongRoot)}
+ let t=promo_new_pool(b,s,p,[])?
+ let n=PromotionSession{base:b.clone(),head:b.clone(),full:s.clone(),pool:move t,tracks:[],history:[],revision:0}
+ if !promo_invariant(n){return .Err(.Invariant)};.Ok(move n)
+}
+pub fn inspect_promotion(s:PromotionSession)->Result<PromotionReport,PromotionError>{
+ if !promo_invariant(s){return .Err(.Invariant)}
+ let accepted:u64=0;let rejected:u64=0;let deferred:u64=0;let views:Vec<PromotionView>=[]
+ for x in s.tracks{views.push(x.view.clone());if x.view.status==PromotionStatus.Accepted{accepted+=1};if x.view.status==PromotionStatus.Rejected{rejected+=1};if x.view.status==PromotionStatus.WaitingRootedParent{deferred+=1}}
+ .Ok(PromotionReport{row:kaspa.historical_indexed.at(s.head),block_id:kaspa.historical_indexed.block_id(s.head),daa:kaspa.historical_indexed.daa(s.head),root:kaspa.historical_indexed.root(s.head),utxos:kaspa.utxo_availability.full_count(s.full),revision:s.revision,ready:s.pool.ready.len(),orphan:s.pool.orphans.len(),deferred:deferred,accepted:accepted,rejected:rejected,observed_accepted:s.pool.accepted.len(),history:s.history.len(),ready_queue:ready_order(s.pool),views:move views,current_admission:false})
+}
+pub fn observe_promotion(s:PromotionSession,raw:[u8])->Result<PromotionSession,PromotionError>{
+ if !promo_invariant(s){return .Err(.Invariant)}
+ if s.tracks.len()>=PROMOTION_TRACK_CAP{return .Err(.Bounds)}
+ let c=match prepare(raw){.Ok(x)=>x,.Err(e)=>return .Err(.Policy(e))}
+ if s.pool.accepted.contains(vb(c.id)){return .Err(.Policy(.RejectAlreadyAccepted))}
+ let total=c.raw.len();if total>MAX_POOL_BYTES{return .Err(.Bounds)}
+ for x in s.tracks{
+  if x.candidate.raw.len()>MAX_POOL_BYTES-total{return .Err(.Bounds)};total+=x.candidate.raw.len()
+  if x.candidate.id==c.id{return .Err(.Duplicate)}
+  // Conservative review queue reserves exact referenced outpoints across
+  // actual pool and deferred entries; no RBF or provisional outputs.
+  if promo_active(x.view.status){for q in x.candidate.tx.inputs{for w in c.tx.inputs{if key(q)==key(w){return .Err(.Conflict)}}}}
+ }
+ let reg=promo_registry(s.history)?;let r=promo_eval(s.pool,s.head,s.full,c,reg)?
+ if r.view.status==PromotionStatus.Rejected{return .Err(.Policy(r.view.refusal.unwrap_or(.UnsupportedContext)))}
+ let n=s.clone();n.pool=r.pool.clone();n.tracks.push(ObservedCandidate{candidate:c.clone(),view:r.view.clone()})
+ if !promo_invariant(n){return .Err(.Invariant)};.Ok(move n)
+}
+priv fn promo_apply(mut index:std.BTreeMap<Vec<u8>,kaspa.utxostate.Record>,d:kaspa.utxostate.Diff)->Result<(),PromotionError>{
+ // Full precheck before changing even the disposable record map.
+ let rem:std.BTreeMap<Vec<u8>,bool>=std.BTreeMap.new()
+ let add:std.BTreeMap<Vec<u8>,bool>=std.BTreeMap.new()
+ for x in d.remove{
+  let .Some(k)=promo_record_key(x) else{return .Err(.Invariant)}
+  let .Some(old)=index.get_cloned(k) else{return .Err(.Invariant)}
+  if rem.contains(k)||!promo_record_eq(old,x){return .Err(.Invariant)};rem.insert(k,true)
+ }
+ for x in d.add{
+  let .Some(k)=promo_record_key(x) else{return .Err(.Invariant)}
+  if add.contains(k)||(index.contains(k)&&!rem.contains(k)){return .Err(.Invariant)};add.insert(k,true)
+ }
+ for x in d.remove{let .Some(k)=promo_record_key(x) else{return .Err(.Invariant)};let _=index.remove(k)}
+ for x in d.add{let .Some(k)=promo_record_key(x) else{return .Err(.Invariant)};index.insert(k,x.clone())}
+ .Ok(())
+}
+@derive(Copy)
+priv struct DeltaCount{added:u64,removed:u64}
+priv fn promo_verify_delta(old:kaspa.utxo_availability.FullState,p:kaspa.historical_indexed.ChildProof,new:kaspa.utxo_availability.FullState)->Result<DeltaCount,PromotionError>{
+ // Independent exact full-record application, not only count/root.
+ let index:std.BTreeMap<Vec<u8>,kaspa.utxostate.Record>=std.BTreeMap.new()
+ for x in kaspa.utxo_availability.full_rows(old){let .Some(k)=promo_record_key(x) else{return .Err(.Invariant)};if index.contains(k){return .Err(.Invariant)};index.insert(k,x.clone())}
+ let cb=kaspa.historical_indexed.coinbase_diff(p);let added=cb.add.len();let removed=cb.remove.len()
+ promo_apply(mut index,cb)?
+ for i in 0..kaspa.historical_indexed.source_count(p){
+  let .Some(src)=kaspa.historical_indexed.source_receipt(p,i) else{return .Err(.Invariant)}
+  let a:Vec<kaspa.utxostate.Record>=[];let r:Vec<kaspa.utxostate.Record>=[]
+  for t in src.accepted{for x in t.diff.add{a.push(x.clone())};for x in t.diff.remove{r.push(x.clone())}}
+  added+=a.len();removed+=r.len()
+  promo_apply(mut index,kaspa.utxostate.Diff{add:move a,remove:move r})?
+ }
+ if index.len()!=kaspa.utxo_availability.full_count(new){return .Err(.Invariant)}
+ for x in kaspa.utxo_availability.full_rows(new){
+  let .Some(k)=promo_record_key(x) else{return .Err(.Invariant)}
+  let .Some(v)=index.get_cloned(k) else{return .Err(.Invariant)}
+  if !promo_record_eq(x,v){return .Err(.Invariant)}
+ }
+ .Ok(DeltaCount{added:added,removed:removed})
+}
+priv fn promo_origin(p:kaspa.historical_indexed.ChildProof,k:kaspa.utxo_availability.Key,r:kaspa.utxostate.Record,addition:bool)->Option<UtxoEventOrigin>{
+ let cb=kaspa.historical_indexed.coinbase_diff(p)
+ let rows=if addition{cb.add.clone()}else{cb.remove.clone()}
+ for x in rows{if promo_exact_point(x,k)&&promo_record_eq(x,r){
+  let src=kaspa.historical_indexed.source_receipt(p,0)?
+  return .Some(UtxoEventOrigin{kind:.Coinbase,source_row:src.row,source_block:src.id,txid:k.id,full_hash:.None})
+ }}
+ for j in 0..kaspa.historical_indexed.source_count(p){
+  let src=kaspa.historical_indexed.source_receipt(p,j)?
+  for t in src.accepted{
+   let rows=if addition{t.diff.add.clone()}else{t.diff.remove.clone()}
+   for x in rows{if promo_exact_point(x,k)&&promo_record_eq(x,r){return .Some(UtxoEventOrigin{kind:.Ordinary,source_row:src.row,source_block:src.id,txid:t.id,full_hash:.Some(t.full_hash)})}}
+  }
+ }
+ .None
+}
+priv fn promo_deltas(c:Candidate,old:kaspa.utxo_availability.FullState,new:kaspa.utxo_availability.FullState,p:kaspa.historical_indexed.ChildProof,dir:PromotionDirection)->Result<Vec<PromotionDelta>,PromotionError>{
+ let out:Vec<PromotionDelta>=[]
+ for i in 0..c.tx.inputs.len(){
+  let k=key(c.tx.inputs[i]);let .Ok(a)=kaspa.utxo_availability.prove_presence(old,k) else{return .Err(.Invariant)}
+  let .Ok(b)=kaspa.utxo_availability.prove_presence(new,k) else{return .Err(.Invariant)}
+  let change=InputChange.StillAbsent;let origin:Option<UtxoEventOrigin>=.None
+  if a.authenticated_membership&&b.authenticated_membership{
+   let .Some(x)=a.record else{return .Err(.Invariant)};let .Some(y)=b.record else{return .Err(.Invariant)}
+   if !promo_record_eq(x,y){return .Err(.Invariant)};change=.StillPresent
+  }else if a.authenticated_absence&&b.authenticated_membership{
+   let .Some(y)=b.record else{return .Err(.Invariant)}
+   origin=promo_origin(p,k,y,dir==PromotionDirection.Forward);if origin.is_none(){return .Err(.Invariant)}
+   change=if dir==PromotionDirection.Forward{.Appeared}else{.ReorgRestored}
+  }else if a.authenticated_membership&&b.authenticated_absence{
+   let .Some(x)=a.record else{return .Err(.Invariant)}
+   origin=promo_origin(p,k,x,dir==PromotionDirection.Rollback);if origin.is_none(){return .Err(.Invariant)}
+   change=if dir==PromotionDirection.Forward{.Consumed}else{.ReorgRemoved}
+  }else if !a.authenticated_absence||!b.authenticated_absence{return .Err(.Invariant)}
+  out.push(PromotionDelta{candidate:c.id,input:i,key:k,change:change,before:a.record.clone(),after:b.record.clone(),origin:move origin})
+ }
+ .Ok(move out)
+}
+priv fn promo_step(s:PromotionSession,b:kaspa.historical_indexed.Bound,p:kaspa.historical_indexed.ChildProof,history:Vec<kaspa.historical_indexed.ChildProof>,dir:PromotionDirection)->Result<PromotionStep,PromotionError>{
+ if s.revision==std.u64.MAX{return .Err(.Bounds)}
+ let child=kaspa.historical_indexed.child_bound(p)
+ let src=kaspa.historical_indexed.source_receipt(p,0)
+ let .Some(parent)=src else{return .Err(.Invariant)}
+ if dir==PromotionDirection.Forward{
+  if !promo_bound_eq(child,b)||parent.row!=kaspa.historical_indexed.at(s.head)||parent.id!=kaspa.historical_indexed.block_id(s.head){return .Err(.WrongRoot)}
+ }else{
+  if !promo_bound_eq(child,s.head)||parent.row!=kaspa.historical_indexed.at(b)||parent.id!=kaspa.historical_indexed.block_id(b){return .Err(.WrongRoot)}
+ }
+ let .Ok(new)=kaspa.utxo_availability.from_archive(b) else{return .Err(.Invariant)}
+ let d=if dir==PromotionDirection.Forward{promo_verify_delta(s.full,p,new)?}else{promo_verify_delta(new,p,s.full)?}
+ let registry=promo_registry(history)?;let pool=promo_new_pool(b,new,s.pool.policy,registry)?
+ let tracks:Vec<ObservedCandidate>=[];let changes:Vec<PromotionChange>=[];let promoted:Vec<[u8;32]>=[]
+ for t in s.tracks{
+  let c=t.candidate
+  let r=promo_eval(pool,b,new,c,registry)?;pool=r.pool.clone()
+  let deltas=promo_deltas(c,s.full,new,p,dir)?
+  if (t.view.status==PromotionStatus.Orphan||t.view.status==PromotionStatus.WaitingRootedParent)&&r.view.status==PromotionStatus.Ready{
+   let changed=false;for q in deltas{if q.change==InputChange.Appeared||q.change==InputChange.ReorgRestored{changed=true}}
+   if !changed||!r.view.signature_verified{return .Err(.Invariant)};promoted.push(c.id)
+  }
+  changes.push(PromotionChange{id:c.id,old:t.view.status,next:r.view.status,deltas:move deltas})
+  tracks.push(ObservedCandidate{candidate:c.clone(),view:r.view.clone()})
+ }
+ let n=PromotionSession{base:s.base.clone(),head:b.clone(),full:move new,pool:move pool,tracks:move tracks,history:history.clone(),revision:s.revision+1}
+ if !promo_invariant(n){return .Err(.Invariant)}
+ let accepted:Vec<PromotionSource>=[];let own:Vec<[u8;32]>=[]
+ for i in 0..kaspa.historical_indexed.source_count(p){let .Some(src)=kaspa.historical_indexed.source_receipt(p,i) else{return .Err(.Invariant)}
+  for t in src.accepted{accepted.push(PromotionSource{row:src.row,block:src.id,id:t.id,full_hash:t.full_hash,fee:t.fee,storage:t.storage,compute:t.compute,transient:t.transient})}
+ }
+ for t in kaspa.historical_indexed.own_spends(p){own.push(t.id)}
+ let rec=PromotionReceipt{direction:dir,previous_row:kaspa.historical_indexed.at(s.head),next_row:kaspa.historical_indexed.at(b),
+ previous_root:kaspa.historical_indexed.root(s.head),next_root:kaspa.historical_indexed.root(b),previous_count:kaspa.historical_indexed.count(s.head),next_count:kaspa.historical_indexed.count(b),revision:n.revision,
+ accepted_sources:move accepted,own_verified_unapplied:move own,source_fees:kaspa.historical_indexed.fees(p),source_masses:kaspa.historical_indexed.masses(p),added_records:if dir==PromotionDirection.Forward{d.added}else{d.removed},removed_records:if dir==PromotionDirection.Forward{d.removed}else{d.added},full_delta_matched:true,changes:move changes,promoted:move promoted,current_admission:false}
+ .Ok(PromotionStep{next:move n,receipt:move rec})
+}
+// Event accepts original canonical child and exact merge source roster;
+// verifies native body/signatures/state transition before promotion.
+pub fn accept_promotion_child(s:PromotionSession,merged:[kaspa.historical_indexed.ArchiveBlock],child:kaspa.historical_indexed.ArchiveBlock)->Result<PromotionStep,PromotionError>{
+ if !promo_invariant(s){return .Err(.Invariant)}
+ if s.history.len()>=PROMOTION_HISTORY_CAP{return .Err(.Bounds)}
+ let proof=match kaspa.historical_indexed.accept_child(s.head,merged,child){.Ok(x)=>x,.Err(e)=>return .Err(.Original(e))}
+ let b=kaspa.historical_indexed.child_bound(proof);let path=s.history.clone();path.push(proof.clone())
+ promo_step(s,b,proof,path,.Forward)
+}
+// Only an actual previously accepted adjacent archived proof can roll back.
+// No arbitrary asserted root or candidate mutation, no durable writes.
+pub fn rollback_promotion_child(s:PromotionSession)->Result<PromotionStep,PromotionError>{
+ if !promo_invariant(s){return .Err(.Invariant)}
+ if s.history.len()==0{return .Err(.NoHistory)}
+ let path=s.history.clone();let .Ok(p)=try path.pop() else{return .Err(.Invariant)}
+ let b=if path.len()==0{s.base.clone()}else{kaspa.historical_indexed.child_bound(path[path.len()-1])}
+ promo_step(s,b,p,path,.Rollback)
+}

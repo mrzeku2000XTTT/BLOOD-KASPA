@@ -1,0 +1,27 @@
+#!/usr/bin/env python3
+"""Reproduce frozen scope6 archival protobuf query source and native lab."""
+from pathlib import Path
+import argparse,hashlib,json,os,shutil,subprocess,sys
+H=Path(__file__).resolve().parent;P=H.parent;sys.dont_write_bytecode=True
+sha=lambda p:hashlib.sha256(p.read_bytes()).hexdigest()
+def main():
+ a=argparse.ArgumentParser();a.add_argument('--blood',type=Path,required=True);a.add_argument('--scratch',type=Path,required=True);a.add_argument('--base',type=Path);a.add_argument('--prior-roles',type=Path);a.add_argument('--receipt',type=Path,required=True);a.add_argument('--capture',type=Path,required=True);o=a.parse_args();s=o.scratch.resolve();s.mkdir();w=s/'stage';base=o.base
+ for l in (H/'SOURCE-SHA256.txt').read_text().splitlines():d,p=l.split('  ');assert sha(H/p)==d,p
+ if base is None:
+  base=s/'scope6-base';subprocess.run([sys.executable,str(P/'archive-dynamic-joint-replay/stage.py'),'--stage',str(base),'--net',str(s/'net'),'--smt',str(s/'smt')],check=True,timeout=600)
+ subprocess.run([sys.executable,str(H/'stage.py'),'--stage',str(w),'--base',str(base.resolve())],check=True,timeout=600)
+ inp=s/'companion';subprocess.run([sys.executable,str(P/'archive-dynamic-admission/generate.py'),'--emit',str(inp)],check=True,timeout=600);subprocess.run([sys.executable,str(H/'rpc_oracle.py')],check=True,timeout=600)
+ run=s/'runtime';run.mkdir();blood=str(o.blood.resolve(strict=True));cmd=[blood,'--db',str(s/'db')];checks=[]
+ def step(args):
+  r=subprocess.run(cmd+args,cwd=w,capture_output=True,text=True,timeout=900);out=(r.stdout+r.stderr).replace(str(s),'<scratch>');print(out.strip(),flush=True);assert r.returncode==0,(args,out);checks.append(dict(command=[str(x).replace(str(s),'<scratch>')for x in args],rc=0,output=out.strip()))
+ for pkg in ('dynamic-receiver','smt-live-client'):step(['check',pkg]);step(['lint',pkg])
+ for e in ('vm','native'):step(['test','dynamic-receiver','-k','archive official protobuf','--engine',e,'--timeout','180'])
+ q=s/'privacy';shutil.copytree(w,q);r=subprocess.run([sys.executable,str(H/'privacy.py'),'--workspace',str(q),'--blood',blood,'--db',str(s/'privacy-db')],check=True,capture_output=True,text=True,timeout=600);print(r.stdout,flush=True);checks.append(dict(command=['external_privacy'],rc=0,output=r.stdout.strip()))
+ step(['build','kaspa.archive_dynamic.main','--release','-o',str(s/'requester')]);step(['build','kaspa.archive_live_smt_client.main','--release','-o',str(s/'server')])
+ if o.prior_roles:
+  prior=o.prior_roles.resolve(strict=True);assert sha(prior/'producer')=='808250e59420ea6e53724a10eb9ff2429885794b0b2779e937baf87940335754'
+ else:
+  prior=s/'prior';prior.mkdir();subprocess.run([sys.executable,str(P/'archive-live-smt-ibd-state-loopback/generate.py'),'--emit',str(prior/'input')],check=True,timeout=1200);subprocess.run([sys.executable,str(P/'archive-live-dynamic-receiver/generate.py'),'--emit',str(prior/'plans')],check=True,timeout=600);step(['build','kaspa.archive_smt_full_server.main','--release','-o',str(prior/'producer')])
+ subprocess.run(['unshare','--user','--map-root-user','--net','--pid','--fork','--kill-child=KILL',sys.executable,str(H/'verify_live.py'),'--outer-namespace',os.readlink('/proc/self/ns/net'),'--producer',str(prior/'producer'),'--server',str(s/'server'),'--requester',str(s/'requester'),'--inputs',str(prior/'input'),'--plans',str(prior/'plans'),'--supplement',str(inp/'local319-archive.bin'),'--run-root',str(run),'--receipt',str(o.receipt.resolve()),'--capture',str(o.capture.resolve())],cwd=H,check=True,timeout=1500)
+ z=json.loads(o.receipt.read_text());z.update(compiler='Blood 0.0.22',checks=checks,source_manifest_sha256=sha(H/'SOURCE-SHA256.txt'),staged_manifest_sha256=sha(H/'STAGED-SHA256.txt'),actual_rpc_capture_sha256=sha(o.capture),same_process_dynamic_discovery_validated_joint_and_RPC=True,official_format_projection_only=True,standard_current_rpc_route_refused=True,verified_current_pow_timestamp_nonce_authority=False,positive_header_chain_responses=17,official_rpc_error_responses=5,grpc_refusal_streams=8,actual_current_rpc=False,prior_archival_scope6_semantics_unchanged=True);o.receipt.write_text(json.dumps(z,indent=2)+'\n')
+if __name__=='__main__':main()

@@ -1,0 +1,96 @@
+namespace kaspa.archive_complete_server
+priv fn read(path:str)->Option<Vec<u8>> needs {std.sys.Fs}{
+    if path.len()==0||path.len()>2048{return .None};let .Ok(x)=try std.sys.Fs.read_regular_bounded_nofollow(path,kaspa.archive_complete_ibd.MAX_SOURCE) else{return .None}
+    let a:Vec<u8>=[];a.push_bytes(x.view_of());.Some(move a)
+}
+priv fn mark(s:str) needs {std.sys.Stdio} fails {std.sys.IoError}{std.sys.Stdio.write_out(s)?}
+priv fn hex(a:[u8])->str{let b=std.text.Builder.new();for x in a{b.push_hex(x.to_u64(),2,.Lower)};b.finish()}
+struct Handler {
+    state:kaspa.archive_complete_ibd.Producer,protocol:u32,wall:i64,
+    started:bool=false,version_seen:bool=false,ack_seen:bool=false,ready_sent:bool=false,
+    ready:bool=false,pong:bool=false,rejected:bool=false,requests:Vec<Vec<u8>>=[],pending:Vec<Vec<u8>>=[]
+}
+impl grpc.ServerHandler for Handler{
+    fn start(mut h:Self,mut call:grpc.ServerCall) fails {grpc.Status}{
+        if h.started||!call.path_eq(kaspa.archive_complete_ibd.PATH){fail grpc.Status.unimplemented("local historical IBD path only")}
+        call.negotiate_response_encoding(.IdentityOnly)
+        let .Some(v)=kaspa.archive_complete_ibd.version(h.protocol,true,h.wall) else{fail grpc.Status.internal("version")}
+        call.send_message(v)?;h.started=true
+    }
+    fn message(mut h:Self,mut call:grpc.ServerCall,raw:Vec<u8>) fails {grpc.Status}{
+        try{handle(mut h,mut call,raw)?}catch{e=>{h.rejected=true;fail e}}
+    }
+    fn half_close(mut h:Self,mut call:grpc.ServerCall) fails {grpc.Status}{
+        if !h.pong||h.pending.len()!=0||!kaspa.archive_complete_ibd.server_done(h.state){h.rejected=true;fail grpc.Status.failed_precondition("incomplete archival trusted transfer")}
+        call.finish(grpc.Status.ok())
+    }
+    fn cancel(mut h:Self,mut call:grpc.ServerCall,cause:grpc.CancelCause){h.started=true;if h.pending.len()!=0{h.rejected=true;h.pending=[]}}
+}
+priv fn handle(mut h:Handler,mut call:grpc.ServerCall,raw:Vec<u8>) fails {grpc.Status}{
+    if !h.ready_sent{
+        let .Some(m)=kaspa.peerhandshake.decode_message(raw) else{fail grpc.Status.invalid_argument("expected archive lab handshake")}
+        if m is .Version(v){
+            if h.version_seen||!kaspa.archive_complete_ibd.gate(v,false,h.protocol){fail grpc.Status.invalid_argument("dedicated archive-lab identity required")}
+            h.version_seen=true;call.send_message(kaspa.peerhandshake.encode_verack())?
+        }else if m is .Verack{if h.ack_seen{fail grpc.Status.invalid_argument("duplicate Verack")};h.ack_seen=true}else{fail grpc.Status.invalid_argument("early Ready")}
+        if h.version_seen&&h.ack_seen{h.ready_sent=true;call.send_message(kaspa.peerhandshake.encode_ready())?};return
+    }
+    if !h.ready{
+        if !(kaspa.peerhandshake.decode_message(raw) is .Some(.Ready)){fail grpc.Status.invalid_argument("expected Ready")}
+        h.ready=true;call.send_message(kaspa.archive_complete_ibd.ping(false,kaspa.archive_complete_ibd.CHALLENGE))?;return
+    }
+    if !h.pong{
+        if raw!=kaspa.archive_complete_ibd.ping(true,kaspa.archive_complete_ibd.CHALLENGE){fail grpc.Status.failed_precondition("expected challenge Pong")};h.pong=true;return
+    }
+    if h.pending.len()!=0{fail grpc.Status.invalid_argument("previous archive response batch still pending")}
+    if h.requests.len()>=32{fail grpc.Status.resource_exhausted("request cap")}
+    h.requests.push(raw.clone())
+    let .Some(m)=kaspa.archive_complete_ibd.decode(raw) else{fail grpc.Status.invalid_argument("malformed archive request")}
+    let s=h.state.clone();let r=kaspa.archive_complete_ibd.serve_request(mut s,m);h.state=move s
+    let .Ok(res)=r else{fail grpc.Status.invalid_argument("archive complete IBD request out of phase or not exact pinned route")}
+    for i in 0..res.len(){
+        let w=res[i].clone()
+        if i<32{call.send_message(w)?}else{h.pending.push(move w)}
+    }
+}
+priv fn wait(l:std.os.Fd)->bool needs {std.sys.Poll} fails {std.sys.IoError}{
+    let p=std.sys.Poll.open()?;let r=try{std.sys.Poll.register_fd(mut p,l.borrow(),std.sys.Token{raw:1},std.sys.Interest.of(.Readable))?;let ev:Vec<std.sys.PollEvent>=[];let n=std.sys.Poll.wait(mut p,mut ev,.Some(180000000000))?;n>0&&ev.len()>0&&ev[0].readable};std.sys.Poll.close(mut p)?;match r{.Ok(x)=>x,.Err(e)=>fail e}
+}
+struct Status{pong:bool,rejected:bool,done:bool,proof:u64,trusted:u64,utxo:u64,chunks:u64,bodies:u64,requests:Vec<Vec<u8>>}
+priv struct SourceFiles{archive:str,plan:str,trust:str,utxo:str,headers:str,meta:str,bodies:str}
+priv fn serve(p:u32,mode:str,files:SourceFiles)->u8 needs {std.sys.Fs,std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Process,std.sys.Stdio} fails {std.sys.IoError}{
+    let .Some(a)=read(files.archive) else{return 1};let .Some(b)=read(files.plan) else{return 1};let .Some(t)=read(files.trust) else{return 1};let .Some(u)=read(files.utxo) else{return 1}
+    let .Some(h)=read(files.headers) else{return 1};let .Some(m)=read(files.meta) else{return 1};let .Some(body)=read(files.bodies) else{return 1}
+    let .Ok(plan)=kaspa.archive_complete_ibd.prepare(a,b,h,m) else{std.sys.Stdio.eprintln("archive complete IBD authority refused");return 1}
+    let .Ok(s)=kaspa.archive_complete_ibd.new_server(plan,a,t,u,body) else{std.sys.Stdio.eprintln("archive original bodies refused");return 1}
+    let l=std.sys.Net.listen(std.sys.SocketAddr.localhost(0),std.sys.ListenOptions{backlog:1,reuse_addr:false})?;defer std.sys.Net.close_quiet(move l)
+    let port=std.sys.Net.local_port(l)?;let pid=std.sys.Process.pid()
+    mark("READY ARCHIVE COMPLETE IBD 127.0.0.1 ${port} PID ${pid} plan=${hex(kaspa.archive_complete_ibd.digest(plan))}\n")?
+    if !wait(l)?{return 2}
+    let fd=std.sys.Net.accept_nonblocking(l)?
+    let cfg=http.H2Config{mode:.Streaming,max_streams:1,max_body:4194304,max_send_body:4194304,max_buffered:4194304,max_send_buffered:4194304}
+    let sock:http.H2Socket=try{http.H2Socket.accept(move fd,cfg)?}catch{_=>{std.sys.Stdio.eprintln("local historical h2 accept failed");return 1}}
+    let conn=grpc.ServerConnection.new_with_limits(move sock,Handler{state:move s,protocol:p,wall:std.sys.Clock.wall().ns/1000000},grpc.EnvelopeLimits{max_recv_message_bytes:kaspa.archive_complete_ibd.LIMIT,max_send_message_bytes:kaspa.archive_complete_ibd.LIMIT})
+    let drains:Vec<u64>=[];let start=std.sys.Clock.now();while !conn.is_closed()&&std.sys.Clock.now()-start<300000000000{
+        conn.poll(std.sys.Clock.now()+2000000)
+        let pending=conn.dual_read<Handler,Vec<Vec<u8>>>(|h:Handler|{let v:Vec<Vec<u8>>=[];let end=if h.pending.len()>32{32}else{h.pending.len()};for i in 0..end{v.push(h.pending[i].clone())};move v})
+        if pending.len()!=0{
+            if !conn.archive_send_pending(pending){std.sys.Stdio.eprintln("bounded archive response continuation refused");break}
+            let n=pending.len();drains.push(n);conn.dual_update<Handler>(|mut h:Handler|{let v:Vec<Vec<u8>>=[];for i in n..h.pending.len(){v.push(h.pending[i].clone())};h.pending=move v})
+        }
+    }
+    let closed=conn.is_closed();let r=conn.dual_read<Handler,Status>(|h:Handler|{Status{pong:h.pong,rejected:h.rejected,done:kaspa.archive_complete_ibd.server_done(h.state),proof:kaspa.archive_complete_ibd.server_proof(h.state),trusted:kaspa.archive_complete_ibd.server_trusted(h.state),utxo:kaspa.archive_complete_ibd.server_utxo(h.state),chunks:kaspa.archive_complete_ibd.server_chunks(h.state),bodies:kaspa.archive_complete_ibd.server_bodies(h.state),requests:h.requests.clone()}});conn.close()
+    for n in drains{mark("ACTUAL DRAIN ${n}\n")?}
+    mark("ARCHIVE SERVER STATUS closed=${closed} pong=${r.pong} done=${r.done} rejected=${r.rejected} requests=${r.requests.len()} proof=${r.proof} trusted=${r.trusted} utxo=${r.utxo} chunks=${r.chunks} bodies=${r.bodies}\n")?
+    if !closed||!r.pong{return 2}
+    if mode=="full"{if r.rejected||!r.done||r.proof!=256||r.trusted!=56||r.utxo!=2||r.chunks!=5||r.bodies!=115||r.requests.len()!=16{return 1}}else if mode=="earlybody"{if !r.rejected||r.done||r.proof!=256||r.trusted!=56||r.utxo!=2||r.chunks!=1||r.bodies!=0||r.requests.len()!=10{return 1}}else{if !r.rejected||r.done||r.proof!=0||r.trusted!=0||r.utxo!=0||r.chunks!=0||r.bodies!=0||r.requests.len()!=1{return 1}}
+    for i in 0..r.requests.len(){mark("ACTUAL REQUEST ${i} ${hex(r.requests[i])}\n")?}
+    mark("ARCHIVE SERVER CLOSED protocol=${p} matched_pong=true proof=${r.proof} trusted=${r.trusted} utxo=${r.utxo} chunks=${r.chunks} bodies=${r.bodies} rejected=${r.rejected} PID ${pid}\n")?;0
+}
+pub fn main()->u8 needs {std.sys.Env}{
+    let .Some(s)=std.sys.Env.arg(0) else{return 3};let .Some(mode)=std.sys.Env.arg(1) else{return 3}
+    let .Some(a)=std.sys.Env.arg(2) else{return 3};let .Some(pn)=std.sys.Env.arg(3) else{return 3};let .Some(t)=std.sys.Env.arg(4) else{return 3};let .Some(u)=std.sys.Env.arg(5) else{return 3}
+    let .Some(h)=std.sys.Env.arg(6) else{return 3};let .Some(m)=std.sys.Env.arg(7) else{return 3};let .Some(b)=std.sys.Env.arg(8) else{return 3}
+    if std.sys.Env.arg(9).is_some()||(mode!="full"&&mode!="early"&&mode!="earlybody")||s!="11"{return 3};let p:u32=11
+    provide{std.sys.Host}{try{serve(p,mode,SourceFiles{archive:a,plan:pn,trust:t,utxo:u,headers:h,meta:m,bodies:b})?}catch{e=>{std.sys.Stdio.eprintln("local archive complete IBD: $e");1}}}
+}

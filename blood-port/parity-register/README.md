@@ -91,6 +91,7 @@ On every relevant assignment: map exact source feature and network-specific acti
 - Prepared, not scored: each changed shard's WAL frame lists those exact removed and added rows. Native 81/81. The VM still refuses that host test. This is not the append commit. See `../next-tn10-nonzero-append-image/README.md`.
 - Prepared, not scored: the staged forward and reverse map frames list the rows that differ between the before-image and the replay. Native 81/81. The VM still refuses that host test. This is not the append commit. See `../next-tn10-nonzero-append-image/README.md`.
 - Prepared, not scored: every staged revision-0 shard replay parses as a complete row image with the child descriptor's row count. Native 81/81. The VM still refuses that host test. This is not the append commit. See `../next-tn10-nonzero-append-image/README.md`.
+- Prepared, not scored: each staged parent revision-0 shard parses to the parent descriptor's row count, and those rows equal the child before-image. Native 81/81. The VM still refuses that host test. This is not the append commit. See `../next-tn10-nonzero-append-image/README.md`.
 - Main remains owner-controlled. No real funds or mainnet testing without separate scope.
 
 This register does not change the protocol or assign completion to Rust-backed wrappers. Read it alongside `../NORTH_STAR.md`.

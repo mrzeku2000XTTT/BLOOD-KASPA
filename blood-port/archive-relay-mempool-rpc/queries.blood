@@ -1,0 +1,81 @@
+// Dedicated root-pinned archive envelope containing exact official
+// structural RPC request/response. Current endpoint returns refusal only.
+namespace kaspa.archive_mempool_rpc
+const ARCHIVE_PATH:str="/blood.archive.v1.MempoolArchive/Query"
+const CURRENT_PATH:str="/protowire.RPC/MessageStream"
+const MAX_REPLY:u64=65536
+priv struct RpcEnvelope{id:u64,method:MempoolMethod,payload:Vec<u8>}
+priv struct ArchiveEnvelope{row:u64,root:Vec<u8>,generation:Vec<u8>,nested:Vec<u8>}
+@derive(Copy,Eq)
+pub enum QueryError{Malformed,Unsupported,WrongPin,Invariant,TooLarge}
+pub fn archive_path()->str{ARCHIVE_PATH}
+pub fn current_path()->str{CURRENT_PATH}
+priv fn official_request(raw:[u8])->Result<RpcEnvelope,QueryError>{
+ let .Ok(f)=fields(raw) else{return .Err(.Malformed)}
+ let .Ok(_)=shape(f,[r(101,0,false),r(1014,2,false),r(1043,2,false)]) else{return .Err(.Malformed)}
+ let id=uint_or(f,101,0)
+ let a=field(f,1014);let b=field(f,1043)
+ if a.is_some()==b.is_some(){return .Err(.Malformed)}
+ if a is .Some(q){return .Ok(RpcEnvelope{id:id,method:.Entry,payload:q.data.clone()})}
+ let .Some(q)=b else{return .Err(.Malformed)}
+ .Ok(RpcEnvelope{id:id,method:.Entries,payload:q.data.clone()})
+}
+priv fn archive_request(raw:[u8])->Result<ArchiveEnvelope,QueryError>{
+ let .Ok(f)=fields(raw) else{return .Err(.Malformed)}
+ let .Ok(_)=shape(f,[r(1,0,false),r(2,2,false),r(3,2,false),r(4,2,false)]) else{return .Err(.Malformed)}
+ let .Some(row)=scalar(f,1) else{return .Err(.Malformed)}
+ let .Some(root)=field(f,2) else{return .Err(.Malformed)}
+ let .Some(gen)=field(f,3) else{return .Err(.Malformed)}
+ let .Some(n)=field(f,4) else{return .Err(.Malformed)}
+ if root.data.len()!=32||gen.data.len()!=32{return .Err(.Malformed)}
+ .Ok(ArchiveEnvelope{row:row,root:root.data.clone(),generation:gen.data.clone(),nested:n.data.clone()})
+}
+priv fn number(mut a:Vec<u8>,f:u64,n:u64){if n!=0{put(mut a,f*8);put(mut a,n)}}
+priv fn hex32(a:[u8])->Option<[u8;32]>{
+ if a.len()!=32{return .None};let d:[u8;32]=[0u8;32];for i in 0..32{d[i]=a[i]};.Some(d)
+}
+priv fn tx_hex(a:[u8])->str{let s=std.text.Builder.new();for x in a{s.push_hex(x.to_u64(),2,.Lower)};s.finish()}
+pub fn unavailable_current_rpc(raw:[u8])->Result<Vec<u8>,QueryError>{
+ let x=official_request(raw)?
+ let .Some(e)=mempool_error(inspect_mempool(x.method,x.payload)) else{return .Err(.Malformed)}
+ .Ok(mempool_error_wire(x.id,x.method,e))
+}
+priv fn reply_envelope(x:RpcEnvelope,p:[u8])->Vec<u8>{
+ let a:Vec<u8>=[];number(mut a,101,x.id);message(mut a,mempool_reply_field(x.method),p);move a
+}
+priv fn archive_wrap(s:kaspa.mempool_validation.RelayRpcSnapshot,wire:[u8])->Result<Vec<u8>,QueryError>{
+ let r=kaspa.mempool_validation.archive_relay_rpc_report(s)
+ if !r.historical_only||r.current_membership{return .Err(.Invariant)}
+ let a:Vec<u8>=[];number(mut a,1,r.row);message(mut a,2,r.root);message(mut a,3,r.generation);number(mut a,4,1);message(mut a,5,wire)
+ number(mut a,7,r.ready);number(mut a,8,r.tracked);number(mut a,9,1)
+ if a.len()>MAX_REPLY{return .Err(.TooLarge)}
+ .Ok(move a)
+}
+pub fn archive_rpc_dispatch(s:kaspa.mempool_validation.RelayRpcSnapshot,raw:[u8])->Result<Vec<u8>,QueryError>{
+ let a=archive_request(raw)?
+ let r=kaspa.mempool_validation.archive_relay_rpc_report(s)
+ if a.row!=r.row||a.root!=r.root||a.generation!=r.generation{return .Err(.WrongPin)}
+ let x=official_request(a.nested)?
+ let q=match inspect_mempool(x.method,x.payload){
+ .Ok(v)=>v,
+ .Err(.Malformed)=>return .Err(.Malformed),
+ .Err(.InconsistentMempool)=>return archive_wrap(s,mempool_error_wire(x.id,x.method,"transaction query must either not filter transactions or include orphans")),
+ .Err(_)=>return archive_wrap(s,mempool_error_wire(x.id,x.method,"Invalid mempool transaction ID"))
+ }
+ let id:Option<[u8;32]>=.None
+ if q.transaction_id is .Some(b){let .Some(n)=hex32(b) else{return .Err(.Invariant)};id=.Some(n)}
+ let flags=kaspa.mempool_validation.FixtureFlags{include_orphan_pool:q.selection!=MempoolSelection.TransactionsOnly,filter_transaction_pool:q.selection==MempoolSelection.OrphansOnly}
+ let v=match kaspa.mempool_validation.archive_relay_rpc_review(s,a.row,a.root,a.generation,flags,id){.Ok(v)=>v,.Err(.Pin)=>return .Err(.WrongPin),.Err(_)=>return .Err(.Invariant)}
+ if !v.historical_only||v.current_membership||v.root!=r.root{return .Err(.Invariant)}
+ if x.method==MempoolMethod.Entry&&v.entries.len()==0{
+  let .Some(n)=id else{return .Err(.Invariant)}
+  return archive_wrap(s,mempool_error_wire(x.id,x.method,"Transaction ${tx_hex(n)} not found"))
+ }
+ if x.method==MempoolMethod.Entry&&v.entries.len()!=1{return .Err(.Invariant)}
+ let p:Vec<u8>=[]
+ for e in v.entries{
+  let .Ok(w)=kaspa.rpc_transaction_admission.fixture_mempool_entry_wire(e) else{return .Err(.Invariant)}
+  message(mut p,1,w)
+ }
+ archive_wrap(s,reply_envelope(x,p))
+}

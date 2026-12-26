@@ -1,0 +1,91 @@
+// Bounded exact protobuf addresses. Rust v2.3.0's canonical sender uses
+// timestamp=0, raw 4/16 octets and uint16 port. Generic codec permits both
+// formats; test-lab policy below accepts exact literal IPv4 127.0.0.1 only.
+namespace kaspa.peer_addresses
+pub const MAX_SEND:u64=1000
+pub const MAX_RECEIVE:u64=2500
+pub const MAX_LAB:u64=16
+priv const MAX_WIRE:u64=262144
+pub struct Address{pub timestamp_bits:u64,pub ip:Vec<u8>,pub port:u16}
+pub struct Request{pub all:bool,pub subnetwork:Option<Vec<u8>>}
+@derive(Copy,Eq) pub enum Error{Malformed,Bounds,Route,Duplicate,Forbidden,Empty,Terminal}
+priv fn cp(x:[u8])->Vec<u8>{let b:Vec<u8>=[];b.push_bytes(x);move b}
+priv fn var(mut a:Vec<u8>,n:u64){let x=n;while x>=128{a.push(((x&127)|128).to_u8());x>>=7};a.push(x.to_u8())}
+priv fn msg(mut a:Vec<u8>,f:u64,b:[u8]){var(mut a,f*8+2);var(mut a,b.len());a.push_bytes(b)}
+@derive(Copy) priv struct Word{value:u64,end:u64}
+priv fn readvar(b:[u8],at:u64)->Option<Word>{
+ let n:u64=0;let p=at
+ for i in 0..10{if p>=b.len(){return .None};let x=b[p].to_u64();p+=1;if i==9&&x>1{return .None};n|=(x&127)<<(7*i)
+  if x<128{if i!=0&&x==0{return .None};return .Some(Word{value:n,end:p})}}
+ .None
+}
+priv struct Slice{bytes:Vec<u8>,end:u64}
+priv fn readmsg(b:[u8],p:u64)->Option<Slice>{let a=readvar(b,p)?;if a.value>b.len()-a.end{return .None};.Some(Slice{bytes:cp(b[a.end..a.end+a.value]),end:a.end+a.value})}
+pub fn encode_address(a:Address)->Option<Vec<u8>>{
+ if a.ip.len()!=4&&a.ip.len()!=16{return .None};let b:Vec<u8>=[];if a.timestamp_bits!=0{var(mut b,8);var(mut b,a.timestamp_bits)}
+ msg(mut b,3,a.ip);if a.port!=0{var(mut b,32);var(mut b,a.port.to_u64())};.Some(move b)
+}
+pub fn decode_address(raw:[u8])->Option<Address>{
+ if raw.len()==0||raw.len()>40{return .None};let at:u64=0;let timestamp:u64=0
+ if raw[0]==8{let v=readvar(raw,1)?;timestamp=v.value;at=v.end}
+ if at>=raw.len()||raw[at]!=26{return .None};let ip=readmsg(raw,at+1)?;if ip.bytes.len()!=4&&ip.bytes.len()!=16{return .None};at=ip.end
+ let port:u16=0;if at<raw.len(){if raw[at]!=32{return .None};let x=readvar(raw,at+1)?;if x.value>65535{return .None};port=x.value.to_u16();at=x.end}
+ if at!=raw.len(){return .None};let a=Address{timestamp_bits:timestamp,ip:ip.bytes.clone(),port:port};if encode_address(a)!=.Some(cp(raw)){return .None};.Some(a)
+}
+pub fn encode_addresses(a:[Address])->Option<Vec<u8>>{
+ if a.len()>MAX_SEND{return .None};let b:Vec<u8>=[];for x in a{let z=encode_address(x)?;msg(mut b,1,z)};.Some(move b)
+}
+pub fn decode_addresses(b:[u8])->Result<Vec<Address>,Error>{
+ if b.len()>MAX_WIRE{return .Err(.Bounds)};let a:Vec<Address>=[];let p:u64=0
+ while p<b.len(){if a.len()>=MAX_RECEIVE{return .Err(.Bounds)};if b[p]!=10{return .Err(.Malformed)};let .Some(x)=readmsg(b,p+1) else{return .Err(.Malformed)};let .Some(v)=decode_address(x.bytes) else{return .Err(.Malformed)};a.push(v);p=x.end};.Ok(move a)
+}
+pub fn encode_request(a:Request)->Option<Vec<u8>>{
+ let b:Vec<u8>=[];if a.all{b.push_bytes([8,1])};if a.subnetwork is .Some(x){if x.len()!=20{return .None};let q:Vec<u8>=[];msg(mut q,1,x);msg(mut b,2,q)};.Some(move b)
+}
+pub fn decode_request(b:[u8])->Option<Request>{
+ let i:u64=0;let all=false;if b.len()>0&&b[0]==8{if b.len()<2||b[1]!=1{return .None};all=true;i=2}
+ let subnet:Option<Vec<u8>>=.None;if i<b.len(){if b[i]!=18{return .None};let m=readmsg(b,i+1)?;if m.end!=b.len()||m.bytes.len()!=22||m.bytes[0..2]!=[10,20]{return .None};subnet=.Some(cp(m.bytes[2..22]));i=m.end}
+ if i!=b.len(){return .None};let r=Request{all:all,subnetwork:subnet};if encode_request(r)!=.Some(cp(b)){return .None};.Some(r)
+}
+pub fn default_request()->Vec<u8>{let .Some(b)=encode_request(Request{all:false,subnetwork:.None}) else{return []};let .Some(w)=kaspa.archive_on_demand.encode(6,0,0,b) else{return []};w}
+pub fn is_default_request(raw:[u8])->bool{let .Some(w)=kaspa.archive_on_demand.decode(raw) else{return false};if w.payload_field!=6||w.request_id!=0||w.response_id!=0{return false};let .Some(r)=decode_request(w.payload) else{return false};!r.all&&r.subnetwork.is_none()&&raw==default_request()}
+pub fn empty_addresses()->Vec<u8>{[10,0]}
+pub fn wire_addresses(a:[Address])->Option<Vec<u8>>{kaspa.archive_on_demand.encode(1,0,0,encode_addresses(a)?)}
+@derive(Copy,Eq) pub enum Outcome{Unavailable,Complete,Rejected}
+@derive(Copy) priv struct Entry{port:u16,attempts:u64,failures:u64,retired:bool,completed:bool}
+pub struct Manager{priv seed_port:u16,priv protocol:u32,priv response_pin:Vec<u8>,priv entries:Vec<Entry>,priv active:Option<u64>}
+pub struct Report{pub seed_port:u16,pub protocol:u32,pub response_pin:Vec<u8>,pub candidates:u64,pub attempts:u64,pub failures:u64,pub retired:u64,pub completed:u64,pub address_metadata_only:bool,pub candidate_authority:bool,pub current_admission:bool}
+pub fn import_response(seed_port:u16,protocol:u32,raw:[u8])->Result<Manager,Error>{
+ if seed_port<1024||(protocol!=10&&protocol!=11){return .Err(.Forbidden)};let .Some(w)=kaspa.archive_on_demand.decode(raw) else{return .Err(.Malformed)}
+ if w.payload_field!=1||w.request_id!=0||w.response_id!=0{return .Err(.Route)}
+ if kaspa.archive_on_demand.encode(1,0,0,w.payload)!=.Some(cp(raw)){return .Err(.Malformed)}
+ let a=decode_addresses(w.payload)?;if a.len()==0{return .Err(.Empty)};if a.len()>MAX_LAB{return .Err(.Bounds)}
+ let e:Vec<Entry>=[];let seen:Vec<u16>=[]
+ for x in a{
+  // Only exact localhost IPv4, no IPv6-mapped alias, unspecified, port
+  // zero/privileged, self seed port or external/private-range address.
+  if x.ip!=[127,0,0,1]||x.port<1024||x.port==seed_port{return .Err(.Forbidden)}
+  if seen.contains(x.port){return .Err(.Duplicate)};seen.push(x.port);e.push(Entry{port:x.port,attempts:0,failures:0,retired:false,completed:false})
+ }
+ .Ok(Manager{seed_port:seed_port,protocol:protocol,response_pin:cp(std.crypto.sha256(raw)),entries:move e,active:.None})
+}
+// Deterministic bounded lab selection. A fresh failed route may retry once;
+// successful/rejected or exhausted addresses retire. No production routing,
+// global weighting or authority inferred from the untrusted metadata.
+pub fn choose(mut m:Manager)->Option<u16>{
+ if m.active.is_some(){return .None};let pick:Option<u64>=.None
+ for i in 0..m.entries.len(){
+  let e=m.entries[i];if e.retired||e.completed||e.attempts>=2{continue}
+  if pick is .Some(j){let q=m.entries[j];if e.failures>q.failures||(e.failures==q.failures&&e.port>=q.port){continue}}
+  pick=.Some(i)
+ };let i=pick?;m.entries[i].attempts+=1;m.active=.Some(i);.Some(m.entries[i].port)
+}
+pub fn note(mut m:Manager,p:u16,out:Outcome)->bool{
+ let .Some(i)=m.active else{return false};if m.entries[i].port!=p{return false};m.active=.None
+ if out==.Complete{m.entries[i].completed=true}else{m.entries[i].failures+=1;if out==.Rejected||m.entries[i].attempts>=2{m.entries[i].retired=true}}
+ true
+}
+pub fn report(m:Manager)->Report{
+ let a:u64=0;let f:u64=0;let r:u64=0;let c:u64=0;for e in m.entries{a+=e.attempts;f+=e.failures;if e.retired{r+=1};if e.completed{c+=1}}
+ Report{seed_port:m.seed_port,protocol:m.protocol,response_pin:m.response_pin.clone(),candidates:m.entries.len(),attempts:a,failures:f,retired:r,completed:c,address_metadata_only:true,candidate_authority:false,current_admission:false}
+}

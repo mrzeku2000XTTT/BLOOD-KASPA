@@ -1,0 +1,43 @@
+namespace kaspa.archive_dynamic
+priv fn discover_stream(mut ch:grpc.Channel,p:u16,protocol:u32)->Result<kaspa.peer_addresses.Manager,kaspa.peer_addresses.Error> needs {std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Stdio,std.sys.Process} fails {grpc.Status,std.sys.IoError}{
+ let pair=grpc.Channel.bidi_stream(mut ch,kaspa.peer_addresses.PATH,grpc.CallOptions.default().with_timeout_ms(15000))?;let tx=pair.0;let rx=pair.1
+ let .Some(v)=kaspa.peer_addresses.version(false,protocol,std.sys.Clock.wall().ns/1000000) else{return .Err(.Forbidden)};grpc.Channel.send(mut ch,tx,v)?;let vv=false;let aa=false
+ for _ in 0..2{
+  let .Some(m)=kaspa.peerhandshake.decode_message(recv(mut ch,rx)?) else{return .Err(.Malformed)}
+  if m is .Version(r){if vv||!kaspa.peer_addresses.gate(r,true){return .Err(.Forbidden)};vv=true;grpc.Channel.send(mut ch,tx,kaspa.peerhandshake.encode_verack())?}
+  else if m is .Verack{if aa{return .Err(.Malformed)};aa=true}else{return .Err(.Malformed)}
+ }
+ if !vv||!aa||!(kaspa.peerhandshake.decode_message(recv(mut ch,rx)?) is .Some(.Ready)){return .Err(.Malformed)};grpc.Channel.send(mut ch,tx,kaspa.peerhandshake.encode_ready())?
+ let .Some(k)=kaspa.p2pcodec.decode_keepalive(recv(mut ch,rx)?) else{return .Err(.Malformed)}
+ if k.pong||k.nonce==0{return .Err(.Malformed)};grpc.Channel.send(mut ch,tx,kaspa.peer_addresses.ping(true,k.nonce))?
+ mark("DISCOVERY HANDSHAKE protocol=${protocol} nonce=${k.nonce} remote=11 metadataOnly=true PID ${std.sys.Process.pid()}\n")?
+ // Exact official default exchange in both directions; requester never
+ // advertises any address, and verifies response is un-routed field 1.
+ let request=recv(mut ch,rx)?;mark("DISCOVERY EVENT recv ${hex(request)}\n")?;if !kaspa.peer_addresses.is_default_request(request){return .Err(.Malformed)}
+ let empty=kaspa.peer_addresses.empty_addresses();grpc.Channel.send(mut ch,tx,empty.clone())?;mark("DISCOVERY EVENT send ${hex(empty)}\n")?
+ let want=kaspa.peer_addresses.default_request();grpc.Channel.send(mut ch,tx,want.clone())?;mark("DISCOVERY EVENT send ${hex(want)}\n")?
+ let response=recv(mut ch,rx)?;mark("DISCOVERY EVENT recv ${hex(response)}\n")?
+ let m=kaspa.peer_addresses.import_response(p,protocol,response)
+ grpc.Channel.half_close(mut ch,tx)?;let extra=grpc.Channel.recv(mut ch,rx)?;grpc.Channel.release(mut ch,rx);if extra.is_some(){return .Err(.Terminal)};m
+}
+priv fn discover(p:u16,protocol:u32)->Result<kaspa.peer_addresses.Manager,kaspa.peer_addresses.Error> needs {std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Random,http.HostLookup,std.sys.Stdio,std.sys.Process}{
+ let ch:grpc.Channel=try{let cfg=grpc.ChannelConfig.cleartext("127.0.0.1",p)?.with_private_ips().with_connect_timeout_ms(3000).with_default_timeout_ms(15000).with_envelope_limits(grpc.EnvelopeLimits{max_send_message_bytes:262144,max_recv_message_bytes:262144}).with_queue_limits(128,4194304);grpc.Channel.open(move cfg)?}catch{e=>{std.sys.Stdio.eprintln("discovery channel: ${e.message}");return .Err(.Terminal)}}
+ let r=try{discover_stream(mut ch,p,protocol)?}catch{grpc.Status{message,..}=>{std.sys.Stdio.eprintln("discovery stream: ${message}");.Err(.Terminal)},_=>{std.sys.Stdio.eprintln("discovery I/O");.Err(.Terminal)}};grpc.Channel.close(move ch);r
+}
+priv fn label(e:kaspa.peer_addresses.Error)->str{match e{.Malformed=>"Malformed",.Bounds=>"Bounds",.Route=>"Route",.Duplicate=>"Duplicate",.Forbidden=>"Forbidden",.Empty=>"Empty",.Terminal=>"Terminal"}}
+priv fn discovery_run(p:u16,protocol:u32,path:str,mode:str)->u8 needs {std.sys.Fs,std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Random,http.HostLookup,std.sys.Stdio,std.sys.Process} fails {std.sys.IoError}{
+ let x=discover(p,protocol)
+ if x is .Err(e){
+  let s=label(e);let ok=(mode=="malformed"&&s=="Malformed")||(mode=="duplicate"&&s=="Duplicate")||(mode=="forbidden-ip"&&s=="Forbidden")||(mode=="port-overflow"&&s=="Malformed")||(mode=="mapped-ip"&&s=="Forbidden")||(mode=="privileged-port"&&s=="Forbidden")||(mode=="empty"&&s=="Empty")||(mode=="wrong-route"&&s=="Route")||(mode=="cap"&&s=="Bounds")
+  if !ok{return 1};mark("DISCOVERY REFUSED mode=${mode} error=${s} dialed=false candidateAuthority=false PID ${std.sys.Process.pid()}\n")?;return 0
+ }
+ let .Ok(m)=x else{return 1}
+ if mode!="full"&&mode!="stale-route"&&mode!="duplicate-body"&&mode!="exhausted"{return 1}
+ let r=kaspa.peer_addresses.report(m)
+ mark("DISCOVERY IMPORTED protocol=${r.protocol} seed=${r.seed_port} candidates=${r.candidates} response=${hex(r.response_pin)} candidateAuthority=false PID ${std.sys.Process.pid()}\n")?
+ reconnect_run(mut m,path,mode)?
+}
+pub fn main()->u8 needs {std.sys.Env}{
+ let .Some(p)=std.sys.Env.arg(0) else{return 3};let .Some(v)=std.sys.Env.arg(1) else{return 3};let .Some(path)=std.sys.Env.arg(2) else{return 3};let .Some(mode)=std.sys.Env.arg(3) else{return 3};if std.sys.Env.arg(4).is_some(){return 3};let .Some(port)=kaspa.peer_addresses.parse_port(p) else{return 3};let protocol:u32=if v=="10"{10}else if v=="11"{11}else{return 3}
+ provide{http.LiteralLookup,std.sys.Host}{try{discovery_run(port,protocol,path,mode)?}catch{e=>{std.sys.Stdio.eprintln("discovery requester: $e");1}}}
+}

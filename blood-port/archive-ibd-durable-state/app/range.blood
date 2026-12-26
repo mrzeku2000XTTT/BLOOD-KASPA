@@ -1,0 +1,89 @@
+// Additive integration of actual proof-backed archival IBD into the unchanged
+// existing 16-shard checkpoint/WAL implementation. Scope3 is a laboratory
+// archive 206<->320 marker; no current network/state authority.
+namespace kaspa.archive_shards
+pub struct IbdRange{
+ priv low:Witness,priv high:Witness,priv plans:Vec<Plan>,priv receipt:Vec<u8>,
+ priv low_pin:Vec<u8>,priv high_pin:Vec<u8>
+}
+pub struct IbdStatus{
+ pub marker:Marker,pub digest:Vec<u8>,pub proof_receipt:Vec<u8>,pub checkpoint_pin:Vec<u8>,
+ pub verified_disk_root:Vec<u8>,pub canonical_rows:u64,pub image_digests:Vec<Vec<u8>>,
+ pub archival_only:bool,pub current_admission_allowed:bool,pub active_current_state_write_allowed:bool
+}
+pub struct IbdCurrentAuthority{priv impossible:Vec<u8>}
+pub fn ibd_range(p:kaspa.archive_ibd_gate.Proof)->Result<IbdRange,Error>{
+ let r=kaspa.archive_ibd_gate.report(p)
+ if !r.archival_reference_evidence_complete||!r.reconstructed_from_received_bodies||!r.skip_pow_archive||
+ r.actual_current_history_authenticated||r.current_admission_allowed||r.active_state_write_allowed||
+ r.application_events!=139||r.received_rows!=115||r.low_count!=198||r.high_count!=422{return .Err(.Authority)}
+ let s=kaspa.archive_ibd_gate.verified_low(p);let c=kaspa.archive_ibd_gate.verified_high(p)
+ let lo=kaspa.archive_pruning_body.summary(s);let hi=kaspa.archive_history.checkpoint_block(c)
+ if lo.point!=206||lo.id!=r.low_id||lo.root!=r.low_root||lo.sequence!=r.low_sequence||lo.digest!=r.low_snapshot_pin||
+ lo.source!=r.source_pin||lo.network_adoption_allowed||!lo.skip_pow||hi.row!=320||hi.id!=r.high_id||
+ hi.utxo_root!=r.high_root||hi.sequence!=r.high_sequence||kaspa.archive_history.checkpoint_id(c)!=r.high_checkpoint_pin{return .Err(.Authority)}
+ let l=seal(3,206,lo.id,lo.root,lo.sequence,kaspa.archive_pruning_body.rows(s))?
+ let h=seal(3,320,hi.id,hi.utxo_root,hi.sequence,kaspa.archive_history.checkpoint_rows(c))?
+ if l.count!=198||h.count!=422{return .Err(.Root)}
+ let base=initial(l)?
+ let next=make(.Some(l.clone()),.Some(base.manifest.clone()),h)?
+ let back=make(.Some(h.clone()),.Some(next.manifest.clone()),l)?
+ .Ok(IbdRange{low:move l,high:move h,plans:[base,next,back],receipt:r.receipt.clone(),low_pin:r.low_snapshot_pin.clone(),high_pin:r.high_checkpoint_pin.clone()})
+}
+priv fn ibd_witness(r:IbdRange,rev:u64)->Witness{if rev==1{r.high.clone()}else{r.low.clone()}}
+pub fn ibd_expected_manifest(r:IbdRange,rev:u64)->Option<Vec<u8>>{
+ if rev>2{return .None};.Some(plan_digest(r.plans[rev]))
+}
+// Disk bytes are recovered by the prior canonical WAL codec. In addition to
+// exact full-byte witness verification, rebuild independent MuHash directly
+// from the actual reopened physical UTXO values. Counts/keys cannot substitute.
+priv fn ibd_disk_status(r:IbdRange,a:Active,rev:u64)->Result<IbdStatus,Error>{
+ if rev>2||a.marker.revision!=rev||a.marker.scope!=3||active_digest(a)!=plan_digest(r.plans[rev]){return .Err(.Identity)}
+ let w=ibd_witness(r,rev)
+ if !bind(a.marker,w){return .Err(.Identity)}
+ let m=kaspa.utxocommitment.empty();let n:u64=0;let images:Vec<Vec<u8>>=[]
+ for i in 0..SHARDS{
+  let state=a.states[i];let g=w.groups[i]
+  if kaspa.persist.count(state)!=g.len(){return .Err(.Corrupt)}
+  images.push(sha(kaspa.persist.encode(state)))
+  for expected in g{
+   let .Some(value)=kaspa.persist.get(state,expected.key) else{return .Err(.Corrupt)}
+   if value!=expected.value{return .Err(.Identity)}
+   let .Some(row)=logical(kaspa.persist.Row{key:expected.key.clone(),value:move value}) else{return .Err(.Row)}
+   let .Some(next)=kaspa.utxocommitment.insert_utxo(m,row) else{return .Err(.Root)}
+   m=move next;n+=1
+  }
+ }
+ let .Some(root)=kaspa.utxocommitment.finalize(m) else{return .Err(.Root)}
+ if root!=w.root||n!=w.count||images!=plan_image_digests(r.plans[rev]){return .Err(.Root)}
+ .Ok(IbdStatus{marker:a.marker.clone(),digest:active_digest(a),proof_receipt:r.receipt.clone(),
+ checkpoint_pin:if rev==1{r.high_pin.clone()}else{r.low_pin.clone()},verified_disk_root:move root,
+ canonical_rows:n,image_digests:move images,archival_only:true,current_admission_allowed:false,active_current_state_write_allowed:false})
+}
+pub fn ibd_reopen(prefix:str,r:IbdRange,rev:u64)->Result<IbdStatus,Error> needs {std.sys.Fs}{
+ if rev>2{return .Err(.Bounds)}
+ let a=reopen(prefix,ibd_witness(r,rev))?
+ ibd_disk_status(r,a,rev)
+}
+pub fn ibd_initialize(prefix:str,r:IbdRange)->Result<IbdStatus,Error> needs {std.sys.Fs}{
+ let a=initialize(prefix,r.plans[0],r.low)?
+ ibd_disk_status(r,a,0)
+}
+// Stage two exact stable immutable redo objects while keeping previous
+// canonical pointer unchanged. Separate isolated crash-test entry exercises it.
+pub fn ibd_stage_forward(prefix:str,r:IbdRange)->Result<IbdStatus,Error> needs {std.sys.Fs}{
+ let old=ibd_reopen(prefix,r,0)?
+ stage(prefix,r.plans[1],2)?
+ let check=ibd_reopen(prefix,r,0)?
+ if check.digest!=old.digest{return .Err(.Stale)}
+ .Ok(check)
+}
+pub fn ibd_commit(prefix:str,r:IbdRange,rev:u64)->Result<IbdStatus,Error> needs {std.sys.Fs}{
+ if rev!=1&&rev!=2{return .Err(.Bounds)}
+ let old=ibd_witness(r,rev-1);let next=ibd_witness(r,rev)
+ // Exact deterministic before/after manifests are fixed by the full proof;
+ // prior commit rejects stale pointer; same after is idempotent.
+ let a=commit(prefix,r.plans[rev],old,next)?
+ ibd_disk_status(r,a,rev)
+}
+pub fn ibd_request_current_authority(_r:IbdRange)->Result<IbdCurrentAuthority,Error>{.Err(.Authority)}

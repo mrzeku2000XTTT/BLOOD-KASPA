@@ -1,0 +1,280 @@
+// Exact bounded upstream provisional population review. Provisional slots,
+// synthetic events and recheck candidates NEVER confer real UTXO authority.
+namespace kaspa.mempool_validation
+@derive(Copy,Eq)
+pub enum PopScope{Control,ArchiveComparison}
+@derive(Copy,Eq)
+pub enum SlotKind{ControlSupplied,RootedArchive,Provisional}
+@derive(Copy,Eq)
+pub enum PopError{Bounds,Duplicate,Conflict,InvalidPoint,Cycle,WrongScope,WrongProof,Invariant,Unknown}
+@derive(Copy,Eq)
+pub enum ReleaseKind{NeedsPostValidation,DroppedAlreadyAccepted,DroppedForbiddenConflict}
+pub const POP_UNACCEPTED_DAA:u64=std.u64.MAX
+pub struct PopOutput{pub amount:u64,pub script_version:u16,pub script:Vec<u8>,pub covenant:Option<Vec<u8>>}
+pub struct PopSlot{pub point:LifePoint,pub output:PopOutput,pub daa:u64,pub coinbase:bool,pub kind:SlotKind}
+pub struct PopCandidate{pub id:[u8;32],pub inputs:Vec<LifePoint>,pub outputs:Vec<PopOutput>,pub slots:Vec<Option<PopSlot>>,pub priority:LifePriority}
+pub struct PopProducer{pub id:[u8;32],pub outputs:Vec<PopOutput>}
+pub struct PopulationModel{
+ priv scope:PopScope,priv main:Vec<PopCandidate>,priv orphans:Vec<PopCandidate>,priv accepted:Vec<[u8;32]>
+}
+pub struct PopulationSnapshot{pub scope:PopScope,pub main:Vec<[u8;32]>,pub orphans:Vec<PopCandidate>,pub accepted:Vec<[u8;32]>,pub current_admission:bool}
+pub struct PopulateReview{pub scope:PopScope,pub candidate:PopCandidate,pub populated:Vec<u64>,pub impossible_input:Option<u64>,pub current_admission:bool}
+pub struct FilledSlot{pub orphan:[u8;32],pub input:u64,pub slot:PopSlot}
+pub struct ReleasedSlot{pub id:[u8;32],pub kind:ReleaseKind,pub rbf:Rbf,pub first_conflict:Option<[u8;32]>,pub candidate:PopCandidate}
+pub struct PopulationEvent{priv next:PopulationModel,pub producer:[u8;32],pub fills:Vec<FilledSlot>,pub releases:Vec<ReleasedSlot>,pub current_admission:bool}
+pub struct PopulationRemoval{priv next:PopulationModel,pub removed:Vec<[u8;32]>,pub cleared:Vec<LifeEdge>,pub current_admission:bool}
+pub struct PopulationRoom{priv next:PopulationModel,pub removed:Vec<[u8;32]>,pub room:bool,pub disabled:bool,pub current_admission:bool}
+pub fn population_next(e:PopulationEvent)->PopulationModel{e.next.clone()}
+pub fn population_after_remove(e:PopulationRemoval)->PopulationModel{e.next.clone()}
+pub fn population_after_room(e:PopulationRoom)->PopulationModel{e.next.clone()}
+priv fn pop_output_ok(o:PopOutput)->bool{
+ if o.amount==0||o.amount>kaspa.mass.max_sompi()||o.script.len()>4096{return false}
+ if o.covenant is .Some(c){if c.len()!=32{return false}}
+ true
+}
+priv fn pop_output_eq(a:PopOutput,b:PopOutput)->bool{a.amount==b.amount&&a.script_version==b.script_version&&a.script==b.script&&a.covenant==b.covenant}
+priv fn pop_producer_ok(p:PopProducer)->bool{
+ if p.outputs.len()==0||p.outputs.len()>16{return false}
+ for o in p.outputs{if !pop_output_ok(o){return false}};true
+}
+priv fn pop_candidate_ok(x:PopCandidate,initial_scope:PopScope)->bool{
+ if x.inputs.len()==0||x.inputs.len()>16||x.slots.len()!=x.inputs.len()||!pop_producer_ok(PopProducer{id:x.id,outputs:x.outputs.clone()}){return false}
+ let seen:Vec<LifePoint>=[]
+ for i in 0..x.inputs.len(){
+  let p=x.inputs[i];if p.id==x.id||seen.contains(p){return false};seen.push(p)
+  if x.slots[i] is .Some(s){
+   if s.point!=p||!pop_output_ok(s.output){return false}
+   if initial_scope==PopScope.Control&&s.kind!=SlotKind.ControlSupplied{return false}
+   if initial_scope==PopScope.ArchiveComparison&&s.kind!=SlotKind.RootedArchive{return false}
+  }
+ };true
+}
+priv fn pop_find(v:[PopCandidate],id:[u8;32])->Option<PopCandidate>{for x in v{if x.id==id{return .Some(x.clone())}};.None}
+priv fn pop_has(v:[PopCandidate],id:[u8;32])->bool{pop_find(v,id).is_some()}
+priv fn pop_ids(v:[PopCandidate])->Vec<[u8;32]>{let a:Vec<[u8;32]>=[];for x in v{a.push(x.id)};life_sort_ids(a)}
+priv fn pop_without(v:[PopCandidate],id:[u8;32])->Vec<PopCandidate>{let a:Vec<PopCandidate>=[];for x in v{if x.id!=id{a.push(x.clone())}};move a}
+priv fn pop_desc(v:[PopCandidate],id:[u8;32])->Vec<[u8;32]>{
+ if !pop_has(v,id){return []}
+ let todo:Vec<[u8;32]>=[id];let seen:Vec<[u8;32]>=[];let at:u64=0
+ while at<todo.len(){
+  let p=todo[at];at+=1
+  for x in v{for q in x.inputs{if q.id==p&&!seen.contains(x.id){seen.push(x.id);todo.push(x.id);break}}}
+ };life_sort_ids(seen)
+}
+priv fn pop_validate(v:[PopCandidate],scope:PopScope)->Result<(),PopError>{
+ if v.len()>64{return .Err(.Bounds)}
+ let seen:Vec<[u8;32]>=[];let points:Vec<LifePoint>=[]
+ for x in v{
+  if !pop_candidate_ok(x,scope){return .Err(.Bounds)}
+  if seen.contains(x.id){return .Err(.Duplicate)};seen.push(x.id)
+  for q in x.inputs{
+   if points.contains(q){return .Err(.Conflict)};points.push(q)
+   if pop_find(v,q.id) is .Some(p){if q.index.to_u64()>=p.outputs.len(){return .Err(.InvalidPoint)}}
+  }
+ }
+ for id in seen{if pop_desc(v,id).contains(id){return .Err(.Cycle)}}
+ .Ok(())
+}
+priv fn pop_make(scope:PopScope,main:[PopCandidate],orphans:[PopCandidate],accepted:[[u8;32]])->Result<PopulationModel,PopError>{
+ pop_validate(main,scope)?;pop_validate(orphans,scope)?
+ if accepted.len()>128{return .Err(.Bounds)}
+ for x in orphans{if pop_has(main,x.id){return .Err(.Duplicate)}}
+ let a:Vec<PopCandidate>=[];let b:Vec<PopCandidate>=[];let c:Vec<[u8;32]>=[]
+ for x in main{a.push(x.clone())};for x in orphans{b.push(x.clone())}
+ // An accepted/orphan overlap is allowed in the Control model to
+ // demonstrate the upstream race gate after removing the orphan.
+ for id in accepted{if c.contains(id){return .Err(.Duplicate)};c.push(id)}
+ .Ok(PopulationModel{scope:scope,main:move a,orphans:move b,accepted:move c})
+}
+pub fn population_control(main:[PopCandidate],orphans:[PopCandidate],accepted:[[u8;32]])->Result<PopulationModel,PopError>{pop_make(.Control,main,orphans,accepted)}
+pub fn inspect_population(s:PopulationModel)->PopulationSnapshot{
+ let o=s.orphans.clone();o.sort_by{a,b=>life_id_cmp(a.id,b.id)}
+ PopulationSnapshot{scope:s.scope,main:pop_ids(s.main),orphans:move o,accepted:life_sort_ids(s.accepted),current_admission:false}
+}
+priv fn provisional(p:LifePoint,o:PopOutput)->PopSlot{
+ PopSlot{point:p,output:o.clone(),daa:POP_UNACCEPTED_DAA,coinbase:false,kind:.Provisional}
+}
+// Original populate_mempool_entries overwrites even an existing slot for
+// a known main-pool producer. Unknown parent leaves the supplied slot intact.
+// Invalid later outpoint returns the earlier partial descriptor changes.
+priv fn pop_main_review(s:PopulationModel,c:PopCandidate)->PopulateReview{
+ let n=c.clone();let filled:Vec<u64>=[];let fail:Option<u64>=.None
+ for i in 0..n.inputs.len(){
+  let p=n.inputs[i]
+  if pop_find(s.main,p.id) is .Some(parent){
+   if p.index.to_u64()>=parent.outputs.len(){fail=.Some(i);break}
+   n.slots[i]=.Some(provisional(p,parent.outputs[p.index.to_u64()]));filled.push(i)
+  }
+ }
+ PopulateReview{scope:s.scope,candidate:move n,populated:move filled,impossible_input:fail,current_admission:false}
+}
+pub fn populate_control_from_main(s:PopulationModel,c:PopCandidate)->Result<PopulateReview,PopError>{
+ if s.scope!=PopScope.Control{return .Err(.WrongScope)}
+ if !pop_candidate_ok(c,.Control){return .Err(.Bounds)}
+ .Ok(pop_main_review(s,c))
+}
+priv fn pop_first_conflict(s:PopulationModel,c:PopCandidate)->Option<[u8;32]>{
+ for q in c.inputs{for p in s.main{if p.id!=c.id&&p.inputs.contains(q){return .Some(p.id)}}};.None
+}
+priv fn pop_all(c:PopCandidate)->bool{for q in c.slots{if q.is_none(){return false}};true}
+// Original accepted-output notification: fill missing only, output-index
+// order, release initialized orphan exactly once. Remove the orphan first,
+// preserve descendants, then accepted-cache and count-only RBF checks.
+priv fn pop_event(s:PopulationModel,p:PopProducer)->Result<PopulationEvent,PopError>{
+ if !pop_producer_ok(p){return .Err(.Bounds)}
+ let n=s.clone();let fills:Vec<FilledSlot>=[];let rs:Vec<ReleasedSlot>=[]
+ for j in 0..p.outputs.len(){
+  let point=LifePoint{id:p.id,index:j.to_u32()}
+  let ix:Option<u64>=for i in 0..n.orphans.len(){if n.orphans[i].inputs.contains(point){break .Some(i)}}else{.None}
+  let .Some(i)=ix else{continue}
+  let orphan=n.orphans[i].clone()
+  let oi:Option<u64>=for k in 0..orphan.inputs.len(){if orphan.inputs[k]==point{break .Some(k)}}else{.None}
+  let .Some(k)=oi else{return .Err(.Invariant)}
+  if orphan.slots[k].is_some(){continue}
+  let slot=provisional(point,p.outputs[j]);orphan.slots[k]=.Some(slot.clone());fills.push(FilledSlot{orphan:orphan.id,input:k,slot:slot.clone()})
+  n.orphans[i]=orphan.clone()
+  if pop_all(orphan){
+   n.orphans=pop_without(n.orphans,orphan.id)
+   let policy=if orphan.priority==LifePriority.High{Rbf.Forbidden}else{Rbf.Allowed}
+   let first=pop_first_conflict(n,orphan)
+   let kind=if n.accepted.contains(orphan.id){ReleaseKind.DroppedAlreadyAccepted}else if policy==Rbf.Forbidden&&first.is_some(){ReleaseKind.DroppedForbiddenConflict}else{ReleaseKind.NeedsPostValidation}
+   rs.push(ReleasedSlot{id:orphan.id,kind:kind,rbf:policy,first_conflict:first,candidate:orphan.clone()})
+  }
+ }
+ .Ok(PopulationEvent{next:move n,producer:p.id,fills:move fills,releases:move rs,current_admission:false})
+}
+pub fn population_control_event(s:PopulationModel,p:PopProducer)->Result<PopulationEvent,PopError>{
+ if s.scope!=PopScope.Control{return .Err(.WrongScope)};pop_event(s,p)
+}
+// Orphan noncascading or cascading eviction retains/removes actual cached
+// slots with the candidate. No fabricated recheck of missing UTXO.
+pub fn remove_control_orphan(s:PopulationModel,id:[u8;32],cascade:bool)->Result<PopulationRemoval,PopError>{
+ if s.scope!=PopScope.Control{return .Err(.WrongScope)}
+ let n=s.clone();let removed:Vec<[u8;32]>=[]
+ if pop_has(n.orphans,id){removed.push(id);if cascade{for x in pop_desc(n.orphans,id){removed.push(x)}}}
+ for x in removed{n.orphans=pop_without(n.orphans,x)}
+ .Ok(PopulationRemoval{next:move n,removed:life_sort_ids(removed),cleared:[],current_admission:false})
+}
+priv fn pop_remove_main(s:PopulationModel,id:[u8;32],cascade:bool)->Result<PopulationRemoval,PopError>{
+ let .Some(parent)=pop_find(s.main,id) else{return .Err(.Unknown)}
+ let n=s.clone();n.main=pop_without(n.main,id)
+ let cleared:Vec<LifeEdge>=[];let gone:Vec<[u8;32]>=[]
+ if cascade{
+  // The original remove_redeemers_of uses BFS only when the root
+  // exists in that pool. Main and orphan identity sets are disjoint.
+  gone=pop_desc(n.orphans,id)
+  for x in gone{n.orphans=pop_without(n.orphans,x)}
+ }else{
+  // Upstream loops the parent's actual outputs, then clears every slot
+  // in each matching orphan that references this producer ID.
+  for i in 0..n.orphans.len(){
+   let x=n.orphans[i].clone();let match_out=for q in x.inputs{if q.id==id&&q.index.to_u64()<parent.outputs.len(){break true}}else{false}
+   if match_out{
+    let changed=false;for j in 0..x.inputs.len(){if x.inputs[j].id==id&&x.slots[j].is_some(){x.slots[j]=.None;changed=true}}
+    if changed{cleared.push(LifeEdge{parent:id,child:x.id})};n.orphans[i]=x.clone()
+   }
+  }
+ }
+ .Ok(PopulationRemoval{next:move n,removed:move gone,cleared:move cleared,current_admission:false})
+}
+pub fn remove_control_producer(s:PopulationModel,id:[u8;32],cascade:bool)->Result<PopulationRemoval,PopError>{
+ if s.scope!=PopScope.Control{return .Err(.WrongScope)};pop_remove_main(s,id,cascade)
+}
+pub fn population_control_room(s:PopulationModel,cap:u64,order:[[u8;32]])->Result<PopulationRoom,PopError>{
+ if s.scope!=PopScope.Control{return .Err(.WrongScope)}
+ if cap>500||order.len()!=s.orphans.len(){return .Err(.Bounds)}
+ let seen:Vec<[u8;32]>=[];for id in order{if seen.contains(id)||!pop_has(s.orphans,id){return .Err(.Unknown)};seen.push(id)}
+ let n=s.clone();let removed:Vec<[u8;32]>=[]
+ if cap==0{return .Ok(PopulationRoom{next:move n,removed:[],room:false,disabled:true,current_admission:false})}
+ while n.orphans.len()+1>cap{
+  let v:Option<[u8;32]>=for id in order{if pop_find(n.orphans,id) is .Some(x){if x.priority==LifePriority.Low{break .Some(id)}}}else{.None}
+  let .Some(id)=v else{return .Ok(PopulationRoom{next:move n,removed:move removed,room:false,disabled:false,current_admission:false})}
+  removed.push(id);n.orphans=pop_without(n.orphans,id)
+ }
+ .Ok(PopulationRoom{next:move n,removed:move removed,room:true,disabled:false,current_admission:false})
+}
+priv fn pop_output_record(r:kaspa.utxostate.Record)->PopOutput{
+ PopOutput{amount:r.amount,script_version:r.script_version,script:r.script.clone(),covenant:r.covenant_id.clone()}
+}
+priv fn pop_from_candidate(c:Candidate,s:kaspa.utxo_availability.FullState)->Result<PopCandidate,PopError>{
+ let p:Vec<LifePoint>=[];let slots:Vec<Option<PopSlot>>=[];let outs:Vec<PopOutput>=[]
+ for q in c.tx.inputs{
+  let point=LifePoint{id:q.transaction_id,index:q.index};p.push(point)
+  let .Ok(a)=kaspa.utxo_availability.prove_presence(s,key(q)) else{return .Err(.Invariant)}
+  if a.authenticated_membership{
+   let .Some(r)=a.record else{return .Err(.Invariant)}
+   slots.push(.Some(PopSlot{point:point,output:pop_output_record(r),daa:r.daa_score,coinbase:r.coinbase,kind:.RootedArchive}))
+  }else if a.authenticated_absence{slots.push(.None)}else{return .Err(.Invariant)}
+ }
+ for o in c.tx.outputs{
+  // Current supported archive candidate class excludes covenants.
+  if o.covenant.is_some(){return .Err(.Invariant)}
+  outs.push(PopOutput{amount:o.value,script_version:o.script_version,script:o.script.clone(),covenant:.None})
+ }
+ .Ok(PopCandidate{id:c.id,inputs:move p,outputs:move outs,slots:move slots,priority:.High})
+}
+priv fn pop_archive_model(s:PromotionSession)->Result<PopulationModel,PopError>{
+ if !promo_invariant(s){return .Err(.WrongProof)}
+ let main:Vec<PopCandidate>=[];let orphans:Vec<PopCandidate>=[];let accepted:Vec<[u8;32]>=[]
+ for x in s.pool.ready.entries_cloned(){main.push(pop_from_candidate(x.1.candidate,s.full)?)}
+ for x in s.pool.orphans.entries_cloned(){orphans.push(pop_from_candidate(x.1.candidate,s.full)?)}
+ for x in s.pool.accepted.entries_cloned(){let .Some(id)=a32(x.0) else{return .Err(.Invariant)};accepted.push(id)}
+ pop_make(.ArchiveComparison,main,orphans,accepted)
+}
+// Genuine ready-parent population diagnostic. Even if original policy
+// would fill a provisional slot, leave authenticated root absence clear.
+pub struct ArchivedPrepopulation{pub row:u64,pub root:Vec<u8>,pub provisional:PopulateReview,pub authenticated_inputs:u64,pub missing:Vec<LifePoint>,pub current_admission:bool}
+pub fn archive_prepopulation(s:PromotionSession,c:Candidate)->Result<ArchivedPrepopulation,PopError>{
+ let m=pop_archive_model(s)?;let .Ok(actual)=prepare(c.raw) else{return .Err(.Invariant)}
+ if actual.id!=c.id||actual.full!=c.full{return .Err(.Invariant)}
+ let x=pop_from_candidate(c,s.full)?;let present:u64=0;let missing:Vec<LifePoint>=[]
+ for i in 0..x.inputs.len(){if x.slots[i].is_some(){present+=1}else{missing.push(x.inputs[i])}}
+ .Ok(ArchivedPrepopulation{row:kaspa.historical_indexed.at(s.head),root:kaspa.historical_indexed.root(s.head),provisional:pop_main_review(m,x),authenticated_inputs:present,missing:move missing,current_admission:false})
+}
+pub struct ArchiveSlotComparison{pub id:[u8;32],pub provisional:PopSlot,pub rooted:Option<kaspa.utxostate.Record>,pub output_exact:bool,pub actual_ready:bool,pub actual_signature_verified:bool,pub fee:Option<u64>,pub mass:Option<u64>}
+pub struct ArchivePopulationTrace{pub old_row:u64,pub next_row:u64,pub old_root:Vec<u8>,pub next_root:Vec<u8>,pub sources:Vec<[u8;32]>,pub fill_comparisons:Vec<ArchiveSlotComparison>,pub released:Vec<[u8;32]>,pub remaining:Vec<[u8;32]>,pub own_unapplied:Vec<[u8;32]>,pub current_admission:bool}
+// Only an actual opaque already verified native PromotionStep may be
+// compared. Use accepted spend outputs from its sealed ChildProof, not
+// user-provided notifications or the child block's own unapplied body.
+priv fn pop_own_ids(p:kaspa.historical_indexed.ChildProof)->Vec<[u8;32]>{let ids:Vec<[u8;32]>=[];for x in kaspa.historical_indexed.own_spends(p){ids.push(x.id)};move ids}
+pub fn compare_archived_population(old:PromotionSession,step:PromotionStep)->Result<ArchivePopulationTrace,PopError>{
+ let next=promotion_next(step)
+ if old.revision==std.u64.MAX||!promo_invariant(old)||!promo_invariant(next)||step.receipt.direction!=PromotionDirection.Forward||next.revision!=old.revision+1||next.history.len()!=old.history.len()+1||
+ step.receipt.previous_root!=kaspa.historical_indexed.root(old.head)||step.receipt.next_root!=kaspa.historical_indexed.root(next.head)||step.receipt.previous_row!=kaspa.historical_indexed.at(old.head){return .Err(.WrongProof)}
+ if old.tracks.len()!=next.tracks.len()||step.receipt.changes.len()!=old.tracks.len(){return .Err(.WrongProof)}
+ for i in 0..old.tracks.len(){let a=old.tracks[i];let b=next.tracks[i];let q=step.receipt.changes[i];if a.candidate.raw!=b.candidate.raw||a.candidate.id!=q.id||a.view.status!=q.old||b.view.status!=q.next{return .Err(.WrongProof)}}
+ let p=next.history[next.history.len()-1]
+ let .Some(parent)=kaspa.historical_indexed.source_receipt(p,0) else{return .Err(.WrongProof)}
+ if parent.row!=kaspa.historical_indexed.at(old.head)||parent.id!=kaspa.historical_indexed.block_id(old.head)||!promo_bound_eq(kaspa.historical_indexed.child_bound(p),next.head){return .Err(.WrongProof)}
+ let model=pop_archive_model(old)?;let sources:Vec<[u8;32]>=[];let released:Vec<[u8;32]>=[];let comparisons:Vec<ArchiveSlotComparison>=[]
+ for i in 0..kaspa.historical_indexed.source_count(p){
+  let .Some(src)=kaspa.historical_indexed.source_receipt(p,i) else{return .Err(.Invariant)}
+  for t in src.accepted{
+   // Actual archive corpus contains no competing signed spend pair.
+   // For this bounded comparison refuse any different local main owner
+   // of an accepted source input instead of fabricating its context.
+   for r in t.diff.remove{
+    let .Some(id)=a32(r.tx_id) else{return .Err(.Invariant)};let point=LifePoint{id:id,index:r.index}
+    for x in model.main{if x.id!=t.id&&x.inputs.contains(point){return .Err(.Invariant)}}
+   }
+   if pop_has(model.main,t.id){let gone=pop_remove_main(model,t.id,false)?;model=population_after_remove(gone)}
+   if pop_has(model.orphans,t.id){model.orphans=pop_without(model.orphans,t.id)}
+   if model.accepted.contains(t.id){return .Err(.Invariant)};model.accepted.push(t.id)
+   let outputs:Vec<PopOutput>=[];let sorted=t.diff.add.clone();sorted.sort_by{a,b=>if a.index<b.index{.Less}else if a.index>b.index{.Greater}else{.Equal}}
+   for j in 0..sorted.len(){let a=sorted[j];if a.tx_id!=vb(t.id)||a.index.to_u64()!=j{return .Err(.Invariant)};outputs.push(pop_output_record(a))}
+   sources.push(t.id);let e=pop_event(model,PopProducer{id:t.id,outputs:move outputs})?;model=population_next(e)
+   for d in e.releases{if d.kind==ReleaseKind.NeedsPostValidation{released.push(d.id)}}
+   for f in e.fills{
+    let k=kaspa.utxo_availability.Key{id:f.slot.point.id,index:f.slot.point.index}
+    let .Ok(a)=kaspa.utxo_availability.prove_presence(next.full,k) else{return .Err(.Invariant)}
+    let exact=if a.record is .Some(r){pop_output_eq(f.slot.output,pop_output_record(r))}else{false}
+    if a.authenticated_membership&&!exact{return .Err(.Invariant)}
+    let actual:Option<PromotionView>=for v in next.tracks{if v.candidate.id==f.orphan{break .Some(v.view.clone())}}else{.None}
+    let .Some(v)=actual else{return .Err(.Invariant)}
+    comparisons.push(ArchiveSlotComparison{id:f.orphan,provisional:f.slot.clone(),rooted:a.record.clone(),output_exact:exact,actual_ready:v.status==PromotionStatus.Ready,actual_signature_verified:v.signature_verified,fee:v.fee,mass:v.normalized_mass})
+   }
+  }
+ }
+ .Ok(ArchivePopulationTrace{old_row:kaspa.historical_indexed.at(old.head),next_row:kaspa.historical_indexed.at(next.head),old_root:kaspa.historical_indexed.root(old.head),next_root:kaspa.historical_indexed.root(next.head),
+ sources:move sources,fill_comparisons:move comparisons,released:move released,remaining:pop_ids(model.orphans),own_unapplied:pop_own_ids(p),current_admission:false})
+}

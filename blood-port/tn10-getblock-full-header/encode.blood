@@ -1,0 +1,324 @@
+// Archival GetBlock full-header projection.
+// Hashing stays in kaspa.hash.header_hash. This file only serializes a header
+// whose recomputed id already matches the claimed id.
+// Proto3 zero scalars are omitted. The served records have nonzero consensus
+// scalars, so every consensus field is still present for the adapter.
+// Official method bytes, archival records only. No live sync and no admission.
+namespace kaspa.getblock_full_header
+
+const MAX_REQUEST: u64 = 4096
+const MAX_RESPONSE: u64 = 16384
+const SERVICE_PATH: str = "/protowire.RPC/MessageStream"
+
+pub fn current_adoption_allowed() -> bool { false }
+pub fn live_sync_enabled() -> bool { false }
+
+@derive(Copy)
+struct Var { value: u64, next: u64 }
+@derive(Copy)
+struct BlockQuery { id: [u8; 32], transactions: bool }
+struct Req { id: u64, field: u64, payload: Vec<u8> }
+pub struct Archive {
+    control_id: [u8; 32],
+    control_header: Vec<u8>,
+    corpus_id: [u8; 32],
+    corpus_header: Vec<u8>
+}
+pub enum Reply { Message(Vec<u8>), Malformed, Unsupported }
+
+fn eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+fn nibble(b: u8) -> Option<u8> {
+    if b >= 48 && b <= 57 { return .Some(b - 48) }
+    if b >= 97 && b <= 102 { return .Some(b - 87) }
+    .None
+}
+fn unhex(s: str) -> Option<Vec<u8>> {
+    if s.len() % 2 != 0 { return .None }
+    let out: Vec<u8> = []
+    let n = s.len() / 2
+    for i in 0..n {
+        let .Some(hi) = nibble(s.byte(2 * i)) else { return .None }
+        let .Some(lo) = nibble(s.byte(2 * i + 1)) else { return .None }
+        out.push((hi << 4) | lo)
+    }
+    .Some(move out)
+}
+fn id32(data: [u8]) -> Option<[u8; 32]> {
+    if data.len() != 32 { return .None }
+    let h: [u8; 32] = [0u8; 32]
+    for i in 0..32 { h[i] = data[i] }
+    .Some(h)
+}
+fn hex_bytes(data: [u8]) -> str {
+    let out = std.text.Builder.new()
+    for b in data { out.push_hex(b.to_u64(), 2, .Lower) }
+    out.finish()
+}
+fn work_text(data: [u8]) -> str {
+    let out = std.text.Builder.new()
+    let nonzero = false
+    for i in 0..data.len() {
+        let b = data[i]
+        if nonzero {
+            out.push_hex(b.to_u64(), 2, .Lower)
+        } else if b != 0 {
+            let width: u64 = if b < 16 { 1 } else { 2 }
+            out.push_hex(b.to_u64(), width, .Lower)
+            nonzero = true
+        }
+    }
+    if !nonzero { out.push_hex(0, 1, .Lower) }
+    out.finish()
+}
+fn read_var(d: [u8], at: u64) -> Option<Var> {
+    let p = at
+    let v: u64 = 0
+    for i in 0..10 {
+        if p >= d.len() { return .None }
+        let b = d[p].to_u64()
+        p += 1
+        if i == 9 && b > 1 { return .None }
+        v = v | ((b & 127) << (7 * i))
+        if b < 128 {
+            if i != 0 && b == 0 { return .None }
+            return .Some(Var { value: v, next: p })
+        }
+    }
+    .None
+}
+fn put_var(mut d: Vec<u8>, v: u64) {
+    let n = v
+    while n >= 128 {
+        d.push(((n & 127) | 128).to_u8())
+        n = n >> 7
+    }
+    d.push(n.to_u8())
+}
+fn scalar(mut d: Vec<u8>, field: u64, v: u64) {
+    if v == 0 { return }
+    put_var(mut d, field * 8)
+    put_var(mut d, v)
+}
+fn bytes_field(mut d: Vec<u8>, field: u64, v: [u8]) {
+    put_var(mut d, field * 8 + 2)
+    put_var(mut d, v.len())
+    for b in v { d.push(b) }
+}
+fn text_field(mut d: Vec<u8>, field: u64, s: str) {
+    if s.len() == 0 { return }
+    let raw: Vec<u8> = []
+    for i in 0..s.len() { raw.push(s.byte(i)) }
+    bytes_field(mut d, field, raw)
+}
+fn envelope(id: u64, field: u64, payload: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    scalar(mut out, 101, id)
+    bytes_field(mut out, field, payload)
+    move out
+}
+fn parse_req(d: [u8]) -> Option<Req> {
+    if d.len() == 0 || d.len() > MAX_REQUEST { return .None }
+    let at: u64 = 0
+    let id: u64 = 0
+    let have_id = false
+    let field: u64 = 0
+    let payload: Vec<u8> = []
+    while at < d.len() {
+        let .Some(k) = read_var(d, at) else { return .None }
+        at = k.next
+        if k.value == 808 {
+            if have_id { return .None }
+            have_id = true
+            let .Some(n) = read_var(d, at) else { return .None }
+            id = n.value
+            at = n.next
+        } else {
+            let f = k.value >> 3
+            if field != 0 || k.value & 7 != 2 || f < 1001 || f > 1124 { return .None }
+            let .Some(n) = read_var(d, at) else { return .None }
+            if n.value > d.len() - n.next { return .None }
+            field = f
+            at = n.next + n.value
+            let raw: Vec<u8> = []
+            for i in n.next..at { raw.push(d[i]) }
+            payload = move raw
+        }
+    }
+    if field == 0 { return .None }
+    .Some(Req { id: id, field: field, payload: move payload })
+}
+fn decode_hex32(data: [u8]) -> Option<[u8; 32]> {
+    if data.len() != 64 { return .None }
+    let h: [u8; 32] = [0u8; 32]
+    for i in 0..32 {
+        let .Some(a) = nibble(data[2 * i]) else { return .None }
+        let .Some(b) = nibble(data[2 * i + 1]) else { return .None }
+        h[i] = (a << 4) | b
+    }
+    .Some(h)
+}
+fn block_query(d: [u8]) -> Option<BlockQuery> {
+    let at: u64 = 0
+    let seen_hash = false
+    let seen_tx = false
+    let id: [u8; 32] = [0u8; 32]
+    let tx = false
+    while at < d.len() {
+        let .Some(k) = read_var(d, at) else { return .None }
+        at = k.next
+        if k.value == 10 {
+            if seen_hash { return .None }
+            seen_hash = true
+            let .Some(n) = read_var(d, at) else { return .None }
+            if n.value != 64 || n.value > d.len() - n.next { return .None }
+            let .Some(hash) = decode_hex32(d[n.next..n.next + 64]) else { return .None }
+            id = hash
+            at = n.next + 64
+        } else if k.value == 24 {
+            if seen_tx { return .None }
+            seen_tx = true
+            let .Some(n) = read_var(d, at) else { return .None }
+            if n.value > 1 { return .None }
+            tx = n.value == 1
+            at = n.next
+        } else { return .None }
+    }
+    if !seen_hash { return .None }
+    .Some(BlockQuery { id: id, transactions: tx })
+}
+fn encode_header(h: kaspa.header.Header, claimed: [u8]) -> Option<Vec<u8>> {
+    if claimed.len() != 32 || h.blue_work_be.len() != 24 { return .None }
+    if h.hash_merkle_root.len() != 32 || h.accepted_id_merkle_root.len() != 32 { return .None }
+    if h.utxo_commitment.len() != 32 || h.pruning_point.len() != 32 { return .None }
+    if h.timestamp > 9223372036854775807 { return .None }
+    let out: Vec<u8> = []
+    scalar(mut out, 1, h.version.to_u64())
+    text_field(mut out, 3, hex_bytes(h.hash_merkle_root))
+    text_field(mut out, 4, hex_bytes(h.accepted_id_merkle_root))
+    text_field(mut out, 5, hex_bytes(h.utxo_commitment))
+    scalar(mut out, 6, h.timestamp)
+    scalar(mut out, 7, h.bits.to_u64())
+    scalar(mut out, 8, h.nonce)
+    scalar(mut out, 9, h.daa_score)
+    text_field(mut out, 10, work_text(h.blue_work_be))
+    let counts: Vec<u64> = []
+    for n in h.level_counts { counts.push(n) }
+    let ofs: u64 = 0
+    let total: u64 = 0
+    for n in counts {
+        if n >= 512 || total + n >= 4096 { return .None }
+        if ofs > h.parents.len() || n > (h.parents.len() - ofs) / 32 { return .None }
+        let lev: Vec<u8> = []
+        for _ in 0..n {
+            text_field(mut lev, 1, hex_bytes(h.parents[ofs..ofs + 32]))
+            ofs += 32
+        }
+        bytes_field(mut out, 12, lev)
+        total += n
+    }
+    if ofs != h.parents.len() { return .None }
+    scalar(mut out, 13, h.blue_score)
+    text_field(mut out, 14, hex_bytes(h.pruning_point))
+    text_field(mut out, 15, hex_bytes(claimed))
+    if out.len() > MAX_RESPONSE { return .None }
+    .Some(move out)
+}
+pub fn encode_matching_preimage(preimage: [u8], claimed: [u8]) -> Option<Vec<u8>> {
+    if claimed.len() != 32 { return .None }
+    let .Some(parsed) = kaspa.header.parse_preimage(preimage) else { return .None }
+    let .Some(got) = kaspa.hash.header_hash(parsed) else { return .None }
+    if !eq(got, claimed) { return .None }
+    let .Some(header) = kaspa.header.parse_preimage(preimage) else { return .None }
+    encode_header(header, claimed)
+}
+struct Stored { id: [u8; 32], header: Vec<u8> }
+fn stored(preimage_hex: str, id_hex: str, header_hex: str) -> Option<Stored> {
+    let .Some(preimage) = unhex(preimage_hex) else { return .None }
+    let .Some(claimed) = unhex(id_hex) else { return .None }
+    let .Some(header) = encode_matching_preimage(preimage, claimed) else { return .None }
+    let .Some(expect) = unhex(header_hex) else { return .None }
+    if !eq(header, expect) { return .None }
+    let .Some(id) = id32(claimed) else { return .None }
+    .Some(Stored { id: id, header: move header })
+}
+pub fn open_archive() -> Option<Archive> {
+    let .Some(control) = stored(control_preimage_hex(), control_id_hex(), control_header_hex()) else { return .None }
+    let .Some(corpus) = stored(corpus_preimage_hex(), corpus_id_hex(), corpus_header_hex()) else { return .None }
+    .Some(Archive {
+        control_id: control.id,
+        control_header: move control.header,
+        corpus_id: corpus.id,
+        corpus_header: move corpus.header
+    })
+}
+fn same_id(a: [u8; 32], b: [u8; 32]) -> bool {
+    for i in 0..32 {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+fn error_payload(reason: str) -> Vec<u8> {
+    let err: Vec<u8> = []
+    text_field(mut err, 1, reason)
+    let out: Vec<u8> = []
+    bytes_field(mut out, 1000, err)
+    move out
+}
+fn block_payload(header: [u8]) -> Vec<u8> {
+    let block: Vec<u8> = []
+    bytes_field(mut block, 1, header)
+    let body: Vec<u8> = []
+    bytes_field(mut body, 3, block)
+    move body
+}
+fn wrap(id: u64, payload: [u8]) -> Reply {
+    let result = envelope(id, 1026, payload)
+    if result.len() > MAX_RESPONSE { return .Malformed }
+    .Message(move result)
+}
+pub fn dispatch(archive: Archive, wire: [u8]) -> Reply {
+    let .Some(req) = parse_req(wire) else { return .Malformed }
+    if req.field != 1025 { return .Unsupported }
+    let .Some(query) = block_query(req.payload) else { return .Malformed }
+    if query.transactions {
+        return wrap(req.id, error_payload("archival header only; transactions are not served"))
+    }
+    if same_id(query.id, archive.control_id) {
+        return wrap(req.id, block_payload(archive.control_header))
+    }
+    if same_id(query.id, archive.corpus_id) {
+        return wrap(req.id, block_payload(archive.corpus_header))
+    }
+    wrap(req.id, error_payload("block not in archival header set"))
+}
+fn refuses_preimage(preimage_hex: str, claimed_hex: str) -> bool {
+    let .Some(preimage) = unhex(preimage_hex) else { return false }
+    let .Some(claimed) = unhex(claimed_hex) else { return false }
+    encode_matching_preimage(preimage, claimed).is_none()
+}
+pub fn partials_stay_refused() -> bool {
+    if !refuses_preimage(point_preimage_hex(), point_declared_hex()) { return false }
+    if !refuses_preimage(parent_preimage_hex(), parent_declared_hex()) { return false }
+    if !refuses_preimage(dropped_preimage_hex(), control_id_hex()) { return false }
+    let .Some(dropped_pre) = unhex(dropped_preimage_hex()) else { return false }
+    let .Some(dropped_id) = unhex(dropped_true_hex()) else { return false }
+    if encode_matching_preimage(dropped_pre, dropped_id).is_none() { return false }
+    let .Some(point_lock) = unhex(point_lock_hex()) else { return false }
+    let .Some(point_declared) = unhex(point_declared_hex()) else { return false }
+    let .Some(parent_lock) = unhex(parent_lock_hex()) else { return false }
+    let .Some(parent_declared) = unhex(parent_declared_hex()) else { return false }
+    if eq(point_lock, point_declared) || eq(parent_lock, parent_declared) { return false }
+    let .Some(archive) = open_archive() else { return false }
+    let .Some(dropped) = id32(dropped_id) else { return false }
+    let .Some(point) = id32(point_lock) else { return false }
+    let .Some(parent) = id32(parent_lock) else { return false }
+    !same_id(dropped, archive.control_id) && !same_id(dropped, archive.corpus_id) &&
+        !same_id(point, archive.control_id) && !same_id(point, archive.corpus_id) &&
+        !same_id(parent, archive.control_id) && !same_id(parent, archive.corpus_id)
+}

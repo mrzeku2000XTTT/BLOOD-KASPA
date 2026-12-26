@@ -1,0 +1,133 @@
+// Bounded bincode outer UTXO diff map framing. Reuses the exact existing
+// standalone Entry codec on explicitly version-selected embedded slices.
+// No physical DB, consensus validation or UTXO state transition.
+namespace kaspa.utxo_diff_value
+pub const MAX_SIDE_ROWS:u64=256
+pub const MAX_DIFF_BYTES:u64=4194304
+@derive(Copy,Eq)pub enum Layout{Legacy,Current}
+@derive(Copy,Eq)pub enum Error{Bounds,Truncated,Malformed,Duplicate,Trailing}
+pub struct Record{pub tx_id:Vec<u8>,pub index:u32,pub entry:kaspa.utxovalue.Entry}
+pub struct Diff{pub add:Vec<Record>,pub remove:Vec<Record>}
+pub struct Decoded{pub diff:Diff,pub canonical_order:bool}
+priv fn cp(b:[u8])->Vec<u8>{let x:Vec<u8>=[];x.push_bytes(b);move x}
+priv fn le(mut b:Vec<u8>,x:u64,n:u64){for i in 0..n{b.push(((x>>(i*8))&255).to_u8())}}
+priv fn read(b:[u8],at:u64,n:u64)->u64{let x:u64=0;for i in 0..n{x|=b[at+i].to_u64()<<(8*i)};x}
+priv fn key(r:Record)->Option<Vec<u8>>{
+ if r.tx_id.len()!=32{return .None}
+ let b=cp(r.tx_id);le(mut b,r.index.to_u64(),4);.Some(move b)
+}
+// Canonical local order compares the entire serialized outpoint key,
+// including the four LE bytes, not numeric index or compressed DB key.
+priv fn less(a:[u8],b:[u8])->bool{for i in 0..36{if a[i]!=b[i]{return a[i]<b[i]}};false}
+priv fn side_keys(rows:[Record])->Result<Vec<Vec<u8>>,Error>{
+ if rows.len()>MAX_SIDE_ROWS{return .Err(.Bounds)}
+ let out:Vec<Vec<u8>>=[]
+ for r in rows{
+  let .Some(b)=key(r) else{return .Err(.Malformed)}
+  if out.contains(b){return .Err(.Duplicate)};out.push(move b)
+ };.Ok(move out)
+}
+priv fn ordered(keys:[Vec<u8>])->bool{for i in 1..keys.len(){if !less(keys[i-1],keys[i]){return false}};true}
+// Select sorted indices, without copying potentially large entry values
+// for comparisons; O(256^2) bounded by MAX_SIDE_ROWS.
+priv fn sort_indices(keys:[Vec<u8>])->Vec<u64>{
+ let used=Vec.filled(keys.len(),false);let out:Vec<u64>=[]
+ for _ in 0..keys.len(){
+  let best:Option<u64>=.None
+  for j in 0..keys.len(){
+   if used[j]{continue}
+   if best is .Some(k){if less(keys[j],keys[k]){best=.Some(j)}}else{best=.Some(j)}
+  }
+  if best is .Some(k){used[k]=true;out.push(k)}
+ };move out
+}
+priv fn append_side(mut out:Vec<u8>,rows:[Record],layout:Layout,canonical:bool)->Result<(),Error>{
+ let keys=side_keys(rows)?
+ if out.len()>MAX_DIFF_BYTES-8{return .Err(.Bounds)}
+ le(mut out,rows.len(),8)
+ let indices:Vec<u64>=[]
+ if canonical{indices=sort_indices(keys)}else{for i in 0..keys.len(){indices.push(i)}}
+ for k in indices{
+  let r=rows[k]
+  let .Some(raw)=kaspa.utxovalue.encode_entry(r.entry,layout==.Legacy) else{return .Err(.Malformed)}
+  if out.len()>MAX_DIFF_BYTES-36||raw.len()>MAX_DIFF_BYTES-out.len()-36{return .Err(.Bounds)}
+  out.push_bytes(keys[k]);out.push_bytes(raw)
+ };.Ok(())
+}
+// Check aggregate exact serialized size before allocating embedded byte
+// payloads. Keep existing Entry codec as actual serializer.
+priv fn side_size(rows:[Record],layout:Layout,mut total:u64)->Result<(),Error>{
+ if rows.len()>MAX_SIDE_ROWS{return .Err(.Bounds)}
+ for r in rows{
+  if r.tx_id.len()!=32{return .Err(.Malformed)}
+  if r.entry.script.len()>kaspa.utxovalue.MAX_LAB_SCRIPT_BYTES{return .Err(.Bounds)}
+  let tail:u64=if layout==.Current{1}else{0}
+  if r.entry.covenant_id is .Some(c){
+   if layout==.Legacy||c.len()!=32{return .Err(.Malformed)};tail+=32
+  }
+  let n=63+r.entry.script.len()+tail
+  if n>MAX_DIFF_BYTES-total{return .Err(.Bounds)};total+=n
+ };.Ok(())
+}
+priv fn preflight(d:Diff,layout:Layout)->Result<(),Error>{
+ let total:u64=16;side_size(d.add,layout,mut total)?;side_size(d.remove,layout,mut total)
+}
+// Explicit byte ordering is an optional reproducibility feature. Rust
+// HashMap order is not canonical; decoder accepts either ordering.
+pub fn encode_ordered(d:Diff,layout:Layout)->Result<Vec<u8>,Error>{
+ preflight(d,layout)?;let b:Vec<u8>=[];append_side(mut b,d.add,layout,false)?;append_side(mut b,d.remove,layout,false)?;.Ok(move b)
+}
+pub fn encode_diff(d:Diff,layout:Layout)->Result<Vec<u8>,Error>{
+ preflight(d,layout)?;let b:Vec<u8>=[];append_side(mut b,d.add,layout,true)?;append_side(mut b,d.remove,layout,true)?;.Ok(move b)
+}
+// Determine exact embedded entry span BEFORE using existing standalone
+// decoder. Never probe legacy Option tail across next map key or count.
+priv fn entry(b:[u8],mut at:u64,layout:Layout)->Result<kaspa.utxovalue.Entry,Error>{
+ if at>b.len()||b.len()-at<27{return .Err(.Truncated)}
+ let n=read(b,at+10,8)
+ if n>kaspa.utxovalue.MAX_LAB_SCRIPT_BYTES{return .Err(.Bounds)}
+ if n>b.len()-at-27{return .Err(.Truncated)}
+ let length=27+n
+ if layout==.Current{
+  if b.len()-at<=length{return .Err(.Truncated)}
+  let tag=b[at+length]
+  if tag==0{length+=1}else if tag==1{length+=33}else{return .Err(.Malformed)}
+  if length>b.len()-at{return .Err(.Truncated)}
+ }
+ let .Some(d)=kaspa.utxovalue.decode_entry(b[at..at+length],layout==.Legacy) else{return .Err(.Malformed)}
+ if d.legacy!=(layout==.Legacy){return .Err(.Malformed)}
+ at+=length
+ .Ok(d.entry.clone())
+}
+priv fn parse_side(b:[u8],mut at:u64,layout:Layout)->Result<Vec<Record>,Error>{
+ if at>b.len()||b.len()-at<8{return .Err(.Truncated)}
+ let count=read(b,at,8);at+=8
+ if count>MAX_SIDE_ROWS{return .Err(.Bounds)}
+ let minimum=if layout==.Legacy{63u64}else{64u64}
+ if count>(b.len()-at)/minimum{return .Err(.Truncated)}
+ let out:Vec<Record>=[];let seen:Vec<Vec<u8>>=[]
+ for _ in 0..count{
+  if b.len()-at<36{return .Err(.Truncated)}
+  let k=cp(b[at..at+36])
+  if seen.contains(k){return .Err(.Duplicate)}
+  seen.push(k.clone())
+  let id=cp(k[0..32]);let index=read(k,32,4).to_u32();at+=36
+  let v=entry(b,mut at,layout)?
+  out.push(Record{tx_id:move id,index,entry:move v})
+ };.Ok(move out)
+}
+// No auto-detection: caller must select correct row layout (pre-Toccata
+// legacy key vs explicit current suffix). Empty maps are identical.
+pub fn decode_diff(b:[u8],layout:Layout)->Result<Decoded,Error>{
+ if b.len()>MAX_DIFF_BYTES{return .Err(.Bounds)}
+ let at:u64=0
+ let a=parse_side(b,mut at,layout)?;let r=parse_side(b,mut at,layout)?
+ if at!=b.len(){return .Err(.Trailing)}
+ let ak=side_keys(a)?;let rk=side_keys(r)?
+ .Ok(Decoded{diff:Diff{add:move a,remove:move r},canonical_order:ordered(ak)&&ordered(rk)})
+}
+// Legacy shadow conversion: the existing decoder yields covenant=None;
+// re-encode all entries explicitly under the current format in canonical
+// order. Returns bytes only; never migrates the DB row.
+pub fn migrate_to_current(b:[u8])->Result<Vec<u8>,Error>{let d=decode_diff(b,.Legacy)?;encode_diff(d.diff,.Current)}
+priv fn hex(b:[u8])->Vec<u8>{let out:Vec<u8>=[];for i in 0..b.len()/2{let a=b[2*i];let z=b[2*i+1];let q=if a<=57{a-48}else{a-87};let r=if z<=57{z-48}else{z-87};out.push((q<<4)|r)};move out}

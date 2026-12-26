@@ -1,0 +1,79 @@
+namespace kaspa.utxo_diff_value
+priv fn same_row(a:Record,b:Record)->bool{
+ a.tx_id==b.tx_id&&a.index==b.index&&a.entry.amount==b.entry.amount&&a.entry.version==b.entry.version&&a.entry.script==b.entry.script&&a.entry.block_daa_score==b.entry.block_daa_score&&a.entry.is_coinbase==b.entry.is_coinbase&&a.entry.covenant_id==b.entry.covenant_id
+}
+priv fn same_side(a:[Record],b:[Record])->bool{
+ if a.len()!=b.len(){return false};for i in 0..a.len(){if !same_row(a[i],b[i]){return false}};true
+}
+priv fn same_diff(a:Diff,b:Diff)->bool{same_side(a.add,b.add)&&same_side(a.remove,b.remove)}
+priv fn row(n:u8,index:u32,cov:Option<Vec<u8>>)->Record{
+ Record{tx_id:Vec.filled(32,n),index,entry:kaspa.utxovalue.Entry{amount:123,version:7,script:[0u8,1,255,2],block_daa_score:99,is_coinbase:true,covenant_id:cov.clone()}}
+}
+test "strict embedded entry boundary, truncation and explicit version dispatch"{
+ let a=row(17u8,7,.None);let b=row(34u8,0xffffffff,.None)
+ let d=Diff{add:[a.clone(),b.clone()],remove:[b.clone(),a.clone()]}
+ let .Ok(legacy)=encode_ordered(d,.Legacy) else{assert false;return}
+ for i in 0..legacy.len(){assert decode_diff(legacy[0..i],.Legacy) is .Err}
+ let .Ok(current)=migrate_to_current(legacy) else{assert false;return}
+ for i in 0..current.len(){assert decode_diff(current[0..i],.Current) is .Err}
+ // current with explicit Some also must consume exactly the full hash
+ let c=row(55u8,256,.Some(Vec.filled(32,0xaa)))
+ let d=Diff{add:[c.clone(),a.clone()],remove:[b.clone(),c.clone()]}
+ let .Ok(cur)=encode_ordered(d,.Current) else{assert false;return}
+ for i in 0..cur.len(){assert decode_diff(cur[0..i],.Current) is .Err}
+ let malformed=cur.clone();malformed[8+36+27+4]=2
+ assert decode_diff(malformed,.Current) is .Err(.Malformed)
+ let malformed=cur.clone();malformed[8+36+26+4]=2
+ assert decode_diff(malformed,.Current) is .Err(.Malformed)
+ let malformed=cur.clone();for j in 0..8{malformed[8+36+10+j]=255}
+ assert decode_diff(malformed,.Current) is .Err(.Bounds)
+ let malformed=cur.clone();malformed.push(0u8)
+ assert decode_diff(malformed,.Current) is .Err(.Trailing)
+ assert encode_diff(d,.Legacy) is .Err(.Malformed)
+ // Explicit modes differ on concrete nonempty examples. Empty diff
+ // bytes coincide; layout therefore MUST NOT be auto-detected.
+ assert decode_diff(cur,.Legacy) is .Err
+ let f=hex(b"0200000000000000111111111111111111111111111111111111111111111111111111111111111100000000efcdab89674523010000060000000000000076a9140102032a0000000000000001333333333333333333333333333333333333333333333333333333333333333304000000f40100000000000000000200000000000000aabb640000000000000000020000000000000044444444444444444444444444444444444444444444444444444444444444440b000000090300000000000000000400000000000000deadbeef0c000000000000000122222222222222222222222222222222222222222222222222222222222222220700000080841e0000000000000002000000000000005152630000000000000000")
+ assert decode_diff(f,.Current) is .Err
+ for i in 0..f.len(){assert decode_diff(f[0..i],.Legacy) is .Err}
+}
+test "same-side duplicate refuses but distinct add/remove entries may share outpoint"{
+ let a=row(1u8,0,.None);let b=a.clone();b.entry.block_daa_score=7
+ let d=Diff{add:[a.clone(),b.clone()],remove:[]}
+ assert encode_diff(d,.Current) is .Err(.Duplicate)&&encode_ordered(d,.Legacy) is .Err(.Duplicate)
+ let q=Diff{add:[a.clone()],remove:[b.clone()]}
+ let .Ok(x)=encode_diff(q,.Current) else{assert false;return}
+ let .Ok(z)=decode_diff(x,.Current) else{assert false;return}
+ assert same_diff(z.diff,q)
+ let raw:Vec<u8>=[];le(mut raw,2,8)
+ let .Some(k)=key(a) else{assert false;return}
+ let .Some(v)=kaspa.utxovalue.encode_entry(a.entry,false) else{assert false;return}
+ for _ in 0..2{raw.push_bytes(k);raw.push_bytes(v)}
+ le(mut raw,0,8)
+ assert decode_diff(raw,.Current) is .Err(.Duplicate)
+ // Full 36 byte serialized outpoint key, not variable-width UTXO set DB key.
+ let b=row(1u8,256,.None);let .Some(k)=key(b) else{assert false;return}
+ assert k.len()==36&&k[32..36]==[0u8,1,0,0]
+}
+test "bounded side count, total bytes and malformed keys/covenants"{
+ let too_many:Vec<u8>=[];le(mut too_many,MAX_SIDE_ROWS+1,8);le(mut too_many,0,8)
+ assert decode_diff(too_many,.Current) is .Err(.Bounds)
+ let x:Vec<u8>=[];le(mut x,0,8);le(mut x,0xffffffffffffffffu64,8)
+ assert decode_diff(x,.Legacy) is .Err(.Bounds)
+ assert decode_diff(Vec.filled(MAX_DIFF_BYTES+1,0u8),.Current) is .Err(.Bounds)
+ let a=row(7u8,7,.None);let b=a.clone();b.tx_id=[1u8]
+ assert encode_diff(Diff{add:[move b],remove:[]},.Current) is .Err(.Malformed)
+ let b=a.clone();b.entry.covenant_id=.Some([9u8])
+ assert encode_diff(Diff{add:[move b],remove:[]},.Current) is .Err(.Malformed)
+ assert encode_diff(Diff{add:Vec.filled(MAX_SIDE_ROWS+1,a.clone()),remove:[]},.Current) is .Err(.Bounds)
+ let rows:Vec<Record>=[];for i in 0..MAX_SIDE_ROWS{rows.push(row(9u8,i.to_u32(),.None))}
+ let .Ok(raw)=encode_diff(Diff{add:rows.clone(),remove:[]},.Current) else{assert false;return}
+ let .Ok(d)=decode_diff(raw,.Current) else{assert false;return}
+ assert d.diff.add.len()==MAX_SIDE_ROWS&&d.canonical_order
+ // Aggregate size preflight: individually permitted maximum scripts,
+ // unique keys, but total encoded bytes would exceed four MiB.
+ let large:Vec<Record>=[];let script=Vec.filled(kaspa.utxovalue.MAX_LAB_SCRIPT_BYTES,0u8)
+ for i in 0..65{let z=row(8u8,i.to_u32(),.None);z.entry.script=script.clone();large.push(move z)}
+ let huge=Diff{add:move large,remove:[]}
+ assert encode_diff(huge,.Current) is .Err(.Bounds)&&encode_ordered(huge,.Legacy) is .Err(.Bounds)
+}

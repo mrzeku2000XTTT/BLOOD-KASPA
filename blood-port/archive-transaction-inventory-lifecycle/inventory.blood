@@ -1,0 +1,52 @@
+namespace kaspa.mempool_validation
+// Original FIFO/dedup ProcessQueue, 500ms TransactionsSpread gate and
+// ordered unknown_transactions predicate, bounded for a private fixture
+// stream. No Hub, broadcast, admission, current state or signing.
+pub const INV_SPREAD_MS:u64=500
+pub const INV_PENDING_CAP:u64=64
+@derive(Copy,Eq) pub enum InvLifecycleError{Bounds,Clock,Busy,Stale,Encoding,KnownRoster}
+pub struct InvFlush{priv epoch:u64,priv planned:u64,priv ids:Vec<[u8;32]>,priv wires:Vec<Vec<u8>>}
+pub struct InvQueue{priv pending:Vec<[u8;32]>,priv active:Option<InvFlush>,priv epoch:u64,priv now:u64,priv last:u64,priv completed:u64,priv emitted:u64}
+pub struct InvQueueReport{pub pending:Vec<[u8;32]>,pub active:bool,pub epoch:u64,pub last_completed_ms:u64,pub completed:u64,pub emitted_ids:u64,pub archival_fixture_only:bool,pub broadcast_allowed:bool}
+pub fn new_inv_queue(now:u64)->InvQueue{InvQueue{pending:[],active:.None,epoch:0,now:now,last:now,completed:0,emitted:0}}
+pub fn inv_arrival(mut q:InvQueue,ids:[[u8;32]],now:u64)->Result<Option<InvFlush>,InvLifecycleError>{
+ if now<q.now{return .Err(.Clock)};if q.active.is_some(){return .Err(.Busy)};if ids.len()>INV_PENDING_CAP{return .Err(.Bounds)}
+ let p=q.pending.clone();for id in ids{if !p.contains(id){if p.len()>=INV_PENDING_CAP{return .Err(.Bounds)};p.push(id)}}
+ // Exact source guard: defer only when both elapsed <500 ms and pending
+ // below the (here lab32) inventory message capacity.
+ if now-q.last<INV_SPREAD_MS&&p.len()<RELAY_BATCH{q.pending=move p;q.now=now;return .Ok(.None)}
+ if q.epoch>=18446744073709551614{return .Err(.Bounds)}
+ let wires:Vec<Vec<u8>>=[];let i:u64=0
+ while i<p.len(){let end=if p.len()-i>RELAY_BATCH{i+RELAY_BATCH}else{p.len()};let .Ok(w)=encode_relay_ids(15,p[i..end]) else{return .Err(.Encoding)};wires.push(w);i=end}
+ q.epoch+=1;q.pending=p.clone();q.now=now;let f=InvFlush{epoch:q.epoch,planned:now,ids:move p,wires:move wires};q.active=.Some(f.clone());.Ok(.Some(f))
+}
+pub fn inv_flush_wires(f:InvFlush)->Vec<Vec<u8>>{f.wires.clone()}
+pub fn inv_flush_ids(f:InvFlush)->Vec<[u8;32]>{f.ids.clone()}
+pub fn inv_complete(mut q:InvQueue,f:InvFlush,completed:u64)->Result<(),InvLifecycleError>{
+ if completed<q.now||completed<f.planned{return .Err(.Clock)}
+ let .Some(a)=q.active else{return .Err(.Stale)}
+ if a.epoch!=f.epoch||a.planned!=f.planned||a.ids!=f.ids||a.wires!=f.wires||q.pending!=f.ids{return .Err(.Stale)}
+ if q.emitted>18446744073709551615-f.ids.len()||q.completed>=18446744073709551614{return .Err(.Bounds)}
+ // Original last_broadcast_time is set AFTER draining every message, even
+ // if the due call has an empty queue. Here completion means local fixture
+ // sends were enqueued, not public propagation or receipt by another node.
+ q.emitted+=f.ids.len();q.completed+=1;q.pending=[];q.active=.None;q.last=completed;q.now=completed;.Ok(())
+}
+pub fn inv_queue_report(q:InvQueue)->InvQueueReport{InvQueueReport{pending:q.pending.clone(),active:q.active.is_some(),epoch:q.epoch,last_completed_ms:q.last,completed:q.completed,emitted_ids:q.emitted,archival_fixture_only:true,broadcast_allowed:false}}
+pub struct KnownInvFixture{priv ready:Vec<[u8;32]>,priv orphan:Vec<[u8;32]>,priv accepted:Vec<[u8;32]>}
+pub struct InvFilterReport{pub unknown:Vec<[u8;32]>,pub ready_excluded:u64,pub orphan_excluded:u64,pub accepted_excluded:u64,pub fixture_membership_only:bool,pub current_authority:bool}
+priv fn known_copy(ids:[[u8;32]])->Option<Vec<[u8;32]>>{if ids.len()>INV_PENDING_CAP{return .None};let v:Vec<[u8;32]>=[];for id in ids{if v.contains(id){return .None};v.push(id)};.Some(v)}
+pub fn new_known_inv_fixture(ready:[[u8;32]],orphan:[[u8;32]],accepted:[[u8;32]])->Result<KnownInvFixture,InvLifecycleError>{
+ if ready.len()+orphan.len()+accepted.len()>INV_PENDING_CAP{return .Err(.Bounds)}
+ let .Some(a)=known_copy(ready) else{return .Err(.KnownRoster)};let .Some(b)=known_copy(orphan) else{return .Err(.KnownRoster)};let .Some(c)=known_copy(accepted) else{return .Err(.KnownRoster)}
+ .Ok(KnownInvFixture{ready:move a,orphan:move b,accepted:move c})
+}
+pub fn filter_inv_fixture(k:KnownInvFixture,wire:[u8])->Result<InvFilterReport,InvLifecycleError>{
+ let .Ok(ids)=decode_relay_ids(wire,15) else{return .Err(.Encoding)}
+ let unknown:Vec<[u8;32]>=[];let ready:u64=0;let orphan:u64=0;let accepted:u64=0
+ // Upstream iterates incoming IDs in order, filters transaction and orphan
+ // pools first, then accepted transactions. Distinct counters here report
+ // reason precedence; they do not authenticate any pool membership.
+ for id in ids{if k.ready.contains(id){ready+=1}else if k.orphan.contains(id){orphan+=1}else if k.accepted.contains(id){accepted+=1}else{unknown.push(id)}}
+ .Ok(InvFilterReport{unknown:move unknown,ready_excluded:ready,orphan_excluded:orphan,accepted_excluded:accepted,fixture_membership_only:true,current_authority:false})
+}

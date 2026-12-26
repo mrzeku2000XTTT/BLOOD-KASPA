@@ -1,0 +1,184 @@
+// Conditional sampled-window cache on a bound immutable metadata source.
+// Reuses prior varying-window heap and prior exact sampled numeric routines.
+// No current authorization, persistent DB or actual status.
+namespace kaspa.varying_window
+@derive(Copy,Eq)pub enum CacheKind{Daa,Pmt}
+@derive(Copy,Eq)pub enum CacheStop{Genesis,FullAtOrigin,WorkCutoff,ParentReused,ParentCloned,Intermediate}
+@derive(Copy,Eq)pub enum CacheError{Bounds,Malformed,Binding,MissingHistory,Insufficient(u64),Numeric}
+pub struct Source{priv records:Vec<Record>,priv meta:Vec<kaspa.archive_windows.Meta>,priv rules:kaspa.archive_windows.Rules,priv genesis:u64,priv pin:Vec<u8>}
+pub struct Entry{priv owner:u64,priv rows:Vec<u64>}
+pub struct Book{priv pin:Vec<u8>,priv limit:u64,priv daa:Vec<Entry>,priv pmt:Vec<Entry>}
+pub struct CacheReport{
+ pub source:Vec<u8>,pub owner:u64,pub selected:u64,pub kind:CacheKind,pub stop:CacheStop,pub ancestor:Option<u64>,
+ pub rows:Vec<u64>,pub probes:Vec<u64>,pub local_samples:Vec<u64>,pub non_daa:Vec<u64>,pub visited:u64,pub merged_ancestor_rows:u64,
+ pub parent_cloned:bool,pub daa_score:u64,pub bits:Option<u32>,pub median:Option<u64>,pub current_authority:bool
+}
+pub struct CachedTrace{priv report:CacheReport}
+priv fn le_cache(mut b:Vec<u8>,x:u64){for j in 0..8{b.push(((x>>(8*j))&255).to_u8())}}
+priv fn valid_rules(r:kaspa.archive_windows.Rules)->bool{
+ r.difficulty_capacity>=2&&r.difficulty_capacity<=661&&r.difficulty_min>=2&&r.difficulty_min<=r.difficulty_capacity&&r.difficulty_interval>0&&r.difficulty_interval<=1000000&&r.pmt_capacity>0&&r.pmt_capacity<=661&&r.pmt_interval>0&&r.pmt_interval<=1000000&&r.target_time_ms>0&&r.target_time_ms<=1000000&&r.max_target_be.len()==32&&r.k<=1024
+}
+pub fn cache_source_digest(m:[Record],bits:[u32],r:kaspa.archive_windows.Rules,g:u64)->Result<Vec<u8>,CacheError>{
+ if !valid_rules(r)||m.len()==0||m.len()>32768||bits.len()!=m.len()||g>=m.len(){return .Err(.Bounds)}
+ let w:Vec<u8>=[];w.push_bytes(b"KBSWCS01")
+ for q in [g,m.len(),r.difficulty_capacity,r.difficulty_min,r.difficulty_interval,r.pmt_capacity,r.pmt_interval,r.target_time_ms,r.k]{le_cache(mut w,q)}
+ w.push_bytes(r.max_target_be)
+ let seen=Set.new<Vec<u8>>();let total:u64=0
+ for i in 0..m.len(){
+  let x=m[i];if !valid(x)||!seen.insert(x.id.clone())||x.mergeset.len()>2048||total>262144-x.mergeset.len(){return .Err(.Malformed)}
+  total+=x.mergeset.len();w.push_bytes(x.id);w.push_bytes(x.work_be)
+  for q in [bits[i].to_u64(),x.score,x.timestamp,x.daa,x.selected,x.mergeset.len()]{le_cache(mut w,q)}
+  for q in x.mergeset{le_cache(mut w,q)}
+ }
+ let pin:Vec<u8>=[];pin.push_bytes(std.crypto.sha256(w.view_of()));.Ok(pin)
+}
+pub fn open_cache_source(m:Vec<Record>,bits:Vec<u32>,rules:kaspa.archive_windows.Rules,g:u64,expected:[u8])->Result<Source,CacheError>{
+ let .Ok(pin)=cache_source_digest(m,bits,rules,g)else{return .Err(.Bounds)}
+ if pin.view_of()!=expected||m[g].score!=0||m[g].work_be!=Vec.filled(24,0u8)||m[g].selected!=origin(){return .Err(.Binding)}
+ let meta:Vec<kaspa.archive_windows.Meta>=[]
+ for i in 0..m.len(){let x=m[i];meta.push(kaspa.archive_windows.Meta{id:x.id.clone(),bits:bits[i],timestamp:x.timestamp,blue_score:x.score,blue_work_be:x.work_be.clone(),daa_score:x.daa})}
+ .Ok(Source{records:m.clone(),meta,rules:rules.clone(),genesis:g,pin})
+}
+pub fn empty_book(s:Source,limit:u64)->Result<Book,CacheError>{
+ if limit==0||limit>128{return .Err(.Bounds)}
+ .Ok(Book{pin:s.pin.clone(),limit,daa:[],pmt:[]})
+}
+pub fn cache_source_pin(s:Source)->Vec<u8>{s.pin.clone()}
+pub fn cached_report(t:CachedTrace)->CacheReport{t.report.clone()}
+pub fn cache_counts(b:Book)->Vec<u64>{[b.daa.len(),b.pmt.len()]}
+priv fn matching(s:Source,b:Book)->bool{s.pin==b.pin}
+priv fn get_bank(b:[Entry],owner:u64)->Option<Vec<u64>>{
+ for e in b{if e.owner==owner{return .Some(e.rows.clone())}}
+ .None
+}
+priv fn lookup(b:Book,k:CacheKind,owner:u64)->Option<Vec<u64>>{
+ if k==.Daa{get_bank(b.daa,owner)}else{get_bank(b.pmt,owner)}
+}
+pub fn cached_owner(s:Source,b:Book,k:CacheKind,owner:u64)->Result<bool,CacheError>{
+ if !matching(s,b){return .Err(.Binding)}
+ .Ok(lookup(b,k,owner).is_some())
+}
+priv fn prune_bank(mut bank:Vec<Entry>,owner:u64){
+ let i:u64=0;while i<bank.len(){if bank[i].owner==owner{let _=try{bank.remove(i)?}catch{std.NotFound{..}=>return};return};i+=1}
+}
+pub fn invalidate_cached_owner(s:Source,mut b:Book,owner:u64)->Result<bool,CacheError>{
+ if !matching(s,b)||owner>=s.records.len(){return .Err(.Binding)}
+ let existed=lookup(b,.Daa,owner).is_some()||lookup(b,.Pmt,owner).is_some()
+ prune_bank(mut b.daa,owner);prune_bank(mut b.pmt,owner);.Ok(existed)
+}
+priv fn insert_bank(mut b:Vec<Entry>,owner:u64,rows:[u64],limit:u64){
+ prune_bank(mut b,owner);if b.len()==limit{let _=try{b.remove(0)?}catch{std.NotFound{..}=>return}}
+ let r:Vec<u64>=[];for x in rows{r.push(x)};b.push(Entry{owner,rows:r})
+}
+priv fn save(s:Source,mut b:Book,t:CachedTrace)->Result<bool,CacheError>{
+ let r=t.report;if !matching(s,b)||r.source!=s.pin||r.current_authority{return .Err(.Binding)}
+ if r.kind==.Daa{insert_bank(mut b.daa,r.owner,r.rows,b.limit)}else{insert_bank(mut b.pmt,r.owner,r.rows,b.limit)}
+ .Ok(true)
+}
+priv fn capacity(s:Source,k:CacheKind)->u64{if k==.Daa{s.rules.difficulty_capacity}else{s.rules.pmt_capacity}}
+priv fn rate(s:Source,k:CacheKind)->u64{if k==.Daa{s.rules.difficulty_interval}else{s.rules.pmt_interval}}
+priv fn samples(s:Source,owner:u64,k:CacheKind)->Result<(Vec<u64>,Vec<u64>),CacheError>{
+ let m=s.records;let r=m[owner];let sp=r.selected
+ if sp>=m.len()||sp>=owner||r.mergeset.len()==0||r.mergeset[0]!=sp||r.score<=m[sp].score||!lower(m,sp,owner){return .Err(.Malformed)}
+ let f=r.score.saturating_sub(s.rules.difficulty_capacity*s.rules.difficulty_interval);let idx:u64=0;let out:Vec<u64>=[];let non:Vec<u64>=[]
+ for i in 0..r.mergeset.len(){
+  let q=r.mergeset[i];if q>=owner||q==s.genesis||(i>0&&!lower(m,q,r.mergeset[i-1])){return .Err(.Malformed)}
+  if m[q].score<f{non.push(q)}
+  else{idx+=1;if m[sp].daa>18446744073709551615u64-idx{return .Err(.Malformed)};if (m[sp].daa+idx)%rate(s,k)==0{out.push(q)}}
+ }
+ if m[sp].daa+idx!=r.daa{return .Err(.Malformed)}
+ .Ok((out,non))
+}
+priv fn finish(s:Source,row:u64,k:CacheKind,h:[u64],probes:[u64],local:[u64],non:[u64],visits:u64,merged:u64,why:CacheStop,anchor:Option<u64>)->Result<CachedTrace,CacheError>{
+ let ordered:Vec<u64>=[];for q in h{ordered.push(q)};ordered.sort_by {a,b=>compare(s.records,a,b)}
+ let sp=s.records[row].selected;let bits:Option<u32>=.None;let median:Option<u64>=.None
+ if k==.Daa{let .Some(t)=kaspa.archive_windows.sampled_target(s.rules,s.meta,ordered,sp)else{return .Err(.Numeric)};bits=.Some(t.bits)}
+ else{let .Some(p)=kaspa.archive_windows.sampled_pmt(s.rules,s.meta,ordered,sp)else{return .Err(.Numeric)};median=.Some(p)}
+ let p:Vec<u64>=[];for q in probes{p.push(q)};let l:Vec<u64>=[];for q in local{l.push(q)};let n:Vec<u64>=[];for q in non{n.push(q)}
+ .Ok(CachedTrace{report:CacheReport{source:s.pin.clone(),owner:row,selected:sp,kind:k,stop:why,ancestor:anchor,rows:ordered,probes:p,local_samples:l,non_daa:n,visited:visits,merged_ancestor_rows:merged,parent_cloned:why==.ParentCloned,daa_score:s.records[row].daa,bits,median,current_authority:false}})
+}
+priv fn merge_cache_rows(s:Source,mut heap:Vec<u64>,prior:[u64],cap:u64)->bool{
+ let seen=Set.new<u64>();for x in heap{let _=seen.insert(x)}
+ for q in prior{if q>=s.records.len()||!seen.insert(q){return false};let _=push(s.records,mut heap,q,cap)}
+ true
+}
+// Core exact branch order. Initial cache hit can reuse unchanged membership;
+// ancestor path pushes that owner's samples BEFORE merging its parent's
+// cache. No cache entry may come from caller-asserted rows.
+pub fn derive_sampled(s:Source,b:Book,row:u64,k:CacheKind)->Result<CachedTrace,CacheError>{
+ if !matching(s,b){return .Err(.Binding)}
+ let m=s.records;if row>=m.len(){return .Err(.Bounds)}
+ let sp=m[row].selected;let cap=capacity(s,k);let probes:Vec<u64>=[];let heap:Vec<u64>=[]
+ if sp==origin(){return .Err(.Insufficient(0))}
+ if sp>=m.len(){return .Err(.MissingHistory)}
+ if sp==s.genesis{
+  if m[row].mergeset!=[sp]||m[row].daa!=m[sp].daa{return .Err(.Malformed)}
+  return finish(s,row,k,heap,probes,[],[sp],1,0,.Genesis,.None)
+ }
+ let .Ok((local,non))=samples(s,row,k)else{return .Err(.Malformed)}
+ probes.push(sp)
+ if lookup(b,k,sp) is .Some(p){
+  for q in p{heap.push(q)}
+  if local.len()==0{return finish(s,row,k,heap,probes,local,non,1,p.len(),.ParentReused,.Some(sp))}
+  for q in local{let _=push(m,mut heap,q,cap)}
+  return finish(s,row,k,heap,probes,local,non,1,p.len(),.ParentCloned,.Some(sp))
+ }
+ for q in local{let _=push(m,mut heap,q,cap)}
+ let cur=sp;let visits:u64=1;let count=m[row].mergeset.len()
+ while visits<m.len(){
+  visits+=1;let parent=m[cur].selected
+  if parent==origin(){
+   if heap.len()==cap{return finish(s,row,k,heap,probes,local,non,visits,0,.FullAtOrigin,.None)}
+   return .Err(.Insufficient(heap.len()))
+  }
+  if parent==s.genesis{return finish(s,row,k,heap,probes,local,non,visits,0,.Genesis,.None)}
+  if parent>=m.len(){return .Err(.MissingHistory)}
+  if parent>=cur{return .Err(.Malformed)}
+  if !can_push(m,heap,parent,cap){return finish(s,row,k,heap,probes,local,non,visits,0,.WorkCutoff,.None)}
+  count+=m[cur].mergeset.len();if count>262144{return .Err(.Bounds)}
+  let .Ok((x,_))=samples(s,cur,k)else{return .Err(.Malformed)}
+  for q in x{if !push(m,mut heap,q,cap){break}}
+  probes.push(parent)
+  if lookup(b,k,parent) is .Some(p){
+   if !merge_cache_rows(s,mut heap,p,cap){return .Err(.Malformed)}
+   return finish(s,row,k,heap,probes,local,non,visits,p.len(),.Intermediate,.Some(parent))
+  }
+  cur=parent
+ }
+ .Err(.MissingHistory)
+}
+pub fn precache(s:Source,mut b:Book,row:u64,k:CacheKind)->Result<CachedTrace,CacheError>{
+ let t=derive_sampled(s,b,row,k)?
+ let _=save(s,mut b,t)?
+ .Ok(t)
+}
+// Known-header PMT caches by owner hash, not parent. Return actual numeric
+// value from same unchanged bank if present; otherwise derive and insert.
+pub struct KnownPmtReport{pub value:u64,pub probes:Vec<u64>,pub owner_hit:bool}
+pub fn known_pmt_review(s:Source,mut b:Book,row:u64)->Result<KnownPmtReport,CacheError>{
+ if !matching(s,b)||row>=s.records.len(){return .Err(.Binding)}
+ if lookup(b,.Pmt,row) is .Some(z){
+  let .Some(p)=kaspa.archive_windows.sampled_pmt(s.rules,s.meta,z,s.records[row].selected)else{return .Err(.Numeric)}
+  return .Ok(KnownPmtReport{value:p,probes:[row],owner_hit:true})
+ }
+ let t=precache(s,mut b,row,.Pmt)?;let .Some(v)=t.report.median else{return .Err(.Numeric)}
+ let p:Vec<u64>=[row];for x in t.report.probes{p.push(x)}
+ .Ok(KnownPmtReport{value:v,probes:p,owner_hit:false})
+}
+pub fn known_pmt(s:Source,mut b:Book,row:u64)->Result<u64,CacheError>{
+ let q=known_pmt_review(s,mut b,row)?;.Ok(q.value)
+}
+// Original virtual sink transition only populates absent kinds when sink
+// actually changes. No virtual status is asserted by this pure routine.
+pub struct SinkCacheReport{pub done:Vec<CacheKind>,pub daa_probes:Vec<u64>,pub pmt_probes:Vec<u64>}
+pub fn cache_changed_sink_review(s:Source,mut b:Book,new:u64,old:u64)->Result<SinkCacheReport,CacheError>{
+ if !matching(s,b)||new>=s.records.len()||old>=s.records.len(){return .Err(.Binding)}
+ let done:Vec<CacheKind>=[];let dp:Vec<u64>=[];let pp:Vec<u64>=[]
+ if new==old{return .Ok(SinkCacheReport{done,daa_probes:dp,pmt_probes:pp})}
+ if lookup(b,.Daa,new).is_none(){let t=precache(s,mut b,new,.Daa)?;done.push(.Daa);dp=t.report.probes.clone()}
+ if lookup(b,.Pmt,new).is_none(){let t=precache(s,mut b,new,.Pmt)?;done.push(.Pmt);pp=t.report.probes.clone()}
+ .Ok(SinkCacheReport{done,daa_probes:dp,pmt_probes:pp})
+}
+pub fn cache_changed_sink(s:Source,mut b:Book,new:u64,old:u64)->Result<Vec<CacheKind>,CacheError>{
+ let r=cache_changed_sink_review(s,mut b,new,old)?;.Ok(r.done.clone())
+}

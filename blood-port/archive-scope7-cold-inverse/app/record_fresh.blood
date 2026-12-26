@@ -1,0 +1,24 @@
+namespace kaspa.archive_dynamic
+priv fn fresh_record_qualify(mut ch:grpc.Channel,tx:grpc.CallSender,rx:grpc.CallReceiver,l:Local,peer:u64,mut c:Transient,mut events:Vec<SparseObservation>)->bool needs {std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Stdio,std.sys.Process} fails {grpc.Status,std.sys.IoError}{
+ mark("PAIR QUALIFY source=${peer}\n")?;let .Some(id)=failover_handshake(mut ch,tx,rx,mut c)? else{return false};if id!=Vec.filled(16,if peer==0{232u8}else{233u8}){return false}
+ let nonce=c.challenges[c.challenges.len()-1];let .Ok(s)=candidate_begin(l) else{return false}
+ for _ in 0..64{
+  if s.phase==.Bodies{
+   let .Some(g)=s.graph else{return false};let n=Negotiated{point:s.point.clone(),high:s.high.clone(),low:s.low.clone(),zooms:s.zooms};let score=Score{anchor:s.score_anchor.clone(),count:s.score_hashes};if !rebind(mut c,n,score,g){return false}
+   mark("PAIR QUALIFIED source=${peer} id=${hex(id)} nonce=${nonce} graph=${hex(g.graph_pin)} currentAdmission=false PID ${std.sys.Process.pid()}\n")?;return true
+  }
+  let o=if s.pending is .Some(raw){grpc.Channel.send(mut ch,tx,raw.clone())?;mark("EVENT send ${hex(raw)}\n")?;Observation{incoming:false,raw:raw.clone()}}else{let raw=recv(mut ch,rx)?;mark("EVENT recv ${hex(raw)}\n")?;Observation{incoming:true,raw:move raw}}
+  let .Ok(next)=candidate_observe(s,o) else{return false};s=move next;events.push(SparseObservation{peer:peer,incoming:o.incoming,raw:o.raw.clone()})
+ };false
+}
+priv fn fresh_record_send(mut ch:grpc.Channel,tx:grpc.CallSender,p:Pool,t:Ticket,mut events:Vec<SparseObservation>) needs {std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Stdio} fails {grpc.Status,std.sys.IoError}{
+ let .Some(w)=ticket_wire(p,t) else{fail grpc.Status.internal("recorded fresh request bound")};grpc.Channel.send(mut ch,tx,w.clone())?;mark("SCHED EVENT ${t.peer} send ${hex(w)}\n")?;events.push(SparseObservation{peer:t.peer,incoming:false,raw:w.clone()});mark("SCHED ISSUE peer=${t.peer} route=${t.route} start=${t.start} end=${t.end} active=${outstanding(p)} ordered=${p.ordered}\n")?
+}
+priv fn fresh_record_drain(mut ch:grpc.Channel,rx:grpc.CallReceiver,mut p:Pool,t:Ticket,mut events:Vec<SparseObservation>)->Drain needs {std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Stdio} fails {grpc.Status,std.sys.IoError}{
+ for _ in t.start..t.end{
+  let response=try{grpc.Channel.recv(mut ch,rx)?}catch{e=>{if e.code==.Unavailable{return .Interrupted};fail e}}
+  let .Some(raw)=response else{return .Refused(.Terminal)};mark("SCHED EVENT ${t.peer} recv ${hex(raw)}\n")?;events.push(SparseObservation{peer:t.peer,incoming:true,raw:raw.clone()});let .Some(m)=kaspa.archive_on_demand.decode(raw) else{return .Refused(.Route)}
+  if accept(mut p,t.peer,m) is .Err(e){mark("SCHED REFUSE peer=${t.peer} responseRoute=${m.response_id} expectedRoute=${t.route} reason=${label_schedule(e)} accepted=${p.accepted} ordered=${p.ordered}\n")?;return .Refused(e)}
+ }
+ if p.active[t.peer].is_some(){return .Refused(.Terminal)};mark("SCHED COMPLETE peer=${t.peer} route=${t.route} accepted=${p.accepted} ordered=${p.ordered} active=${outstanding(p)}\n")?;.Complete
+}

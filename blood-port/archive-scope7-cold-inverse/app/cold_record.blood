@@ -1,0 +1,63 @@
+namespace kaspa.archive_dynamic
+priv const COLD_BYTES:u64=4194304
+priv const COLD_EVENTS:u64=256
+priv struct ColdMeta{seed:u16,protocol:u32,discovery_nonce:u64,response:Vec<u8>,nonces:Vec<u64>}
+priv struct ColdDecoded{meta:ColdMeta,events:Vec<SparseObservation>,receipt:Vec<u8>,body:Vec<u8>,route:Vec<u8>}
+pub struct ColdMixedSource{priv source:MixedSourceReceipt,priv digest:Vec<u8>,priv old:Vec<u8>,priv events:u64}
+priv fn cold_meta_ok(old:RecordedSparse,m:ColdMeta)->bool{
+ if m.seed!=old.meta.seed||m.protocol!=11||m.discovery_nonce==0||m.discovery_nonce==old.meta.discovery_nonce||m.nonces.len()!=2||m.nonces[0]==0||m.nonces[1]==0||m.nonces[0]==m.nonces[1]||old.meta.nonces.contains(m.nonces[0])||old.meta.nonces.contains(m.nonces[1])||m.response.len()>1024{return false}
+ let .Ok(a)=kaspa.peer_addresses.import_response(m.seed,m.protocol,m.response) else{return false};kaspa.peer_addresses.pair_targets(a)==.Some(old.ports.clone())
+}
+priv fn cold_encode(l:Local,old:RecordedSparse,d:ColdDecoded)->Option<Vec<u8>>{
+ let m=d.meta;if l.source!=old.source||!cold_meta_ok(old,m)||d.events.len()==0||d.events.len()>COLD_EVENTS||d.receipt.len()!=32||d.body.len()!=32||d.route.len()!=32{return .None}
+ let a=cp(b"KBDCRF01");a.push_bytes(old.digest);a.push_bytes(l.source);c_le(mut a,m.seed.to_u64(),2);c_le(mut a,m.protocol.to_u64(),4);put64(mut a,m.discovery_nonce);c_le(mut a,m.response.len(),4);a.push_bytes(m.response)
+ for i in 0..2{a.push_bytes(Vec.filled(16,if i==0{232u8}else{233u8}));put64(mut a,m.nonces[i])};c_le(mut a,d.events.len(),4)
+ for e in d.events{if e.peer>1||e.raw.len()==0||e.raw.len()>kaspa.archive_on_demand.LIMIT||a.len()>COLD_BYTES-134||e.raw.len()>COLD_BYTES-134-a.len(){return .None};a.push(e.peer.to_u8());a.push(if e.incoming{1}else{0});c_le(mut a,e.raw.len(),4);a.push_bytes(e.raw)}
+ a.push_bytes(d.receipt);a.push_bytes(d.body);a.push_bytes(d.route);a.push_bytes(sha(a));if a.len()>COLD_BYTES{return .None};.Some(move a)
+}
+priv fn cold_decode(l:Local,old:RecordedSparse,b:[u8],pin:[u8])->Option<ColdDecoded>{
+ if pin.len()!=32||b.len()<270||b.len()>COLD_BYTES||sha(b)!=pin||b[0..8]!=b"KBDCRF01"||b[8..40]!=old.digest||b[40..72]!=l.source||sha(b[0..b.len()-32])!=b[b.len()-32..b.len()]{return .None}
+ let seed=num(b,72,2)?.to_u16();let protocol=num(b,74,4)?.to_u32();let nonce=num(b,78,8)?;let size=num(b,86,4)?;let i:u64=90
+ if size>1024||size>b.len()-i{return .None};let raw=cp(b[i..i+size]);i+=size;if b.len()-i<180{return .None}
+ let ns:Vec<u64>=[];for j in 0..2{if b[i..i+16]!=Vec.filled(16,if j==0{232u8}else{233u8}){return .None};ns.push(num(b,i+16,8)?);i+=24}
+ let count=num(b,i,4)?;i+=4;if count==0||count>COLD_EVENTS{return .None};let m=ColdMeta{seed:seed,protocol:protocol,discovery_nonce:nonce,response:raw,nonces:ns};if !cold_meta_ok(old,m){return .None}
+ let events:Vec<SparseObservation>=[];let end=b.len()-128
+ for _ in 0..count{if i>end||end-i<6||b[i]>1||b[i+1]>1{return .None};let peer=b[i].to_u64();let incoming=b[i+1]==1;let n=num(b,i+2,4)?;i+=6;if n==0||n>kaspa.archive_on_demand.LIMIT||n>end-i{return .None};events.push(SparseObservation{peer:peer,incoming:incoming,raw:cp(b[i..i+n])});i+=n}
+ if i!=end{return .None};let d=ColdDecoded{meta:m,events:events,receipt:cp(b[end..end+32]),body:cp(b[end+32..end+64]),route:cp(b[end+64..end+96])}
+ if cold_encode(l,old,d)!=.Some(cp(b)){return .None};.Some(d)
+}
+priv fn cold_qualification(l:Local,events:[SparseObservation],peer:u64)->Option<CandidatePrefix>{
+ let .Ok(s)=candidate_begin(l) else{return .None};if events.len()!=24{return .None}
+ for e in events{if e.peer!=peer||s.phase==.Bodies{return .None};let .Ok(x)=candidate_observe(s,Observation{incoming:e.incoming,raw:e.raw.clone()}) else{return .None};s=move x}
+ if s.phase!=.Bodies{return .None};.Some(move s)
+}
+priv fn cold_replay(l:Local,old:RecordedSparse,d:ColdDecoded,pin:[u8])->Option<ColdMixedSource>{
+ if d.events.len()!=158{return .None};let a=cold_qualification(l,d.events[0..24],0)?;let b=cold_qualification(l,d.events[24..48],1)?;let g=a.graph?;let h=b.graph?
+ if !same_graph(g,h)||a.point!=b.point||a.score_anchor!=b.score_anchor||a.zooms!=b.zooms||a.score_hashes!=b.score_hashes{return .None}
+ let c=Transient{graph:.Some(g.clone()),point:a.point.clone(),anchor:a.score_anchor.clone(),zooms:a.zooms,score_count:a.score_hashes,challenges:d.meta.nonces.clone()};let p=restore_sparse(old,c)?;let at:u64=48
+ for _ in 0..16{
+  if p.ordered==p.slots.len(){break};let ta=issue(mut p,0);let tb=issue(mut p,1)
+  if ta.is_none()&&tb.is_none(){return .None}
+  for t in [ta.clone(),tb.clone()]{if t is .Some(x){if at>=d.events.len(){return .None};let o=d.events[at];if o.incoming||o.peer!=x.peer||ticket_wire(p,x)!=.Some(o.raw.clone()){return .None};at+=1}}
+  for t in [tb,ta]{if t is .Some(x){for _ in x.start..x.end{
+   if at>=d.events.len(){return .None};let o=d.events[at];if !o.incoming||o.peer!=x.peer{return .None};let m=kaspa.archive_on_demand.decode(o.raw)?;if kaspa.archive_on_demand.encode(m.payload_field,m.request_id,m.response_id,m.payload)!=.Some(o.raw.clone())||accept(mut p,x.peer,m).is_err(){return .None};at+=1
+  }}}
+ }
+ if at!=d.events.len()||p.ordered!=p.slots.len()||outstanding(p)!=0||p.retry.is_some(){return .None}
+ let blocks:Vec<Vec<u8>>=[];for q in p.slots{let b=q?;blocks.push(b.clone())}
+ // No SparseMixedEvidence, ScheduledEvidence or Acquired mint. A cold raw
+ // record is only independently validated material for original archival replay.
+ let material=MixedMaterial{graph:p.graph.clone(),bodies:move blocks,recorded_pin:old.digest.clone(),body_pin:d.body.clone(),route_pin:d.route.clone(),new_count:p.accepted-old.saved.accepted,recorded_count:old.saved.accepted,transactions:p.transactions,routes:p.closed.len(),peak:p.peak_active,nonces:p.nonces.clone(),route_log:p.closed.clone()}
+ let source=verify_mixed_material(l,old,material)?;if source.receipt_pin!=d.receipt{return .None}
+ .Some(ColdMixedSource{source:source,digest:cp(pin),old:old.digest.clone(),events:d.events.len()})
+}
+priv fn cold_open(l:Local,old:RecordedSparse,b:[u8],pin:[u8])->Option<ColdMixedSource>{cold_replay(l,old,cold_decode(l,old,b,pin)?,pin)}
+priv fn cold_pointer(d:[u8])->Vec<u8>{let p=cp(b"KBDCRP01");p.push_bytes(d);p.push_bytes(sha(p));move p}
+priv fn cold_reopen(prefix:str,l:Local,old:RecordedSparse,pin:[u8])->Result<ColdMixedSource,CandidateError> needs {std.sys.Fs}{
+ if pin.len()!=32{return .Err(.Binding)};let .Some(p)=c_path(prefix,"cold-active",[]) else{return .Err(.Path)};let x=c_read(p,72)?;if x!=cold_pointer(pin){return .Err(.Stale)}
+ let .Some(f)=c_path(prefix,"cold-object-",pin) else{return .Err(.Path)};let raw=c_read(f,COLD_BYTES)?;let .Some(q)=cold_open(l,old,raw,pin) else{return .Err(.Corrupt)};if c_read(p,72)?!=x{return .Err(.Stale)};.Ok(q)
+}
+priv fn cold_commit(prefix:str,l:Local,old:RecordedSparse,e:SparseMixedEvidence,m:ColdMeta,events:[SparseObservation])->Result<ColdMixedSource,CandidateError> needs {std.sys.Fs}{
+ let .Some(r)=verify_mixed_source(l,old,e) else{return .Err(.Binding)};let trace:Vec<SparseObservation>=[];for x in events{trace.push(x.clone())};let d=ColdDecoded{meta:m.clone(),events:move trace,receipt:r.receipt_pin.clone(),body:r.body_pin.clone(),route:r.route_pin.clone()};let .Some(raw)=cold_encode(l,old,d) else{return .Err(.Bounds)};let pin=sha(raw);let .Some(before)=cold_open(l,old,raw,pin) else{return .Err(.Binding)};if before.source.receipt_pin!=r.receipt_pin{return .Err(.Binding)}
+ let .Some(p)=c_path(prefix,"cold-active",[]) else{return .Err(.Path)};if c_exists(p)?{return .Err(.Existing)};let .Some(f)=c_path(prefix,"cold-object-",pin) else{return .Err(.Path)};c_immutable(f,raw)?;if c_exists(p)?{return .Err(.Stale)};c_stable(p,cold_pointer(pin))?;cold_reopen(prefix,l,old,pin)
+}

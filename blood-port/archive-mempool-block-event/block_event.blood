@@ -1,0 +1,185 @@
+// Original new-block notification/cache policy separate from actual
+// historical consensus acceptance. No current authority or live writes.
+namespace kaspa.mempool_validation
+@derive(Copy,Eq)
+pub enum BlockEventError{Bounds,Invariant,WrongScope,WrongProof,Unsupported}
+pub struct BlockNoticeTx{pub id:[u8;32],pub inputs:Vec<LifePoint>,pub outputs:Vec<PopOutput>}
+@derive(Copy)
+pub struct BlockEventCounters{pub seen:u64,pub newly_accepted:u64,pub inputs:u64,pub outputs:u64,pub main:u64,pub ready:u64,pub orphans:u64,pub cached:u64}
+pub struct BlockEventModel{
+ priv population:PopulationModel,priv cache:Vec<CacheEntry>,priv counters:BlockEventCounters,
+ priv clock:LifeClock,priv config:LifeConfig
+}
+pub struct BlockNoticeReceipt{
+ priv next:BlockEventModel,pub notices:Vec<[u8;32]>,pub removed_main:Vec<[u8;32]>,pub removed_orphans:Vec<[u8;32]>,
+ pub cascaded:Vec<[u8;32]>,pub fills:Vec<FilledSlot>,pub released:Vec<ReleasedSlot>,pub current_admission:bool
+}
+pub struct BlockEventSnapshot{pub scope:PopScope,pub main:Vec<PopCandidate>,pub orphans:Vec<PopCandidate>,pub cache:Vec<CacheEntry>,pub counters:BlockEventCounters,pub clock:LifeClock,pub current_admission:bool}
+pub struct CacheExpiry{priv next:BlockEventModel,pub scanned:bool,pub removed:Vec<[u8;32]>,pub current_admission:bool}
+pub fn block_event_next(r:BlockNoticeReceipt)->BlockEventModel{r.next.clone()}
+pub fn block_cache_after_expiry(r:CacheExpiry)->BlockEventModel{r.next.clone()}
+priv fn be_cache_has(v:[CacheEntry],id:[u8;32])->bool{for x in v{if x.id==id{return true}};false}
+priv fn be_cache_ids(v:[CacheEntry])->Vec<[u8;32]>{let a:Vec<[u8;32]>=[];for x in v{a.push(x.id)};life_sort_ids(a)}
+priv fn be_ready(v:[PopCandidate])->u64{let n:u64=0;for t in v{let dep=false;for q in t.inputs{if pop_has(v,q.id){dep=true}};if !dep{n+=1}};n}
+priv fn be_counts(p:PopulationModel,c:BlockEventCounters)->BlockEventCounters{
+ BlockEventCounters{seen:c.seen,newly_accepted:c.newly_accepted,inputs:c.inputs,outputs:c.outputs,main:p.main.len(),ready:be_ready(p.main),orphans:p.orphans.len(),cached:p.accepted.len()}
+}
+priv fn be_valid(s:BlockEventModel)->bool{
+ if s.cache.len()>128||s.population.main.len()>64||s.population.orphans.len()>64||s.config.cache_scan==0||s.config.cache_scan_ms==0{return false}
+ let ids=be_cache_ids(s.cache);if ids!=life_sort_ids(s.population.accepted){return false}
+ let seen:Vec<[u8;32]>=[];for i in ids{if seen.contains(i){return false};seen.push(i)}
+ // Sample counters intentionally retain their last block-notification
+ // values after cache expiry, like the original.
+ true
+}
+priv fn be_make(p:PopulationModel,cache:[CacheEntry],clock:LifeClock,cfg:LifeConfig)->Result<BlockEventModel,BlockEventError>{
+ let v:Vec<CacheEntry>=[];for x in cache{v.push(x)}
+ let c=BlockEventCounters{seen:0,newly_accepted:0,inputs:0,outputs:0,main:0,ready:0,orphans:0,cached:0}
+ let n=BlockEventModel{population:p.clone(),cache:move v,counters:be_counts(p,c),clock:clock,config:cfg}
+ if !be_valid(n){return .Err(.Invariant)};.Ok(n)
+}
+pub fn block_event_control(main:[PopCandidate],orphans:[PopCandidate],cache:[CacheEntry],clock:LifeClock,cfg:LifeConfig)->Result<BlockEventModel,BlockEventError>{
+ let ids=be_cache_ids(cache);let .Ok(p)=population_control(main,orphans,ids) else{return .Err(.Invariant)}
+ be_make(p,cache,clock,cfg)
+}
+pub fn inspect_block_events(s:BlockEventModel)->BlockEventSnapshot{
+ let m=s.population.main.clone();m.sort_by{a,b=>life_id_cmp(a.id,b.id)}
+ let o=s.population.orphans.clone();o.sort_by{a,b=>life_id_cmp(a.id,b.id)}
+ let c=s.cache.clone();c.sort_by{a,b=>life_id_cmp(a.id,b.id)}
+ BlockEventSnapshot{scope:s.population.scope,main:move m,orphans:move o,cache:move c,counters:s.counters,clock:s.clock,current_admission:false}
+}
+pub fn block_cache_unaccepted(s:BlockEventModel,ids:[[u8;32]])->Result<Vec<[u8;32]>,BlockEventError>{
+ if ids.len()>128||!be_valid(s){return .Err(.Bounds)}
+ let v:Vec<[u8;32]>=[];for id in ids{if !be_cache_has(s.cache,id){v.push(id)}};.Ok(v)
+}
+pub fn block_cache_unknown(s:BlockEventModel,ids:[[u8;32]])->Result<Vec<[u8;32]>,BlockEventError>{
+ if ids.len()>128||!be_valid(s){return .Err(.Bounds)}
+ let v:Vec<[u8;32]>=[];for id in ids{if !pop_has(s.population.main,id)&&!pop_has(s.population.orphans,id)&&!be_cache_has(s.cache,id){v.push(id)}};.Ok(v)
+}
+priv fn be_expire(s:BlockEventModel,daa:u64,ms:u64)->Result<CacheExpiry,BlockEventError>{
+ if !be_valid(s){return .Err(.Invariant)}
+ let n=s.clone();let gone:Vec<[u8;32]>=[];let scanned=daa>=life_sat(s.clock.cache_daa,s.config.cache_scan)&&ms>=life_sat(s.clock.cache_ms,s.config.cache_scan_ms)
+ if scanned{
+  let keep:Vec<CacheEntry>=[];for c in s.cache{if daa>life_sat(c.added,s.config.cache_age){gone.push(c.id)}else{keep.push(c)}}
+  n.cache=move keep;n.population.accepted=be_cache_ids(n.cache);n.clock.cache_daa=daa;n.clock.cache_ms=ms
+ }
+ .Ok(CacheExpiry{next:move n,scanned:scanned,removed:life_sort_ids(gone),current_admission:false})
+}
+pub fn expire_control_notice_cache(s:BlockEventModel,daa:u64,ms:u64)->Result<CacheExpiry,BlockEventError>{
+ if s.population.scope!=PopScope.Control{return .Err(.WrongScope)};be_expire(s,daa,ms)
+}
+priv fn be_notice_ok(t:BlockNoticeTx)->bool{
+ if t.inputs.len()>16||t.outputs.len()==0||t.outputs.len()>16{return false}
+ let seen:Vec<LifePoint>=[];for p in t.inputs{if seen.contains(p)||p.id==t.id{return false};seen.push(p)}
+ for o in t.outputs{if !pop_output_ok(o){return false}};true
+}
+priv fn be_apply(s:BlockEventModel,ordinary:[BlockNoticeTx],daa:u64)->Result<BlockNoticeReceipt,BlockEventError>{
+ if !be_valid(s)||ordinary.len()>64{return .Err(.Bounds)}
+ let n=s.clone();let m=n.population.clone();let old=n.counters
+ let notices:Vec<[u8;32]>=[];let rm:Vec<[u8;32]>=[];let ro:Vec<[u8;32]>=[];let casc:Vec<[u8;32]>=[];let fills:Vec<FilledSlot>=[];let releases:Vec<ReleasedSlot>=[]
+ for t in ordinary{
+  if !be_notice_ok(t){return .Err(.Bounds)}
+  let id=t.id;notices.push(id)
+  // If same ID is an orphan, skip main-style removal to preserve its
+  // orphan redeemers. Direct main accepted removal is noncascading
+  // and clears affected orphan cached slots, then actual output callback
+  // may fill those slots again with the sentinel.
+  if !pop_has(m.orphans,id)&&pop_has(m.main,id){
+   let .Ok(z)=pop_remove_main(m,id,false) else{return .Err(.Invariant)}
+   m=population_after_remove(z);rm.push(id)
+  }
+  let conflicts:Vec<[u8;32]>=[];for p in t.inputs{for a in m.main{if a.inputs.contains(p)&&!conflicts.contains(a.id){conflicts.push(a.id)}}}
+  conflicts=life_sort_ids(conflicts)
+  for k in conflicts{if pop_has(m.main,k){
+   let gone=pop_desc(m.main,k);gone.push(k)
+   for x in gone{if pop_has(m.main,x){let .Ok(z)=pop_remove_main(m,x,true) else{return .Err(.Invariant)};m=population_after_remove(z);if !rm.contains(x){rm.push(x)};if !casc.contains(x){casc.push(x)};for j in z.removed{if !ro.contains(j){ro.push(j)}}}}
+  }}
+  if pop_has(m.orphans,id){m.orphans=pop_without(m.orphans,id);if !ro.contains(id){ro.push(id)}}
+  let found=for i in 0..n.cache.len(){if n.cache[i].id==id{n.cache[i].added=daa;break true}}else{false}
+  if !found{
+   if n.cache.len()>=128||old.newly_accepted==std.u64.MAX||old.inputs>std.u64.MAX-t.inputs.len()||old.outputs>std.u64.MAX-t.outputs.len(){return .Err(.Bounds)}
+   n.cache.push(CacheEntry{id:id,added:daa});m.accepted.push(id);old.newly_accepted+=1;old.inputs+=t.inputs.len();old.outputs+=t.outputs.len()
+  }
+  let .Ok(z)=pop_event(m,PopProducer{id:id,outputs:t.outputs.clone()}) else{return .Err(.Invariant)}
+  m=population_next(z);for f in z.fills{fills.push(f.clone())};for f in z.releases{if !ro.contains(f.id){ro.push(f.id)};releases.push(f.clone())}
+ }
+ if old.seen>std.u64.MAX-ordinary.len(){return .Err(.Bounds)};old.seen+=ordinary.len()
+ n.counters=be_counts(m,old);n.population=m
+ if !be_valid(n){return .Err(.Invariant)}
+ .Ok(BlockNoticeReceipt{next:move n,notices:move notices,removed_main:life_sort_ids(rm),removed_orphans:life_sort_ids(ro),cascaded:life_sort_ids(casc),fills:move fills,released:move releases,current_admission:false})
+}
+pub fn notify_control_block(s:BlockEventModel,block:[BlockNoticeTx],daa:u64)->Result<BlockNoticeReceipt,BlockEventError>{
+ if s.population.scope!=PopScope.Control{return .Err(.WrongScope)}
+ if block.len()==0||block.len()>65{return .Err(.Bounds)}
+ // Original routine skips element zero unconditionally, as the caller
+ // guarantees a coinbase. A typed control first element is ignored.
+ let v:Vec<BlockNoticeTx>=[];for i in 1..block.len(){v.push(block[i].clone())};be_apply(s,v,daa)
+}
+priv fn be_arch_model(s:PromotionSession)->Result<BlockEventModel,BlockEventError>{
+ if !promo_invariant(s){return .Err(.WrongProof)}
+ let .Ok(p)=pop_archive_model(s) else{return .Err(.Invariant)}
+ let cache:Vec<CacheEntry>=[];for id in p.accepted{cache.push(CacheEntry{id:id,added:kaspa.historical_indexed.daa(s.head)})}
+ let .Some(cfg)=source_life_defaults(1000) else{return .Err(.Invariant)}
+ be_make(p,cache,LifeClock{main_daa:0,main_ms:0,orphan_daa:0,cache_daa:0,cache_ms:0},cfg)
+}
+priv fn be_spend(t:kaspa.historical_indexed.Spend)->Result<BlockNoticeTx,BlockEventError>{
+ let ins:Vec<LifePoint>=[];let outs:Vec<PopOutput>=[]
+ for i in 0..t.inputs.len(){
+  let input=t.inputs[i];if input.index!=i{return .Err(.Invariant)}
+  let x=input.spent;let .Some(id)=a32(x.tx_id) else{return .Err(.Invariant)}
+  let exists=for r in t.diff.remove{if promo_record_eq(r,x){break true}}else{false}
+  let key=LifePoint{id:id,index:x.index};if !exists||ins.contains(key){return .Err(.Invariant)};ins.push(key)
+ }
+ let sorted=t.diff.add.clone();sorted.sort_by{a,b=>if a.index<b.index{.Less}else if a.index>b.index{.Greater}else{.Equal}}
+ for j in 0..sorted.len(){let o=sorted[j];if o.tx_id!=vb(t.id)||o.index.to_u64()!=j{return .Err(.Invariant)};outs.push(pop_output_record(o))}
+ if ins.len()!=t.diff.remove.len(){return .Err(.Invariant)}
+ .Ok(BlockNoticeTx{id:t.id,inputs:move ins,outputs:move outs})
+}
+pub struct ArchiveReleasedCheck{pub id:[u8;32],pub original_kind:ReleaseKind,pub actual_ready:bool,pub signature_verified:bool,pub fee:Option<u64>,pub mass:Option<u64>}
+pub struct ArchiveBlockLifecycle{
+ pub before_root:Vec<u8>,pub after_root:Vec<u8>,pub rollback_root:Vec<u8>,pub source_ids:Vec<[u8;32]>,pub own_unapplied:Vec<[u8;32]>,
+ pub notifications:Vec<BlockNoticeReceipt>,pub original_after:BlockEventSnapshot,pub released:Vec<ArchiveReleasedCheck>,
+ pub rollback_candidate:[u8;32],pub rollback_rooted_valid:bool,pub rollback_fee:Option<u64>,pub rollback_mass:Option<u64>,
+ pub rollback_original_cache_blocks:bool,pub cache_age_equal:CacheExpiry,pub cache_age_past:CacheExpiry,
+ pub eligible_after_cache_expiry:bool,pub current_admission:bool
+}
+// Original callback doesn't check virtual acceptance itself; this
+// wrapper intentionally supplies only actual accepted sources from the
+// verified child proof. Child own verified/unapplied txs excluded.
+// Rollback and simulated cache clock are independent diagnostics.
+pub fn review_archive_block_lifecycle(old:PromotionSession,forward:PromotionStep,back:PromotionStep,rollback_raw:[u8])->Result<ArchiveBlockLifecycle,BlockEventError>{
+ if forward.receipt.direction!=PromotionDirection.Forward||back.receipt.direction!=PromotionDirection.Rollback||!rv_proof_matches(old,forward){return .Err(.WrongProof)}
+ let next=promotion_next(forward);if !rv_proof_matches(next,back){return .Err(.WrongProof)}
+ let rolled=promotion_next(back);if !promo_bound_eq(old.head,rolled.head){return .Err(.WrongProof)}
+ // This comparison starts at a registry-empty archive checkpoint,
+ // so cache age is from actual notification DAA, not fabricated
+ // original historic cache insertion time.
+ if old.history.len()!=0||old.pool.accepted.len()!=0{return .Err(.Unsupported)}
+ let model=be_arch_model(old)?;let proof=next.history[next.history.len()-1];let daa=kaspa.historical_indexed.daa(next.head);let groups:Vec<BlockNoticeReceipt>=[];let source_ids:Vec<[u8;32]>=[];let release:Vec<ArchiveReleasedCheck>=[]
+ for i in 0..kaspa.historical_indexed.source_count(proof){
+  let .Some(src)=kaspa.historical_indexed.source_receipt(proof,i) else{return .Err(.Invariant)}
+  let txs:Vec<BlockNoticeTx>=[];for x in src.accepted{let n=be_spend(x)?;txs.push(n);source_ids.push(x.id)}
+  let ev=be_apply(model,txs,daa)?;model=block_event_next(ev)
+  for z in ev.released{
+   let v:Option<PromotionView>=for t in next.tracks{if t.candidate.id==z.id{break .Some(t.view.clone())}}else{.None}
+   let .Some(t)=v else{return .Err(.Invariant)}
+   release.push(ArchiveReleasedCheck{id:z.id,original_kind:z.kind,actual_ready:t.status==PromotionStatus.Ready,signature_verified:t.signature_verified,fee:t.fee,mass:t.normalized_mass})
+  }
+  groups.push(ev)
+ }
+ let .Ok(c)=prepare(rollback_raw) else{return .Err(.Invariant)}
+ if !source_ids.contains(c.id)||!be_cache_has(model.cache,c.id){return .Err(.WrongProof)}
+ // Verify exact original accepted bytes from source receipt, not an
+ // arbitrary same-ID modified witness.
+ let full_ok=false;for x in forward.receipt.accepted_sources{if x.id==c.id&&x.full_hash==c.full{full_ok=true}}
+ if !full_ok{return .Err(.WrongProof)}
+ // Actual rollback restored consensus membership; the original cache
+ // nevertheless retains its observed ID until the separately controlled
+ // cache expiry. Never treat cache as consensus accepted authority.
+ let rank:Option<Rank>=match validate_fixture(c,rolled.head,rolled.full,old.pool.policy){.Ok(r)=>.Some(r),.Err(_)=>.None}
+ let equal=be_expire(model,life_sat(daa,model.config.cache_age),model.config.cache_scan_ms)?
+ let past=be_expire(model,life_sat(life_sat(daa,model.config.cache_age),1),model.config.cache_scan_ms)?
+ let .Ok(readd)=block_cache_unknown(block_cache_after_expiry(past),[c.id]) else{return .Err(.Invariant)}
+ .Ok(ArchiveBlockLifecycle{before_root:kaspa.historical_indexed.root(old.head),after_root:kaspa.historical_indexed.root(next.head),rollback_root:kaspa.historical_indexed.root(rolled.head),
+ source_ids:move source_ids,own_unapplied:forward.receipt.own_verified_unapplied.clone(),notifications:move groups,original_after:inspect_block_events(model),released:move release,rollback_candidate:c.id,rollback_rooted_valid:rank.is_some(),rollback_fee:if rank is .Some(x){.Some(x.fee)}else{.None},rollback_mass:if rank is .Some(x){.Some(x.mass)}else{.None},rollback_original_cache_blocks:be_cache_has(model.cache,c.id),cache_age_equal:move equal,cache_age_past:move past,eligible_after_cache_expiry:rank.is_some()&&readd.contains(c.id),current_admission:false})
+}

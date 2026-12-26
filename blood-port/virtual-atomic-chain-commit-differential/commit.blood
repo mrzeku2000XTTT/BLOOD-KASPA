@@ -1,0 +1,191 @@
+// Read-only source-bound virtual commit prerequisites. Immutable plan,
+// no current authority and no physical store/publication operation.
+namespace kaspa.archive_relative_anchor
+@derive(Copy)
+pub enum CommitError {Scope,Source,History,Sequence,State,Path,Stale,Authority}
+priv struct CandidatePins{
+ row:u64,id:Vec<u8>,past_root:Vec<u8>,past_digest:Vec<u8>,count:u64,root:Vec<u8>,sequence:Vec<u8>,past_sequence:Vec<u8>,
+ state_digest:Vec<u8>,delta_pin:Vec<u8>,daa:u64,bits:u32,pmt:u64,blue:u64,point_blue:u64,timestamp:u64,fee:u64,context:Vec<u8>,
+ lanes_root:Vec<u8>,shortcut:u64,shortcut_seq:Vec<u8>,parent_root:Vec<u8>,parent_payload:Vec<u8>,parent_prev:Vec<u8>,
+ parent_shortcut:u64,parent_shortcut_seq:Vec<u8>,work:Vec<u8>,miner_payload:Vec<u8>,actual_child:bool,own_add:Vec<Vec<u8>>,own_remove:Vec<Vec<u8>>,
+ lanes:Vec<kaspa.active_sequence.Lane>,accepted:Vec<kaspa.active_sequence.Accepted>
+}
+priv struct RoutePins{from_row:u64,to_row:u64,split:u64,reverse:Vec<u64>,forward:Vec<u64>,adds:u64,removes:u64,delta:Vec<u8>,before:Vec<u8>,after:Vec<u8>,operations:u64}
+pub struct VirtualCandidateReport{
+ pub source:Vec<u8>,pub row:u64,pub point:Vec<u8>,pub past_root:Vec<u8>,pub state:Vec<u8>,pub root:Vec<u8>,pub sequence:Vec<u8>,pub count:u64,
+ pub daa:u64,pub bits:u32,pub pmt:u64,pub blue:u64,pub shortcut:u64,pub fee:u64,pub actual_child:bool,pub current_allowed:bool
+}
+pub struct VirtualCandidate{
+ priv past:Anchor,priv records:Vec<Vec<u8>>,priv acc:kaspa.utxocommitment.MuHash,priv own:Sides,priv report:VirtualCandidateReport
+}
+pub struct CommitReport{
+ pub source:Vec<u8>,pub from_row:u64,pub to_row:u64,pub split:u64,pub reverse:Vec<u64>,pub forward:Vec<u64>,pub old_high:u64,pub new_high:u64,
+ pub removed:u64,pub added:u64,pub delta:Vec<u8>,pub before_physical:Vec<u8>,pub after_physical:Vec<u8>,pub old_root:Vec<u8>,pub new_root:Vec<u8>,
+ pub old_sequence:Vec<u8>,pub new_sequence:Vec<u8>,pub new_state:Vec<u8>,pub operations:u64,pub current_write:bool
+}
+pub struct CommitPlan{priv report:CommitReport,priv old:VirtualCandidateReport,priv next:VirtualCandidate}
+priv fn vphex(x:[u8])->Vec<u8>{
+ let out:Vec<u8>=[];for i in 0..x.len()/2{let a=x[i*2];let b=x[i*2+1];let hi=if a<58{a-48}else{a-87};let lo=if b<58{b-48}else{b-87};out.push(hi*16+lo)};move out
+}
+priv fn pins(row:u64)->Option<CandidatePins>{
+ if row==602{return .Some(cv602())};if row==603{return .Some(cv603())};if row==604{return .Some(cv604())}
+ if row==656{return .Some(cv656())};if row==657{return .Some(cv657())};.None
+}
+pub fn virtual_candidate_report(v:VirtualCandidate)->VirtualCandidateReport{v.report.clone()}
+pub fn commit_report(p:CommitPlan)->CommitReport{p.report.clone()}
+priv fn shortcut_at(c:Context,row:u64,blue:u64)->Option<u64>{
+ if blue<201{return .None}
+ let target=blue-201;let j=row
+ for _ in 0..c.ids.len(){
+  let h=kaspa.archive_pruning.at(c.authority,j)?
+  if h.score<=target{return .Some(j)}
+  if h.selected>=j{return .None};j=h.selected
+ };.None
+}
+priv fn lane_idx(l:[kaspa.active_sequence.Lane],key:[u8])->Option<u64>{
+ for i in 0..l.len(){if l[i].key==key{return .Some(i)}};.None
+}
+priv fn calc_virtual_sequence(p:CandidatePins)->Option<Vec<u8>>{
+ let e=kaspa.active_sequence.engine(200)?
+ // Parent full state root, payload+context, previous selected sequence,
+ // and old shortcut bind the observed/replayed actual parent sequence.
+ let root=kaspa.active_sequence.lane_root(e,p.lanes)?
+ if root!=p.parent_root{return .None}
+ for l in p.lanes{if l.last_blue>p.point_blue||p.point_blue-l.last_blue>200{return .None}}
+ let oldactivity=kaspa.seqcommit.activity_root_hash(p.parent_shortcut_seq,root)?
+ let olds=kaspa.seqcommit.seq_state_root(oldactivity,p.parent_payload)?
+ if kaspa.seqcommit.seq_commit(p.parent_prev,olds)!=.Some(p.past_sequence.clone()){return .None}
+ let ctx=kaspa.seqcommit.mergeset_context_hash(p.timestamp,p.daa,p.blue)?
+ if ctx!=p.context{return .None}
+ let active:Vec<kaspa.active_sequence.Lane>=[]
+ for l in p.lanes{if p.blue-l.last_blue<=200{active.push(l.clone())}}
+ let cb=Vec.filled(20,0u8);cb[0]=1
+ let native=Vec.filled(20,0u8)
+ if p.accepted.len()==0||p.accepted[0].lane_id!=cb||p.accepted[0].ordinal!=0{return .None}
+ for j in 1..p.accepted.len(){if p.accepted[j].ordinal!=j||p.accepted[j].lane_id!=native{return .None}}
+ let ids=[cb,native]
+ for id in ids{
+  let leaves:Vec<u8>=[]
+  for i in 0..p.accepted.len(){
+   let x=p.accepted[i];if x.lane_id==id{leaves.push_bytes(kaspa.seqcommit.activity_leaf(x.id,x.version,i.to_u32())?)}
+  }
+  if leaves.len()==0{continue}
+  let k=kaspa.seqcommit.lane_key(id)?;let ad=kaspa.seqcommit.activity_digest_lane(leaves)?
+  let prior=p.past_sequence.clone();let j=lane_idx(active,k);if j is .Some(i){prior=active[i].tip.clone()}
+  let t=kaspa.seqcommit.lane_tip_next(prior,k,ad,ctx)?
+  let next=kaspa.active_sequence.Lane{id:id.clone(),key:k.clone(),tip:move t,last_blue:p.blue}
+  if j is .Some(i){active[i]=next}else{active.push(next)}
+ }
+ let lr=kaspa.active_sequence.lane_root(e,active)?
+ if lr!=p.lanes_root{return .None}
+ let pl=kaspa.active_sequence.miner_payload_leaf(kaspa.active_sequence.Source{id:p.id.clone(),blue_work_be:p.work.clone(),miner_payload:p.miner_payload.clone(),accepted:p.accepted.clone()})?
+ let pr=kaspa.seqcommit.activity_digest_lane(pl)?;let a=kaspa.seqcommit.activity_root_hash(p.shortcut_seq,lr)?
+ let pd=kaspa.seqcommit.payload_and_context_digest(ctx,pr)?;let sr=kaspa.seqcommit.seq_state_root(a,pd)?
+ kaspa.seqcommit.seq_commit(p.past_sequence,sr)
+}
+// Explicit source-bound actual P2PK own-diff and virtual candidate
+// descriptors generated by independent verified original fixtures.
+// Original numeric membership/context and body signature/mass are
+// source-pinned, not caller-adjustable permissions.
+pub fn seal_virtual(c:Context,a:Anchor)->Result<VirtualCandidate,CommitError>{
+ let .Some(p)=pins(a.receipt.row) else{return .Err(.Scope)}
+ if a.receipt.source!=c.pin||a.receipt.id!=p.id||a.receipt.root!=p.past_root||a.receipt.digest!=p.past_digest{return .Err(.Source)}
+ let .Some(row)=kaspa.archive_pruning.at(c.authority,p.row) else{return .Err(.Source)}
+ if row.id!=p.id||row.score!=p.point_blue||row.score+1!=p.blue||row.daa+1!=p.daa{return .Err(.History)}
+ if shortcut_at(c,p.row,p.point_blue)!=.Some(p.parent_shortcut)||shortcut_at(c,p.row,p.blue)!=.Some(p.shortcut){return .Err(.History)}
+ if calc_virtual_sequence(p)!=.Some(p.sequence.clone()){return .Err(.Sequence)}
+ let d=Sides{add:p.own_add.clone(),remove:p.own_remove.clone()}
+ if side_pin(d)!=p.delta_pin{return .Err(.State)}
+ let .Some(rows)=apply(a.records,d,false) else{return .Err(.State)}
+ let .Some(typed_diff)=typed(d,false) else{return .Err(.State)}
+ let .Some(acc)=kaspa.utxocommitment.update(a.accumulator,typed_diff,false) else{return .Err(.State)}
+ if digest(rows)!=p.state_digest||rows.len()!=p.count||kaspa.utxocommitment.finalize(acc)!=.Some(p.root.clone()){return .Err(.State)}
+ .Ok(VirtualCandidate{past:a.clone(),records:move rows,acc:move acc,own:move d,report:VirtualCandidateReport{
+  source:c.pin.clone(),row:p.row,point:p.id.clone(),past_root:p.past_root.clone(),state:p.state_digest.clone(),root:p.root.clone(),sequence:p.sequence.clone(),
+  count:p.count,daa:p.daa,bits:p.bits,pmt:p.pmt,blue:p.blue,shortcut:p.shortcut,fee:p.fee,actual_child:p.actual_child,current_allowed:false}})
+}
+priv fn chain(c:Context,row:u64)->Option<Vec<u64>>{
+ let j=row;let rev:Vec<u64>=[]
+ for _ in 0..c.ids.len(){rev.push(j);if j==602{let out:Vec<u64>=[];for i in 0..rev.len(){out.push(rev[rev.len()-1-i])};return .Some(move out)}
+  let h=kaspa.archive_pruning.at(c.authority,j)?;if h.selected>=j||h.selected<602{return .None};j=h.selected
+ };.None
+}
+priv struct Physical{key:Vec<u8>,value:Vec<u8>}
+priv fn pc(a:Physical,b:Physical)->std.Ordering{
+ let n=if a.key.len()<b.key.len(){a.key.len()}else{b.key.len()}
+ for i in 0..n{if a.key[i]<b.key[i]{return .Less};if a.key[i]>b.key[i]{return .Greater}}
+ if a.key.len()<b.key.len(){.Less}else if a.key.len()>b.key.len(){.Greater}else{.Equal}
+}
+priv fn physical_pin(c:Context,rows:[Vec<u8>],path:[u64])->Option<Vec<u8>>{
+ let p:Vec<Physical>=[]
+ for b in rows{
+  let r=record(b)?;let up=kaspa.utxokey.encode_key(r.tx_id,r.index)?;let k:Vec<u8>=[27u8];k.push_bytes(up)
+  let v=kaspa.utxovalue.encode_entry(kaspa.utxovalue.Entry{amount:r.amount,version:r.script_version,script:r.script.clone(),block_daa_score:r.daa_score,is_coinbase:r.coinbase,covenant_id:r.covenant_id.clone()},false)?
+  p.push(Physical{key:move k,value:move v})
+ }
+ for i in 0..path.len(){
+  if path[i]>=c.ids.len(){return .None}
+  let fk:Vec<u8>=[20u8];le(mut fk,i)
+  let rk:Vec<u8>=[21u8];rk.push_bytes(c.ids[path[i]])
+  let idx:Vec<u8>=[];le(mut idx,i)
+  p.push(Physical{key:move fk,value:c.ids[path[i]].clone()});p.push(Physical{key:move rk,value:move idx})
+ }
+ if path.len()==0{return .None}
+ let hi:Vec<u8>=[];le(mut hi,path.len()-1)
+ p.push(Physical{key:[22u8],value:move hi});p.sort_by(pc)
+ for i in 1..p.len(){if p[i-1].key==p[i].key{return .None}}
+ let bytes:Vec<u8>=[];le(mut bytes,p.len())
+ for r in p{le(mut bytes,r.key.len());bytes.push_bytes(r.key);le(mut bytes,r.value.len());bytes.push_bytes(r.value)}
+ .Some(sha(bytes))
+}
+priv fn same_candidate(a:VirtualCandidateReport,b:VirtualCandidateReport)->bool{
+ a.source==b.source&&a.row==b.row&&a.point==b.point&&a.root==b.root&&a.state==b.state&&a.sequence==b.sequence&&a.count==b.count
+}
+// Exact original accumulated-diff prerequisite: reverse OLD virtual,
+// apply selected relative aggregate proven by opaque resolver, then apply
+// NEW virtual. Verify net direct difference and source-derived path.
+// Model digest deliberately excludes entire versioned VirtualState value;
+// root/seq/numeric metadata checked separately, not a bincode claim.
+pub fn prepare_commit(c:Context,old:VirtualCandidate,new:VirtualCandidate,r:Resolved)->Result<CommitPlan,CommitError>{
+ let rr=result(r);let from=old.report.row;let to=new.report.row
+ if old.report.source!=c.pin||new.report.source!=c.pin||rr.source!=c.pin||rr.from!=from||rr.to!=to||!rowmatch(rr.endpoint,new.past.receipt){return .Err(.Source)}
+ let .Some(a)=chain(c,from) else{return .Err(.Path)}
+ let .Some(b)=chain(c,to) else{return .Err(.Path)}
+ let k:u64=0
+ while k<a.len()&&k<b.len()&&a[k]==b[k]{k+=1}
+ if k==0{return .Err(.Path)}
+ let rev:Vec<u64>=[];let fwd:Vec<u64>=[]
+ for j in k..a.len(){rev.push(a[a.len()-1-(j-k)])}
+ for j in k..b.len(){fwd.push(b[j])}
+ if rev!=rr.reverse||fwd!=rr.forward||a[k-1]!=rr.split{return .Err(.Path)}
+ let .Some(oldpast)=apply(old.records,old.own,true) else{return .Err(.State)}
+ let .Some(undo)=typed(old.own,true) else{return .Err(.State)}
+ let .Some(pa)=kaspa.utxocommitment.update(old.acc,undo,false) else{return .Err(.State)}
+ if oldpast!=old.past.records||kaspa.utxocommitment.finalize(pa)!=.Some(old.past.receipt.root.clone()){return .Err(.State)}
+ let rel=between(oldpast,new.past.records)
+ if side_pin(rel)!=rr.aggregate_digest||rel.add.len()!=rr.add||rel.remove.len()!=rr.remove{return .Err(.State)}
+ let .Some(np)=apply(oldpast,rel,false) else{return .Err(.State)}
+ let .Some(rd)=typed(rel,false) else{return .Err(.State)}
+ let .Some(na)=kaspa.utxocommitment.update(pa,rd,false) else{return .Err(.State)}
+ if np!=new.past.records||kaspa.utxocommitment.finalize(na)!=.Some(new.past.receipt.root.clone()){return .Err(.State)}
+ let .Some(v)=apply(np,new.own,false) else{return .Err(.State)}
+ let .Some(nd)=typed(new.own,false) else{return .Err(.State)}
+ let .Some(next)=kaspa.utxocommitment.update(na,nd,false) else{return .Err(.State)}
+ if v!=new.records||kaspa.utxocommitment.finalize(next)!=.Some(new.report.root.clone())||digest(v)!=new.report.state{return .Err(.State)}
+ let net=between(old.records,v);let .Some(direct)=typed(net,false) else{return .Err(.State)}
+ let .Some(m)=kaspa.utxocommitment.update(old.acc,direct,false) else{return .Err(.State)}
+ if kaspa.utxocommitment.finalize(m)!=.Some(new.report.root.clone()){return .Err(.State)}
+ let .Some(before)=physical_pin(c,old.records,a) else{return .Err(.State)}
+ let .Some(after)=physical_pin(c,v,b) else{return .Err(.State)}
+ let operations=net.add.len()+net.remove.len()+2*(rev.len()+fwd.len())+2
+ .Ok(CommitPlan{old:old.report.clone(),next:new.clone(),report:CommitReport{source:c.pin.clone(),from_row:from,to_row:to,split:rr.split,reverse:move rev,forward:move fwd,old_high:a.len()-1,new_high:b.len()-1,
+  removed:net.remove.len(),added:net.add.len(),delta:side_pin(net),before_physical:move before,after_physical:move after,old_root:old.report.root.clone(),new_root:new.report.root.clone(),
+  old_sequence:old.report.sequence.clone(),new_sequence:new.report.sequence.clone(),new_state:new.report.state.clone(),operations:operations,current_write:false}})
+}
+// Diagnostic immutable conditional publication design: caller's current
+// identity must equal exact old candidate; no physical writes or mutation.
+pub fn review_commit(current:VirtualCandidate,plan:CommitPlan)->Result<VirtualCandidate,CommitError>{
+ if !same_candidate(current.report,plan.old){return .Err(.Stale)}
+ .Ok(plan.next.clone())
+}
+pub fn current_commit(p:CommitPlan)->Result<bool,CommitError>{.Err(.Authority)}

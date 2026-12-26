@@ -1,0 +1,139 @@
+// Bounded offline projection of Rust's ready-frontier fee estimator.
+// Archive token proves inputs only, never a real observed mempool or live rate.
+namespace kaspa.mempool_validation
+@derive(Copy,Eq)
+pub enum FeeReviewError{Bounds,Duplicate,Missing,WrongRoster,Domain}
+@derive(Copy)
+pub struct FeeReviewArgs{pub bps:u64,pub block_mass:u64,pub minimum_fee_per_kg:u64}
+@derive(Copy)
+pub struct FeeBucket{pub feerate:f64,pub seconds:f64}
+@derive(Copy)
+pub struct CurveInput{pub weight:f64,pub interval:f64,pub target:f64}
+pub struct FeeEstimateReview{
+ pub scope:PriorityScope,pub row:Option<u64>,pub root:Vec<u8>,pub count:u64,pub total_mass:u64,pub network_mass_per_second:u64,
+ pub average_mass:f64,pub total_weight:f64,pub reduced_weight:f64,pub inclusion_interval:f64,pub removed_outliers:u64,
+ pub priority:FeeBucket,pub normal:Vec<FeeBucket>,pub low:Vec<FeeBucket>,pub current_admission:bool
+}
+@derive(Copy)
+pub enum FeeWindowOp{Insert(PriorityKey),Remove([u8;32])}
+priv fn fee_finite(v:f64)->bool{(std.f64.to_bits(v)&0x7ff0000000000000u64)!=0x7ff0000000000000u64}
+priv fn fee_cube(x:f64)->f64{x*x*x}
+priv fn fee_max(x:f64,y:f64)->f64{if x>y{x}else{y}}
+priv fn fee_weight(k:PriorityKey)->f64{fee_cube(k.fee.to_f64()/k.mass.to_f64())}
+priv fn fee_time(c:CurveInput,v:f64)->f64{c.interval*c.weight/fee_cube(v)+c.interval}
+priv fn fee_at_time(c:CurveInput,t:f64)->f64{std.f64.pow((c.interval*c.weight/t)/(1.0-c.interval/t),1.0/3.0)}
+priv fn fee_antiderivative(c:CurveInput,v:f64)->f64{c.interval*c.weight/(-2.0*(v*v))}
+priv fn fee_quantile(c:CurveInput,lo:f64,hi:f64,frac:f64)->f64{
+ if lo==hi||c.interval==0.0||c.weight==0.0{return lo}
+ let z1=fee_antiderivative(c,lo);let z2=fee_antiderivative(c,hi)
+ let z=frac*z2+(1.0-frac)*z1
+ std.f64.pow((c.interval*c.weight)/(-2.0*z),0.5)
+}
+priv fn fee_bucket(c:CurveInput,v:f64)->FeeBucket{FeeBucket{feerate:v,seconds:fee_time(c,v)}}
+pub fn review_fee_curve(c:CurveInput,min:f64)->Result<Vec<FeeBucket>,FeeReviewError>{
+ // Finite bounded review domain: prevent invalid pow, division and
+ // original assert traps. Not a general arbitrary f64 estimator.
+ if !fee_finite(c.weight)||!fee_finite(c.interval)||!fee_finite(c.target)||!fee_finite(min)||
+ c.weight<0.0||c.weight>1.0e54||c.interval<0.0||c.interval>=1.0||
+ c.target<=c.interval||c.target>60.0||min<0.000000001||min>1.0e9{return .Err(.Domain)}
+ let high=fee_max(fee_at_time(c,c.target),min)
+ let low=fee_max(fee_at_time(c,3600.0),fee_quantile(c,min,high,0.25))
+ let normal=fee_max(fee_at_time(c,60.0),fee_quantile(c,low,high,0.66))
+ let mid=fee_max(fee_at_time(c,1800.0),fee_quantile(c,min,high,0.5))
+ let a:Vec<FeeBucket>=[fee_bucket(c,high),fee_bucket(c,normal),fee_bucket(c,mid),fee_bucket(c,low)]
+ for f in a{if !fee_finite(f.feerate)||!fee_finite(f.seconds)||f.feerate<min||f.seconds<0.0{return .Err(.Domain)}}
+ .Ok(move a)
+}
+priv fn fee_args_ok(a:FeeReviewArgs)->bool{a.bps>0&&a.bps<=100&&a.block_mass>0&&a.block_mass<=1000000&&a.minimum_fee_per_kg>0&&a.minimum_fee_per_kg<=1000000000000}
+priv fn fee_prefix(v:[PriorityKey],n:u64)->f64{
+ let s:f64=0.0;for i in 0..n{s+=fee_weight(v[i])};s
+}
+priv fn fee_review_internal(v:Vec<PriorityKey>,average:f64,args:FeeReviewArgs,scope:PriorityScope,row:Option<u64>,root:[u8])->Result<FeeEstimateReview,FeeReviewError>{
+ if !fee_args_ok(args)||v.len()>64||!fee_finite(average)||average<=0.0||average>=args.block_mass.to_f64(){return .Err(.Bounds)}
+ let items=v.clone()
+ items.sort_by{a,b=>reference_weight_order(a,b).unwrap_or(.Equal)}
+ let mass:u64=0;for k in items{
+  if k.mass==0||k.mass>args.block_mass||k.fee>1000000000000000000u64{return .Err(.Bounds)}
+  mass+=k.mass
+ }
+ let total=fee_prefix(items,items.len());let bps=args.bps.to_f64()
+ let available=args.block_mass.to_f64();let target=1.0/bps
+ let c=CurveInput{weight:total,interval:average/(available*bps),target:target}
+ let removed:u64=0;let n=items.len()
+ while removed<n{
+  let i=n-removed-1;available-=items[i].mass.to_f64()
+  if available<=average{break}
+  let next=CurveInput{weight:fee_prefix(items,i),interval:average/(available*bps),target:target}
+  if fee_time(next,1.0)<fee_time(c,1.0){c=next;removed+=1}else{break}
+ }
+ let .Ok(b)=review_fee_curve(c,args.minimum_fee_per_kg.to_f64()/1000.0) else{return .Err(.Domain)}
+ .Ok(FeeEstimateReview{scope:scope,row:row,root:vb(root),count:n,total_mass:mass,network_mass_per_second:args.bps*args.block_mass,
+ average_mass:average,total_weight:total,reduced_weight:c.weight,inclusion_interval:c.interval,removed_outliers:removed,
+ priority:b[0],normal:[b[1],b[2]],low:[b[3]],current_admission:false})
+}
+priv fn fee_apply_ops(ops:[FeeWindowOp],args:FeeReviewArgs)->Result<(Vec<PriorityKey>,f64),FeeReviewError>{
+ if !fee_args_ok(args)||ops.len()>256{return .Err(.Bounds)}
+ let v:Vec<PriorityKey>=[];let avg:f64=2036.0
+ for op in ops{
+  match op{
+   .Insert(k)=>{
+    if k.mass==0||k.mass>args.block_mass||k.fee>1000000000000000000u64||v.len()>=64{return .Err(.Bounds)}
+    for old in v{if old.id==k.id{return .Err(.Duplicate)}}
+    v.push(k);avg=avg*0.99999+k.mass.to_f64()*(1.0-0.99999)
+   },
+   .Remove(id)=>{
+    let at:Option<u64>=for i in 0..v.len(){if v[i].id==id{break .Some(i)}}else{.None}
+    let .Some(i)=at else{return .Err(.Missing)}
+    let _=try {v.remove(i)?} catch {std.NotFound{..}=>return .Err(.Missing)}
+   }
+  }
+ }
+ .Ok((move v,avg))
+}
+// Synthetic caller controls can only receive Control results.
+pub fn review_control_fee_window(ops:[FeeWindowOp],args:FeeReviewArgs)->Result<FeeEstimateReview,FeeReviewError>{
+ let (v,a)=match fee_apply_ops(ops,args){.Ok(x)=>x,.Err(e)=>return .Err(e)}
+ fee_review_internal(v,a,args,.Control,.None,[])
+}
+// The exact Custom450 fixture configuration (one block/s, compute limit
+// 500000) with default current reference floor 100 sompi/gram. The order is
+// deliberately caller-defined replay from an empty frontier, not its actual
+// historical insertion history. All IDs must cover the sealed ready roster.
+pub fn review_archived_fee_window(f:ArchivePriority,order:[[u8;32]])->Result<FeeEstimateReview,FeeReviewError>{
+ if order.len()!=f.items.len()||order.len()>64{return .Err(.WrongRoster)}
+ let ops:Vec<FeeWindowOp>=[];let ids:Vec<[u8;32]>=[];let a=FeeReviewArgs{bps:1,block_mass:500000,minimum_fee_per_kg:100000}
+ for id in order{
+  if ids.contains(id){return .Err(.Duplicate)};ids.push(id)
+  let found:Option<PriorityKey>=for item in f.items{if item.key.id==id{break .Some(item.key)}}else{.None}
+  let .Some(k)=found else{return .Err(.WrongRoster)}
+  ops.push(.Insert(k))
+ }
+ let .Ok((v,avg))=fee_apply_ops(ops,a) else{return .Err(.Domain)}
+ fee_review_internal(v,avg,a,.Archived,.Some(f.row),f.root)
+}
+
+// Offline protobuf message content only. This is not a current RPC endpoint.
+// Keep it with the archival root and explicit scope; never publish as live
+// fees or call the actual template-building verbose manager path.
+pub struct ArchivedFeePayload{pub report:FeeEstimateReview,pub rpc_message:Vec<u8>}
+priv fn fee_wire_double(mut out:Vec<u8>,tag:u8,x:f64){
+ if x==0.0{return}
+ out.push(tag);let b=std.f64.to_bits(x)
+ for i in 0u64..8{out.push(((b>>(8*i))&255u64).to_u8())}
+}
+priv fn fee_wire_bucket(mut out:Vec<u8>,tag:u8,b:FeeBucket){
+ let v:Vec<u8>=[];fee_wire_double(mut v,9,b.feerate);fee_wire_double(mut v,17,b.seconds)
+ out.push(tag);out.push(v.len().to_u8());for x in v{out.push(x)}
+}
+priv fn fee_wire_message(r:FeeEstimateReview)->Vec<u8>{
+ let v:Vec<u8>=[]
+ fee_wire_bucket(mut v,10,r.priority)
+ for x in r.normal{fee_wire_bucket(mut v,18,x)}
+ for x in r.low{fee_wire_bucket(mut v,26,x)}
+ // Four buckets have at most 80 bytes total: single-byte length.
+ let out:Vec<u8>=[10,v.len().to_u8()];for x in v{out.push(x)};move out
+}
+pub fn review_archived_fee_payload(f:ArchivePriority,order:[[u8;32]])->Result<ArchivedFeePayload,FeeReviewError>{
+ let r=match review_archived_fee_window(f,order){.Ok(x)=>x,.Err(e)=>return .Err(e)}
+ let b=fee_wire_message(r);.Ok(ArchivedFeePayload{report:move r,rpc_message:move b})
+}

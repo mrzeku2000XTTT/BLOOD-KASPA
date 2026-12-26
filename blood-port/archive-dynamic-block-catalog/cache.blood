@@ -1,0 +1,103 @@
+// Private archive metadata cache only. No authoritative pointer is written;
+// one immutable manifest per already committed joint generation.
+namespace kaspa.dynamic_store
+priv fn meta_dir(dir:str)->Result<str,Error> needs {std.sys.Fs}{
+ if dir.len()<22||dir.len()>1800||dir.byte(0)!=47{return .Err(.Path)}
+ let p=std.path.OsPath.from_str(dir);if p.has_nul(){return .Err(.Path)};let .Some(leaf)=p.file_name() else{return .Err(.Path)}
+ let .Ok(s)=try std.path.OsPath.from_bytes(leaf).to_str() else{return .Err(.Path)}
+ let pre="block-catalog-lab-";if s.len()<=pre.len(){return .Err(.Path)}
+ for i in 0..pre.len(){if s.byte(i)!=pre.byte(i){return .Err(.Path)}}
+ let .Ok(actual)=try std.sys.Fs.resolve(dir) else{return .Err(.Path)};let .Ok(st)=try std.sys.Fs.lstat(dir) else{return .Err(.Path)}
+ if actual!=dir||!(st.kind is .Dir){return .Err(.Path)};.Ok(std.path.join(dir,"catalog"))
+}
+priv fn meta_exists(f:str)->Result<bool,Error> needs {std.sys.Fs}{
+ let z=try std.sys.Fs.lstat(f);if z is .Ok{return .Ok(true)};if z is .Err(e){if e.kind is .NotFound{return .Ok(false)}};.Err(.Path)
+}
+priv fn meta_write(f:str,b:[u8])->Result<(),Error> needs {std.sys.Fs}{
+ if meta_exists(f)?{if read(f,b.len())?!=b{return .Err(.Existing)};return .Ok(())}
+ if (try std.sys.Fs.write_durable(f,cp(b),std.os.SyncMode.Stable)) is .Err{return .Err(.CommitUnknown)}
+ if read(f,b.len())?!=b{return .Err(.CommitUnknown)};.Ok(())
+}
+priv fn meta_load_page(prefix:str,p:MetaPlan,i:u64)->Result<Vec<BlockMetadata>,Error> needs {std.sys.Fs}{
+ if i>=META_PAGES{return .Err(.Bounds)}
+ let e=p.report.pages[i];let .Some(f)=path(prefix,"metadata-page-",e.digest) else{return .Err(.Path)}
+ let b=read(f,e.length)?;if b.len()!=e.length||sha(b)!=e.digest||b!=p.pages[i].bytes{return .Err(.Corrupt)}
+ let .Some(rows)=meta_parse_page(i,b) else{return .Err(.Corrupt)};if rows.len()!=e.count{return .Err(.Identity)};.Ok(move rows)
+}
+priv fn meta_saved(prefix:str,p:MetaPlan)->Result<(),Error> needs {std.sys.Fs}{
+ let .Some(f)=path(prefix,"metadata-manifest-",p.report.joint) else{return .Err(.Path)}
+ let b=read(f,META_MANIFEST_BYTES)?
+ if b!=p.bytes||sha(b)!=p.report.digest||!meta_manifest_ok(b){return .Err(.Corrupt)}
+ .Ok(())
+}
+pub fn meta_cache_open(dir:str,p:MetaPlan)->Result<MetaView,Error> needs {std.sys.Fs}{
+ let prefix=meta_dir(dir)?;meta_guard(p)?;meta_saved(prefix,p)?
+ let n:u64=0;for i in 0..META_PAGES{let r=meta_load_page(prefix,p,i)?;n+=r.len()}
+ if n!=META_TOTAL{return .Err(.Identity)};meta_guard(p)?
+ .Ok(MetaView{prefix:move prefix,plan:p.clone()})
+}
+pub fn meta_cache_stage_one(dir:str,p:MetaPlan)->Result<MetaReport,Error> needs {std.sys.Fs}{
+ let prefix=meta_dir(dir)?;meta_guard(p)?
+ let .Some(m)=path(prefix,"metadata-manifest-",p.report.joint) else{return .Err(.Path)}
+ if meta_exists(m)?{return .Err(.Existing)}
+ let missing:Option<u64>=.None
+ // Verify ALL already-existing planned objects before any new write.
+ for i in 0..META_PAGES{
+  let e=p.report.pages[i];let .Some(f)=path(prefix,"metadata-page-",e.digest) else{return .Err(.Path)}
+  if meta_exists(f)?{let _=meta_load_page(prefix,p,i)?}else if missing.is_none(){missing=.Some(i)}
+ }
+ let .Some(i)=missing else{return .Err(.Existing)}
+ let .Some(f)=path(prefix,"metadata-page-",p.report.pages[i].digest) else{return .Err(.Path)}
+ meta_guard(p)?;meta_write(f,p.pages[i].bytes)?;let _=meta_load_page(prefix,p,i)?;meta_guard(p)?
+ .Ok(p.report.clone())
+}
+pub fn meta_cache_publish(dir:str,p:MetaPlan)->Result<MetaView,Error> needs {std.sys.Fs}{
+ let prefix=meta_dir(dir)?;meta_guard(p)?
+ let .Some(m)=path(prefix,"metadata-manifest-",p.report.joint) else{return .Err(.Path)}
+ if meta_exists(m)?{return meta_cache_open(dir,p)}
+ // Refuse pre-existing conflicting content before any new write.
+ for i in 0..META_PAGES{
+  let e=p.report.pages[i];let .Some(f)=path(prefix,"metadata-page-",e.digest) else{return .Err(.Path)}
+  if meta_exists(f)?{let _=meta_load_page(prefix,p,i)?}
+ }
+ for i in 0..META_PAGES{
+  let e=p.report.pages[i];let .Some(f)=path(prefix,"metadata-page-",e.digest) else{return .Err(.Path)}
+  meta_guard(p)?;meta_write(f,p.pages[i].bytes)?;let _=meta_load_page(prefix,p,i)?
+ }
+ meta_guard(p)?;meta_write(m,p.bytes)?;meta_cache_open(dir,p)
+}
+priv fn meta_view_guard(v:MetaView,pin:[u8])->Result<(),Error> needs {std.sys.Fs}{
+ if pin.len()!=32||pin!=v.plan.report.digest{return .Err(.Stale)}
+ meta_saved(v.prefix,v.plan)?;meta_guard(v.plan)
+}
+pub fn meta_view_report(v:MetaView,pin:[u8])->Result<MetaReport,Error> needs {std.sys.Fs}{meta_view_guard(v,pin)?;.Ok(v.plan.report.clone())}
+pub fn meta_view_check(v:MetaView,pin:[u8])->Result<(),Error> needs {std.sys.Fs}{meta_view_guard(v,pin)}
+priv fn meta_find(v:MetaView,id:[u8])->Result<Option<BlockMetadata>,Error> needs {std.sys.Fs}{
+ if id.len()!=32{return .Err(.Bounds)};let rows=meta_load_page(v.prefix,v.plan,(id[0]>>4).to_u64())?
+ for r in rows{if r.id==id{return .Ok(.Some(r.clone()))}};.Ok(.None)
+}
+pub fn meta_lookup(v:MetaView,pin:[u8],id:[u8])->Result<Option<BlockMetadata>,Error> needs {std.sys.Fs}{
+ meta_view_guard(v,pin)?;let r=meta_find(v,id)?
+ if r is .Some(x){let n=cold_reader_id(v.plan.reader,v.plan.report.joint,x.id)?;if n!=x.selected_height{return .Err(.Identity)}}
+ meta_view_guard(v,pin)?;.Ok(move r)
+}
+pub fn meta_height(v:MetaView,pin:[u8],n:u64)->Result<Option<BlockMetadata>,Error> needs {std.sys.Fs}{
+ meta_view_guard(v,pin)?;let id=cold_reader_height(v.plan.reader,v.plan.report.joint,n)?
+ let x:Option<BlockMetadata>=.None
+ if id is .Some(b){let r=meta_find(v,b)?;let .Some(z)=r else{return .Err(.Identity)};if z.selected_height!=.Some(n)||z.relative!=0{return .Err(.Identity)};x=.Some(move z)}
+ meta_view_guard(v,pin)?;.Ok(move x)
+}
+pub fn meta_page(v:MetaView,pin:[u8],offset:u64,limit:u64)->Result<MetaReadPage,Error> needs {std.sys.Fs}{
+ meta_view_guard(v,pin)?;let total=v.plan.report.total
+ if offset>total||limit==0||limit>META_QUERY_LIMIT{return .Err(.Bounds)}
+ let end=offset+(if limit>total-offset{total-offset}else{limit});let rows:Vec<BlockMetadata>=[];let n:u64=0
+ for i in 0..META_PAGES{
+  let count=v.plan.report.pages[i].count;let stop=n+count
+  if stop>offset&&n<end{
+   let a=meta_load_page(v.prefix,v.plan,i)?;let lo=if offset>n{offset-n}else{0u64};let hi=if end<stop{end-n}else{count}
+   for j in lo..hi{rows.push(a[j].clone())}
+  };n=stop
+ }
+ if rows.len()!=end-offset||n!=total{return .Err(.Corrupt)}
+ meta_view_guard(v,pin)?;.Ok(MetaReadPage{offset:offset,total:total,next:if end==total{.None}else{.Some(end)},rows:move rows})
+}

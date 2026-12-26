@@ -104,6 +104,7 @@ On every relevant assignment: map exact source feature and network-specific acti
 - Prepared, not scored: the row 691 block id appears once at index 233 in the staged before-image and the replay. The row 695 block id is absent from the before-image and appears once at index 234. Native 81/81. The VM still refuses that host test. This is not the append commit. See `../next-tn10-nonzero-append-image/README.md`.
 - Prepared, not scored: every staged shard row key is 34 bytes, starts with byte 27, and its next byte selects that shard when shifted right by 2. Native 81/81. The VM still refuses that host test. This is not the append commit. See `../next-tn10-nonzero-append-image/README.md`.
 - Prepared, not scored: every staged shard value is 28 bytes longer than the script length stored at byte 10. Its coinbase flag is 0 or 1, and its last byte is 0. Native 81/81. The VM still refuses that host test. This is not the append commit and not the forward diff pin. See `../next-tn10-nonzero-append-image/README.md`.
+- Prepared, not scored: every staged shard image lists its keys in strictly increasing bytewise order. Native 81/81. The VM still refuses that host test. This is not the append commit. See `../next-tn10-nonzero-append-image/README.md`.
 - Main remains owner-controlled. No real funds or mainnet testing without separate scope.
 
 This register does not change the protocol or assign completion to Rust-backed wrappers. Read it alongside `../NORTH_STAR.md`.

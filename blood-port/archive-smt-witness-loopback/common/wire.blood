@@ -1,0 +1,160 @@
+// Bounded one-lane original archived p206 SMT response transport.
+// The producer reads reconstructed original witness bytes; consumer
+// receives them incrementally through actual KIP21 wire/crypto core.
+namespace kaspa.archive_smt_wire
+pub const LIMIT:u64=262144
+pub const MAX_SOURCE:u64=4194304
+pub const PATH:str="/protowire.P2P/MessageStream"
+pub const CHALLENGE:u64=316
+@derive(Copy,Eq) pub enum Error{Pin,Source,Point,Proof,Wire,Crypto,Order,Clock,Bounds,Terminal}
+@derive(Copy,Eq) pub enum Phase{Metadata,Lane,Done,Failed}
+priv fn cp(v:[u8])->Vec<u8>{let b:Vec<u8>=[];b.push_bytes(v);b}
+priv fn sha(v:[u8])->Vec<u8>{cp(std.crypto.sha256(v))}
+priv fn le(mut b:Vec<u8>,x:u64){for j in 0..8{b.push(((x>>(8*j))&255).to_u8())}}
+priv fn uint(v:[u8],p:u64)->Option<u64>{if p>v.len()||v.len()-p<8{return .None};let n:u64=0;for j in 0..8{n|=v[p+j].to_u64()<<(8*j)};.Some(n)}
+pub fn encode(e:kaspa.peerstream.Envelope)->Option<Vec<u8>>{kaspa.peerstream.encode_envelope(e,LIMIT)}
+pub fn decode(v:[u8])->Option<kaspa.peerstream.Envelope>{kaspa.peerstream.decode_envelope(v,LIMIT)}
+priv fn split(data:[u8],magic:[u8],count:u64)->Option<Vec<Vec<u8>>>{
+    if data.len()<16||data.len()>MAX_SOURCE||data[0..8]!=magic||uint(data,8)!=.Some(count){return .None}
+    let frames:Vec<Vec<u8>>=[];let p:u64=16
+    for _ in 0..count{
+        let n=uint(data,p)?;p+=8
+        if n==0||n>LIMIT||p>data.len()||n>data.len()-p{return .None}
+        frames.push(cp(data[p..p+n]));p+=n
+    }
+    if p!=data.len(){return .None};.Some(frames)
+}
+priv fn prior_digest(proof:[Vec<u8>],utxo:[Vec<u8>])->Option<Vec<u8>>{
+    if proof.len()!=256||utxo.len()!=2{return .None}
+    let b=cp(b"KBSMTPC1");le(mut b,258)
+    for group in [proof,utxo]{for f in group{if f.len()==0||f.len()>LIMIT||b.len()+8+f.len()>MAX_SOURCE{return .None};le(mut b,f.len());b.push_bytes(f)}}
+    .Some(sha(b))
+}
+pub struct PreparedReport{
+ pub source:Vec<u8>,pub prior_source:Vec<u8>,pub point:Vec<u8>,pub parent:Vec<u8>,pub shortcut:Vec<u8>,pub point_sequence:Vec<u8>,
+ pub compact_wire:Vec<u8>,pub chain_digest:Vec<u8>,pub expected_root:Vec<u8>,pub expected_smt_pin:Vec<u8>
+}
+pub struct Prepared{
+ priv source:kaspa.scalable_proof.Source,priv desc:kaspa.scalable_proof.ArchiveDescriptor,priv compact:kaspa.scalable_proof.CompactReview,
+ priv anchor:kaspa.scalable_proof.ArchiveSmtTransportAnchor,priv data:Vec<u8>,priv utxo:Vec<Vec<u8>>,priv report:PreparedReport
+}
+pub fn prepared_report(p:Prepared)->PreparedReport{p.report.clone()}
+pub fn prepare_delivered(data:[u8],proof:[Vec<u8>],utxo:[Vec<u8>])->Result<Prepared,Error>{
+    if data.len()>MAX_SOURCE||sha(data)!=source_pin()||prior_digest(proof,utxo)!=.Some(prior_source_pin()){return .Err(.Pin)}
+    let .Ok(s)=kaspa.scalable_proof.open_archive(data,source_pin()) else{return .Err(.Source)}
+    let .Ok(d)=kaspa.scalable_proof.build_archive_descriptor(s,206,657,.None) else{return .Err(.Proof)}
+    let .Ok(c)=kaspa.scalable_proof.receive_archive_compact_wire(s,d,proof,91,compact_wire_pin()) else{return .Err(.Proof)}
+    let .Ok(a)=kaspa.scalable_proof.prepare_archive_smt_transport_anchor(s,d,c,data) else{return .Err(.Source)}
+    let ar=kaspa.scalable_proof.archive_smt_transport_report(a)
+    if ar.source!=source_pin()||ar.point!=point()||ar.parent!=parent()||ar.shortcut!=shortcut()||ar.point_sequence!=sequence()||
+        ar.compact_wire!=compact_wire_pin()||ar.chain_digest!=selected_chain_digest()||ar.chain_links!=66||
+        ar.compact_shortcut_present||!ar.full_original_history_required||ar.current_authority{return .Err(.Source)}
+    let u:Vec<Vec<u8>>=[];for f in utxo{u.push(f.clone())}
+    .Ok(Prepared{source:move s,desc:move d,compact:move c,anchor:move a,data:cp(data),utxo:move u,
+        report:PreparedReport{source:source_pin(),prior_source:prior_source_pin(),point:point(),parent:parent(),shortcut:shortcut(),
+            point_sequence:sequence(),compact_wire:compact_wire_pin(),chain_digest:selected_chain_digest(),expected_root:smt_root(),expected_smt_pin:smt_wire_pin()}})
+}
+pub fn prepare(data:[u8],prior:[u8])->Result<Prepared,Error>{
+    if prior.len()>MAX_SOURCE||sha(prior)!=prior_source_pin(){return .Err(.Pin)}
+    let .Some(f)=split(prior,b"KBSMTPC1",258) else{return .Err(.Bounds)}
+    let proof:Vec<Vec<u8>>=[];let utxo:Vec<Vec<u8>>=[]
+    for i in 0..256{proof.push(f[i].clone())};for i in 256..258{utxo.push(f[i].clone())}
+    prepare_delivered(data,proof,utxo)
+}
+pub struct ReceiptReport{
+ pub source:Vec<u8>,pub point:Vec<u8>,pub parent:Vec<u8>,pub shortcut:Vec<u8>,pub point_sequence:Vec<u8>,pub root:Vec<u8>,
+ pub compact_wire:Vec<u8>,pub smt_wire:Vec<u8>,pub snapshot_pin:Vec<u8>,pub transcript:Vec<u8>,pub chain_digest:Vec<u8>,
+ pub lanes:u64,pub samples:u64,pub chunks:u64,pub acks:u64,pub frames:u64,pub utxo_rows:u64,
+ pub received_crypto_checked:bool,pub original_reconstructed_payload:bool,pub historical_peer_capture:bool,pub current_admission:bool
+}
+pub struct Review{priv report:ReceiptReport,priv state:kaspa.scalable_proof.ReceivedSmt,priv frames:Vec<Vec<u8>>}
+pub fn report(r:Review)->ReceiptReport{r.report.clone()}
+pub fn review_frames(r:Review)->Vec<Vec<u8>>{r.frames.clone()}
+pub fn state_review(r:Review)->kaspa.scalable_proof.ReceivedSmt{r.state.clone()}
+pub struct Consumer{
+ priv p:Prepared,priv phase:Phase,priv last:u64,priv session:kaspa.kip21_smt.Session,priv frames:Vec<Vec<u8>>,
+ priv transcript:Vec<u8>,priv review:Option<Review>,priv failure:Option<kaspa.kip21_smt.Error>
+}
+pub struct Started{pub state:Consumer,pub request:kaspa.peerstream.Envelope}
+priv fn record(mut b:Vec<u8>,recv:bool,raw:[u8]){
+    b.push(if recv{1u8}else{0u8});le(mut b,raw.len());b.push_bytes(sha(raw))
+}
+pub fn start(p:Prepared,now:u64)->Result<Started,Error>{
+    let a=kaspa.scalable_proof.archive_smt_transport_anchor(p.anchor)
+    let .Ok(q)=kaspa.kip21_smt.start(a,now) else{return .Err(.Source)}
+    let .Some(raw)=encode(q.request) else{return .Err(.Wire)}
+    if raw!=expected_request(){return .Err(.Point)}
+    let b=cp(b"KBASMTW1");b.push_bytes(source_pin());b.push_bytes(prior_source_pin());b.push_bytes(point());le(mut b,3);record(mut b,false,raw)
+    .Ok(Started{state:Consumer{p:p.clone(),phase:.Metadata,last:now,session:q.state.clone(),frames:[],transcript:move b,review:.None,failure:.None},request:q.request.clone()})
+}
+pub fn phase(s:Consumer)->Phase{s.phase}
+pub fn review(s:Consumer)->Option<Review>{s.review.clone()}
+pub fn crypto_failure(s:Consumer)->Option<kaspa.kip21_smt.Error>{s.failure}
+priv fn refuse(mut s:Consumer,e:Error)->Result<Option<kaspa.peerstream.Envelope>,Error>{
+    s.phase=.Failed;s.frames=[];s.review=.None;.Err(e)
+}
+pub fn consume(mut s:Consumer,raw:[u8],now:u64)->Result<Option<kaspa.peerstream.Envelope>,Error>{
+    if s.phase==.Done||s.phase==.Failed{return refuse(mut s,.Terminal)}
+    if now<s.last||now-s.last>=120000{return refuse(mut s,.Clock)};s.last=now
+    if raw.len()==0||raw.len()>LIMIT||s.frames.len()>=2{return refuse(mut s,.Bounds)}
+    let .Some(e)=decode(raw) else{return refuse(mut s,.Wire)}
+    if e.request_id!=0||e.response_id!=0||encode(e)!=.Some(cp(raw)){return refuse(mut s,.Wire)}
+    if (s.phase==.Metadata&&e.payload_field!=60)||(s.phase==.Lane&&e.payload_field!=61){return refuse(mut s,.Order)}
+    let t=s.session.clone();let q=kaspa.kip21_smt.receive(mut t,e,now);s.session=move t
+    // Check authentic cryptography BEFORE independent byte digest; a
+    // malicious changed lane is a live crypto rejection, not just a pin.
+    let .Ok(v)=q else{
+        let .Err(f)=q else{return refuse(mut s,.Wire)}
+        s.failure=.Some(f);return refuse(mut s,.Crypto)
+    }
+    s.frames.push(cp(raw));record(mut s.transcript,true,raw)
+    if s.phase==.Metadata{
+        if !(v is .Metadata){return refuse(mut s,.Order)};s.phase=.Lane;return .Ok(.None)
+    }
+    if !(v is .Complete)||s.frames.len()!=2{return refuse(mut s,.Order)}
+    let .Some(sm)=kaspa.kip21_smt.review(s.session) else{return refuse(mut s,.Crypto)}
+    if kaspa.kip21_smt.review_point(sm)!=point()||kaspa.kip21_smt.review_seq(sm)!=sequence()||kaspa.kip21_smt.review_root(sm)!=smt_root()||
+        kaspa.kip21_smt.review_lanes(sm)!=1||kaspa.kip21_smt.review_samples(sm)!=1||kaspa.kip21_smt.review_chunks(sm)!=1||
+        kaspa.kip21_smt.review_acks(sm)!=0||kaspa.kip21_smt.import_allowed(sm){return refuse(mut s,.Crypto)}
+    if sha(s.transcript)!=transcript_pin(){return refuse(mut s,.Pin)}
+    let pp=s.p
+    let .Ok(z)=kaspa.scalable_proof.review_received_compact_smt(pp.source,pp.desc,pp.compact,pp.data,pp.utxo,s.frames,smt_wire_pin()) else{return refuse(mut s,.Crypto)}
+    let r=kaspa.scalable_proof.received_smt_report(z)
+    if r.smt_root!=smt_root()||r.prior_snapshot_pin!=exact_prior_archive_snapshot_pin()||r.utxo_rows!=198||
+        r.utxo_wire_pin!=utxo_wire_pin()||r.smt_wire_pin!=smt_wire_pin()||!r.shortcut_selected_history_verified||
+        !r.root_and_sequence_crypto_verified||r.compact_shortcut_present||r.current_context_authenticated||r.import_allowed{return refuse(mut s,.Crypto)}
+    s.review=.Some(Review{state:move z,frames:s.frames.clone(),report:ReceiptReport{source:source_pin(),point:point(),parent:parent(),shortcut:shortcut(),
+        point_sequence:sequence(),root:smt_root(),compact_wire:compact_wire_pin(),smt_wire:smt_wire_pin(),
+        snapshot_pin:exact_prior_archive_snapshot_pin(),transcript:transcript_pin(),chain_digest:selected_chain_digest(),
+        lanes:1,samples:1,chunks:1,acks:0,frames:2,utxo_rows:198,received_crypto_checked:true,
+        original_reconstructed_payload:true,historical_peer_capture:false,current_admission:false}})
+    s.phase=.Done;.Ok(.None)
+}
+pub struct Producer{priv frames:Vec<Vec<u8>>,priv negative:Vec<u8>,priv done:bool}
+pub fn new_server(p:Prepared,fixture:[u8])->Result<Producer,Error>{
+    if fixture.len()>MAX_SOURCE||sha(fixture)!=producer_pin(){return .Err(.Pin)}
+    let .Some(v)=split(fixture,b"KBSMTS01",3) else{return .Err(.Bounds)}
+    let .Ok(st)=start(p,0) else{return .Err(.Source)}
+    let s=st.state.clone()
+    for i in 0..2{if consume(mut s,v[i],i+1).is_err(){return .Err(.Crypto)}}
+    if review(s).is_none(){return .Err(.Crypto)}
+    .Ok(Producer{frames:[v[0].clone(),v[1].clone()],negative:v[2].clone(),done:false})
+}
+pub fn serve_request(mut p:Producer,m:kaspa.peerstream.Envelope)->Result<Vec<Vec<u8>>,Error>{
+    if p.done{return .Err(.Terminal)}
+    if encode(m)!=.Some(expected_request()){return .Err(.Point)}
+    p.done=true;.Ok(p.frames.clone())
+}
+pub fn server_done(p:Producer)->bool{p.done}
+// Explicit test-only negative fixture, never part of positive producer
+// response or authority. Actual tamper role uses it to exercise crypto.
+pub fn negative_lane_fixture(p:Producer)->Vec<u8>{p.negative.clone()}
+priv fn net()->Vec<u8>{cp(b"kaspa-devnet-archive-smt-lab")}
+priv fn agent(server:bool)->Vec<u8>{if server{cp(b"/BloodArchiveSmtServer:0.0.22/")}else{cp(b"/BloodArchiveSmtClient:0.0.22/")}}
+priv fn peer_id(server:bool)->Vec<u8>{Vec.filled(16,if server{223u8}else{13u8})}
+pub fn version(p:u32,server:bool,wall:i64)->Option<Vec<u8>>{
+    if p!=11{return .None}
+    kaspa.peerhandshake.encode_version(kaspa.peerhandshake.VersionInfo{protocol_version:p,services:0,timestamp_bits:std.i64.cast_unsigned(wall),address:.None,peer_id:peer_id(server),user_agent:agent(server),disable_relay_tx:true,subnetwork_id:.None,network:net()})
+}
+pub fn gate(v:kaspa.peerhandshake.VersionInfo,server:bool,p:u32)->bool{p==11&&v.protocol_version==p&&v.services==0&&v.address.is_none()&&v.subnetwork_id.is_none()&&v.disable_relay_tx&&v.peer_id==peer_id(server)&&v.user_agent==agent(server)&&v.network==net()}
+pub fn ping(pong:bool,n:u64)->Vec<u8>{kaspa.p2pcodec.encode_keepalive(kaspa.p2pcodec.Keepalive{pong:pong,nonce:n})}

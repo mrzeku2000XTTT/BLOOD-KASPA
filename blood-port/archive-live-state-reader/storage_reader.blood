@@ -1,0 +1,74 @@
+// Read-only view over exact physical archived IBD state. The opaque range
+// comes only from the existing full verified archival proof, and the
+// verified actual disk root is checked before any key is exposed.
+namespace kaspa.archive_shards
+pub const MAX_READ_PAGE:u64=128
+pub struct IbdReader{priv active:Active,priv status:IbdStatus,priv keys:Vec<Vec<Vec<u8>>>,priv offsets:Vec<u64>}
+pub struct IbdReadPage{pub generation:Vec<u8>,pub offset:u64,pub total:u64,pub next:Option<u64>,pub rows:Vec<kaspa.utxostate.Record>}
+pub fn open_ibd_reader(prefix:str,r:IbdRange,expected_generation:[u8])->Result<IbdReader,Error> needs {std.sys.Fs}{
+ if expected_generation.len()!=32||expected_generation==zero(){return .Err(.Identity)}
+ // Only actual active high checkpoint from prior complete archive IBD.
+ let a=reopen(prefix,r.high)?
+ let s=ibd_disk_status(r,a,1)?
+ if s.digest!=expected_generation{return .Err(.Stale)}
+ if s.marker.scope!=3||s.marker.row!=320||s.marker.revision!=1||s.canonical_rows!=422||s.verified_disk_root!=s.marker.root||
+    !s.archival_only||s.current_admission_allowed||s.active_current_state_write_allowed{return .Err(.Authority)}
+ // Existing proof already bound every complete physical value. Retain only
+ // sorted keys and 17 ordinal prefix offsets, not a second value table.
+ let keys:Vec<Vec<Vec<u8>>>=[]
+ let offsets:Vec<u64>=[0]
+ let n:u64=0
+ for i in 0..SHARDS{
+  let w=r.high.groups[i];let q:Vec<Vec<u8>>=[]
+  if kaspa.persist.count(a.states[i])!=w.len(){return .Err(.Corrupt)}
+  for k in w{
+   if k.key.len()<34||k.key[0]!=27||(k.key[1]>>4).to_u64()!=i{return .Err(.Row)}
+   q.push(k.key.clone());n+=1
+  }
+  keys.push(move q);offsets.push(n)
+ }
+ if keys.len()!=SHARDS||offsets.len()!=SHARDS+1||n!=s.canonical_rows{return .Err(.Identity)}
+ .Ok(IbdReader{active:move a,status:move s,keys:move keys,offsets:move offsets})
+}
+pub fn ibd_reader_status(v:IbdReader)->IbdStatus{v.status.clone()}
+priv fn reader_generation(v:IbdReader,d:[u8])->bool{d.len()==32&&d==v.status.digest&&d==active_digest(v.active)}
+pub fn ibd_reader_still_active(prefix:str,v:IbdReader)->Result<(),Error> needs {std.sys.Fs}{
+ let .Some(f)=pointer(prefix) else{return .Err(.Path)}
+ let b=read(f,MANIFEST_LEN)?
+ if b!=v.active.bytes||sha(b)!=v.status.digest{return .Err(.Stale)};.Ok(())
+}
+priv fn reader_value(v:IbdReader,slot:u64,k:[u8])->Result<Option<kaspa.utxostate.Record>,Error>{
+ if slot>=SHARDS||k.len()<34||k[0]!=27||(k[1]>>4).to_u64()!=slot{return .Err(.Row)}
+ let .Some(value)=kaspa.persist.get(v.active.states[slot],k) else{return .Ok(.None)}
+ let .Some(row)=logical(kaspa.persist.Row{key:cp(k),value:move value}) else{return .Err(.Corrupt)}
+ .Ok(.Some(move row))
+}
+pub fn ibd_reader_lookup(v:IbdReader,generation:[u8],id:[u8],index:u32)->Result<Option<kaspa.utxostate.Record>,Error>{
+ if !reader_generation(v,generation){return .Err(.Stale)}
+ if id.len()!=32{return .Err(.Bounds)}
+ let .Some(k)=kaspa.utxokey.encode_key(id,index) else{return .Err(.Row)}
+ let physical:Vec<u8>=[27];put(mut physical,k)
+ let out=reader_value(v,(id[0]>>4).to_u64(),physical)?
+ if out is .Some(r){if r.tx_id!=id||r.index!=index{return .Err(.Identity)}}
+ .Ok(move out)
+}
+pub fn ibd_reader_page(v:IbdReader,generation:[u8],offset:u64,limit:u64)->Result<IbdReadPage,Error>{
+ if !reader_generation(v,generation){return .Err(.Stale)}
+ let total=v.status.canonical_rows
+ if offset>total||limit==0||limit>MAX_READ_PAGE{return .Err(.Bounds)}
+ let end=if limit>total-offset{total}else{offset+limit}
+ let rows:Vec<kaspa.utxostate.Record>=[]
+ let slot:u64=0
+ // Ordinal shard offsets permit direct entry without walking old records.
+ while slot<SHARDS&&v.offsets[slot+1]<=offset{slot+=1}
+ for i in offset..end{
+  while slot<SHARDS&&v.offsets[slot+1]<=i{slot+=1}
+  if slot>=SHARDS||i<v.offsets[slot]{return .Err(.Identity)}
+  let at=i-v.offsets[slot]
+  if at>=v.keys[slot].len(){return .Err(.Identity)}
+  let .Some(r)=reader_value(v,slot,v.keys[slot][at])? else{return .Err(.Corrupt)}
+  rows.push(move r)
+ }
+ if rows.len()!=end-offset{return .Err(.Corrupt)}
+ .Ok(IbdReadPage{generation:v.status.digest.clone(),offset:offset,total:total,next:if end==total{.None}else{.Some(end)},rows:move rows})
+}

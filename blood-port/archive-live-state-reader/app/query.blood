@@ -1,0 +1,98 @@
+// One bounded local batch against a pointer-bound immutable archive view.
+// No Net cap, no writer, no current/spendability endpoint.
+namespace kaspa.archive_live_state_reader
+pub const MAX_TAPE:u64=2048
+pub const MAX_QUERIES:u64=32
+pub const MAX_PAGE_TOTAL:u64=1024
+priv enum Query{Status,Lookup(Vec<u8>,u32),Page(u64,u64)}
+priv struct Batch{proof:Vec<u8>,generation:Vec<u8>,queries:Vec<Query>}
+priv fn cp(a:[u8])->Vec<u8>{let b:Vec<u8>=[];b.push_bytes(a);move b}
+priv fn get(a:[u8],p:u64,n:u64)->u64{let x:u64=0;for i in 0..n{x|=a[p+i].to_u64()<<(8*i)};x}
+priv fn parse(a:[u8])->Option<Batch>{
+ if a.len()<75||a.len()>MAX_TAPE||a[0..8]!=b"KBAQR001"{return .None}
+ let n=get(a,72,2);if n==0||n>MAX_QUERIES||a[8..40]==Vec.filled(32,0u8)||a[40..72]==Vec.filled(32,0u8){return .None}
+ let i:u64=74;let total:u64=0;let qs:Vec<Query>=[]
+ for _ in 0..n{
+  if i>=a.len(){return .None};let kind=a[i];i+=1
+  if kind==1{qs.push(.Status)}else if kind==2{
+   if a.len()-i<36{return .None};qs.push(.Lookup(cp(a[i..i+32]),get(a,i+32,4).to_u32()));i+=36
+  }else if kind==3{
+   if a.len()-i<6{return .None};let off=get(a,i,4);let limit=get(a,i+4,2);i+=6
+   if limit==0||limit>kaspa.archive_shards.MAX_READ_PAGE||limit>MAX_PAGE_TOTAL-total{return .None}
+   total+=limit;qs.push(.Page(off,limit))
+  }else{return .None}
+ }
+ if i!=a.len(){return .None}
+ .Some(Batch{proof:cp(a[8..40]),generation:cp(a[40..72]),queries:move qs})
+}
+priv fn hex(b:[u8])->str{let s=std.text.Builder.new();for x in b{s.push_hex(x.to_u64(),2,.Lower)};s.finish()}
+priv fn q(b:[u8])->str{"\"${hex(b)}\""}
+priv fn unhex(a:[u8])->Option<Vec<u8>>{
+ if a.len()!=64{return .None};let b:Vec<u8>=[]
+ for i in 0..32{
+  let x=a[i*2];let y=a[i*2+1];if !(x>=48&&x<=57||x>=97&&x<=102)||!(y>=48&&y<=57||y>=97&&y<=102){return .None}
+  b.push(((if x<=57{x-48}else{x-87})<<4)|(if y<=57{y-48}else{y-87}))
+ };.Some(move b)
+}
+priv fn pin(s:[u8])->Vec<u8>{unhex(s) ?? []}
+priv fn row_json(r:kaspa.utxostate.Record)->str{
+ let covenant=if r.covenant_id is .Some(c){q(c)}else{"null"}
+ "{\"transactionId\":${q(r.tx_id)},\"index\":${r.index},\"amountSompi\":${r.amount},\"scriptVersion\":${r.script_version},\"script\":${q(r.script)},\"daaScore\":${r.daa_score},\"coinbase\":${r.coinbase},\"covenantId\":${covenant}}"
+}
+priv fn context(s:kaspa.archive_complete.ArchiveReadStatus)->str{
+ let r=s.proof;let a=s.state;let m=a.marker
+ "\"identity\":${q(r.identity)},\"proofGeneration\":${q(r.proof_generation)},\"stateGeneration\":${q(a.digest)},\"row\":${m.row},\"revision\":${m.revision},\"blockId\":${q(m.id)},\"root\":${q(m.root)},\"sequence\":${q(m.sequence)},\"totalRows\":${a.canonical_rows},\"archivalOnly\":true,\"currentAdmissionAllowed\":false,\"currentSpendabilityKnown\":false"
+}
+priv fn status_json(s:kaspa.archive_complete.ArchiveReadStatus)->str{
+ let x=context(s)
+ "{\"kind\":\"status\",${x},\"bodyReceipt\":${q(s.proof.body_receipt)},\"wholePin\":${q(s.proof.whole_pin)},\"checkpointPin\":${q(s.state.checkpoint_pin)}}"
+}
+priv fn lookup_json(s:kaspa.archive_complete.ArchiveReadStatus,id:[u8],index:u32,r:Option<kaspa.utxostate.Record>)->str{
+ let x=context(s);let v=if r is .Some(z){row_json(z)}else{"null"}
+ "{\"kind\":\"lookup\",${x},\"requestedTransactionId\":${q(id)},\"requestedIndex\":${index},\"entry\":${v}}"
+}
+priv fn page_json(s:kaspa.archive_complete.ArchiveReadStatus,p:kaspa.archive_shards.IbdReadPage)->str{
+ let x=context(s);let next=if p.next is .Some(n){"${n}"}else{"null"}
+ let rows=""
+ for i in 0..p.rows.len(){if i>0{rows="${rows},"};rows="${rows}${row_json(p.rows[i])}"}
+ "{\"kind\":\"page\",${x},\"offset\":${p.offset},\"returned\":${p.rows.len()},\"nextOffset\":${next},\"entries\":[${rows}]}"
+}
+priv fn file(p:str,n:u64)->Option<Vec<u8>> needs {std.sys.Fs}{
+ let .Ok(v)=try std.sys.Fs.read_regular_bounded_nofollow(p,n) else{return .None};.Some(cp(v.view_of()))
+}
+priv fn err(s:str)->u8 needs {std.sys.Stdio}{std.sys.Stdio.eprintln(s);2}
+priv fn run()->u8 needs {std.sys.Fs,std.sys.Env,std.sys.Stdio}{
+ if std.sys.Env.arg(0)!=.Some("query"){return 3}
+ let .Some(pp)=std.sys.Env.arg(1) else{return 3};let .Some(sp)=std.sys.Env.arg(2) else{return 3}
+ let .Some(source)=std.sys.Env.arg(3) else{return 3};let .Some(plan)=std.sys.Env.arg(4) else{return 3}
+ let .Some(local)=std.sys.Env.arg(5) else{return 3};let .Some(whole)=std.sys.Env.arg(6) else{return 3};let .Some(wp)=std.sys.Env.arg(7) else{return 3}
+ let .Some(qfile)=std.sys.Env.arg(8) else{return 3}
+ if pp==sp||pp.len()==0||sp.len()==0||std.sys.Env.arg(9)!=.Some("--archive-skip-pow-only")||std.sys.Env.arg(10).is_some(){return 3}
+ let .Some(qraw)=file(qfile,MAX_TAPE) else{return 3};let .Some(batch)=parse(qraw) else{return err("Query")}
+ let .Some(a)=file(source,4194304) else{return 3};let .Some(b)=file(plan,4194304) else{return 3};let .Some(c)=file(local,4194304) else{return 3};let .Some(wire)=file(whole,4194304) else{return 3}
+ let .Some(expected)=unhex(std.bytes.of_str(wp)) else{return 3}
+ let .Ok(w)=kaspa.archive_complete.open_whole(wire,expected) else{return err("Whole")}
+ let .Ok(anchor)=kaspa.archive_bundle_durable.open_anchor(a,b,pin(b"27a1673fe21f4bb2a01d1c04745a28d48737b0291a0ce3f47992eadd532c70a2"),pin(b"cd6a44347d63219116400a211b8c09119bdd65a4817c41e1e63fa53188a31928")) else{return err("Anchor")}
+ let .Ok(view)=kaspa.archive_bundle_durable.reopen(pp,anchor) else{return err("Bundle")}
+ let s=kaspa.archive_bundle_durable.report(view)
+ if !s.pointer_bound||s.phase!=3||s.digest!=batch.proof{return err("ProofGeneration")}
+ let .Ok(join)=kaspa.archive_complete.bind_whole(a,view,c,w) else{return err("History")}
+ let .Ok(reader)=kaspa.archive_complete.open_archive_reader(sp,join,batch.proof,batch.generation) else{return err("StateGeneration")}
+ let status=kaspa.archive_complete.archive_reader_status(reader)
+ let output:Vec<str>=[]
+ for query in batch.queries{
+  match query{
+   .Status=>output.push(status_json(status)),
+   .Lookup(id,index)=>{let .Ok(r)=kaspa.archive_complete.archive_reader_lookup(reader,batch.generation,id,index) else{return err("Lookup")};output.push(lookup_json(status,id,index,r))},
+   .Page(offset,limit)=>{let .Ok(r)=kaspa.archive_complete.archive_reader_page(reader,batch.generation,offset,limit) else{return err("Page")};output.push(page_json(status,r))}
+  }
+ }
+ // Check both pointer generations again before releasing any results. This
+ // is a serialized private local reader, not a cross-store transaction lock.
+ if kaspa.archive_complete.archive_reader_still_active(sp,reader).is_err(){return err("StateGeneration")}
+ let .Ok(now)=kaspa.archive_bundle_durable.reopen(pp,anchor) else{return err("ProofGeneration")}
+ if kaspa.archive_bundle_durable.digest(now)!=batch.proof{return err("ProofGeneration")}
+ let lines=std.bytes.Bytes.new();for line in output{lines.push_str(line);lines.push_byte(10)}
+ try{std.sys.Stdio.write_out(lines.view_of())?;0}catch{std.sys.IoError{..}=>1}
+}
+pub fn main()->u8{provide{std.sys.Host}{run()}}

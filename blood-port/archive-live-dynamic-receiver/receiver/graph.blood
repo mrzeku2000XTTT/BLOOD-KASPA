@@ -1,0 +1,53 @@
+namespace kaspa.archive_dynamic
+priv fn wire_var(mut a:Vec<u8>,n:u64){let q=n;while q>=128{a.push(((q&127)|128).to_u8());q>>=7};a.push(q.to_u8())}
+priv fn wire_field(mut a:Vec<u8>,f:u64,b:[u8]){wire_var(mut a,f*8+2);wire_var(mut a,b.len());a.push_bytes(b)}
+priv fn hash_field(mut a:Vec<u8>,f:u64,id:[u8]){let b:Vec<u8>=[10,32];b.push_bytes(id);wire_field(mut a,f,b)}
+priv fn hash_pair(low:[u8],high:[u8])->Vec<u8>{let b:Vec<u8>=[];hash_field(mut b,1,low);hash_field(mut b,2,high);move b}
+priv fn all_known(l:Local,id:[u8])->bool{known_index(l.nodes,id).is_some()}
+priv struct Intersection{known:Vec<u8>,unknown:Option<Vec<u8>>}
+priv fn intersection(l:Local,hashes:[Vec<u8>])->Result<Intersection,Error>{
+ if hashes.len()==0||hashes.len()>64{return .Err(.LocatorBounds)};let seen:Vec<Vec<u8>>=[]
+ for x in hashes{if x.len()!=32||seen.contains(x){return .Err(.LocatorBounds)};seen.push(x.clone())}
+ let u:Option<Vec<u8>>=.None
+ for x in hashes{if all_known(l,x){return .Ok(Intersection{known:x.clone(),unknown:move u})};u=.Some(x.clone())}
+ .Err(.UnknownIntersection)
+}
+priv fn ancestors(nodes:[Node],id:[u8])->Option<Vec<bool>>{
+ let i=known_index(nodes,id)?;let seen=Vec.filled(nodes.len(),false);let pending:Vec<u64>=[i];seen[i]=true
+ let k:u64=0;while k<pending.len(){let j=pending[k];k+=1;for p in nodes[j].parents{let m=known_index(nodes,p)?;if !seen[m]{seen[m]=true;pending.push(m);if pending.len()>MAX_NODES{return .None}}}}
+ .Some(move seen)
+}
+priv struct Graph{received:Vec<Node>,missing:Vec<Node>,header_count:u64,known_echo:u64,low:Vec<u8>,high:Vec<u8>,graph_pin:Vec<u8>}
+priv fn build_graph(l:Local,received:[Node],low:[u8],high:[u8])->Result<Graph,Error>{
+ if received.len()==0||received.len()>MAX_HEADERS||!all_known(l,low)||all_known(l,high){return .Err(.Graph)}
+ let nodes=l.nodes.clone();let missing:Vec<Node>=[];let roster:Vec<Vec<u8>>=[];let echoed:u64=0
+ for n in received{
+  if roster.contains(n.id){return .Err(.Header)};roster.push(n.id.clone())
+  if known_index(l.nodes,n.id) is .Some(j){if l.nodes[j].canonical!=n.canonical||l.nodes[j].parents!=n.parents{return .Err(.Header)};echoed+=1}
+  else{nodes.push(n.clone());missing.push(n.clone())}
+ };if nodes.len()>MAX_NODES||missing.len()==0{return .Err(.Graph)}
+ let .Some(hp)=ancestors(nodes,high) else{return .Err(.Graph)};let .Some(lp)=ancestors(nodes,low) else{return .Err(.Graph)}
+ for i in 0..nodes.len(){if roster.contains(nodes[i].id)!=(hp[i]&&!lp[i]){return .Err(.Graph)}}
+ // Validate claimed first direct-parent path intersects the local proof at
+ // exactly the negotiated highest known block. Not independent GHOSTDAG
+ // acceptance of unknown headers.
+ let .Some(hi)=known_index(nodes,high) else{return .Err(.Graph)};let j=hi;let reached=false
+ for _ in 0..nodes.len(){let n=nodes[j];if all_known(l,n.id){if n.id!=low{return .Err(.Graph)};reached=true;break};if n.parents.len()==0{return .Err(.Graph)};let .Some(next)=known_index(nodes,n.parents[0]) else{return .Err(.Graph)};j=next}
+ if !reached{return .Err(.Graph)}
+ // Deterministic actual dependency-ready order among missing records.
+ // All local bodies already verified; no body requested for echoed locals.
+ let ready:Vec<Vec<u8>>=[];for n in l.nodes{ready.push(n.id.clone())}
+ let ordered:Vec<Node>=[]
+ for _ in 0..missing.len(){let found=false;for n in missing{if ready.contains(n.id){continue};let ok=true;for p in n.parents{if !ready.contains(p){ok=false;break}};if ok{ordered.push(n.clone());ready.push(n.id.clone());found=true;break}};if !found{return .Err(.Graph)}}
+ let digest=cp(b"KBDGRAPH1");digest.push_bytes(low);digest.push_bytes(high);put64(mut digest,received.len());put64(mut digest,echoed);put64(mut digest,ordered.len());for n in ordered{digest.push_bytes(n.id);digest.push_bytes(sha(n.canonical))}
+ let original:Vec<Node>=[];for n in received{original.push(n.clone())}
+ .Ok(Graph{received:move original,missing:move ordered,header_count:received.len(),known_echo:echoed,low:cp(low),high:cp(high),graph_pin:sha(digest)})
+}
+pub struct Acquired{priv graph:Graph,priv point:Vec<u8>,priv score_anchor:Vec<u8>,priv zoom:u64,priv score_hashes:u64,priv bodies:u64,priv transactions:u64,priv batches:u64,priv body_pin:Vec<u8>,priv blocks:Vec<Vec<u8>>}
+pub struct AcquisitionReport{pub point:Vec<u8>,pub known:Vec<u8>,pub high:Vec<u8>,pub score_anchor:Vec<u8>,pub zoom:u64,pub score_hashes:u64,pub headers:u64,pub local_echo:u64,pub missing:u64,pub bodies:u64,pub transactions:u64,pub batches:u64,pub graph_pin:Vec<u8>,pub body_pin:Vec<u8>,pub all_direct_ancestry_closed:bool,pub current_admission:bool,pub archival_state_applied:bool}
+pub fn report(a:Acquired)->AcquisitionReport{AcquisitionReport{point:a.point.clone(),known:a.graph.low.clone(),high:a.graph.high.clone(),score_anchor:a.score_anchor.clone(),zoom:a.zoom,score_hashes:a.score_hashes,headers:a.graph.header_count,local_echo:a.graph.known_echo,missing:a.graph.missing.len(),bodies:a.bodies,transactions:a.transactions,batches:a.batches,graph_pin:a.graph.graph_pin.clone(),body_pin:a.body_pin.clone(),all_direct_ancestry_closed:true,current_admission:false,archival_state_applied:false}}
+
+// Opaque acquired evidence retains actual network payloads for later gated
+// archive-context assembly; no current or state admission.
+pub fn acquired_block(a:Acquired,i:u64)->Option<Vec<u8>>{if i>=a.blocks.len(){return .None};.Some(a.blocks[i].clone())}
+pub fn acquired_header(a:Acquired,i:u64)->Option<Vec<u8>>{if i>=a.graph.received.len(){return .None};.Some(a.graph.received[i].canonical.clone())}

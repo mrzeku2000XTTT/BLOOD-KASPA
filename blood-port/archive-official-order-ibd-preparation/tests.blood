@@ -1,0 +1,112 @@
+namespace kaspa.archive_official_order
+priv fn unhex(v:[u8])->Vec<u8>{let b:Vec<u8>=[];for j in 0..v.len()/2{let a=v[2*j];let z=v[2*j+1];b.push((if a<=57{a-48}else{a-87})*16+(if z<=57{z-48}else{z-87}))};b}
+priv fn local()->Option<kaspa.tn10_pruning_predecessor.GenesisDefender>{
+ let c=real_genesis_capture()
+ let .Some(seed)=kaspa.genesis_bootstrap.bootstrap(.Testnet10) else{return .None}
+ let .Ok(r)=kaspa.genesis_wire_pruning.verify_capture(seed,c,capture_pin_expected(),genesis_pin_expected(),proof_seal_expected()) else{return .None}
+ let .Ok(a)=kaspa.pruningwire.start_proof(11,71,genesis_id_expected(),1) else{return .None};let s=a.state
+ for i in 0..c.proof_frames.len(){
+  let .Some(w)=kaspa.peerstream.decode_envelope(c.proof_frames[i],1024) else{return .None}
+  let e=kaspa.pruningwire.receive_proof(mut s,w,i+2)
+  if i+1==c.proof_frames.len(){if !(e is .Ok(.Done)){return .None}}else{if !(e is .Ok(.Data)){return .None}}
+ }
+ let .Some(p)=kaspa.pruningwire.proof_review(s) else{return .None}
+ let raw=kaspa.scalable_proof.Raw{id:genesis_id_expected(),preimage:genesis_raw_expected()}
+ let .Ok(g)=kaspa.tn10_pruning_predecessor.configured_genesis(r,p,genesis_source_expected(),raw) else{return .None};.Some(g)
+}
+priv struct Event{d:Direction,raw:Vec<u8>}
+priv fn events(v:[u8],n:u64,pin:[u8])->Option<Vec<Event>>{
+ if v.len()<16||v.len()>4194304||v[0..8]!=b"KBOFPH01"||uint(v,8,8)!=.Some(n)||sha(v)!=pin{return .None}
+ let out:Vec<Event>=[];let p:u64=16
+ for _ in 0..n{if p>=v.len(){return .None};let d=v[p];p+=1;let z=uint(v,p,8)?;p+=8;if d>1||z==0||z>262144||z>v.len()-p{return .None}
+  out.push(Event{d:if d==0{.ExampleSend}else{.ActualPriorReceive},raw:cp(v[p..p+z])});p+=z
+ }
+ if p!=v.len(){return .None};.Some(out)
+}
+priv fn feed(mut s:State,epoch:u64,mut now:u64,f:[Event])->Result<(),Error>{
+ for e in f{now+=1;submit(mut s,epoch,now,e.d,e.raw)?};.Ok(())
+}
+priv fn ctx()->Option<Context> needs {std.sys.Fs}{
+ let .Ok(a)=try std.sys.Fs.read("archive.bin") else{return .None}
+ let .Ok(t)=try std.sys.Fs.read("plan.bin") else{return .None}
+ let .Ok(h)=try std.sys.Fs.read("headers.bin") else{return .None}
+ let .Ok(m)=try std.sys.Fs.read("metadata.bin") else{return .None}
+ let .Ok(c)=prepare(a,t,h,m) else{return .None};.Some(c)
+}
+priv fn before_state(c:Context,g:kaspa.tn10_pruning_predecessor.GenesisDefender,m:Mode,proof:[Event],trust:[Event])->Option<State>{
+ let .Ok(s)=start(c,g,m,17,100) else{return .None};let n:u64=100
+ if feed(mut s,17,mut n,proof).is_err()||feed(mut s,17,mut n,trust).is_err(){return .None};.Some(move s)
+}
+test "pure missing exact source and phase bytes refuse"{
+ assert prepare([],[],[],[]) is .Err(.Pin)
+ assert events([],257,pin_proof_phase()).is_none()
+}
+test "native original source staged high655 optional antipast5 and high657 skip then actual SMT before actual UTXO"{
+ provide {std.sys.Host}{
+  let .Some(c)=ctx() else{assert false;return}
+  let .Some(g)=local() else{assert false;return}
+  let .Some(p)=events(std.sys.Fs.read("phase-proof.bin")?,257,pin_proof_phase()) else{assert false;return}
+  let .Some(t)=events(std.sys.Fs.read("phase-trusted.bin")?,57,pin_trusted_phase()) else{assert false;return}
+  let .Some(sm)=events(std.sys.Fs.read("phase-smt.bin")?,3,pin_smt_phase()) else{assert false;return}
+  let .Some(ux)=events(std.sys.Fs.read("phase-utxo.bin")?,3,pin_utxo_phase()) else{assert false;return}
+  let modes:Vec<Mode>=[.Source655,.Source657];for mode in modes{
+   let .Some(s)=before_state(c,g,mode,p,t) else{assert false;return}
+   let o=report(s);assert o.phase==.SourceHeaders&&o.proof_frames==256&&o.trusted_frames==56&&o.trusted_metadata==77&&o.full_trusted_bodies==7&&o.trusted_header_tail==43
+   let bad=s.clone();assert submit(mut bad,17,420,ux[0].d,ux[0].raw) is .Err(.Order)
+   assert stage_original_headers(mut s,17,420) is .Ok(())
+   if mode==.Source655{
+    assert report(s).phase==.SourceAntipast&&report(s).independent_source_header_rows==448&&report(s).required_antipast_rows==5
+    let bad=s.clone();assert review_source_antipast(mut bad,17,421,[]) is .Err(.Antipast)
+    let bad2=s.clone();assert review_archive_boundary(mut bad2,17,421) is .Err(.Stage)
+    assert review_source_antipast(mut s,17,421,[652,653,654,656,657]) is .Ok(())
+   }else{assert report(s).phase==.ArchiveBoundary&&report(s).independent_source_header_rows==453&&report(s).required_antipast_rows==0}
+   assert review_archive_boundary(mut s,17,422) is .Ok(())
+   assert report(s).phase==.Smt&&report(s).archive_boundary_reviewed&&!report(s).official_staging_commit
+   let early=s.clone();assert submit(mut early,17,423,ux[0].d,ux[0].raw) is .Err(.Order)
+   let corrupted=s.clone();let tt:u64=422
+   assert feed(mut corrupted,17,mut tt,[sm[0].clone(),sm[1].clone()]) is .Ok(())
+   let wrong=sm[2].raw.clone();wrong[wrong.len()-1]^=1
+   assert submit(mut corrupted,17,tt+1,.ActualPriorReceive,wrong).is_err()&&!report(corrupted).utxo_verified&&!report(corrupted).smt_verified
+   let n:u64=422;assert feed(mut s,17,mut n,sm) is .Ok(())
+   let mid=report(s);assert mid.phase==.Utxo&&mid.smt_verified&&mid.smt_root==.Some(pin_smt_root())&&mid.smt_lanes==1&&!mid.utxo_verified&&mid.utxo_root.is_none()
+   let bad_utxo=s.clone();let t2=n;assert feed(mut bad_utxo,17,mut t2,[ux[0].clone()]) is .Ok(())
+   let wrong=ux[1].raw.clone();wrong[wrong.len()-1]^=1;assert submit(mut bad_utxo,17,t2+1,.ActualPriorReceive,wrong).is_err()&&!report(bad_utxo).utxo_verified
+   assert feed(mut s,17,mut n,ux) is .Ok(())
+   let r=report(s);assert r.phase==.Done&&r.smt_verified&&r.utxo_verified&&r.utxo_root==.Some(pin_utxo_root())&&r.typed_state==.Some(pin_state())
+   assert r.phase_order==(if mode==.Source655{[1,2,3,4,5,6,7,8]}else{[1,2,3,5,6,7,8]})
+   assert r.captured_header_rows==0&&!r.actual_official_order_network_capture&&!r.official_staging_commit&&r.current_local_genesis_positive&&
+    !r.archive_uses_current_genesis_as_defender&&!r.current_mls_compared&&!r.current_adoption_allowed&&!r.state_write_allowed&&!r.transmission_allowed
+   assert request_current_adoption(s) is .Err(.AdoptionForbidden)&&submit(mut s,17,n+1,ux[2].d,ux[2].raw) is .Err(.Terminal)
+  }
+ }
+}
+test "native actual earlier captured header range320 cannot pass original antipast traversal bound"{
+ provide {std.sys.Host}{
+  let .Some(c)=ctx() else{assert false;return};let .Some(g)=local() else{assert false;return}
+  let .Some(p)=events(std.sys.Fs.read("phase-proof.bin")?,257,pin_proof_phase()) else{assert false;return}
+  let .Some(t)=events(std.sys.Fs.read("phase-trusted.bin")?,57,pin_trusted_phase()) else{assert false;return}
+  let .Some(h)=events(std.sys.Fs.read("phase-headers.bin")?,12,pin_headers_phase()) else{assert false;return}
+  let .Some(s)=before_state(c,g,.Captured320,p,t) else{assert false;return}
+  let n:u64=419;assert feed(mut s,17,mut n,h) is .Err(.AntipastTraversalBound)
+  let r=report(s);assert r.phase==.Failed&&r.captured_header_rows==115&&r.required_antipast_rows==338&&r.antipast_bound==256
+  assert !r.archive_boundary_reviewed&&!r.smt_verified&&!r.utxo_verified&&!r.current_adoption_allowed&&!r.transmission_allowed
+  assert review_archive_boundary(mut s,17,n+1) is .Err(.Terminal)
+ }
+}
+test "native phase route epoch and stale clock refusal preserves no authority"{
+ provide {std.sys.Host}{
+  let .Some(c)=ctx() else{assert false;return};let .Some(g)=local() else{assert false;return}
+  let .Some(p)=events(std.sys.Fs.read("phase-proof.bin")?,257,pin_proof_phase()) else{assert false;return}
+  let .Ok(s)=start(c,g,.Source655,17,100) else{assert false;return}
+  assert submit(mut s,16,101,p[0].d,p[0].raw) is .Err(.Stale)&&report(s).phase==.Proof&&report(s).proof_frames==0
+  assert submit(mut s,17,101,p[0].d,p[0].raw) is .Ok(())
+  let bad=s.clone();let .Some(e)=kaspa.peerstream.decode_envelope(p[1].raw,262144) else{assert false;return}
+  e.response_id=92
+  let .Some(raw)=wire(e) else{assert false;return}
+  assert submit(mut bad,17,102,p[1].d,raw) is .Err(.Route)&&report(bad).phase==.Failed
+  let stale=s.clone();assert submit(mut stale,17,100,p[1].d,p[1].raw) is .Err(.Clock)&&report(stale).phase==.Failed
+  let old=s.clone();assert submit(mut old,17,120101,p[1].d,p[1].raw) is .Err(.Clock)
+  let wrong=s.clone();assert submit(mut wrong,17,102,.ExampleSend,p[1].raw) is .Err(.Order)
+  assert request_current_adoption(s) is .Err(.AdoptionForbidden)&&!report(s).transmission_allowed
+ }
+}

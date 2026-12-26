@@ -1,0 +1,100 @@
+// Persist only checked recorded observations from the actual first process.
+// A fresh process must reopen that exact transcript and obtain new live
+// evidence; it never turns disk-only data into the previous all-live Acquired.
+namespace kaspa.archive_dynamic
+priv const RESUME_ANCHOR_BYTES:u64=188
+priv fn hex_pin(x:str)->Option<Vec<u8>>{
+ if x.len()!=64{return .None};let b:Vec<u8>=[];for i in 0..32{let a=x.byte(2*i);let c=x.byte(2*i+1);let h=if a>=48&&a<=57{a-48}else if a>=97&&a<=102{a-87}else{return .None};let j=if c>=48&&c<=57{c-48}else if c>=97&&c<=102{c-87}else{return .None};b.push(h*16+j)};.Some(move b)
+}
+priv fn anchor(g:CandidateGeneration,nonce:u64)->Vec<u8>{
+ let r=g.report;let a=cp(b"KBDRES01");a.push_bytes(g.digest);a.push_bytes(r.report_pin);a.push_bytes(r.transcript_pin);a.push_bytes(r.source);put64(mut a,nonce);c_le(mut a,r.pending_route.to_u64(),4);put64(mut a,r.bodies);a.push_bytes(sha(a));move a
+}
+priv fn verify_anchor(g:CandidateGeneration,b:[u8],expected:[u8])->Option<u64>{
+ if b.len()!=RESUME_ANCHOR_BYTES||expected.len()!=32||sha(b)!=expected||b[0..8]!=b"KBDRES01"{return .None};let n=num(b,136,8)?;if n==0||anchor(g,n)!=b{return .None};.Some(n)
+}
+priv fn save_delta(prefix:str,l:Local,mut v:CandidateView,obs:[Observation],s:CandidatePrefix)->bool needs {std.sys.Fs}{
+ if obs.len()==0{return false};let .Ok(p)=candidate_prepare(prefix,l,candidate_view_generation(v).digest,obs) else{return false};let .Ok(a)=candidate_commit(prefix,l,p) else{return false}
+ if candidate_view_generation(a).report.report_pin!=candidate_report(s).report_pin{return false};v=move a;true
+}
+priv struct SeedDone{generation:CandidateGeneration,nonce:u64}
+priv fn seed_transport(mut ch:grpc.Channel,prefix:str,l:Local)->Result<SeedDone,CandidateError> needs {std.sys.Fs,std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Stdio,std.sys.Process} fails {grpc.Status,std.sys.IoError}{
+ let pair=grpc.Channel.bidi_stream(mut ch,kaspa.archive_on_demand.PATH,grpc.CallOptions.default().with_timeout_ms(60000))?;let tx=pair.0;let rx=pair.1;let c=Transient{}
+ if !fresh_handshake(mut ch,tx,rx,mut c)?{return .Err(.Authority)}
+ let nonce=c.challenges[0];mark("RESTART SEED HANDSHAKE nonce=${nonce} PID ${std.sys.Process.pid()}\n")?
+ let .Ok(v)=candidate_initialize(prefix,l) else{return .Err(.Existing)};let s=candidate_view_prefix(v);let delta:Vec<Observation>=[];let interrupted=false
+ for _ in 0..CANDIDATE_EVENTS{
+  if s.phase==.Complete{return .Err(.Terminal)}
+  let observation:Observation=if s.pending is .Some(raw){
+   grpc.Channel.send(mut ch,tx,raw.clone())?;mark("EVENT send ${hex(raw)}\n")?;Observation{incoming:false,raw:raw.clone()}
+  }else{
+   let r:Result<Option<Vec<u8>>,grpc.Status>=try{.Ok(grpc.Channel.recv(mut ch,rx)?)}catch{e=>.Err(e)}
+   if r is .Err(e){if e.code==.Unavailable{interrupted=true;break};fail e.clone()}
+   let .Ok(.Some(raw))=r else{return .Err(.Terminal)};mark("EVENT recv ${hex(raw)}\n")?;Observation{incoming:true,raw:move raw}
+  }
+  let .Ok(next)=candidate_observe(s,observation) else{return .Err(.Binding)};s=move next;delta.push(observation.clone())
+  if delta.len()==24{if !save_delta(prefix,l,mut v,delta,s){return .Err(.Corrupt)};delta=[]}
+ }
+ grpc.Channel.release(mut ch,rx)
+ if !interrupted||s.phase!=.Bodies||s.graph.is_none()||s.blocks.len()==0||s.pending.is_some(){return .Err(.Terminal)}
+ if delta.len()>0&&!save_delta(prefix,l,mut v,delta,s){return .Err(.Corrupt)}
+ let g=candidate_view_generation(v);if g.report.bodies!=s.blocks.len()||g.report.bodies>=g.report.missing||g.report.actual_live_receive_claim{return .Err(.Binding)}
+ .Ok(SeedDone{generation:g,nonce:nonce})
+}
+priv fn from_recorded(l:Local,v:CandidateView,nonce:u64)->Option<Transient>{
+ let s=candidate_view_prefix(v);let r=candidate_report(s);let g=s.graph?
+ if s.local.source!=l.source||r.phase!=.Bodies||!r.structural_ancestry_complete||r.actual_live_receive_claim||r.current_admission||r.archival_state_applied||r.pending_send.is_some()||r.bodies==0||r.bodies>=r.missing||r.bodies!=s.blocks.len()||r.batches==0||r.batches>=16||r.pending_route!=801u32+r.batches.to_u32()||nonce==0{return .None}
+ let n:u64=0;for b in s.blocks{if b.len()>MAX_CACHE_BYTES-n{return .None};n+=b.len()}
+ let c=Transient{graph:.Some(g.clone()),point:r.point.clone(),anchor:r.score_anchor.clone(),zooms:r.zooms,score_count:r.score_hashes,blocks:s.blocks.clone(),bytes:n,transactions:r.transactions,batches:r.batches,next_route:r.pending_route+1,challenges:[nonce]}
+ if !revalidate(c,g){return .None};.Some(c)
+}
+pub struct ResumedEvidence{priv local:Vec<u8>,priv recorded_generation:Vec<u8>,priv recorded_count:u64,priv new_count:u64,priv graph:Vec<u8>,priv body:Vec<u8>,priv transactions:u64,priv batches:u64}
+pub struct ResumedReport{pub local:Vec<u8>,pub recorded_generation:Vec<u8>,pub recorded_count:u64,pub new_count:u64,pub graph:Vec<u8>,pub body:Vec<u8>,pub transactions:u64,pub batches:u64,pub all_live_receive_claim:bool,pub current_admission:bool,pub archival_state_applied:bool}
+pub fn resumed_report(v:ResumedEvidence)->ResumedReport{ResumedReport{local:v.local.clone(),recorded_generation:v.recorded_generation.clone(),recorded_count:v.recorded_count,new_count:v.new_count,graph:v.graph.clone(),body:v.body.clone(),transactions:v.transactions,batches:v.batches,all_live_receive_claim:false,current_admission:false,archival_state_applied:false}}
+// Called only after actual fresh stream's OK trailers; disk alone cannot call
+// this private mixed-evidence issuer. Not the previous Acquired type.
+priv fn finish_recorded_resume(l:Local,prior:CandidateGeneration,c:Transient)->Option<ResumedEvidence>{
+ let g=c.graph?;let n=prior.report.bodies;if c.challenges.len()!=2||n==0||c.blocks.len()<=n||c.blocks.len()!=g.missing.len()||!revalidate(c,g)||prior.report.graph_pin!=g.graph_pin||prior.report.source!=l.source{return .None}
+ let commit=cp(b"KBDBODY1");commit.push_bytes(g.graph_pin);put64(mut commit,g.missing.len())
+ for i in 0..c.blocks.len(){let b=checked_cached_body(g.missing[i],c.blocks[i])?;commit.push_bytes(b.committed)}
+ .Some(ResumedEvidence{local:l.source.clone(),recorded_generation:prior.digest.clone(),recorded_count:n,new_count:c.blocks.len()-n,graph:g.graph_pin.clone(),body:sha(commit),transactions:c.transactions,batches:c.batches})
+}
+priv fn open_channel(p:u16)->grpc.Channel needs {std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Random,http.HostLookup} fails {grpc.Status}{
+ let cfg=grpc.ChannelConfig.cleartext("127.0.0.1",p)?.with_private_ips().with_connect_timeout_ms(3000).with_default_timeout_ms(60000).with_envelope_limits(grpc.EnvelopeLimits{max_send_message_bytes:kaspa.archive_on_demand.LIMIT,max_recv_message_bytes:kaspa.archive_on_demand.LIMIT}).with_queue_limits(128,4194304);grpc.Channel.open(move cfg)?
+}
+priv fn seed_run(p:u16,l:Local,prefix:str,hold:bool)->u8 needs {std.sys.Fs,std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Random,http.HostLookup,std.sys.Stdio,std.sys.Process} fails {grpc.Status,std.sys.IoError}{
+ let ch=open_channel(p)?;let r=try{seed_transport(mut ch,prefix,l)?}catch{grpc.Status{message,..}=>{std.sys.Stdio.eprintln("seed transport: ${message}");.Err(.Terminal)},_=>{std.sys.Stdio.eprintln("seed I/O failure");.Err(.Terminal)}};grpc.Channel.close(move ch)
+ let .Ok(s)=r else{return 2};let b=anchor(s.generation,s.nonce);let .Some(path)=c_path(prefix,"resume-anchor",[]) else{return 2}
+ if c_immutable(path,b).is_err(){return 2}
+ mark("RESTART SEED COMMITTED generation=${hex(s.generation.digest)} anchor=${hex(sha(b))} events=${s.generation.report.events} retained=${s.generation.report.bodies} tx=${s.generation.report.transactions} route=${s.generation.report.pending_route} nonce=${s.nonce} currentAdmission=false PID ${std.sys.Process.pid()}\n")?
+ if hold{let wait=std.bytes.Bytes.new();std.sys.Stdio.read_in(mut wait)?;return 1};0
+}
+priv fn resume_run(p:u16,l:Local,prefix:str,pin:[u8],anchor_pin:[u8],mode:str)->u8 needs {std.sys.Fs,std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Random,http.HostLookup,std.sys.Stdio,std.sys.Process} fails {grpc.Status,std.sys.IoError}{
+ // Both sealed exact journal pin and separately expected anchor hash verified
+ // before opening any socket. No implicit adoption of whichever pointer exists.
+ let .Ok(v)=candidate_reopen(prefix,l,pin) else{mark("RESTART LOCAL REFUSED journal candidate=false\n")?;return 2}
+ let prior=candidate_view_generation(v);let .Some(path)=c_path(prefix,"resume-anchor",[]) else{return 2}
+ let .Ok(raw)=c_read(path,RESUME_ANCHOR_BYTES) else{mark("RESTART LOCAL REFUSED anchor candidate=false\n")?;return 2}
+ let .Some(nonce)=verify_anchor(prior,raw,anchor_pin) else{mark("RESTART LOCAL REFUSED anchor candidate=false\n")?;return 2}
+ let .Some(c)=from_recorded(l,v,nonce) else{mark("RESTART LOCAL REFUSED binding candidate=false\n")?;return 2}
+ mark("RESTART PREFIX generation=${hex(prior.digest)} events=${prior.report.events} retained=${c.blocks.len()} nextRoute=${c.next_route} priorNonce=${nonce} allLive=false PID ${std.sys.Process.pid()}\n")?
+ let ch=open_channel(p)?;let r=try{reconnect_exchange(mut ch,l,mut c)?}catch{grpc.Status{message,..}=>{std.sys.Stdio.eprintln("resume transport: ${message}");.Refused(.Terminal)},_=>{std.sys.Stdio.eprintln("resume I/O failure");.Refused(.Terminal)}};grpc.Channel.close(move ch)
+ // Reopen same expected pin after network; no journal changes or adoption by
+ // the second process, no current writer. Retain old prefix evidence only.
+ if candidate_reopen(prefix,l,pin).is_err(){return 2}
+ if r is .Complete{
+  if mode!="full"{return 1};let .Some(m)=finish_recorded_resume(l,prior,c) else{return 1};let q=resumed_report(m)
+  mark("RESTART RESUMED generation=${hex(q.recorded_generation)} recorded=${q.recorded_count} new=${q.new_count} tx=${q.transactions} batches=${q.batches} graph=${hex(q.graph)} body=${hex(q.body)} allLive=false currentAdmission=false archiveStateApplied=false PID ${std.sys.Process.pid()}\n")?;return 0
+ }
+ let ok=(mode=="stale-route"&&r==.Refused(.BodyRoute))||(mode=="duplicate-body"&&r==.Refused(.Body))||(mode=="exhausted"&&r==.Interrupted)
+ if !ok{return 1}
+ mark("RESTART REFUSED mode=${mode} retained=${c.blocks.len()} candidate=false currentAdmission=false PID ${std.sys.Process.pid()}\n")?;0
+}
+priv fn restart_main()->u8 needs {std.sys.Env,std.sys.Fs,std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Random,http.HostLookup,std.sys.Stdio,std.sys.Process} fails {grpc.Status,std.sys.IoError}{
+ let .Some(action)=std.sys.Env.arg(0) else{return 3};let .Some(port_text)=std.sys.Env.arg(1) else{return 3};let .Some(local)=std.sys.Env.arg(2) else{return 3};let .Some(prefix)=std.sys.Env.arg(3) else{return 3};let .Some(p)=port(port_text) else{return 3}
+ let .Ok(raw)=c_read(local,MAX_SOURCE) else{return 2};let .Ok(l)=open_local(raw) else{return 2}
+ if action=="seed"||action=="seed-hold"{if std.sys.Env.arg(4)!=.Some("--archive-candidate-only")||std.sys.Env.arg(5).is_some(){return 3};return seed_run(p,l,prefix,action=="seed-hold")?}
+ if action!="resume"{return 3}
+ let .Some(pin)=std.sys.Env.arg(4) else{return 3};let .Some(a)=std.sys.Env.arg(5) else{return 3};let .Some(mode)=std.sys.Env.arg(6) else{return 3};if std.sys.Env.arg(7)!=.Some("--archive-candidate-only")||std.sys.Env.arg(8).is_some()||(mode!="full"&&mode!="stale-route"&&mode!="duplicate-body"&&mode!="exhausted"){return 3}
+ let .Some(x)=hex_pin(pin) else{return 3};let .Some(y)=hex_pin(a) else{return 3};resume_run(p,l,prefix,x,y,mode)?
+}
+pub fn main()->u8 needs {std.sys.Env}{provide{http.LiteralLookup,std.sys.Host}{try{restart_main()?}catch{grpc.Status{message,..}=>{std.sys.Stdio.eprintln("restart grpc: ${message}");1},e=>{std.sys.Stdio.eprintln("restart I/O: $e");1}}}}

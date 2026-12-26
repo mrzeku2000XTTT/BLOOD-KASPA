@@ -1,0 +1,172 @@
+// Read-only joint map/state physical accessor using distinct cold archival
+// proof. No live Acquired or writer in this stage.
+namespace kaspa.dynamic_store
+pub const COLD_PAGE_LIMIT:u64=128
+pub struct ColdGeneration{pub joint:JointStatus,pub ordered_digest:Vec<u8>,pub utxo_removed:u64,pub utxo_added:u64,pub selected_ids:Vec<Vec<u8>>}
+pub struct ColdReaderStatus{pub active_generation:Vec<u8>,pub selected:ColdGeneration,pub history:Vec<ColdGeneration>,pub active_mode:bool,pub inverse_utxo_exact:bool,pub inverse_map_exact:bool}
+pub struct ColdReader{priv prefix:str,priv active_bytes:Vec<u8>,priv selected:JointArchiveView,priv state:Active,priv rows:Vec<Vec<u8>>,priv status:ColdReaderStatus}
+pub struct ColdUtxoPage{pub offset:u64,pub total:u64,pub next:Option<u64>,pub rows:Vec<Vec<u8>>}
+pub struct ColdChainEntry{pub height:u64,pub id:Vec<u8>}
+pub struct ColdChainPage{pub offset:u64,pub total:u64,pub next:Option<u64>,pub entries:Vec<ColdChainEntry>}
+priv fn cold_key_order(a:Vec<u8>,b:Vec<u8>)->std.Ordering{
+ for i in 0..32{if a[i]<b[i]{return .Less};if a[i]>b[i]{return .Greater}}
+ let x=get(a,32,4);let y=get(b,32,4);if x<y{.Less}else if x>y{.Greater}else{.Equal}
+}
+priv fn cold_collect(a:Active,w:Witness)->Result<Vec<Vec<u8>>,Error>{
+ let rows:Vec<Vec<u8>>=[]
+ for slot in 0..SHARDS{
+  let g=w.groups[slot];if kaspa.persist.count(a.states[slot])!=g.len(){return .Err(.Corrupt)}
+  for k in g{
+   let .Some(value)=kaspa.persist.get(a.states[slot],k.key) else{return .Err(.Corrupt)}
+   if value!=k.value{return .Err(.Identity)}
+   let .Some(v)=logical(kaspa.persist.Row{key:k.key.clone(),value:move value}) else{return .Err(.Row)}
+   let .Some(raw)=kaspa.utxocommitment.utxo_bytes(v) else{return .Err(.Row)}
+   if raw.len()<63{return .Err(.Row)};rows.push(move raw)
+  }
+ }
+ if rows.len()!=a.marker.count{return .Err(.Root)}
+ rows.sort_by(cold_key_order)
+ for i in 1..rows.len(){if cold_key_order(rows[i-1],rows[i])!=.Less{return .Err(.Row)}}
+ .Ok(move rows)
+}
+priv fn cold_payload(rows:[Vec<u8>])->Vec<u8>{let a:Vec<u8>=[];for r in rows{le(mut a,r.len(),8);put(mut a,r)};move a}
+// Reconstruct the pinned original local archival checkpoint receipt from
+// actual decoded disk UTXO values AND the sealed original block metadata.
+priv fn cold_checkpoint(b:kaspa.archive_history.Block,rows:[Vec<u8>])->Vec<u8>{
+ let a=cp(b"BloodArchiveCheckpointV1");a.push(0);put(mut a,b"BHARCHCP1")
+ le(mut a,b.row,8);put(mut a,b.id)
+ le(mut a,if b.selected_row is .Some(x){x}else{std.u64.MAX},8)
+ if b.selected_id is .Some(x){put(mut a,x)}else{put(mut a,zero())}
+ for x in [b.daa,b.blue,b.timestamp]{le(mut a,x,8)}
+ for x in [b.utxo_root.clone(),b.sequence.clone(),b.body_merkle_root.clone()]{put(mut a,x)}
+ le(mut a,rows.len(),8);put(mut a,cold_payload(rows));sha(a)
+}
+priv fn cold_changes(old:[Vec<u8>],next:[Vec<u8>])->(u64,u64){
+ let a:u64=0;let b:u64=0;let rm:u64=0;let ad:u64=0
+ while a<old.len()&&b<next.len(){
+  let c=cold_key_order(old[a],next[b])
+  if c==.Less{a+=1;rm+=1}else if c==.Greater{b+=1;ad+=1}else{if old[a]!=next[b]{rm+=1;ad+=1};a+=1;b+=1}
+ }
+ (rm+old.len()-a,ad+next.len()-b)
+}
+priv fn cold_guard(v:ColdReader,pin:[u8])->Result<(),Error> needs {std.sys.Fs}{
+ if pin.len()!=32||pin!=v.status.selected.joint.generation||sha(v.selected.bytes)!=pin||sha(v.active_bytes)!=v.status.active_generation{return .Err(.Stale)}
+ if joint_pointer(v.prefix)?!=.Some(v.active_bytes.clone()){return .Err(.Stale)}
+ for g in v.status.history{
+  let a=g.joint;let .Some(j)=path(v.prefix,"joint-manifest-",a.generation) else{return .Err(.Path)}
+  if sha(read(j,JOINT_LEN)?)!=a.generation{return .Err(.Corrupt)}
+  let .Some(s)=path(v.prefix,"manifest-",a.marker.state_generation) else{return .Err(.Path)}
+  if sha(read(s,MANIFEST_LEN)?)!=a.marker.state_generation{return .Err(.Corrupt)}
+ }
+ .Ok(())
+}
+pub fn cold_open_reader(prefix:str,proof:kaspa.archive_dynamic.ColdArchiveProof,active_pin:[u8],rev:u64,pin:[u8],state_pin:[u8],checkpoint:[u8],active_mode:bool)->Result<ColdReader,Error> needs {std.sys.Fs}{
+ if active_pin.len()!=32||pin.len()!=32||state_pin.len()!=32||checkpoint.len()!=32||rev>2||active_pin==zero()||pin==zero()||state_pin==zero()||checkpoint==zero(){return .Err(.Bounds)}
+ let j=cold_joint_milestones(proof)?
+ if !(joint_request_current(j)is .Err(.Authority)){return .Err(.Authority)}
+ let .Some(b)=joint_pointer(prefix)? else{return .Err(.Missing)};let .Some(m)=joint_parse(b) else{return .Err(.Corrupt)}
+ if sha(b)!=active_pin||m.revision>2||m.revision>=j.joint.len()||b!=j.joint[m.revision].bytes||rev>m.revision||(active_mode&&rev!=m.revision){return .Err(.Stale)}
+ let h=kaspa.archive_dynamic.cold_archived_history(proof);let all:Vec<Vec<Vec<u8>>>=[];let chains:Vec<Vec<Vec<u8>>>=[];let gen:Vec<ColdGeneration>=[]
+ let view:Option<JointArchiveView>=.None;let state:Option<Active>=.None
+ for i in 0..m.revision+1{
+  // Same exact prior native physical map load (forward/reverse, all 104
+  // pages, previous generation links, removed IDs absent, MuHash).
+  let z=joint_load(prefix,j,i)?;let s=z.status
+  let w=j.base.witnesses[i];let a=load(prefix,j.base.plans[i].manifest,w)?
+  let rows=cold_collect(a,w)?;let .Some(block)=kaspa.archive_history.block(h,s.marker.row) else{return .Err(.Authority)}
+  if cold_checkpoint(block,rows)!=s.marker.checkpoint||s.state.physical.verified_disk_root!=block.utxo_root||s.state.physical.marker.scope!=6||!s.archival_only||s.current_admission_allowed||s.state.physical.current_admission_allowed||s.state.physical.active_current_state_write_allowed{return .Err(.Identity)}
+  let ids:Vec<Vec<u8>>=[]
+  for n in 0..s.marker.highest+1{
+   let .Some(id)=joint_by_height_raw(z.pages,n,s.marker.highest) else{return .Err(.Corrupt)}
+   if joint_by_id_raw(z.pages,id,s.marker.highest)!=.Some(n){return .Err(.Corrupt)}
+   ids.push(move id)
+  }
+  let (rm,ad)=if i==0{(0u64,0u64)}else{cold_changes(all[i-1],rows)}
+  if (i==1&&(rm!=11||ad!=230))||(i==2&&(rm!=230||ad!=11)){return .Err(.Identity)}
+  gen.push(ColdGeneration{joint:s.clone(),ordered_digest:sha(cold_payload(rows)),utxo_removed:rm,utxo_added:ad,selected_ids:ids.clone()})
+  all.push(move rows);chains.push(move ids)
+  if i==rev{view=.Some(z.clone());state=.Some(a.clone())}
+ }
+ let .Some(z)=view else{return .Err(.Missing)};let .Some(a)=state else{return .Err(.Missing)}
+ let g=gen[rev]
+ if g.joint.generation!=pin||g.joint.marker.state_generation!=state_pin||g.joint.marker.checkpoint!=checkpoint{return .Err(.Stale)}
+ let inverse=gen.len()==3
+ if inverse&&(all[0]!=all[2]||chains[0]!=chains[2]||gen[0].joint.generation==gen[2].joint.generation||gen[0].joint.marker.path_pin!=gen[2].joint.marker.path_pin){return .Err(.Identity)}
+ let out=ColdReader{prefix:prefix.clone(),active_bytes:move b,selected:move z,state:move a,rows:all[rev].clone(),status:ColdReaderStatus{active_generation:cp(active_pin),selected:g.clone(),history:move gen,active_mode:active_mode,inverse_utxo_exact:inverse,inverse_map_exact:inverse}}
+ cold_guard(out,pin)?;.Ok(move out)
+}
+pub fn cold_reader_check(v:ColdReader,pin:[u8])->Result<(),Error> needs {std.sys.Fs}{cold_guard(v,pin)}
+pub fn cold_reader_status(v:ColdReader,pin:[u8])->Result<ColdReaderStatus,Error> needs {std.sys.Fs}{cold_guard(v,pin)?;.Ok(v.status.clone())}
+priv fn cold_map(v:ColdReader,slot:u64)->Result<kaspa.persist.Snapshot,Error> needs {std.sys.Fs}{
+ if slot>=JOINT_PAGES{return .Err(.Bounds)}
+ let e=v.status.selected.joint.marker.entries[slot];let raw=joint_map_object(v.prefix,e)?
+ let .Some(s)=recover(raw,e.revision) else{return .Err(.Journal)};let enc=kaspa.persist.encode(s)
+ if kaspa.persist.count(s)!=e.count||sha(enc)!=v.status.selected.joint.map_images[slot]||enc!=kaspa.persist.encode(v.selected.pages[slot]){return .Err(.Corrupt)}
+ .Ok(move s)
+}
+priv fn cold_forward(v:ColdReader,n:u64)->Result<Option<Vec<u8>>,Error> needs {std.sys.Fs}{
+ if n>v.status.selected.joint.marker.highest{return .Ok(.None)};let p=cold_map(v,n/128)?
+ let .Some(id)=kaspa.persist.get(p,joint_key(20,joint_index_bytes(n))) else{return .Err(.Corrupt)}
+ if id.len()!=32{return .Err(.Corrupt)};.Ok(.Some(move id))
+}
+priv fn cold_reverse(v:ColdReader,id:[u8])->Result<Option<u64>,Error> needs {std.sys.Fs}{
+ if id.len()!=32{return .Err(.Bounds)};let p=cold_map(v,JOINT_FORWARD+(id[0]>>2).to_u64())?
+ let .Some(k)=kaspa.persist.get(p,joint_key(21,id)) else{return .Ok(.None)}
+ if k.len()!=8{return .Err(.Corrupt)};let n=get(k,0,8);if n>v.status.selected.joint.marker.highest{return .Err(.Corrupt)};.Ok(.Some(n))
+}
+pub fn cold_reader_height(v:ColdReader,pin:[u8],n:u64)->Result<Option<Vec<u8>>,Error> needs {std.sys.Fs}{
+ cold_guard(v,pin)?;let x=cold_forward(v,n)?;if x is .Some(id){if cold_reverse(v,id)?!=.Some(n){return .Err(.Corrupt)}}
+ cold_guard(v,pin)?;.Ok(move x)
+}
+pub fn cold_reader_id(v:ColdReader,pin:[u8],id:[u8])->Result<Option<u64>,Error> needs {std.sys.Fs}{
+ cold_guard(v,pin)?;let x=cold_reverse(v,id)?;if x is .Some(n){if cold_forward(v,n)?!=.Some(cp(id)){return .Err(.Corrupt)}}
+ cold_guard(v,pin)?;.Ok(x)
+}
+pub fn cold_reader_chain_page(v:ColdReader,pin:[u8],offset:u64,limit:u64)->Result<ColdChainPage,Error> needs {std.sys.Fs}{
+ cold_guard(v,pin)?;let total=v.status.selected.joint.marker.highest+1
+ if offset>total||limit==0||limit>COLD_PAGE_LIMIT{return .Err(.Bounds)}
+ let end=offset+(if limit>total-offset{total-offset}else{limit});let entries:Vec<ColdChainEntry>=[];let n=offset
+ while n<end{
+  let slot=n/128;let p=cold_map(v,slot)?;let stop=if (slot+1)*128<end{(slot+1)*128}else{end}
+  while n<stop{
+   let .Some(id)=kaspa.persist.get(p,joint_key(20,joint_index_bytes(n))) else{return .Err(.Corrupt)}
+   if id.len()!=32||cold_reverse(v,id)?!=.Some(n){return .Err(.Corrupt)}
+   entries.push(ColdChainEntry{height:n,id:move id});n+=1
+  }
+ }
+ cold_guard(v,pin)?;.Ok(ColdChainPage{offset:offset,total:total,next:if end==total{.None}else{.Some(end)},entries:move entries})
+}
+priv fn cold_slot(v:ColdReader,slot:u64)->Result<kaspa.persist.Snapshot,Error> needs {std.sys.Fs}{
+ if slot>=SHARDS{return .Err(.Bounds)}
+ let e=v.state.marker.entries[slot];let rev=v.state.marker.revision;let .Some(p)=path(v.prefix,"shard-",e.digest) else{return .Err(.Path)}
+ let raw=read(p,MAX_OBJECT)?;if raw.len()!=e.length||sha(raw)!=e.digest{return .Err(.Corrupt)}
+ let .Some(s)=recover(raw,rev) else{return .Err(.Journal)};let img=kaspa.persist.encode(s)
+ if kaspa.persist.count(s)!=e.count||sha(img)!=v.status.selected.joint.state.physical.image_digests[slot]||img!=kaspa.persist.encode(v.state.states[slot]){return .Err(.Corrupt)}
+ .Ok(move s)
+}
+priv fn cold_value(s:kaspa.persist.Snapshot,id:[u8],ix:u32)->Result<Option<Vec<u8>>,Error>{
+ let .Some(k)=kaspa.utxokey.encode_key(id,ix) else{return .Err(.Bounds)};let key:Vec<u8>=[27];put(mut key,k)
+ let .Some(value)=kaspa.persist.get(s,key) else{return .Ok(.None)}
+ let .Some(row)=logical(kaspa.persist.Row{key:move key,value:move value}) else{return .Err(.Corrupt)}
+ if row.tx_id!=id||row.index!=ix{return .Err(.Identity)}
+ let .Some(raw)=kaspa.utxocommitment.utxo_bytes(row) else{return .Err(.Row)};.Ok(.Some(move raw))
+}
+pub fn cold_reader_lookup(v:ColdReader,pin:[u8],id:[u8],ix:u32)->Result<Option<Vec<u8>>,Error> needs {std.sys.Fs}{
+ cold_guard(v,pin)?;if id.len()!=32{return .Err(.Bounds)}
+ let s=cold_slot(v,(id[0]>>4).to_u64())?;let r=cold_value(s,id,ix)?
+ cold_guard(v,pin)?;.Ok(move r)
+}
+pub fn cold_reader_utxo_page(v:ColdReader,pin:[u8],offset:u64,limit:u64)->Result<ColdUtxoPage,Error> needs {std.sys.Fs}{
+ cold_guard(v,pin)?;let total=v.rows.len()
+ if offset>total||limit==0||limit>COLD_PAGE_LIMIT{return .Err(.Bounds)}
+ let end=offset+(if limit>total-offset{total-offset}else{limit})
+ let slot:u64=SHARDS;let snapshot:Option<kaspa.persist.Snapshot>=.None;let values:Vec<Vec<u8>>=[]
+ for i in offset..end{
+  let raw=v.rows[i];let n=(raw[0]>>4).to_u64()
+  if n!=slot{snapshot=.Some(cold_slot(v,n)?);slot=n}
+  let .Some(s)=snapshot else{return .Err(.Corrupt)}
+  let .Some(row)=cold_value(s,raw[0..32],get(raw,32,4).to_u32())? else{return .Err(.Corrupt)}
+  if row!=raw{return .Err(.Identity)};values.push(move row)
+ }
+ cold_guard(v,pin)?;.Ok(ColdUtxoPage{offset:offset,total:total,next:if end==total{.None}else{.Some(end)},rows:move values})
+}

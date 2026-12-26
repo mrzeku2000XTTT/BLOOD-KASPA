@@ -1,0 +1,160 @@
+// Archive-only post-apply header diagnostic. Every new row derives from
+// previous actual source data. No status, UTXO, or current trust issuer.
+namespace kaspa.scalable_proof
+@derive(Copy,Eq)
+pub enum PostPruneError{Scope,Binding,Source,Range,Metadata,Parent,Ghostdag,Window,Depth,Qualification,Authority}
+pub struct PostApplyReport{
+ pub point:u64,pub frontier:u64,pub high:u64,pub received:u64,pub overlap:u64,pub trusted_status_model:u64,pub proof_only_without_status:u64,
+ pub complete_reference_seed:u64,pub new_rows:u64,pub strict_valid:u64,pub conditional_valid:u64,pub full_reference_valid:u64,
+ pub first_cold_blocked:u64,pub first_cold_pmt_samples:u64,pub strict_pmt_failures:u64,pub strict_missing_parents:u64,pub strict_invalid_parents:u64,
+ pub missing_pruning_samples:u64,pub digest:Vec<u8>,pub structural_digest:Vec<u8>,pub status_authenticated:bool,pub current_admission:bool
+}
+pub struct PostApplyReview{priv report:PostApplyReport,priv source:Vec<u8>,priv descriptor:Vec<u8>,priv cover:Vec<u8>}
+priv struct PostSeed{report:ArchiveStructureReport,dag:LocalDag}
+priv fn post_ancestors(s:Source,n:u64,roots:[u64])->Result<Vec<bool>,PostPruneError>{
+ let marks=Vec.filled(n,false);let q:Vec<u64>=[]
+ for j in roots{if j>=n{return .Err(.Range)};if !marks[j]{marks[j]=true;q.push(j)}}
+ let pos:u64=0
+ while pos<q.len(){
+  let j=q[pos];pos+=1
+  for p in parents(s,j,0){if p>=j{return .Err(.Parent)};if !marks[p]{marks[p]=true;q.push(p)}}
+ };.Ok(marks)
+}
+// Original expected_header_pruning_point numerical rules. A pruning
+// sample store is distinct from trusted/proof/header-only GD metadata;
+// absent prior sample is an explicit refusal, never an invented guess.
+priv fn post_sample(s:Source,st:LocalDag,samples:[Option<u64>],sp:u64,score:u64)->Result<(u64,u64),PostPruneError>{
+ if sp>=st.n||!st.present[sp]||st.meta[sp].is_none()||s.rows[sp].score>=score{return .Err(.Qualification)}
+ if sp==0{return .Ok((0u64,0u64))}
+ let .Some(prior)=samples[sp] else{return .Err(.Authority)}
+ if prior>=sp||!st.present[prior]||s.rows[prior].score>s.rows[sp].score{return .Err(.Qualification)}
+ let current_sample=if s.rows[sp].score/200>s.rows[prior].score/200{sp}else{prior}
+ let self_sample=score/200>s.rows[sp].score/200
+ let .Some(parent_point)=locate_known(s,st.n,s.rows[sp].pruning) else{return .Err(.Qualification)}
+ if parent_point>=st.n||!st.present[parent_point]{return .Err(.Authority)}
+ let j=current_sample;let steps:u64=1
+ while steps<=st.n{
+  if j>=st.n||!st.present[j]||s.rows[j].score>score{return .Err(.Qualification)}
+  if j==0||score-s.rows[j].score>=450||self_sample&&steps==3||j==parent_point{return .Ok((current_sample,j))}
+  let .Some(k)=samples[j] else{return .Err(.Authority)}
+  if k>=j{return .Err(.Qualification)};j=k;steps+=1
+ };.Err(.Qualification)
+}
+priv fn check_post_sample(s:Source,st:LocalDag,samples:[Option<u64>],row:u64,g:LocalGD)->Result<u64,PostPruneError>{
+ let (sample,pp)=post_sample(s,st,samples,g.sp,g.score)?
+ let direct=parents(s,row,0)
+ if direct.len()==0||direct[0]!=g.sp||s.rows[row].pruning!=s.rows[pp].id{return .Err(.Qualification)}
+ .Ok(sample)
+}
+priv fn strict_parent_result(status:[u8],direct:[u64])->u64{
+ let missing=false
+ for j in direct{
+  if j>=status.len(){missing=true;continue}
+  if status[j]==2{return 3}
+  if status[j]!=1{missing=true}
+ };if missing{2}else{0}
+}
+priv fn append_post(mut st:LocalDag,row:u64,g:LocalGD,p:[u64])->Result<(),PostPruneError>{
+ let .Ok(_)=st_add(mut st,row,p) else{return .Err(.Parent)}
+ st.meta[row]=.Some(g.clone());st.relations[row]=bytes_u64(p);.Ok(())
+}
+priv fn bytes_u64(p:[u64])->Vec<u64>{let v:Vec<u64>=[];for a in p{v.push(a)};v}
+priv fn post_header_numbers(s:Source,m:[kaspa.archive_windows.Meta],st:LocalDag,j:u64,g:LocalGD)->Result<(u64,Vec<u64>,Option<u64>,Vec<u64>,u64),PostPruneError>{
+ let cold=convert_cold(st);let mw=kaspa.archive_windows.custom_1bps()
+ let .Ok(dw)=walk_cache(s,m,cold,j,32,2) else{return .Err(.Window)}
+ let .Ok(pw)=walk_cache(s,m,cold,j,27,10) else{return .Err(.Window)}
+ if !finished(dw){return .Err(.Window)}
+ let .Some(target)=kaspa.archive_windows.sampled_target(mw,m,dw.samples,g.sp) else{return .Err(.Window)}
+ let min=if g.score>64{g.score-64}else{0};let members=g.blue.clone();for r in g.red{members.push(r)}
+ let eligible:u64=0
+ for p in members{if p>=j{return .Err(.Ghostdag)};if p!=0&&m[p].blue_score>=min{eligible+=1}}
+ let score=m[g.sp].daa_score+eligible
+ if score!=m[j].daa_score||target.bits!=m[j].bits{return .Err(.Window)}
+ let pm:Option<u64>=if finished(pw){kaspa.archive_windows.sampled_pmt(mw,m,pw.samples,g.sp)}else{.None}
+ if pm is .Some(z){if m[j].timestamp<=z{return .Err(.Window)}}
+ .Ok((score,dw.samples.clone(),pm,if pm.is_some(){pw.samples.clone()}else{[]},if pm.is_some(){18446744073709551615u64}else{pw.samples.len()}))
+}
+priv fn post_initial_full(s:Source,n:u64,mark:[bool])->Result<(LocalDag,Vec<Option<u64>>),PostPruneError>{
+ let full=st_new(n);let samples:Vec<Option<u64>>=Vec.filled(n,.None)
+ for j in 0..n{
+  if !mark[j]{continue}
+  let direct=parents(s,j,0)
+  let g=if j==0{LocalGD{sp:n,blue:[],red:[],sizes:[],score:0,work:Vec.filled(24,0u8)}}else{
+   let .Ok(z)=ghost_context(s,full,direct) else{return .Err(.Ghostdag)};z
+  }
+  if g.score!=s.rows[j].score||g.work!=s.rows[j].work{return .Err(.Ghostdag)}
+  if j!=0{samples[j]=.Some(check_post_sample(s,full,samples,j,g)?)}else{samples[j]=.Some(0u64)}
+  append_post(mut full,j,g,direct)?
+ };.Ok((full,samples))
+}
+pub fn review_archive_post_headers(data:[u8],pin:[u8],descriptor:ArchiveDescriptor,cover:TrustedCover,high:u64,order:[u64])->Result<PostApplyReview,PostPruneError>{
+ let .Ok(s)=open_archive(data,pin) else{return .Err(.Source)}
+ let c=cover_report(cover);let d=descriptor_report(descriptor)
+ if !(s.scope is .OriginalCustom450SkipPow)||c.source!=pin||d.source!=pin||c.point!=d.point||c.frontier!=d.relay||c.current_history_authenticated||d.adoption_allowed{return .Err(.Binding)}
+ let point=c.point;let n=c.frontier+1
+ if high<=point||high>=n||order.len()>512||s.rows[high].score-s.rows[point].score>=128{return .Err(.Range)}
+ let low_past=post_ancestors(s,n,[point])?;let high_past=post_ancestors(s,n,[high])?;if !high_past[point]{return .Err(.Parent)}
+ let want=Vec.filled(n,false);let seen=Vec.filled(n,false)
+ for j in 0..n{want[j]=high_past[j]&&!low_past[j]}
+ for j in order{if j>=n||!want[j]||seen[j]{return .Err(.Range)};for p in parents(s,j,0){if want[p]&&!seen[p]{return .Err(.Parent)}};seen[j]=true}
+ if want!=seen{return .Err(.Range)}
+ let .Ok(rosters)=reconstruct_archive_proof(s,descriptor) else{return .Err(.Binding)}
+ let raw=cover_meta(cover);let .Ok(seed)=apply_structure_seed(s,point,c.frontier,rosters,raw,c.header_only_tail,c.anticone) else{return .Err(.Metadata)}
+ let st=seed.dag;let initial=post_ancestors(s,n,c.anticone)?;let (full,samples)=post_initial_full(s,n,initial)?
+ let trusted=Vec.filled(n,false);let strict=Vec.filled(n,0u8);let missing_samples:Vec<Option<u64>>=Vec.filled(n,.None);let cnt:u64=0
+ for g in raw{trusted[g.row]=true;strict[g.row]=1}
+ let init_count:u64=0;for x in initial{if x{init_count+=1}}
+ // Actual original apply doesn't populate proof-only statuses.
+ let proof_only=seed.report.level0-raw.len()
+ let m:Vec<kaspa.archive_windows.Meta>=[];let at:u64=16;let versions:Vec<u64>=[];let ts=0u64
+ for j in 0..n{
+  let sz=uint(data,at+33,4) ?? 0;let hraw=bytes(data[at+37..at+37+sz]);at+=37+sz
+  let .Some(h)=kaspa.header.parse_preimage(hraw) else{return .Err(.Source)}
+  let v=s.rows[j];m.push(kaspa.archive_windows.Meta{id:v.id.clone(),bits:v.bits,timestamp:h.timestamp,blue_score:v.score,blue_work_be:v.work.clone(),daa_score:h.daa_score});versions.push(h.version.to_u64());ts=h.timestamp
+ }
+ let out=bytes(b"KBPOST01");for z in [point,c.frontier,order.len(),raw.len(),proof_only,init_count]{le(mut out,z)}
+ let overlap:u64=0;let strict_ok:u64=0;let strict_pmt:u64=0;let strict_missing:u64=0;let strict_invalid:u64=0;let cold_ok:u64=0;let cold_bad:u64=0;let complete:u64=0;let first=18446744073709551615u64;let first_samples:u64=0;let quals:u64=0
+ for j in order{
+  if trusted[j]{overlap+=1;if !full.present[j]{return .Err(.Metadata)};continue}
+  let direct=parents(s,j,0)
+  if direct.len()==0||direct.len()>81||versions[j]!=versions[1]||m[j].timestamp>ts+16000{return .Err(.Parent)}
+  if !(for p in direct{if st_anc(st,point,p){break true}}else{false}){return .Err(.Parent)}
+  let .Ok(g)=ghost_context(s,st,direct) else{return .Err(.Ghostdag)}
+  let .Ok(fg)=ghost_context(s,full,direct) else{return .Err(.Ghostdag)}
+  if !same_local(g,fg)||g.work!=s.rows[j].work||g.score!=s.rows[j].score||g.blue.len()+g.red.len()>64||g.red.len()!=0||g.score-s.rows[point].score>=128{return .Err(.Ghostdag)}
+  let .Ok(pp)=higher_from_retained_at(s,st,j,point) else{return .Err(.Parent)}
+  if !parent_levels_match(pp,s.rows[j].parents){return .Err(.Parent)}
+  let .Ok(fp)=higher_from_retained_at(s,full,j,point) else{return .Err(.Parent)}
+  if !parent_levels_match(fp,s.rows[j].parents){return .Err(.Parent)}
+  let strict_code=strict_parent_result(strict,direct)
+  append_post(mut st,j,g,direct)?
+  let (ds,dw,pm,pw,count)=post_header_numbers(s,m,st,j,g)?
+  let code=if pm.is_some(){0u64}else{1u64}
+  if code==0{cold_ok+=1}else{cold_bad+=1;if first==18446744073709551615u64{first=j;first_samples=count}}
+  if strict_code==0{
+   strict_code=code
+   if code==0{strict[j]=1;strict_ok+=1}else{strict[j]=2;strict_pmt+=1}
+  }else if strict_code==2{strict_missing+=1}else{strict_invalid+=1}
+  // Proof-only and trusted header processing never supply a pruning
+  // sample map. Do not call a chain-qualification issuer on this lane.
+  if g.sp!=0{if !(post_sample(s,st,missing_samples,g.sp,g.score) is .Err(.Authority)){return .Err(.Qualification)};quals+=1}
+  let sample=check_post_sample(s,full,samples,j,fg)?;samples[j]=.Some(sample)
+  let (_,want_pp)=post_sample(s,full,samples,fg.sp,fg.score)?
+  append_post(mut full,j,fg,direct)?
+  let (fs,fw,fpm,fpw,_)=post_header_numbers(s,m,full,j,fg)?
+  if fs!=ds||fw!=dw||fpm.is_none(){return .Err(.Window)}
+  complete+=1
+  for z in [j,strict_code,code,count]{le(mut out,z)};apply_gd_bytes(mut out,n,g)
+  le(mut out,ds);le(mut out,m[j].bits.to_u64());nums(mut out,dw);le(mut out,pm ?? 18446744073709551615u64);nums(mut out,pw)
+  le(mut out,pp.len());for level in pp{let sorted=level.clone();sorted.sort();nums(mut out,sorted)}
+  le(mut out,fpm ?? 0);nums(mut out,fpw);le(mut out,sample);le(mut out,want_pp)
+  le(mut out,18446744073709551615u64);le(mut out,18446744073709551615u64)
+  cnt+=1
+ }
+ if cnt+overlap!=order.len(){return .Err(.Range)}
+ for z in [overlap,cnt,cold_ok,strict_ok,complete,cold_bad]{le(mut out,z)}
+ let report=PostApplyReport{point:point,frontier:c.frontier,high:high,received:order.len(),overlap:overlap,trusted_status_model:raw.len(),proof_only_without_status:proof_only,complete_reference_seed:init_count,new_rows:cnt,strict_valid:strict_ok,conditional_valid:cold_ok,full_reference_valid:complete,first_cold_blocked:first,first_cold_pmt_samples:first_samples,strict_pmt_failures:strict_pmt,strict_missing_parents:strict_missing,strict_invalid_parents:strict_invalid,missing_pruning_samples:quals,digest:sha(out),structural_digest:seed.report.digest.clone(),status_authenticated:false,current_admission:false}
+ .Ok(PostApplyReview{report:report,source:bytes(pin),descriptor:d.digest.clone(),cover:c.cover_digest.clone()})
+}
+pub fn post_apply_report(r:PostApplyReview)->PostApplyReport{r.report.clone()}
+pub fn post_current_admission(_r:PostApplyReview)->Result<(),PostPruneError>{.Err(.Authority)}

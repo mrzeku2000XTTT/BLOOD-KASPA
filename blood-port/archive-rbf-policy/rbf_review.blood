@@ -1,0 +1,150 @@
+// Offline exact RBF policy review. No transaction signing, current network,
+// UTXO mutation, actual pool insertion, or live replacement.
+namespace kaspa.mempool_validation
+@derive(Copy,Eq)
+pub enum RbfReviewStatus{Pass,AlreadyAccepted,Duplicate,Forbidden,NoDoubleSpend,TooManyOwners,MissingOwnerRate,MissingIncomingRate,RateNotHigher,ContextBlocked}
+pub struct RbfConflict{pub point:LifePoint,pub owner:[u8;32],pub rate:Option<f64>}
+pub struct RbfReview{
+ priv next:LifecycleReview,
+ pub scope:PriorityScope,pub row:Option<u64>,pub root:Vec<u8>,pub incoming:[u8;32],
+ pub owners:Vec<RbfConflict>,pub pre:RbfReviewStatus,pub count_only:RbfReviewStatus,pub execute:RbfReviewStatus,
+ pub threshold:Option<f64>,pub incoming_rate:Option<f64>,pub constraint_failed_owner:Option<[u8;32]>,pub execute_failed_owner:Option<[u8;32]>,
+ pub returned_owner:Option<[u8;32]>,pub main_removed:Vec<[u8;32]>,pub remaining_main:Vec<[u8;32]>,pub remaining_orphans:Vec<[u8;32]>,
+ pub pending_parents_removed:Vec<[u8;32]>,pub current_admission:bool
+}
+pub struct RbfArchiveReview{pub policy:RbfReview,pub full_hash:[u8;32],pub context_verified:bool,pub context_rule:Option<Rule>}
+pub struct RbfRoomReview{pub policy:RbfReview,pub room:Option<MainRoomReview>,pub still_removed_after_capacity_failure:Vec<[u8;32]>,pub current_admission:bool}
+pub fn rbf_projection_state(r:RbfReview)->LifecycleReview{r.next.clone()}
+pub fn orphan_priority_rbf(p:LifePriority)->Rbf{if p==LifePriority.High{.Forbidden}else{.Allowed}}
+priv fn owner_rate(v:LifeEntry)->f64{v.fee.to_f64()/v.mass.to_f64()}
+priv fn rbf_duplicate(s:LifecycleReview,id:[u8;32])->RbfReviewStatus{
+ // Original pre- and post-validation check acceptance before main duplicate.
+ for c in s.cache{if c.id==id{return .AlreadyAccepted}}
+ if life_has(s.main,id){return .Duplicate}
+ .Pass
+}
+priv fn rbf_contains(ids:[[u8;32]],id:[u8;32])->bool{for x in ids{if x==id{return true}};false}
+priv fn rbf_owner_conflicts(s:LifecycleReview,pending:LifeEntry,unpopulated:[[u8;32]])->Vec<RbfConflict>{
+ let seen:Vec<[u8;32]>=[];let out:Vec<RbfConflict>=[]
+ // Rust owner-index scan is pending input order; emit only the first
+ // conflicting outpoint for each distinct owner. Exclude same txid.
+ for point in pending.inputs{
+  for v in s.main{
+   if v.id!=pending.id&&!seen.contains(v.id)&&v.inputs.contains(point){
+    seen.push(v.id);out.push(RbfConflict{point:point,owner:v.id,rate:if rbf_contains(unpopulated,v.id){.None}else{.Some(owner_rate(v))}})
+    break
+   }
+  }
+ }
+ move out
+}
+priv fn rbf_count_status(policy:Rbf,owners:[RbfConflict])->RbfReviewStatus{
+ if policy==Rbf.Forbidden&&owners.len()>0{return .Forbidden}
+ if policy==Rbf.Mandatory{if owners.len()==0{return .NoDoubleSpend};if owners.len()>1{return .TooManyOwners}}
+ .Pass
+}
+priv fn rbf_engine(s:LifecycleReview,p:LifeEntry,policy:Rbf,known:bool,unpopulated:[[u8;32]],context_ok:bool)->RbfReview{
+ let n=s.clone();let dup=rbf_duplicate(s,p.id);let pre=dup;let count=dup;let exec=dup
+ let owners:Vec<RbfConflict>=[];let threshold:Option<f64>=.None;let arg:Option<f64>=.None
+ let pre_bad:Option<[u8;32]>=.None;let exe_bad:Option<[u8;32]>=.None;let returned:Option<[u8;32]>=.None
+ let removed:Vec<[u8;32]>=[];let lost:Vec<[u8;32]>=[]
+ if dup==RbfReviewStatus.Pass{
+  owners=rbf_owner_conflicts(s,p,unpopulated)
+  count=rbf_count_status(policy,owners);pre=count;exec=count
+  if known{arg=.Some(owner_rate(p))}
+  if count==RbfReviewStatus.Forbidden&&owners.len()>0{pre_bad=.Some(owners[0].owner);exe_bad=pre_bad}
+  if count==RbfReviewStatus.Pass&&owners.len()>0{
+   let maximum:f64=0.0
+   for d in owners{
+    if d.rate is .Some(r){if r>maximum{maximum=r}}else{pre=.MissingOwnerRate;pre_bad=.Some(d.owner);break}
+   }
+   if pre==RbfReviewStatus.Pass{threshold=.Some(maximum)}
+   // The original execution is separate and validates all owners before
+   // removing anything. Report actual first failing owner by input order.
+   if context_ok{
+    for d in owners{
+     if !known{exec=.MissingIncomingRate;exe_bad=.Some(d.owner);break}
+     let .Some(r)=d.rate else{exec=.MissingOwnerRate;exe_bad=.Some(d.owner);break}
+     if !(owner_rate(p)>r){exec=.RateNotHigher;exe_bad=.Some(d.owner);break}
+    }
+    if exec==RbfReviewStatus.Pass{
+     returned=.Some(owners[0].owner)
+     for d in owners{
+      if life_has(n.main,d.owner){
+       let gone=life_desc(n.main,d.owner);gone.push(d.owner)
+       for id in gone{if !removed.contains(id){removed.push(id)}}
+       n.main=life_without(n.main,gone)
+      }
+     }
+     // Source orphan redeemer removal uses same-pool BFS seeded only
+     // when the queried root is present; main and orphan IDs disjoint.
+     for q in p.inputs{if removed.contains(q.id)&&!lost.contains(q.id){lost.push(q.id)}}
+    }
+   }
+  }
+  if !context_ok{exec=.ContextBlocked;exe_bad=.None}
+ }
+ let rm=life_ids(n.main);let ro=life_ids(n.orphans)
+ RbfReview{next:move n,scope:s.scope,row:s.row,root:s.root.clone(),incoming:p.id,owners:move owners,pre:pre,count_only:count,execute:exec,threshold:threshold,incoming_rate:arg,constraint_failed_owner:pre_bad,execute_failed_owner:exe_bad,returned_owner:returned,
+ main_removed:life_sort_ids(removed),remaining_main:move rm,remaining_orphans:move ro,pending_parents_removed:life_sort_ids(lost),current_admission:false}
+}
+pub struct RbfControlConditions{pub incoming_populated:bool,pub missing_owner_rates:Vec<[u8;32]>,pub context_ready:bool}
+pub fn review_control_rbf(s:LifecycleReview,p:LifeEntry,policy:Rbf,conditions:RbfControlConditions)->Result<RbfReview,LifeError>{
+ let known=conditions.incoming_populated;let unpopulated=conditions.missing_owner_rates;let context_ok=conditions.context_ready
+ if s.scope!=PriorityScope.Control{return .Err(.WrongScope)}
+ if !life_valid_entry(p)||unpopulated.len()>64{return .Err(.Bounds)}
+ let seen:Vec<[u8;32]>=[];for id in unpopulated{if seen.contains(id)||!life_has(s.main,id){return .Err(.WrongRoster)};seen.push(id)}
+ for q in p.inputs{if life_find(s.main,q.id) is .Some(parent){if q.index.to_u64()>=parent.output_count{return .Err(.InvalidPoint)}}}
+ .Ok(rbf_engine(s,p,policy,known,unpopulated,context_ok))
+}
+// The original post-validation caller runs RBF *before* capacity. Its
+// documented rare failure may leave the old replacement removed. This is
+// only a synthetic projection; no actual changes to input state.
+pub fn review_control_rbf_and_room(s:LifecycleReview,p:LifeEntry,policy:Rbf,count:u64,bytes:u64)->Result<RbfRoomReview,LifeError>{
+ let r=review_control_rbf(s,p,policy,RbfControlConditions{incoming_populated:true,missing_owner_rates:[],context_ready:true})?
+ let room:Option<MainRoomReview>=.None;let removed:Vec<[u8;32]>=[]
+ if r.execute==RbfReviewStatus.Pass{
+  let x=review_control_main_room(rbf_projection_state(r),p,count,bytes)?
+  if !x.enough{removed=r.main_removed.clone()}
+  room=.Some(x)
+ }
+ .Ok(RbfRoomReview{policy:move r,room:move room,still_removed_after_capacity_failure:move removed,current_admission:false})
+}
+pub fn review_archived_rbf(p:Pool,b:kaspa.historical_indexed.Bound,s:kaspa.utxo_availability.FullState,c:Candidate,policy:Rbf)->Result<RbfArchiveReview,LifeError>{
+ if !anchor_ok(b,s)||p.root!=kaspa.historical_indexed.root(b)||p.anchor_id!=kaspa.historical_indexed.block_id(b)||p.anchor_row!=kaspa.historical_indexed.at(b){return .Err(.WrongRoot)}
+ let .Ok(c2)=prepare(c.raw) else{return .Err(.Invariant)}
+ if c2.id!=c.id||c2.full!=c.full{return .Err(.Invariant)}
+ // Arrival/priority fields don't enter RBF. Existing historical pool has
+ // no original wall clock/priority evidence; use explicit neutral marks.
+ let d=kaspa.historical_indexed.daa(b);let marks:Vec<LifeMark>=[]
+ for x in p.ready.entries_cloned(){marks.push(LifeMark{id:x.1.candidate.id,added:d,priority:.Low})}
+ for x in p.orphans.entries_cloned(){marks.push(LifeMark{id:x.1.candidate.id,added:d,priority:.Low})}
+ for x in p.accepted.entries_cloned(){let .Some(id)=a32(x.0) else{return .Err(.Invariant)};marks.push(LifeMark{id:id,added:d,priority:.Low})}
+ let clk=LifeClock{main_daa:0,main_ms:0,orphan_daa:0,cache_daa:0,cache_ms:0}
+ let model=lifecycle_archive(p,b,s,marks,clk)?
+ let m=LifeMark{id:c.id,added:d,priority:.Low}
+ let dup=rbf_duplicate(model,c.id)
+ if dup!=RbfReviewStatus.Pass{
+  let rule=if dup==RbfReviewStatus.AlreadyAccepted{Rule.RejectAlreadyAccepted}else{Rule.RejectDuplicate}
+  .Ok(RbfArchiveReview{policy:rbf_engine(model,archive_life_entry(c,.None,m),policy,false,[],false),full_hash:c.full,context_verified:false,context_rule:.Some(rule)})
+ }else{
+  let context:Option<Rule>=.None;let rank:Option<Rank>=.None
+  if output_standard(c,p.policy) is .Err(e){context=.Some(e)}
+  if context.is_none(){
+   for i in c.tx.inputs{
+    let .Ok(x)=kaspa.utxo_availability.prove_presence(s,key(i)) else{return .Err(.Invariant)}
+    if !x.authenticated_membership{
+     if !x.authenticated_absence{return .Err(.Invariant)}
+     if p.ready.get_cloned(vb(i.transaction_id)) is .Some(parent){
+      context=.Some(if i.index.to_u64()>=parent.candidate.tx.outputs.len(){.ImpossibleOutpoint}else{.AwaitingParentContext});break
+     };context=.Some(.MissingAvailability);break
+    }
+   }
+  }
+  if context.is_none(){
+   match validate_fixture(c,b,s,p.policy){.Ok(r)=>{rank=.Some(r)},.Err(e)=>{context=.Some(e)}}
+  }
+  let result=rbf_engine(model,archive_life_entry(c,rank,m),policy,rank.is_some(),[],rank.is_some())
+  .Ok(RbfArchiveReview{policy:move result,full_hash:c.full,context_verified:rank.is_some(),context_rule:context})
+ }
+}

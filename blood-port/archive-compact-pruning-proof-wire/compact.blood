@@ -1,0 +1,227 @@
+// Canonical archived compact descriptor wire producer + independently
+// receiving weighted proof geometry. No sockets, no live scope.
+namespace kaspa.scalable_proof
+@derive(Copy,Eq)
+pub enum CompactWireError{Scope,Source,Header,Descriptor,Bounds,Pin,Wire,Route,Roster,Geometry,Snapshot,Authority}
+pub struct CompactProducedReport{
+ pub source:Vec<u8>,pub point:u64,pub point_id:Vec<u8>,pub descriptor:Vec<u8>,pub wire_pin:Vec<u8>,pub route:u32,
+ pub levels:u64,pub refs:u64,pub unique:u64,pub chunks:u64,pub frames:u64,pub wire_bytes:u64,
+ pub reconstructed_archive:bool,pub captured_peer:bool,pub live_adoption_allowed:bool
+}
+pub struct CompactWire{priv report:CompactProducedReport,priv frames:Vec<Vec<u8>>}
+pub struct CompactReviewReport{
+ pub produced:CompactProducedReport,pub geometry:Summary,pub point_root:Vec<u8>,pub point_sequence:Vec<u8>,
+ pub independent_wire_receive:bool,pub exact_descriptor_rosters:bool,pub canonical_codec_roundtrip:bool,
+ pub archived_skip_pow:bool,pub trusted_history_authenticated:bool,pub current_admission_allowed:bool
+}
+pub struct CompactReview{priv report:CompactReviewReport,priv headers:Vec<kaspa.peerheader.HeaderWitness>,priv levels:Vec<Vec<u64>>}
+pub struct CompactSnapshotReport{
+ pub point:Vec<u8>,pub root:Vec<u8>,pub sequence:Vec<u8>,pub state_digest:Vec<u8>,pub state_rows:u64,
+ pub compact_wire_pin:Vec<u8>,pub full_candidate_pin:Vec<u8>,pub snapshot_wire_pin:Vec<u8>,
+ pub point_commitment_matches:bool,pub shortcut_smt_checked:bool,pub history_authenticated:bool,pub import_allowed:bool
+}
+pub struct CompactSnapshotLink{priv report:CompactSnapshotReport}
+priv fn cw_var(mut out:Vec<u8>,v:u64){
+    let x=v;while x>=128{out.push(((x&127)|128).to_u8());x>>=7};out.push(x.to_u8())
+}
+priv fn cw_scalar(mut out:Vec<u8>,f:u64,v:u64){
+    if v==0{return};cw_var(mut out,f*8);cw_var(mut out,v)
+}
+priv fn cw_msg(mut out:Vec<u8>,f:u64,item:[u8]){
+    cw_var(mut out,f*8+2);cw_var(mut out,item.len());append(mut out,item)
+}
+priv fn cw_hash(mut out:Vec<u8>,f:u64,h:[u8]){
+    let inner:Vec<u8>=[10,32];append(mut inner,h);cw_msg(mut out,f,inner)
+}
+priv struct EncodedHeader{wire:Vec<u8>,budget:u64}
+// Original converter compresses consecutive equal expanded parent runs,
+// emits minimal big-endian blue work and ascending protobuf field order.
+priv fn cw_encode(h:kaspa.header.Header)->Option<EncodedHeader>{
+    let raw=kaspa.header.preimage(h)?
+    if raw.len()>262144||h.timestamp>9223372036854775807u64||h.level_counts.len()>255{return .None}
+    let out:Vec<u8>=[];cw_scalar(mut out,1,h.version.to_u64())
+    cw_hash(mut out,3,h.hash_merkle_root);cw_hash(mut out,4,h.accepted_id_merkle_root);cw_hash(mut out,5,h.utxo_commitment)
+    cw_scalar(mut out,6,h.timestamp);cw_scalar(mut out,7,h.bits.to_u64());cw_scalar(mut out,8,h.nonce);cw_scalar(mut out,9,h.daa_score)
+    let first:u64=0;while first<24&&h.blue_work_be[first]==0{first+=1}
+    let nwork=24-first
+    if nwork>0{cw_msg(mut out,10,h.blue_work_be[first..24])}
+    // Exact Rust compressed wire upper-size estimate, including repeated
+    // BlockHeader tag + 4-byte length prefix at the chunk level.
+    let budget:u64=5+6+4*36+11+6+11+11+2+nwork+11
+    let i:u64=0;let offset:u64=0
+    while i<h.level_counts.len(){
+        let n=h.level_counts[i];let begin=offset
+        if n>(h.parents.len()-offset)/32{return .None}
+        offset+=32*n;i+=1
+        while i<h.level_counts.len(){
+            if h.level_counts[i]!=n||n>(h.parents.len()-offset)/32||
+                h.parents[offset..offset+32*n]!=h.parents[begin..begin+32*n]{break}
+            offset+=32*n;i+=1
+        }
+        let run:Vec<u8>=[]
+        for p in 0..n{cw_hash(mut run,1,h.parents[begin+32*p..begin+32*p+32])}
+        cw_scalar(mut run,2,i);cw_msg(mut out,12,run)
+        budget+=5+36*n+6
+    }
+    if offset!=h.parents.len(){return .None}
+    cw_scalar(mut out,13,h.blue_score);cw_hash(mut out,14,h.pruning_point)
+    if out.len()>262144||out.len()+5>budget{return .None}
+    .Some(EncodedHeader{wire:move out,budget:budget})
+}
+// Reusable canonical structural header codec, not consensus admission.
+pub fn archive_compact_header_wire(h:kaspa.header.Header)->Option<Vec<u8>>{let x=cw_encode(h)?;.Some(x.wire.clone())}
+priv fn cw_frames(s:Source,rosters:[Vec<u64>],headers:[kaspa.peerheader.HeaderWitness],
+    route:u32)->Result<Vec<Vec<u8>>,CompactWireError>{
+    let n=s.rows.len()
+    if route==0||rosters.len()!=255||headers.len()==0||headers.len()>MAX_ROWS{return .Err(.Bounds)}
+    let encoded:Vec<EncodedHeader>=[];let pos=Vec.filled(n,headers.len())
+    let ord:Vec<u64>=[];for i in 0..n{ord.push(i)};ord.sort_by{a,b=>cmp(s.rows[a].id,s.rows[b].id)}
+    for i in 0..headers.len(){
+        let w=headers[i]
+        let .Some(j)=row_by_id(s,ord,w.hash) else{return .Err(.Header)}
+        if pos[j]!=headers.len(){return .Err(.Header)};pos[j]=i
+        let .Some(raw)=kaspa.header.preimage(w.header) else{return .Err(.Header)}
+        let .Some(id)=kaspa.hash.header_hash(w.header) else{return .Err(.Header)}
+        if raw!=w.canonical||id!=w.hash{return .Err(.Header)}
+        let .Some(e)=cw_encode(w.header) else{return .Err(.Header)}
+        let .Some(check)=kaspa.peerheader.decode_header(e.wire) else{return .Err(.Header)}
+        if check.hash!=w.hash||check.canonical!=raw{return .Err(.Header)}
+        encoded.push(e)
+    }
+    let frames:Vec<Vec<u8>>=[];let total:u64=0;let used=Vec.filled(headers.len(),false)
+    for rev in 0..255{
+        let l=254-rev;let rr=rosters[l]
+        if rr.len()==0{return .Err(.Roster)}
+        let body:Vec<u8>=[];let budget:u64=0;let count:u64=0
+        for j in rr{
+            if j>=n||pos[j]>=headers.len(){return .Err(.Header)}
+            let idx=pos[j];used[idx]=true;let e=encoded[idx]
+            if count>0&&budget+e.budget>20971520{
+                cw_scalar(mut body,2,l)
+                let .Some(f)=kaspa.peerstream.encode_envelope(kaspa.peerstream.Envelope{payload_field:64,request_id:0,response_id:route,payload:body.clone()},20971520) else{return .Err(.Bounds)}
+                if f.len()>67108864-total||frames.len()>=8192{return .Err(.Bounds)}
+                total+=f.len();frames.push(f);body=[];count=0;budget=0
+            }
+            if count>=1024||e.budget>20971520{return .Err(.Bounds)}
+            cw_msg(mut body,1,e.wire);budget+=e.budget;count+=1
+        }
+        cw_scalar(mut body,2,l)
+        let .Some(f)=kaspa.peerstream.encode_envelope(kaspa.peerstream.Envelope{payload_field:64,request_id:0,response_id:route,payload:move body},20971520) else{return .Err(.Bounds)}
+        if f.len()>67108864-total||frames.len()>=8192{return .Err(.Bounds)}
+        total+=f.len();frames.push(f)
+    }
+    for x in used{if !x{return .Err(.Roster)}}
+    let .Some(done)=kaspa.peerstream.encode_envelope(kaspa.peerstream.Envelope{payload_field:65,request_id:0,response_id:route,payload:[]},20971520) else{return .Err(.Wire)}
+    if done.len()>67108864-total{return .Err(.Bounds)}
+    frames.push(done);.Ok(frames)
+}
+// Diagnostic pin. The caller supplies an independent expected pin to
+// receiving; a caller-rehashed malformed frame still fails canonical,
+// source identity and weighted geometry validation below.
+pub fn archive_compact_frames_pin(s:Source,d:ArchiveDescriptor,route:u32,frames:[Vec<u8>])->Option<Vec<u8>>{
+    if !(s.scope is .OriginalCustom450SkipPow)||d.source!=s.pin||d.point>=s.rows.len()||route==0||frames.len()<256||frames.len()>8193{return .None}
+    let b=bytes(b"KBCPWF01");append(mut b,s.pin);append(mut b,d.digest);append(mut b,s.rows[d.point].id)
+    le(mut b,route.to_u64());le(mut b,255);le(mut b,frames.len())
+    let total:u64=0
+    for f in frames{
+        if f.len()>20971520||f.len()>67108864-total{return .None};total+=f.len();le(mut b,f.len());append(mut b,f)
+    }
+    .Some(sha(b))
+}
+priv fn cw_report(s:Source,d:ArchiveDescriptor,route:u32,frames:[Vec<u8>],pin:[u8])->CompactProducedReport{
+    let r=descriptor_report(d);let total:u64=0;for f in frames{total+=f.len()}
+    CompactProducedReport{source:s.pin.clone(),point:d.point,point_id:s.rows[d.point].id.clone(),descriptor:d.digest.clone(),
+        wire_pin:bytes(pin),route:route,levels:255,refs:r.references,unique:r.unique,chunks:frames.len()-1,frames:frames.len(),wire_bytes:total,
+        reconstructed_archive:true,captured_peer:false,live_adoption_allowed:false}
+}
+// Native producer loads exact canonical source bytes, not caller-authored
+// header table; descriptor and source already opaque and same pinned scope.
+pub fn encode_archive_compact_wire(s:Source,d:ArchiveDescriptor,data:[u8],route:u32)->Result<CompactWire,CompactWireError>{
+    if !(s.scope is .OriginalCustom450SkipPow)||d.source!=s.pin{return .Err(.Scope)}
+    if data.len()>MAX_SOURCE||data.len()<16||data[0..8]!=b"KBSPS001"||sha(data)!=s.pin{return .Err(.Source)}
+    let .Ok(rr)=reconstruct_archive_proof(s,d) else{return .Err(.Descriptor)}
+    let n=s.rows.len();let used=Vec.filled(n,false)
+    for l in rr{for i in l{used[i]=true}}
+    let headers:Vec<kaspa.peerheader.HeaderWitness>=[];let p:u64=16
+    for i in 0..n{
+        if data.len()-p<37{return .Err(.Source)}
+        let id=bytes(data[p..p+32]);let .Some(size)=uint(data,p+33,4) else{return .Err(.Source)}
+        p+=37;if size>16384||size>data.len()-p||id!=s.rows[i].id{return .Err(.Source)}
+        if used[i]{
+            let raw=bytes(data[p..p+size]);let .Some(h)=kaspa.header.parse_preimage(raw) else{return .Err(.Header)}
+            let .Some(hash)=kaspa.hash.header_hash(h) else{return .Err(.Header)}
+            if hash!=id{return .Err(.Header)}
+            headers.push(kaspa.peerheader.HeaderWitness{header:move h,canonical:move raw,hash:move hash})
+        }
+        p+=size
+    }
+    if p!=data.len(){return .Err(.Source)}
+    let frames=cw_frames(s,rr,headers,route)?
+    let .Some(pin)=archive_compact_frames_pin(s,d,route,frames) else{return .Err(.Bounds)}
+    .Ok(CompactWire{report:cw_report(s,d,route,frames,pin),frames:move frames})
+}
+pub fn compact_wire_frames(w:CompactWire)->Vec<Vec<u8>>{w.frames.clone()}
+pub fn compact_wire_report(w:CompactWire)->CompactProducedReport{w.report.clone()}
+// Independent receiving: strict archived observer, exact descriptor roster,
+// weighted local GHOSTDAG/MLS geometry, canonical encoding, all source pinned.
+pub fn receive_archive_compact_wire(s:Source,d:ArchiveDescriptor,frames:[Vec<u8>],route:u32,
+    expected:[u8])->Result<CompactReview,CompactWireError>{
+    if !(s.scope is .OriginalCustom450SkipPow)||d.source!=s.pin{return .Err(.Scope)}
+    let .Some(pin)=archive_compact_frames_pin(s,d,route,frames) else{return .Err(.Bounds)}
+    if pin!=expected{return .Err(.Pin)}
+    let .Ok(rr)=reconstruct_archive_proof(s,d) else{return .Err(.Descriptor)}
+    let id=s.rows[d.point].id.clone()
+    let .Ok(current)=kaspa.pruningwire.start_proof(11,route,id,0) else{return .Err(.Wire)}
+    let cs=current.state
+    let .Some(first)=kaspa.peerstream.decode_envelope(frames[0],20971520) else{return .Err(.Wire)}
+    if first.request_id!=0||first.response_id!=route{return .Err(.Route)}
+    // Current observer must reject historical first level254, not truncate.
+    if !(kaspa.pruningwire.receive_proof(mut cs,first,1) is .Err(.Malformed)){return .Err(.Scope)}
+    let .Ok(st)=kaspa.archive_pruningwire.start_proof(11,route,id,0) else{return .Err(.Wire)}
+    let state=st.state
+    for i in 0..frames.len(){
+        let .Some(e)=kaspa.peerstream.decode_envelope(frames[i],20971520) else{return .Err(.Wire)}
+        if e.request_id!=0||e.response_id!=route{return .Err(.Route)}
+        let ev=kaspa.archive_pruningwire.receive_proof(mut state,e,i+1)
+        if i+1==frames.len(){if !(ev is .Ok(.Done)){return .Err(.Wire)}}else{if !(ev is .Ok(.Data)){return .Err(.Wire)}}
+    }
+    let .Some(r)=kaspa.archive_pruningwire.proof_review(state) else{return .Err(.Wire)}
+    let h=kaspa.archive_pruningwire.proof_headers(r);let l=kaspa.archive_pruningwire.proof_levels(r)
+    let dr=descriptor_report(d)
+    if kaspa.archive_pruningwire.proof_import_allowed(r)||kaspa.archive_pruningwire.proof_point(r)!=id||
+        kaspa.archive_pruningwire.proof_refs(r)!=dr.references||h.len()!=dr.unique||l.len()!=255{return .Err(.Roster)}
+    for lev in 0..255{
+        if l[lev].len()!=rr[lev].len(){return .Err(.Roster)}
+        for j in 0..l[lev].len(){if l[lev][j]>=h.len()||h[l[lev][j]].hash!=s.rows[rr[lev][j]].id{return .Err(.Roster)}}
+    }
+    let .Ok(g)=from_archived_projection(s,h,l,id) else{return .Err(.Geometry)}
+    let report=summary(g)
+    if report.source!=s.pin||report.point!=d.point||report.occurrences!=dr.references||report.levels!=255||
+        report.level0_score!=d.levels[0].score||report.fixed_pow_geometry_checked||report.adoption_allowed||
+        !(current_adoption(g) is .Err(.WrongScope)){return .Err(.Geometry)}
+    // Ensure the received exact bytes are canonical producer encoding,
+    // even if a caller supplied a rehashed alternate protobuf message.
+    if cw_frames(s,rr,h,route)?!=frames{return .Err(.Wire)}
+    let p=h[l[0][l[0].len()-1]].header.clone()
+    .Ok(CompactReview{report:CompactReviewReport{produced:cw_report(s,d,route,frames,pin),geometry:move report,
+        point_root:p.utxo_commitment.clone(),point_sequence:p.accepted_id_merkle_root.clone(),independent_wire_receive:true,
+        exact_descriptor_rosters:true,canonical_codec_roundtrip:true,archived_skip_pow:true,trusted_history_authenticated:false,current_admission_allowed:false},
+        headers:move h,levels:move l})
+}
+pub fn compact_review_report(r:CompactReview)->CompactReviewReport{r.report.clone()}
+pub fn compact_review_headers(r:CompactReview)->Vec<kaspa.peerheader.HeaderWitness>{r.headers.clone()}
+pub fn compact_review_levels(r:CompactReview)->Vec<Vec<u64>>{r.levels.clone()}
+pub fn compact_adoption(_r:CompactReview)->Result<(),CompactWireError>{.Err(.Authority)}
+// Existing actual point602 snapshot was verified against a *different*,
+// full ancestor proof wire. Bind same canonical point/root/sequence, never
+// relabel its old candidate pin or assert shortcut/trusted-set authority.
+pub fn link_compact_point602_snapshot(r:CompactReview,x:kaspa.archive_pruning_wire_utxo.SnapshotReview)->Result<CompactSnapshotLink,CompactWireError>{
+    let p=r.report.produced;let b=kaspa.archive_pruning_wire_utxo.report(x)
+    if p.point!=602||p.point_id!=b.point||r.report.point_root!=b.root||r.report.point_sequence!=b.sequence||
+        b.rows!=987||!r.report.archived_skip_pow||!b.skip_pow||b.captured_peer_snapshot||b.mls_authority||b.live_adoption_allowed||
+        b.proof_candidate_pin==p.wire_pin{return .Err(.Snapshot)}
+    .Ok(CompactSnapshotLink{report:CompactSnapshotReport{point:b.point.clone(),root:b.root.clone(),sequence:b.sequence.clone(),
+        state_digest:b.typed_state_digest.clone(),state_rows:b.rows,compact_wire_pin:p.wire_pin.clone(),full_candidate_pin:b.proof_candidate_pin.clone(),
+        snapshot_wire_pin:b.snapshot_wire_pin.clone(),point_commitment_matches:true,shortcut_smt_checked:false,history_authenticated:false,import_allowed:false}})
+}
+pub fn compact_snapshot_report(x:CompactSnapshotLink)->CompactSnapshotReport{x.report.clone()}

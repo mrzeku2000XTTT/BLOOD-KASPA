@@ -1,0 +1,86 @@
+// Actual original retained archive traversal over an authenticated cold
+// accepted-state boundary. Header visibility is not current block status.
+namespace kaspa.archive_virtual_selection
+@derive(Copy,Eq) pub enum ColdWalkMode{Anticone,Antipast}
+@derive(Copy,Eq) pub enum ColdWalkError{Bounds,DuplicateTip,Topology,Source,State,Reference,TraversalExceeded(u64,u64),CurrentAuthorityAbsent}
+@derive(Copy,Eq) pub enum CandidatePrerequisite{SelectedParentStateMissing,MergeSourceStateMissing,HeaderPrerequisitesOnly}
+priv struct WalkGraph{parents:Vec<Vec<u64>>,bits:Vec<u64>,words:u64}
+pub struct ColdTraversalContext{priv archive:Context,priv graph:WalkGraph,priv active:u64,priv point:u64}
+pub struct TraversalResult{pub ordered:Vec<u64>,pub traversal_count:u64,pub unique_queued:u64}
+pub struct ArchiveTraversalReport{pub active_row:u64,pub active_block:Vec<u8>,pub point:u64,pub point_id:Vec<u8>,pub tips:Vec<u64>,pub walk:TraversalResult,pub current_authority:bool}
+pub struct CandidateTraversalReport{pub row:u64,pub id:Vec<u8>,pub selected:u64,pub selected_id:Vec<u8>,pub header_point:u64,pub header_sample:u64,pub pruning_depth_valid:bool,pub raw_antipast:TraversalResult,pub sorted_mergeset:Vec<u64>,pub missing_archive_sources:Vec<u64>,pub prerequisite:CandidatePrerequisite,pub current_authority:bool,pub committed:bool}
+priv fn graph_build(parent_rows:[Vec<u64>])->Option<WalkGraph>{
+ let n=parent_rows.len();if n==0||n>MAX{return .None};let words=(n+63)/64;let bits=Vec.filled(n*words,0u64);let parents:Vec<Vec<u64>>=[]
+ for i in 0..n{
+  let ps=parent_rows[i];if (i==0&&ps.len()!=0)||(i!=0&&ps.len()==0)||ps.len()>81{return .None}
+  let seen:Vec<u64>=[];bits[i*words+i/64]|=1u64<<(i%64)
+  for p in ps{if p>=i||seen.contains(p){return .None};seen.push(p);for w in 0..words{bits[i*words+w]|=bits[p*words+w]}}
+  parents.push(ps.clone())
+ };.Some(WalkGraph{parents:move parents,bits:move bits,words:words})
+}
+priv fn graph_ancestor(a:WalkGraph,parent:u64,child:u64)->bool{
+ a.bits[child*a.words+parent/64]&(1u64<<(parent%64))!=0
+}
+// Pinned traversal_manager.rs::antipast_traversal semantics: queue order,
+// mark upon enqueue, stop traversing in inclusive past(block), increment
+// count only in antipast, test strict exceeded count before emission, then
+// filter descendants only for anticone. Unknown or duplicate input tips
+// are rejected explicitly. Original internal callers supply unique tips.
+priv fn walk(g:WalkGraph,cut:u64,block:u64,tips:[u64],limit:Option<u64>,mode:ColdWalkMode)->Result<TraversalResult,ColdWalkError>{
+ if cut>=g.parents.len()||block>cut||tips.len()==0||tips.len()>81{return .Err(.Bounds)}
+ if limit is .Some(k){if k>MAX{return .Err(.Bounds)}}
+ let seen=Vec.filled(cut+1,false);let queue:Vec<u64>=[];let ordered:Vec<u64>=[]
+ for row in tips{if row>cut{return .Err(.Bounds)};if seen[row]{return .Err(.DuplicateTip)};seen[row]=true;queue.push(row)}
+ let at:u64=0;let count:u64=0
+ while at<queue.len(){
+  let curr=queue[at];at+=1
+  if graph_ancestor(g,curr,block){continue}
+  count+=1;if limit is .Some(k){if count>k{return .Err(.TraversalExceeded(count,k))}}
+  if mode==.Antipast||!graph_ancestor(g,block,curr){ordered.push(curr)}
+  for p in g.parents[curr]{if p>cut{return .Err(.Topology)};if !seen[p]{seen[p]=true;queue.push(p)}}
+ };.Ok(TraversalResult{ordered:move ordered,traversal_count:count,unique_queued:queue.len()})
+}
+pub fn open_cold_traversal(i:ArchiveTypedImage,headers:[u8])->Result<ColdTraversalContext,ColdWalkError>{
+ let row=i.row;let .Some(pin)=joint_evidence(row) else{return .Err(.State)}
+ let .Some(mutpin)=qualified_smt_pin(row) else{return .Err(.State)}
+ if sha(i.state)!=pin.digest||uint(i.state,0,8)!=.Some(pin.count){return .Err(.State)}
+ let .Ok(c)=open(headers) else{return .Err(.Source)}
+ let .Some(h)=cold_header(headers,row,mutpin.block) else{return .Err(.Source)}
+ if c.history[row].id!=mutpin.block||h.utxo_commitment!=pin.root||h.accepted_id_merkle_root!=pin.seq||h.blue_score!=c.history[row].score{return .Err(.State)}
+ // Bounded complete original near-future header evidence allows precise
+ // diagnosis of missing merge sources, not claiming those bodies are valid.
+ let rs:Vec<Vec<u64>>=[];for j in 0..row+17{rs.push(c.history[j].direct.clone())}
+ let .Some(g)=graph_build(rs) else{return .Err(.Topology)}
+ for j in 0..g.parents.len(){for k in 0..g.parents.len(){if graph_ancestor(g,k,j)!=dag(c.authority,k,j){return .Err(.Reference)}}}
+ let point=c.history[row].point;if point>row||!chain(c.authority,point,row)||h.pruning_point!=c.history[point].id{return .Err(.Reference)}
+ .Ok(ColdTraversalContext{archive:move c,graph:move g,active:row,point:point})
+}
+pub fn archive_walk(c:ColdTraversalContext,block:u64,tip_rows:[u64],limit:Option<u64>,mode:ColdWalkMode)->Result<TraversalResult,ColdWalkError>{
+ // Future header context is deliberately unavailable from the active query.
+ walk(c.graph,c.active,block,tip_rows,limit,mode)
+}
+pub fn archive_pruning_frontier(c:ColdTraversalContext,limit:Option<u64>,mode:ColdWalkMode)->Result<ArchiveTraversalReport,ColdWalkError>{
+ let frontier=tips(c.archive,c.active)
+ let v=walk(c.graph,c.active,c.point,frontier,limit,mode)?
+ .Ok(ArchiveTraversalReport{active_row:c.active,active_block:c.archive.history[c.active].id.clone(),point:c.point,point_id:c.archive.history[c.point].id.clone(),tips:move frontier,walk:v,current_authority:false})
+}
+priv fn candidate_pruning(a:Context,row:u64)->bool{
+ // Exact historical P450 original is_valid_pruning_point selected-chain/depth condition.
+ // The canonical header-declared point has already been recomputed by open.
+ let p=a.history[row].point;if p==0{return true}
+ chain(a.authority,p,row)&&a.history[row].score>=a.history[p].score&&a.history[row].score-a.history[p].score>=kaspa.archive_pruning.P
+}
+pub fn archive_candidate_traversal(c:ColdTraversalContext,block:[u8],limit:Option<u64>)->Result<CandidateTraversalReport,ColdWalkError>{
+ if block.len()!=32{return .Err(.Bounds)};let row:u64=0
+ for j in c.active+1..c.graph.parents.len(){if c.archive.history[j].id==block{row=j;break}}
+ if row==0{return .Err(.Bounds)}
+ let h=c.archive.history[row];let sp=h.selected
+ let raw=walk(c.graph,row-1,sp,h.direct,limit,.Antipast)?
+ let order=raw.ordered.clone();order.sort_by{a,b=>rank(c.archive,a,b)}
+ let merged:Vec<u64>=[sp];for k in order{merged.push(k)}
+ if merged!=h.merges||!candidate_pruning(c.archive,row){return .Err(.Reference)}
+ let missing:Vec<u64>=[];for k in merged{if k>c.active||!graph_ancestor(c.graph,k,c.active){missing.push(k)}}
+ let gate=if sp!=c.active{CandidatePrerequisite.SelectedParentStateMissing}else if missing.len()!=0{CandidatePrerequisite.MergeSourceStateMissing}else{CandidatePrerequisite.HeaderPrerequisitesOnly}
+ .Ok(CandidateTraversalReport{row:row,id:h.id.clone(),selected:sp,selected_id:c.archive.history[sp].id.clone(),header_point:h.point,header_sample:h.sample,pruning_depth_valid:true,raw_antipast:raw,sorted_mergeset:move merged,missing_archive_sources:move missing,prerequisite:gate,current_authority:false,committed:false})
+}
+pub fn request_traversal_current(_c:ColdTraversalContext)->Result<(),ColdWalkError>{.Err(.CurrentAuthorityAbsent)}

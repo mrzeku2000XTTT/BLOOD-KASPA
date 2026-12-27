@@ -10,6 +10,16 @@ Coding agents: start with [ARCHITECT.json](ARCHITECT.json) and [AGENTS.md](AGENT
 
 ## Latest development checkpoint
 
+### Source reconciliation wave 3
+
+- [Durable UTXO-diff column clear](blood-port/utxo-diff-column-purge/README.md): exact original prefix behavior and eight native crash boundaries.
+- [Watch-only archive events](blood-port/wallet-archive-watch-events/README.md) and [notification reducer](blood-port/wallet-notification-reducer/README.md): actual read-only archived changes and scoped maturity/event reconciliation.
+- [Receipt-qualified archive sequence](blood-port/receipt-qualified-archive-sequence/README.md): original sequence commitments bound to actual validation receipts across 99 historical rows.
+- [Cold archival traversal prerequisites](blood-port/archive-cold-traversal-preconditions/README.md): bounded original ancestry/traversal and missing-history refusals.
+- [Stable source-bound locator negotiation](blood-port/archive-source-locator-resume/README.md): exact original request and envelope decisions; generated fixtures reconstructed from public archive source.
+
+All are bounded offline/isolated development gates, not public sync or current authority. Ivy PR #113 separately integrated ordinary-header chunk handling, verified without widening generic/antipast limits.
+
 The Blood-native node now has durable startup and restart recovery, an offline read-only evidence query, and a bounded mempool policy/state implementation. The existing reference-peer handshake works in both directions on isolated loopback. No public synchronization, non-genesis current consensus admission or production wallet operation is enabled.
 
 - [Unified native state readiness](blood-port/tn10-unified-state-readiness/README.md): actual one-process acquisition and exact durable state review before local service, plus read-only review for actual persisted 24/32-header evidence. Known genesis is verified; missing current predecessor authority and pruning point prevent admission. All read-only files unchanged.

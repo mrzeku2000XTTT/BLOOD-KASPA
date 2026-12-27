@@ -1,0 +1,88 @@
+// Additive development-only review. Reuses the exact same from_ibd and IBD Session
+// linked by the main proof-reference collector. No runtime authority enters or
+// leaves this function. The one content-addressed archive is reconstructed
+// historical skip-PoW wire, NOT a current peer, proof, or accepted chain.
+namespace kaspa.reference
+priv fn ar_cp(b:[u8])->Vec<u8>{let out:Vec<u8>=[];out.push_bytes(b);move out}
+priv fn ar_num(raw:[u8],at:u64)->Option<u64>{
+ if at>raw.len()||raw.len()-at<8{return .None}
+ let v:u64=0;for i in 0..8{v|=raw[at+i].to_u64()<<(8*i)};.Some(v)
+}
+priv struct ArBlob{bytes:Vec<u8>,next:u64}
+priv fn ar_blob(raw:[u8],at:u64)->Option<ArBlob>{
+ let n=ar_num(raw,at)?;let p=at+8
+ if n==0||n>kaspa.pruningwire.MAX_WIRE||n>raw.len()-p{return .None}
+ .Some(ArBlob{bytes:ar_cp(raw[p..p+n]),next:p+n})
+}
+priv fn ar_msg(raw:[u8])->Option<kaspa.ibd.Message>{
+ let .Some(e)=kaspa.peerstream.decode_envelope(raw,kaspa.pruningwire.MAX_WIRE)else{return .None}
+ if kaspa.peerstream.encode_envelope(e,kaspa.pruningwire.MAX_WIRE)!=.Some(ar_cp(raw)){return .None}
+ .Some(from_ibd(e))
+}
+priv fn ar_wire(m:kaspa.ibd.Message)->Option<Vec<u8>>{
+ kaspa.peerstream.encode_envelope(kaspa.peerstream.Envelope{payload_field:m.field,request_id:m.request_id,response_id:m.response_id,payload:m.payload.clone()},kaspa.pruningwire.MAX_WIRE)
+}
+priv fn ar_locator(lo:[u8],hi:[u8])->Vec<u8>{
+ let b:Vec<u8>=[10,34,10,32];b.push_bytes(hi)
+ if lo!=hi{b.push_bytes([10,34,10,32]);b.push_bytes(lo)}
+ move b
+}
+priv fn ar_setup(lo:[u8],hi:[u8],p:u32)->Option<kaspa.ibd.Session>{
+ let st=kaspa.ibd.start(p,77,100)?;let s=st.session.clone()
+ let m=kaspa.ibd.Message{field:54,request_id:0,response_id:0,payload:ar_locator(lo,hi)}
+ if lo==hi{let r=kaspa.ibd.receive_locator(mut s,m,[1u8],101)?;if r.next.is_some(){return .None}}
+ else {
+  let r=kaspa.ibd.receive_locator(mut s,m.clone(),[0u8,1u8],101)?
+  let z=r.next?;if s.phase!=.LocatorZoom||z.field!=53{return .None}
+  let q=kaspa.ibd.receive_locator(mut s,m,[0u8,1u8],102)?
+  if q.next.is_some(){return .None}
+ }
+ if s.phase!=.Negotiated{return .None}
+ .Some(move s)
+}
+priv fn ar_digest(s:kaspa.ibd.Session)->Vec<u8>{
+ let b:Vec<u8>=[];for h in s.headers{b.push_bytes(h.hash);b.push_bytes(h.root)}
+ ar_cp(std.crypto.sha256(b))
+}
+// Returns only a success bit. No Session, body, authority or writable state
+// escapes. Synthetic locator/permission callback is confined to replay.
+pub fn review_archived_ordinary_headers(raw:[u8],protocol:u32)->bool{
+ if protocol!=10&&protocol!=11{return false}
+ if raw.len()!=4911881||raw[0..8]!=b"KBRHCS01"||ar_num(raw,8)!=.Some(18u64)||
+ ar_cp(std.crypto.sha256(raw))!=[186,115,229,45,33,55,49,193,152,155,233,163,66,98,43,77,194,125,105,188,159,59,130,250,154,144,90,26,92,111,160,205]{return false}
+ let .Some(r)=ar_blob(raw,16)else{return false};if ar_num(raw,r.next)!=.Some(2u64){return false}
+ let .Some(a)=ar_blob(raw,r.next+8)else{return false};let .Some(b)=ar_blob(raw,a.next)else{return false}
+ if ar_num(raw,b.next)!=.Some(3u64){return false}
+ let .Some(u)=ar_blob(raw,b.next+8)else{return false};let .Some(v)=ar_blob(raw,u.next)else{return false}
+ let .Some(w)=ar_blob(raw,v.next)else{return false}
+ if w.next!=518578||a.bytes!=[210,2,0]||b.bytes!=a.bytes||w.bytes!=[218,2,0]{return false}
+ let .Some(x)=ar_msg(u.bytes)else{return false};let .Some(y)=ar_msg(v.bytes)else{return false};let .Some(z)=ar_msg(w.bytes)else{return false}
+ let .Some(req)=ar_msg(r.bytes)else{return false}
+ if x.field!=41||y.field!=41||z.field!=43||req.field!=45||req.request_id!=0||req.response_id!=0||req.payload.len()!=72{return false}
+ let lo=ar_cp(req.payload[4..36]);let hi=ar_cp(req.payload[40..72])
+ if kaspa.peerheader.MAX_CHUNK_HEADERS!=1024||kaspa.peerheader.decode_headers_chunk(x.payload).is_some(){return false}
+ let .Some(tail)=kaspa.peerheader.decode_headers_chunk(y.payload)else{return false};if tail.len()!=173{return false}
+ let .Some(anti)=ar_setup(lo,lo,protocol)else{return false}
+ if kaspa.ibd.begin_headers(mut anti,true,hi,103).is_none(){return false}
+ if kaspa.ibd.receive_headers(mut anti,z.clone(),104).is_none()||anti.phase!=.HeaderGate{return false}
+ // Test-only equal-endpoint no-op -> antipast, exercising the distinct receiver.
+ let .Some(ap)=kaspa.ibd.after_headers(mut anti,kaspa.ibd.HeaderGate{validated:true,relay_known:false},105)else{return false}
+ let .Some(arp)=ap.next else{return false}
+ if anti.phase!=.Antipast||arp.field!=55||anti.headers.len()!=0{return false}
+ if kaspa.ibd.receive_headers(mut anti,x.clone(),106).is_some()||anti.phase!=.Failed||anti.headers.len()!=0{return false}
+ let .Some(s)=ar_setup(lo,hi,protocol)else{return false}
+ let .Some(q)=kaspa.ibd.begin_headers(mut s,true,hi,103)else{return false}
+ if ar_wire(q)!=.Some(r.bytes){return false}
+ if kaspa.ibd.receive_headers(mut s,x.clone(),104).is_none()||s.phase!=.HeadersAck||s.headers.len()!=1025||s.headers_chunks!=1||
+ ar_digest(s)!=[16,230,247,50,141,67,66,105,217,179,251,138,80,8,235,77,94,247,176,249,139,52,152,234,205,0,208,39,97,253,64,128]{return false}
+ let missing=s.clone();if kaspa.ibd.receive_headers(mut missing,y.clone(),105).is_some()||missing.phase!=.Failed{return false}
+ let .Some(aa)=kaspa.ibd.acknowledge_headers(mut s,105)else{return false};if ar_wire(aa)!=.Some(a.bytes){return false}
+ let early=s.clone();if kaspa.ibd.receive_headers(mut early,z.clone(),106).is_some()||early.phase!=.Failed{return false}
+ if kaspa.ibd.receive_headers(mut s,y,106).is_none()||s.phase!=.HeadersAck||s.headers.len()!=1198||s.headers_chunks!=2||
+ ar_digest(s)!=[115,155,127,142,229,148,162,183,153,230,215,114,206,198,127,247,11,78,222,252,23,16,201,185,206,118,25,231,20,80,30,255]||s.headers[1197].hash!=hi{return false}
+ let .Some(bb)=kaspa.ibd.acknowledge_headers(mut s,107)else{return false};if ar_wire(bb)!=.Some(b.bytes){return false}
+ if kaspa.ibd.receive_headers(mut s,z,108).is_none()||s.phase!=.HeaderGate||s.total_bodies!=0||genesis_session_shape(s,genesis_hash()){return false}
+ let noauth=s.clone();if kaspa.ibd.after_headers(mut noauth,kaspa.ibd.HeaderGate{validated:false,relay_known:true},109).is_some()||noauth.phase!=.Failed{return false}
+ let nobodies=s.clone();if kaspa.ibd.allow_body_fetch(mut nobodies,true)||nobodies.phase!=.Failed{return false}
+ s.phase==.HeaderGate&&s.total_bodies==0
+}

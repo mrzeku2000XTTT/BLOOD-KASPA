@@ -1,0 +1,71 @@
+namespace kaspa.template_review
+
+@derive(Copy,Eq,std.Json)
+pub enum Error {Bounds,MalformedBorsh,UnsupportedScriptVersion,NotP2sh,MalformedPush,NonPushPrefix,NoRedeem,CommitmentMismatch,NotReviewedTemplate,HashFailure}
+@derive(Copy,Eq,std.Json)
+pub enum Kind {Schnorr,Ecdsa}
+@derive(Copy,Eq,std.Json)
+pub struct Summary {pub kind:Kind,pub required:u64,pub public_keys:u64,pub prefix_pushes:u64,pub redeem_bytes:u64,pub commitment_matches:bool,pub signatures_checked:bool,pub script_executed:bool,pub current_authority:bool}
+pub struct ScriptPublicKey {pub version:u16,pub script:Vec<u8>}
+
+// This small inspector accepts only a single exact Borsh ScriptPublicKey frame.
+// A 65,536-byte input ceiling is local inspection policy, not a Kaspa rule.
+pub fn read_spk(frame:[u8])->Result<ScriptPublicKey,Error>{
+ if frame.len()>65536{return .Err(.Bounds)}
+ if frame.len()<6{return .Err(.MalformedBorsh)}
+ let version=frame[0].to_u16()|(frame[1].to_u16()<<8)
+ let size:u64=0
+ for i in 0..4{size |= frame[2+i].to_u64()<<(8*i)}
+ if size!=frame.len()-6{return .Err(.MalformedBorsh)}
+ .Ok(ScriptPublicKey{version,script:frame[6..frame.len()].to_vec()})
+}
+priv fn same(a:[u8],b:[u8])->bool{
+ if a.len()!=b.len(){return false}
+ for i in 0..a.len(){if a[i]!=b[i]{return false}}
+ true
+}
+priv fn count_value(op:kaspa.script.Opcode)->Option<u64>{
+ if op.code>=0x51 && op.code<=0x60{return .Some(op.code.to_u64()-0x50)}
+ if op.code==1&&op.data.len()==1&&op.data[0]>=17&&op.data[0]<=20{return .Some(op.data[0].to_u64())}
+ .None
+}
+pub fn inspect(spk_frame:[u8],push_script:[u8])->Result<Summary,Error>{
+ if push_script.len()>65536{return .Err(.Bounds)}
+ let spk=read_spk(spk_frame)?
+ if spk.version!=0{return .Err(.UnsupportedScriptVersion)}
+ let script=spk.script
+ if script.len()!=35||script[0]!=0xaa||script[1]!=32||script[34]!=0x87{return .Err(.NotP2sh)}
+ let at:u64=0;let pushes:u64=0;let redeem:Vec<u8>=[]
+ while at<push_script.len(){
+  if pushes>=64{return .Err(.Bounds)}
+  let .Ok(op)=kaspa.script.next_opcode(push_script,at) else{return .Err(.MalformedPush)}
+  // Allow actual byte push and small integer literal opcodes only, not OP_RESERVED.
+  if !(op.code<=0x4f||(op.code>=0x51&&op.code<=0x60)){return .Err(.NonPushPrefix)}
+  pushes+=1;at=op.next
+  if at==push_script.len(){
+   if op.code==0||op.code>0x4e||op.data.len()==0{return .Err(.NoRedeem)}
+   redeem=op.data.clone()
+  }
+ }
+ if redeem.len()==0{return .Err(.NoRedeem)}
+ let h=try{std.crypto.blake2b(redeem,32)?}catch{std.crypto.Blake2bError.InvalidOutputLength=>return .Err(.HashFailure),std.crypto.Blake2bError.InvalidKeyLength=>return .Err(.HashFailure)}
+ if !same(script[2..34],h){return .Err(.CommitmentMismatch)}
+ // Strict constructor grammar only: canonical literal threshold, 1..20 opaque key pushes,
+ // literal count, matching opcode. This is not a signature or curve point validator.
+ let .Ok(thr)=kaspa.script.next_opcode(redeem,0) else{return .Err(.NotReviewedTemplate)}
+ let .Some(required)=count_value(thr) else{return .Err(.NotReviewedTemplate)}
+ let pos=thr.next;let count:u64=0;let width:u64=0
+ while pos<redeem.len(){
+  let .Ok(op)=kaspa.script.next_opcode(redeem,pos) else{return .Err(.NotReviewedTemplate)}
+  if op.code==32||op.code==33{
+   if count>=20|| (count>0&&width!=op.code.to_u64()){return .Err(.NotReviewedTemplate)}
+   width=op.code.to_u64();count+=1;pos=op.next;continue
+  }
+  let .Some(declared)=count_value(op) else{return .Err(.NotReviewedTemplate)}
+  if count==0||count!=declared||required>count||redeem.len()-op.next!=1{return .Err(.NotReviewedTemplate)}
+  let end=redeem[op.next]
+  let kind:Kind=if width==32 && end==0xae{.Schnorr}else if width==33 && end==0xa9{.Ecdsa}else{return .Err(.NotReviewedTemplate)}
+  return .Ok(Summary{kind,required,public_keys:count,prefix_pushes:pushes-1,redeem_bytes:redeem.len(),commitment_matches:true,signatures_checked:false,script_executed:false,current_authority:false})
+ }
+ .Err(.NotReviewedTemplate)
+}

@@ -1,0 +1,73 @@
+namespace kaspa.archive_virtual_selection
+test "joint archive pure validates real original typed batches and refuses substitution" {
+ let raws=joint_original_batches()
+ for j in 0..2{
+  let row:u64=if j==0{657}else{660}
+  let .Some(r)=joint_rows(raws[j],row) else{assert false;return}
+  assert r.len()==10&&r[0].key[0]==71&&r[6].key[0]==73&&r[8].key[0]==74&&r[9].key[0]==76
+  assert smt_batch_wire(r)==raws[j];assert joint_rows(raws[1-j],row).is_none()
+  let changed=raws[j].clone();changed[20]^=1;assert joint_rows(changed,row).is_none()
+ }
+ assert decode_archive_image([]) is .Err(.Malformed);let fake:Vec<u8>=cp(b"BKASJ001");for _ in 0..112{fake.push(0)};assert decode_archive_image(fake) is .Err(.Scope)
+}
+test "joint archive native sealed plan actual storage path"{
+ provide {std.sys.Host}{
+ // REAUTHENTICATE FROM FROZEN PLAN
+ let .Ok(plan)=prepare_archive_image(n,q,v,qualified_claim_fixture()) else{assert false;return}
+ let path="joint-physical.current";assert commit_archive_image(path,plan,660) is .Err(.Stale);assert commit_archive_image(path,plan,655) is .Err(.Scope)
+ let .Ok(initial)=commit_archive_image(path,plan,657) else{assert false;return};assert archive_image_row(initial)==657
+ assert commit_archive_image(path,plan,657) is .Ok(_)
+ let .Ok(again)=reopen_archive_image(path) else{assert false;return};assert again.state==initial.state&&again.rows.len()==10
+ let .Ok(base)=archive_image_read(path) else{assert false;return}
+ std.sys.Fs.write_durable("joint-base-reference.test",base.clone(),std.os.SyncMode.Stable)?
+ let .Ok(done)=commit_archive_image(path,plan,660) else{assert false;return};assert done.rows.len()==20&&archive_image_row(done)==660
+ assert commit_archive_image(path,plan,657) is .Err(.Stale);assert commit_archive_image(path,plan,660) is .Ok(_)
+ let .Ok(bytes)=archive_image_read(path) else{assert false;return};assert decode_archive_image(bytes[0..bytes.len()-1]) is .Err(.Malformed)
+ let miss=bytes.clone();miss[124]^=1;assert decode_archive_image(miss) is .Err(.State)
+ miss=bytes.clone();miss[miss.len()-1]^=1;assert decode_archive_image(miss) is .Err(.Batch)
+ miss=bytes.clone();miss[16]^=1;assert decode_archive_image(miss) is .Err(.State)
+ miss=bytes.clone();miss[80]^=1;assert decode_archive_image(miss) is .Err(.State)
+ std.sys.Fs.write_durable("joint-corrupt.test",miss.clone(),std.os.SyncMode.Stable)?
+ assert commit_archive_image("joint-corrupt.test",plan,660) is .Err(.State);assert archive_image_read("joint-corrupt.test") is .Ok(t)&&t==miss
+ assert archive_image_read(path) is .Ok(t)&&t==bytes
+ }
+}
+test "joint archive native separate cold reader with original checks"{
+ provide {std.sys.Host}{
+ let cases=["joint-base-reference.test","joint-physical.current"];let raw=joint_original_batches()
+ for j in 0..2{
+  let .Ok(img)=reopen_archive_image(cases[j]) else{assert false;return}
+  let expected:u64=if j==0{657}else{660};assert archive_image_row(img)==expected
+  let .Some(m)=archived_lane_metadata(img,expected) else{assert false;return};let .Some(pin)=qualified_smt_pin(expected) else{assert false;return}
+  assert m.payload_context==pin.payload&&m.shortcut==pin.shortcut&&m.active_count==pin.count
+  let .Some(l)=archived_leaf_update(img,expected) else{assert false;return};assert l.depth.to_u64()==pin.max_depth&&l.lane_keys.len()==2
+  for k in l.lane_keys{let .Some(tip)=archived_lane_tip(img,expected,k) else{assert false;return};assert tip.len()==32}
+  assert archived_lane_metadata(img,655).is_none()&&archived_leaf_update(img,655).is_none()&&archived_lane_tip(img,expected,[]).is_none()
+  if j==0{assert archived_lane_metadata(img,660).is_none()}
+  for t in 0..j+1{let .Some(rows)=joint_rows(raw[t],if t==0{657}else{660}) else{assert false;return}
+   for r in rows{assert archive_image_kv(img,r.key)==.Some(r.value.clone())}
+  }
+  assert archive_image_kv(img,[]).is_none();let w=img.state;let n=uint(w,8,8)??0;assert n>=63
+  let first=w[16..16+n];let .Some(r)=archive_image_utxo(img,first[0..32],(uint(first,32,4)??0).to_u32()) else{assert false;return};assert kaspa.utxocommitment.utxo_bytes(r)==.Some(cp(first))
+  assert archive_image_utxo(img,[],0).is_none()
+ }
+ }
+}
+
+test "joint archive crash barrier and restarted sequential writer"{
+ provide {std.sys.Host}{
+ // REAUTHENTICATE FROM FROZEN PLAN
+ let .Ok(plan)=prepare_archive_image(n,q,v,qualified_claim_fixture()) else{assert false;return}
+ let path="joint-kill.current";let resume=try std.sys.Fs.lstat("restart-mode.test")
+ if resume is .Ok{
+   let .Ok(old)=reopen_archive_image(path) else{assert false;return};assert archive_image_row(old)==657
+   let .Ok(fin)=commit_archive_image(path,plan,660) else{assert false;return};assert archive_image_row(fin)==660
+ }else{
+   let .Ok(base)=commit_archive_image(path,plan,657) else{assert false;return};assert archive_image_row(base)==657
+   std.sys.Fs.write_durable("archive-base.stable",cp(b"657"),std.os.SyncMode.Stable)?
+   // A private process-group harness kills the writer after this archive-only barrier.
+   // The FIFO keeps it blocked without a spin loop until killed (or a failed harness times out).
+   let gate=std.sys.Fs.read("archive-kill.fifo")?;assert gate==b"unreachable"
+ }
+ }
+}

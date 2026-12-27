@@ -1,0 +1,94 @@
+// Same owner as the frozen qualified source. Neither a report nor an arbitrary vector is a write permit.
+namespace kaspa.archive_virtual_selection
+@derive(Copy,Eq) pub enum ArchiveImageError{Scope,Missing,Malformed,State,Batch,Conflict,Stale,CommitUnknown}
+pub struct ArchiveImagePlan{priv base:Vec<u8>,priv advanced:Vec<u8>}
+pub struct ArchiveTypedImage{priv row:u64,priv state:Vec<u8>,priv rows:Vec<kaspa.smt_incremental.Row>}
+const JOINT_MAX:u64=140000
+priv fn joint_state(rows:[kaspa.utxostate.Record])->Option<Vec<u8>>{
+ let out:Vec<u8>=[];little_next(mut out,rows.len());for r in rows{let raw=kaspa.utxocommitment.utxo_bytes(r)?;little_next(mut out,raw.len());out.push_bytes(raw)};.Some(move out)
+}
+priv fn joint_encode(row:u64,state:[u8],one:[kaspa.smt_incremental.Row],two:[kaspa.smt_incremental.Row])->Option<Vec<u8>>{
+ let p=joint_evidence(row)?;let x=qualified_smt_pin(row)?;let out=cp(b"BKASJ001");little_next(mut out,row);out.push_bytes(x.block);out.push_bytes(p.root);out.push_bytes(p.seq);little_next(mut out,state.len());out.push_bytes(state);out.push_bytes(smt_batch_wire(one));if row==660{out.push_bytes(smt_batch_wire(two))};.Some(move out)
+}
+pub fn prepare_archive_image(n:NarrowVirtual,q:Qualified,v:VirtualCommit,claim:SmtClaim)->Result<ArchiveImagePlan,ArchiveImageError>{
+ let .Ok(p)=prepare_qualified_smt(n,q,v,claim) else{return .Err(.Scope)}
+ let a=q.processed.predecessor.bound;let .Some(child)=small(n,660) else{return .Err(.Scope)}
+ let .Ok(t)=kaspa.sibling_transactions.accept_child(a,[],small_archive(child)) else{return .Err(.State)}
+ let b=kaspa.sibling_transactions.child_bound(t)
+ let .Some(x)=joint_state(kaspa.sibling_transactions.rows(a)) else{return .Err(.State)}
+ let .Some(y)=joint_state(kaspa.sibling_transactions.rows(b)) else{return .Err(.State)}
+ let one=qualified_smt_chain_rows(p);let two=qualified_smt_child_rows(p)
+ let .Some(base)=joint_encode(657,x,one,[]) else{return .Err(.State)}
+ let .Some(adv)=joint_encode(660,y,one,two) else{return .Err(.State)}
+ decode_archive_image(base)?;decode_archive_image(adv)?;.Ok(ArchiveImagePlan{base:move base,advanced:move adv})
+}
+priv fn joint_rows(w:[u8],row:u64)->Option<Vec<kaspa.smt_incremental.Row>>{
+ let p=qualified_smt_pin(row)?;if w.len()!=p.bytes||sha(w)!=p.rows_digest||uint(w,0,8)!=.Some(p.rows){return .None}
+ let out:Vec<kaspa.smt_incremental.Row>=[];let off:u64=8
+ for _ in 0..p.rows{
+  let n=uint(w,off,8)?;off+=8;if n==0||n>w.len()-off{return .None};let key=cp(w[off..off+n]);off+=n
+  let m=uint(w,off,8)?;off+=8;if m>w.len()-off{return .None};let value=cp(w[off..off+m]);off+=m
+  for old in out{if old.key==key{return .None}}
+  out.push(kaspa.smt_incremental.Row{key:move key,value:move value})
+ };if off!=w.len(){return .None};.Some(move out)
+}
+pub fn decode_archive_image(b:[u8])->Result<ArchiveTypedImage,ArchiveImageError>{
+ if b.len()<120||b.len()>JOINT_MAX||b[0..8]!=b"BKASJ001"{return .Err(.Malformed)};let row=uint(b,8,8)??0
+ let .Some(x)=qualified_smt_pin(row) else{return .Err(.Scope)};let .Some(p)=joint_evidence(row) else{return .Err(.Scope)}
+ if b[16..48]!=x.block||b[48..80]!=p.root||b[80..112]!=p.seq{return .Err(.State)}
+ let n=uint(b,112,8)??0;let extra:u64=if row==657{1290}else{2580}
+ if n<8||n>b.len()-120||b.len()-120-n!=extra{return .Err(.Malformed)}
+ let end=120+n;let state=b[120..end];if sha(state)!=p.digest||uint(state,0,8)!=.Some(p.count){return .Err(.State)}
+ let .Some(rows)=joint_rows(b[end..end+1290],657) else{return .Err(.Batch)}
+ if row==660{let .Some(rs)=joint_rows(b[end+1290..],660) else{return .Err(.Batch)};for r in rs{
+  for a in rows{if a.key==r.key{return .Err(.Batch)}};rows.push(r.clone())
+ }}
+ .Ok(ArchiveTypedImage{row:row,state:cp(state),rows:move rows})
+}
+pub fn archive_image_row(i:ArchiveTypedImage)->u64{i.row}
+pub fn archive_image_kv(i:ArchiveTypedImage,key:[u8])->Option<Vec<u8>>{for r in i.rows{if r.key==key{return .Some(r.value.clone())}};.None}
+pub fn archive_image_utxo(i:ArchiveTypedImage,txid:[u8],index:u32)->Option<kaspa.utxostate.Record>{
+ if txid.len()!=32{return .None};let w=i.state;let total=uint(w,0,8)?;let pos:u64=8
+ for _ in 0..total{let n=uint(w,pos,8)?;pos+=8;if n<63||n>w.len()-pos{return .None};let r=w[pos..pos+n];pos+=n
+  if r[0..32]==txid&&uint(r,32,4)==.Some(index.to_u64()){let len=uint(r,55,8)?;if len!=n-63||r[52]>1{return .None}
+   return .Some(kaspa.utxostate.Record{tx_id:cp(txid),index:index,daa_score:uint(r,36,8)?,amount:uint(r,44,8)?,coinbase:r[52]==1,script_version:(uint(r,53,2)?).to_u16(),script:cp(r[63..]),covenant_id:.None})
+  }
+ };.None
+}
+priv fn archive_image_read(path:str)->Result<Vec<u8>,ArchiveImageError> needs {std.sys.Fs}{
+ let .Ok(v)=try std.sys.Fs.read_regular_bounded_nofollow(path,JOINT_MAX) else{return .Err(.Missing)};.Ok(cp(v.view_of()))
+}
+pub fn reopen_archive_image(path:str)->Result<ArchiveTypedImage,ArchiveImageError> needs {std.sys.Fs}{
+ decode_archive_image(archive_image_read(path)?)
+}
+// Private directory, single serialized writer. Idempotent only on exact verified target bytes.
+// Never overwrite an unknown, malformed or newer generation. One atomic begin-to-end replacement.
+pub fn commit_archive_image(path:str,p:ArchiveImagePlan,row:u64)->Result<ArchiveTypedImage,ArchiveImageError> needs {std.sys.Fs}{
+ if row!=657&&row!=660{return .Err(.Scope)};let b=if row==657{p.base.clone()}else{p.advanced.clone()}
+ let st=try std.sys.Fs.lstat(path)
+ if st is .Err(e){if !(e.kind is .NotFound){return .Err(.Conflict)};if row!=657{return .Err(.Stale)}}
+ if st is .Ok{let previous=archive_image_read(path)?;let old=decode_archive_image(previous)?
+  if previous==b{return .Ok(move old)}
+  if row!=660||previous!=p.base{return .Err(.Stale)}
+ }
+ if (try std.sys.Fs.write_durable(path,b.clone(),std.os.SyncMode.Stable)) is .Err{return .Err(.CommitUnknown)}
+ let .Ok(actual)=archive_image_read(path) else{return .Err(.CommitUnknown)};if actual!=b{return .Err(.CommitUnknown)};decode_archive_image(actual)
+}
+// Native canonical lookup at an exact archived block version (not an unrestricted DAG cursor).
+pub struct ArchiveLaneMetadata{pub payload_context:Vec<u8>,pub active_count:u64,pub shortcut:Vec<u8>}
+pub struct ArchiveLeafUpdate{pub depth:u8,pub lane_keys:Vec<Vec<u8>>}
+priv fn joint_version_key(prefix:u8,logical:[u8],row:u64,score_index:bool)->Option<Vec<u8>>{
+ let p=qualified_smt_pin(row)?;let key:Vec<u8>=[prefix];key.push_bytes(logical);let v=std.u64.MAX-p.blue
+ for i in 0..8{key.push(((v>>(8*(7-i)))&255).to_u8())};if score_index{key.push(0)};key.push_bytes(p.block);.Some(move key)
+}
+pub fn archived_lane_tip(i:ArchiveTypedImage,row:u64,key:[u8])->Option<Vec<u8>>{
+ if key.len()!=32{return .None};archive_image_kv(i,joint_version_key(73,key,row,false)?)
+}
+pub fn archived_leaf_update(i:ArchiveTypedImage,row:u64)->Option<ArchiveLeafUpdate>{
+ let b=archive_image_kv(i,joint_version_key(74,[],row,true)?)?;if b.len()<1||(b.len()-1)%32!=0{return .None};let keys:Vec<Vec<u8>>=[]
+ for q in 0..(b.len()-1)/32{let k=1+32*q;keys.push(cp(b[k..k+32]))};.Some(ArchiveLeafUpdate{depth:b[0],lane_keys:move keys})
+}
+pub fn archived_lane_metadata(i:ArchiveTypedImage,row:u64)->Option<ArchiveLaneMetadata>{
+ let p=qualified_smt_pin(row)?;let key:Vec<u8>=[76];key.push_bytes(p.block);let b=archive_image_kv(i,key)?;if b.len()!=72{return .None}
+ .Some(ArchiveLaneMetadata{payload_context:cp(b[0..32]),active_count:uint(b,32,8)?,shortcut:cp(b[40..72])})
+}

@@ -1,0 +1,54 @@
+namespace kaspa.diff_journal
+priv fn h(n:u8)->Vec<u8>{Vec.filled(32,n)}
+priv fn key(n:u8,ext:Option<u8>)->Vec<u8>{let k:Vec<u8>=[25];k.push_bytes(h(n));if ext is .Some(v){k.push(v)};move k}
+priv fn row(n:u8,e:Option<u8>)->kaspa.persist.Row{kaspa.persist.Row{key:key(n,e),value:Vec.filled(16,0u8)}}
+priv fn pin(s:kaspa.persist.Snapshot)->Vec<u8>{let .Ok(im)=physical(s) else{return []};kaspa.diff_versioned_batch.generation_pin(im)}
+priv fn expected(s:kaspa.persist.Snapshot,ids:[Vec<u8>])->Option<Vec<u8>>{
+ let .Ok(x)=physical(s) else{return .None};let r:Vec<kaspa.diff_versioned_batch.Request>=[]
+ for id in ids{r.push(kaspa.diff_versioned_batch.Request{kind:2,hash:id.clone(),diff:.None})}
+ let .Ok(p)=kaspa.diff_versioned_batch.prepare(x,r) else{return .None}
+ .Some(kaspa.diff_versioned_batch.report(p).next_generation)
+}
+test "coalesce absent current-key delete and migrate two actual prefix-25 keys through original journal frame"{
+ let .Ok(base)=kaspa.persist.initial([row(1,.None),row(2,.None),row(3,.Some(7))]) else{assert false;return}
+ let ids=[h(2),h(1)];let .Some(dst)=expected(base,ids) else{assert false;return}
+ let .Ok(p)=plan(base,base,ids,pin(base),dst,false) else{assert false;return}
+ assert p.batch.remove.len()==2&&p.batch.add.len()==2
+ assert kaspa.persist.get(p.after,key(1,.None)).is_none()&&kaspa.persist.get(p.after,key(2,.Some(1))).is_some()
+ assert kaspa.persist.get(base,key(3,.Some(7)))==kaspa.persist.get(p.after,key(3,.Some(7)))
+ let .Ok(f)=kaspa.journal.encode_frame(base,0,p.batch) else{assert false;return}
+ let w=kaspa.journal.wal_header(base);w.push_bytes(f.frame)
+ let .Ok(r)=kaspa.journal.replay(base,w) else{assert false;return}
+ assert pin(r.snapshot)==dst&&!r.incomplete_tail
+}
+test "undo restores bytes but does not reuse the initial generation"{
+ let .Ok(s)=kaspa.persist.initial([row(1,.None)]) else{assert false;return};let ids=[h(1)]
+ let .Some(d)=expected(s,ids) else{assert false;return}
+ let .Ok(p)=plan(s,s,ids,pin(s),d,false) else{assert false;return}
+ let .Ok(im)=kaspa.diff_versioned_batch.image(2,[kaspa.diff_versioned_batch.Physical{key:key(1,.None),raw:Vec.filled(16,0u8)}]) else{assert false;return}
+ let target=kaspa.diff_versioned_batch.generation_pin(im)
+ let .Ok(inv)=plan(p.after,s,ids,d,target,true) else{assert false;return}
+ assert kaspa.persist.get(inv.after,key(1,.None))==kaspa.persist.get(s,key(1,.None))&&pin(inv.after)!=pin(s)
+ assert plan(inv.after,s,ids,pin(s),d,false) is .Err(.Binding)
+ assert plan(inv.after,s,ids,pin(inv.after),d,false) is .Err(.Binding)
+}
+test "fail before IO on missing, duplicate, overlapping and malformed version rows"{
+ let .Ok(s)=kaspa.persist.initial([row(1,.None),row(2,.Some(9)),row(3,.Some(1)),row(3,.None)]) else{assert false;return}
+ for ids in [[h(4)],[h(2)],[h(3)]]{assert plan(s,s,ids,pin(s),h(9),false) is .Err(.Refused)}
+ assert plan(s,s,[h(1),h(1)],pin(s),h(9),false) is .Err(.Refused)
+ let .Ok(b)=kaspa.persist.initial([kaspa.persist.Row{key:key(1,.None),value:[1u8]}]) else{assert false;return}
+ assert plan(b,b,[h(1)],pin(b),h(9),false) is .Err(.Refused)
+}
+test "require explicit source and destination generation pins"{
+ let .Ok(s)=kaspa.persist.initial([row(1,.None)]) else{assert false;return};let ids=[h(1)]
+ let .Some(dst)=expected(s,ids) else{assert false;return}
+ assert plan(s,s,ids,h(0),dst,false) is .Err(.Binding)
+ assert plan(s,s,ids,pin(s),h(0),false) is .Err(.Binding)
+}
+test "snapshot format remains scoped; keys contain exact prefix plus hash and optional suffix"{
+ assert kaspa.persist.initial([kaspa.persist.Row{key:[25],value:[1]}]) is .Err(.InvalidRow)
+ let wide=key(1,.Some(1));wide.push(0)
+ assert kaspa.persist.initial([kaspa.persist.Row{key:wide,value:[1]}]) is .Err(.InvalidRow)
+ let .Ok(s)=kaspa.persist.initial([row(1,.None)]) else{assert false;return}
+ assert kaspa.persist.encode(s)[0..8]==b"KBDIFDB1"
+}

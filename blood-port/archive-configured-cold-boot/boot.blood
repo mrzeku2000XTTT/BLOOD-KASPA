@@ -1,0 +1,75 @@
+// Cold archive startup: no caller-selected generation, no fallback scan,
+// no startup seal write or current consensus authority. Existing actual
+// cold proof, joint_reopen, exact physical reader and service reused.
+namespace kaspa.archive_dynamic
+@derive(Copy,Eq)
+priv enum BootError{LocalSource,LocalCompanion,RecordedCandidate,ArchiveAuthority,MissingArchivePointer,PartialArchiveGeneration,MissingArchiveObject,CorruptArchive,ArchiveBinding,ArchiveStale}
+priv struct BootSelection{priv args:ColdArgs,priv selected:kaspa.dynamic_store.JointStatus,priv genesis:Vec<u8>,priv original_rows:u64}
+priv fn boot_error(e:BootError)->str{match e{.LocalSource=>"LocalSource",.LocalCompanion=>"LocalCompanion",.RecordedCandidate=>"RecordedCandidate",.ArchiveAuthority=>"ArchiveAuthority",.MissingArchivePointer=>"MissingArchivePointer",.PartialArchiveGeneration=>"PartialArchiveGeneration",.MissingArchiveObject=>"MissingArchiveObject",.CorruptArchive=>"CorruptArchive",.ArchiveBinding=>"ArchiveBinding",.ArchiveStale=>"ArchiveStale"}}
+priv fn disk_boot_error(e:kaspa.dynamic_store.Error)->BootError{match e{.Missing=>.MissingArchiveObject,.Corrupt=>.CorruptArchive,.Journal=>.CorruptArchive,.Stale=>.ArchiveStale,.Authority=>.ArchiveAuthority,_=>.ArchiveBinding}}
+priv struct BootPaths{priv candidate:str,priv joint:str,priv local:str,priv extra:str}
+priv fn select_boot(paths:BootPaths)->Result<BootSelection,BootError> needs {std.sys.Fs}{
+ let candidate=paths.candidate;let joint=paths.joint;let local=paths.local;let extra=paths.extra
+ let .Ok(l)=c_read(local,MAX_SOURCE) else{return .Err(.LocalSource)};let .Ok(x)=c_read(extra,MAX_SOURCE) else{return .Err(.LocalCompanion)}
+ let candidate_pin=archive_boot_candidate_pin()
+ let E=open_cold_evidence(candidate,l,x,candidate_pin)
+ if E is .Err(e){return .Err(match e{.Local=>.LocalSource,.Complement=>.LocalCompanion,.MissingLocalComplement=>.LocalCompanion,.Acquisition=>.RecordedCandidate,_=>.ArchiveAuthority})};let .Ok(e)=E else{return .Err(.ArchiveAuthority)}
+ let p=cold_evidence_proof(e);let r=cold_archive_report(p);if !r.archival_only||!r.skip_pow||!r.full_original_context||r.current_admission||r.active_current_write||r.trusted_pruning_adoption||!(cold_request_current(p)is .Err(.CurrentUnavailable)){return .Err(.ArchiveAuthority)}
+ let .Ok(j)=kaspa.dynamic_store.cold_joint_milestones(p) else{return .Err(.ArchiveAuthority)};if !(kaspa.dynamic_store.joint_request_current(j)is .Err(.Authority)){return .Err(.ArchiveAuthority)}
+ // Existing joint_reopen compares the actual active pointer to exact
+ // original proof-derived milestone bytes, checks every prior manifest
+ // and required typed/map object, then rechecks the pointer. Never selects
+ // an orphan successor, highest filename or caller-supplied claimed root.
+ let recovered=kaspa.dynamic_store.joint_reopen(joint,j)
+ if recovered is .Err(e){return .Err(disk_boot_error(e))};let .Ok(states)=recovered else{return .Err(.ArchiveBinding)}
+ if states.len()==0{return .Err(.MissingArchivePointer)}
+ let z=states[states.len()-1];let m=z.marker;let k=z.state.physical.marker
+ if m.revision==0{return .Err(.PartialArchiveGeneration)}
+ if m.revision>2||states.len()!=m.revision+1||k.scope!=6||k.row!=m.row||!z.archival_only||z.current_admission_allowed||z.state.physical.current_admission_allowed||z.state.physical.active_current_state_write_allowed||m.receipt!=r.identity{return .Err(.ArchiveBinding)}
+ let b=Batch{candidate:move candidate_pin,active_pin:z.generation.clone(),joint_pin:z.generation.clone(),state_pin:m.state_generation.clone(),checkpoint:m.checkpoint.clone(),active:true,revision:m.revision,queries:[.Status]}
+ let args=ColdArgs{candidate:candidate.clone(),joint:joint.clone(),local:local.clone(),extra:extra.clone(),pins:move b}
+ // Existing cold reader rederives canonical checkpoint, MuHash and all
+ // physical selected-chain mappings. Additional boot validation only
+ // calls it; no alternative proof issuer, mutation or import.
+ let .Some(v)=cold_status_open(args) else{return .Err(.ArchiveBinding)};if v.pin!=z.generation||v.hash!=k.id||cold_evidence_guard(e).is_err(){return .Err(.ArchiveStale)}
+ let h=cold_archived_history(p);if !(kaspa.archive_history.proof_scope(h)is .CustomArchiveSkipPowOnly){return .Err(.ArchiveAuthority)}
+ let .Some(g)=kaspa.archive_history.block(h,0) else{return .Err(.ArchiveAuthority)}
+ .Ok(BootSelection{args:move args,selected:z.clone(),genesis:g.id.clone(),original_rows:kaspa.archive_history.count(h)})
+}
+priv fn boot_report(v:Option<BootSelection>,reason:Option<BootError>)->str{
+ let archive="null";let genesis="null";let verified=false;let phase="ArchiveBlocked";let why="null"
+ if v is .Some(b){
+  let z=b.selected;let m=z.marker;let k=z.state.physical.marker
+  verified=true;phase="ArchiveReadyReadOnly";genesis="\"${hex(b.genesis)}\""
+  archive="{\"archiveScope\":6,\"generationRevision\":${m.revision},\"generationDigest\":\"${hex(z.generation)}\",\"sourcePin\":\"${hex(m.source)}\",\"checkpointPin\":\"${hex(m.checkpoint)}\",\"stateGeneration\":\"${hex(m.state_generation)}\",\"target\":\"${hex(k.id)}\",\"targetRow\":${m.row},\"utxoRoot\":\"${hex(k.root)}\",\"sequence\":\"${hex(k.sequence)}\",\"selectedHeight\":${m.highest},\"utxoRows\":${k.count},\"archiveVerifiedRows\":${b.original_rows},\"proofReceipt\":\"${hex(m.receipt)}\",\"pathPin\":\"${hex(m.path_pin)}\",\"recordedCandidateGeneration\":\"${hex(b.args.pins.candidate)}\"}"
+ }
+ if reason is .Some(e){why="\"${boot_error(e)}\""}
+ // Reused prior actual native daemon readiness safety tail. Since this
+ // cold archive has no mutable lifecycle marker, epochs/clean flags are
+ // deliberately null, not an invented current daemon lifecycle claim.
+ "{\"event\":\"state-readiness\",\"mode\":\"offline-cold-archive\",\"origin\":\"ReadOnly\",\"scope\":\"${ARCHIVE_SCOPE}\",\"phase\":\"${phase}\",\"archiveReady\":${verified},\"archiveGenesis\":${genesis},\"genesisVerified\":${verified},\"localKnownStatusRows\":null,\"lifecycleDigest\":null,\"epoch\":null,\"cleanShutdown\":null,\"intentReconciled\":false,\"archive\":${archive},\"dependencyContext\":null,\"localListenersOpened\":false,\"blocker\":${why}${daemon_readonly_tail()}"
+}
+priv fn emit_boot(v:Option<BootSelection>,reason:Option<BootError>)->u8 needs {std.sys.Stdio}{try{std.sys.Stdio.write_out("${boot_report(v,reason)}\n")?;if reason.is_some(){2}else{0}}catch{std.sys.IoError{..}=>1}}
+priv fn run_boot()->u8 needs {std.sys.Env,std.sys.Fs,std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Process,std.sys.Stdio}{
+ let .Some(command)=std.sys.Env.arg(0) else{return 3};let serve=command=="serve-stored-archive";if !serve&&command!="boot-status"{return 3}
+ let .Some(c)=std.sys.Env.arg(1) else{return 3};let .Some(j)=std.sys.Env.arg(2) else{return 3};let .Some(l)=std.sys.Env.arg(3) else{return 3};let .Some(x)=std.sys.Env.arg(4) else{return 3}
+ if c.len()==0||j.len()==0||c==j||std.sys.Env.arg(5)!=.Some("--archive-skip-pow-read-only-copy")||std.sys.Env.arg(6)!=.Some("--scope=${ARCHIVE_SCOPE}"){return 3}
+ let binding:Option<LocalBinding>=.None;let rounds:u64=0
+ if serve{
+  let .Some(n)=std.sys.Env.arg(7) else{return 3};let .Some(pa)=std.sys.Env.arg(8) else{return 3};let .Some(ra)=std.sys.Env.arg(9) else{return 3};if std.sys.Env.arg(10).is_some(){return 3}
+  let .Ok(pp)=try std.text.strip_prefix(pa,"--listen=") else{return 3};let .Ok(rp)=try std.text.strip_prefix(ra,"--rpclisten=") else{return 3};let .Some(b)=configured_binding(pp,rp) else{return 3};binding=.Some(b)
+  let .Some(q)=parse_count(n) else{return 3};if q>2{return 3};rounds=q
+ }else if std.sys.Env.arg(7).is_some(){return 3}
+ let v=select_boot(BootPaths{candidate:c,joint:j,local:l,extra:x})
+ if v is .Err(e){return emit_boot(.None,.Some(e))};let .Ok(b)=v else{return emit_boot(.None,.Some(.ArchiveBinding))}
+ if emit_boot(.Some(b.clone()),.None)!=0{return 1}
+ if !serve{return 0};let .Some(p)=binding else{return 3}
+ // Actual previous configured service consumes selected generation pins,
+ // verifies same exact proof before binding both sockets and reopens it
+ // before/after every connection. A changed active generation refuses.
+ try{configured_serve(b.args,p,rounds)?}catch{std.sys.IoError{..}=>qerr("ConfiguredColdIo")}
+}
+test "archive boot error and previous daemon readiness safety contract"{
+ assert disk_boot_error(.Missing)==.MissingArchiveObject&&disk_boot_error(.Stale)==.ArchiveStale&&disk_boot_error(.Corrupt)==.CorruptArchive&&disk_boot_error(.Identity)==.ArchiveBinding
+ let s=boot_report(.None,.Some(.PartialArchiveGeneration));assert s.contains("PartialArchiveGeneration")&&s.contains("ArchiveBlocked")&&s.contains("\"archiveReady\":false")&&s.contains("\"synced\":false")&&s.contains("\"currentAdmissionAllowed\":false")&&s.contains("\"currentActiveUtxo\":false")&&s.contains("\"networkStarted\":false")
+}

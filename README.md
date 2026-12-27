@@ -229,6 +229,12 @@ The [mixed-reference test](blood-port/peer-rust-reference-loopback/README.md) ve
 
 Detailed source-specific scopes and reproducible checks live in each relevant module README. Local-only peer tests do not open public peer connections. All examples use public or synthetic fixtures; no production keys or wallet custody.
 
+## Configured archival daemon and receipt-qualified RPC (2026-12-27)
+
+The isolated archival daemon now has a configured cold boot, dual P2P/RPC status service, exact listener rebind after interruption, and a configured caller. The native boot verifies its stored generation before readiness and refuses stale markers. The independent restart harness exercised six processes over five rounds including actual SIGKILL, SIGTERM and bounded normal exit; the source-bound caller ran against independently rebuilt boot daemons. See [boot](blood-port/archive-configured-cold-boot/README.md), [status](blood-port/archive-configured-cold-status/README.md), [restart](blood-port/archive-configured-cold-status-restart/README.md), and [caller](blood-port/archive-configured-cold-caller/README.md).
+
+The separate receipt-qualified archival RPC lanes add exact original-schema dispatch, reward and color responses, bounded pipe backpressure and cancellation recovery. The independent root review describes which builds were fresh and which retained source-bound binaries were re-executed: [review](blood-port/reviews/2026-12-27-native-rpc-wave9/README.md). No live current-network authority, production state mutation, or public sync is granted.
+
 ## Roadmap
 1. Extend bounded GHOSTDAG and reachability into consensus and persistent state.
 2. Match proof of work, DAA, mass, scripts, UTXO state and acceptance against independent Rust reference fixtures.

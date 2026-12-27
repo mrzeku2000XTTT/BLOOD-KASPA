@@ -1,0 +1,166 @@
+// Current v10/v11 read-only pruning wire evidence. No consensus authority or
+// storage writer. All phase transitions are sealed; a complete frame stream
+// is necessary but not sufficient for authentication/import.
+namespace kaspa.captureproof
+pub const LEVELS:u64=251
+pub const WAIT:u64=120000
+pub const MAX_PROOF_WIRE:u64=67108864
+pub const MAX_PROOF_REFS:u64=65536
+pub const MAX_PROOF_UNIQUE:u64=4096
+pub const MAX_HEADER_BYTES:u64=262144
+pub const MAX_PROOF_CHUNKS:u64=8192
+pub const MAX_WIRE:u64=20971520
+@derive(Copy,Eq)
+pub enum Phase {Start,Receive,Ack,Done,Failed}
+@derive(Copy,Eq)
+pub enum Error {Protocol,Point,Bounds,Malformed,Clock,Timeout,Route,Order,Duplicate,Incomplete,UnexpectedPoint,Commitment,Interrupted,Terminal}
+@derive(Copy,Eq)
+pub enum Event {Data,NeedNext,Done}
+@derive(Copy)
+priv struct Var {v:u64,next:u64}
+@derive(Copy)
+priv struct Span {start:u64,end:u64}
+priv fn var(b:[u8],from:u64)->Option<Var> {
+    let p=from
+    let v:u64=0
+    for i in 0..10 {
+        if p>=b.len(){return .None}
+        let c=b[p].to_u64();p+=1
+        if i==9 && c>1 {return .None}
+        v=v|((c&127)<<(7*i))
+        if c<128 {if i>0 && c==0{return .None};return .Some(Var{v:v,next:p})}
+    }
+    .None
+}
+priv fn span(b:[u8],from:u64)->Option<Span>{
+    let .Some(x)=var(b,from) else{return .None}
+    if x.v>b.len()-x.next{return .None}
+    .Some(Span{start:x.next,end:x.next+x.v})
+}
+priv fn cp(b:[u8])->Vec<u8>{let a:Vec<u8>=[];for x in b {a.push(x)};move a}
+priv fn msg(f:u32,r:u32,body:Vec<u8>)->kaspa.peerstream.Envelope{
+    kaspa.peerstream.Envelope{payload_field:f,request_id:r,response_id:0,payload:body.clone()}
+}
+priv fn point_body(h:[u8])->Vec<u8>{let v:Vec<u8>=[10,34,10,32];for x in h{v.push(x)};move v}
+priv fn correct(m:kaspa.peerstream.Envelope,route:u32)->bool{m.request_id==0 && m.response_id==route}
+priv fn time_error(last:u64,now:u64)->Option<Error>{
+    if now<last || now>std.u64.MAX-WAIT{return .Some(.Clock)}
+    if now-last>=WAIT{return .Some(.Timeout)}
+    .None
+}
+// Exact PruningPointProofChunk protobuf. Level zero is the proto3 default.
+priv struct ProofChunk {level:u64,headers:Vec<Vec<u8>>}
+priv fn proof_chunk(b:[u8])->Option<ProofChunk>{
+    if b.len()>MAX_WIRE{return .None}
+    let p:u64=0
+    let level:u64=0
+    let seen=false
+    let hs:Vec<Vec<u8>>=[]
+    while p<b.len(){
+        let .Some(k)=var(b,p) else{return .None};p=k.next
+        if k.v==10{
+            if hs.len()>=kaspa.peerheader.MAX_CHUNK_HEADERS{return .None}
+            let .Some(x)=span(b,p) else{return .None}
+            if x.end==x.start || x.end-x.start>MAX_HEADER_BYTES{return .None}
+            hs.push(cp(b[x.start..x.end]));p=x.end
+        }else if k.v==16 && !seen{
+            let .Some(x)=var(b,p) else{return .None}
+            if x.v>=LEVELS{return .None};level=x.v;seen=true;p=x.next
+        }else{return .None}
+    }
+    if hs.len()==0{return .None}
+    .Some(ProofChunk{level:level,headers:move hs})
+}
+// All levels required (descending, chunks within level). Intern equal wire
+// headers; different encodings with equal hash must have equal canonical bytes.
+pub struct ProofSession{
+    priv phase:Phase,priv route:u32,priv point:Vec<u8>,priv last:u64,
+    priv level:u64,priv chunks:u64,priv refs:u64,priv bytes:u64,priv canonical_bytes:u64,
+    priv headers:Vec<kaspa.peerheader.HeaderWitness>,priv wires:Vec<Vec<u8>>,priv rows:Vec<Vec<u64>>,
+    priv error:Option<Error>
+}
+pub struct ProofStarted{pub state:ProofSession,pub request:kaspa.peerstream.Envelope}
+pub struct ProofReview{
+    priv point:Vec<u8>,priv headers:Vec<kaspa.peerheader.HeaderWitness>,priv rows:Vec<Vec<u64>>,priv chunks:u64,priv refs:u64
+}
+pub fn start_proof(protocol:u32,route:u32,point:[u8],now:u64)->Result<ProofStarted,Error>{
+    if protocol!=11{return .Err(.Protocol)}
+    if point.len()!=32{return .Err(.Point)}
+    if now>std.u64.MAX-WAIT{return .Err(.Clock)}
+    let rows:Vec<Vec<u64>>=[];for i in 0..LEVELS{rows.push([])}
+    .Ok(ProofStarted{state:ProofSession{phase:.Receive,route:route,point:cp(point),last:now,
+        level:LEVELS-1,chunks:0,refs:0,bytes:0,canonical_bytes:0,headers:[],wires:[],rows:move rows,error:.None},
+        request:msg(48,route,[])})
+}
+pub fn proof_phase(s:ProofSession)->Phase{s.phase}
+pub fn proof_error(s:ProofSession)->Option<Error>{s.error}
+priv fn poison_proof(mut s:ProofSession,e:Error){s.phase=.Failed;s.headers=[];s.wires=[];s.rows=[];s.error=.Some(e)}
+pub fn interrupt_proof(mut s:ProofSession){if s.phase!=.Done{poison_proof(mut s,.Interrupted)}}
+priv fn intern(mut s:ProofSession,raw:[u8])->Option<u64>{
+    for i in 0..s.wires.len(){if s.wires[i]==raw{return .Some(i)}}
+    let .Some(w)=kaspa.peerheader.decode_header(raw) else{return .None}
+    if w.canonical.len()>MAX_HEADER_BYTES{return .None}
+    for i in 0..s.headers.len(){
+        if s.headers[i].hash==w.hash{if s.headers[i].canonical!=w.canonical{return .None};return .Some(i)}
+    }
+    if s.headers.len()>=MAX_PROOF_UNIQUE || w.canonical.len()>MAX_PROOF_WIRE-s.canonical_bytes{return .None}
+    let i=s.headers.len();s.canonical_bytes+=w.canonical.len();s.headers.push(move w);s.wires.push(cp(raw));.Some(i)
+}
+priv fn proof_data(mut s:ProofSession,raw:[u8])->Option<Error>{
+    if s.chunks>=MAX_PROOF_CHUNKS || raw.len()>MAX_PROOF_WIRE-s.bytes{return .Some(.Bounds)}
+    let .Some(c)=proof_chunk(raw) else{return .Some(.Malformed)}
+    if c.headers.len()>MAX_PROOF_REFS-s.refs{return .Some(.Bounds)}
+    if c.level!=s.level{
+        if s.level==0 || c.level!=s.level-1 || s.rows[s.level].len()==0{return .Some(.Order)}
+        s.level=c.level
+    }
+    for h in c.headers{
+        let .Some(i)=intern(mut s,h) else{return .Some(.Malformed)}
+        for a in s.rows[s.level]{if a==i{return .Some(.Duplicate)}}
+        s.rows[s.level].push(i);s.refs+=1
+    }
+    s.chunks+=1;s.bytes+=raw.len();.None
+}
+pub fn receive_proof(mut s:ProofSession,m:kaspa.peerstream.Envelope,now:u64)->Result<Event,Error>{
+    if s.phase!=.Receive{return .Err(.Terminal)}
+    if time_error(s.last,now) is .Some(e){poison_proof(mut s,e);return .Err(e)}
+    if !correct(m,s.route){poison_proof(mut s,.Route);return .Err(.Route)}
+    if m.payload_field==64{
+        if proof_data(mut s,m.payload) is .Some(e){poison_proof(mut s,e);return .Err(e)}
+        s.last=now;return .Ok(.Data)
+    }
+    if m.payload_field!=65 || m.payload.len()!=0{poison_proof(mut s,.Order);return .Err(.Order)}
+    if s.level!=0 || s.rows[0].len()==0{poison_proof(mut s,.Incomplete);return .Err(.Incomplete)}
+    let i=s.rows[0][s.rows[0].len()-1]
+    if s.headers[i].hash!=s.point{poison_proof(mut s,.Point);return .Err(.Point)}
+    s.phase=.Done;.Ok(.Done)
+}
+pub fn proof_review(s:ProofSession)->Option<ProofReview>{
+    if s.phase!=.Done{return .None}
+    .Some(ProofReview{point:s.point.clone(),headers:s.headers.clone(),rows:s.rows.clone(),chunks:s.chunks,refs:s.refs})
+}
+pub fn proof_point(r:ProofReview)->Vec<u8>{r.point.clone()}
+pub fn proof_headers(r:ProofReview)->Vec<kaspa.peerheader.HeaderWitness>{r.headers.clone()}
+pub fn proof_levels(r:ProofReview)->Vec<Vec<u64>>{r.rows.clone()}
+pub fn proof_chunks(r:ProofReview)->u64{r.chunks}
+pub fn proof_refs(r:ProofReview)->u64{r.refs}
+pub fn proof_import_allowed(r:ProofReview)->bool{false}
+
+// Guard-only pure extensions (not upstream or proof validation).
+// Inert structural storage only: start_proof still binds actual route and point
+// after the guarded request has been completely recorded as sent.
+pub fn dormant(now:u64)->ProofSession{
+    ProofSession{phase:.Start,route:0,point:[],last:now,level:0,chunks:0,refs:0,bytes:0,canonical_bytes:0,
+        headers:[],wires:[],rows:[],error:.None}
+}
+// Avoid proof_review's full-pool clone just to compare common canonical rows.
+// A point/ordinary header collision is never repaired or relabeled.
+pub fn completed_cross_matches(s:ProofSession,rs:Vec<kaspa.peerheader.HeaderWitness>)->bool{
+    if s.phase!=.Done{return false}
+    for h in rs{for p in s.headers{if h.hash==p.hash && h.canonical!=p.canonical{return false}}}
+    true
+}
+pub fn completed_counts(s:ProofSession)->Option<(u64,u64,u64)>{
+    if s.phase!=.Done{return .None}
+    .Some((s.chunks,s.refs,s.headers.len()))
+}

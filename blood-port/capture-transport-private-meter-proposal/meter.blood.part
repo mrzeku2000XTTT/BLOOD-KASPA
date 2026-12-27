@@ -1,0 +1,109 @@
+// SOURCE SKETCH ONLY / NOT BUILT. Package-private parts; no capability constructor,
+// socket, clock effect, CLI or capture activation. The sole future owner supplies
+// monotonic observations and seals these calls with one approved connection.
+// This module intentionally does not implement consensus agent's application phases.
+namespace kaspa.capturemeter
+priv const LIMIT:u64 = 67108864
+priv const RAW_MAX:u64 = 2097152 // keep already tested bound; no runtime uplift
+priv const TOTAL_NS:u64 = 900000000000
+priv const CONNECT_NS:u64 = 5000000000
+priv const IO_CHUNK:u64 = 16384
+priv enum Dir { In, Out }
+priv enum Stop { Cap, Clock, Io, BadGrant, Truncated }
+priv struct IoGrant { priv seq:u64, priv direction:Dir, priv max:u64 }
+priv struct RawGrant { priv seq:u64, priv direction:Dir, priv len:u64 }
+priv struct Meter {
+    priv start:u64, priv last:u64,
+    priv stop:Option<Stop>,
+    priv connection_claimed:bool,
+    priv transport_in:u64, priv transport_out:u64,
+    priv raw_reserved_in:u64, priv raw_reserved_out:u64,
+    priv raw_complete_in:u64, priv raw_complete_out:u64,
+    priv seq:u64, priv pending_io:Option<u64>, priv pending_raw:Option<u64>
+}
+// Only private owner may call; no independent reset, no duplicated persisted permit.
+priv fn init(now:u64)->Option<Meter>{
+    if now>std.u64.MAX-TOTAL_NS{return .None}
+    .Some(Meter{start:now,last:now,stop:.None,connection_claimed:false,
+        transport_in:0,transport_out:0,raw_reserved_in:0,raw_reserved_out:0,
+        raw_complete_in:0,raw_complete_out:0,seq:0,pending_io:.None,pending_raw:.None})
+}
+priv fn poison(mut m:Meter,why:Stop){if m.stop.is_none(){m.stop=.Some(why)}}
+priv fn tick(mut m:Meter,now:u64)->bool{
+    if m.stop.is_some(){return false}
+    if now<m.last || now<m.start || now-m.start>=TOTAL_NS{poison(mut m,.Clock);return false}
+    m.last=now;true
+}
+// Claim attempt BEFORE any effectful connect. Failure burns it, including timeout.
+priv fn claim_connection(mut m:Meter,now:u64)->Option<u64>{
+    if !tick(mut m,now) || m.connection_claimed{poison(mut m,.BadGrant);return .None}
+    m.connection_claimed=true
+    let end=m.start+TOTAL_NS
+    // Deadline computed from one monotonic start, not wall clock nor later phase.
+    .Some(std.num.min<u64>(end, if now>std.u64.MAX-CONNECT_NS{std.u64.MAX}else{now+CONNECT_NS}))
+}
+priv fn transport_left(m:Meter)->u64{LIMIT-m.transport_in-m.transport_out}
+priv fn raw_left(m:Meter)->u64{LIMIT-m.raw_reserved_in-m.raw_reserved_out}
+priv fn next_seq(mut m:Meter)->Option<u64>{
+    if m.seq==std.u64.MAX{poison(mut m,.BadGrant);return .None}
+    m.seq+=1;.Some(m.seq)
+}
+// For a complete generated H2 flush, preflight its ENTIRE length before any write.
+// Then every partial actual write uses grant_out with its remaining suffix.
+priv fn preflight_flush(mut m:Meter,n:u64,now:u64)->bool{
+    if !tick(mut m,now){return false}
+    if n>transport_left(m){poison(mut m,.Cap);return false}
+    true
+}
+priv fn begin_io(mut m:Meter,d:Dir,want:u64,now:u64)->Option<IoGrant>{
+    if !tick(mut m,now) || !m.connection_claimed || m.pending_io.is_some(){poison(mut m,.BadGrant);return .None}
+    let left=transport_left(m)
+    if want==0 || left==0 {poison(mut m,.Cap);return .None}
+    // Only reads may clip a requested limit to residual quota. The write owner
+    // passes an already-preflighted whole remaining suffix.
+    if d is .Out && want>left{poison(mut m,.Cap);return .None}
+    let cap=std.num.min<u64>(IO_CHUNK,std.num.min<u64>(want,left))
+    let .Some(s)=next_seq(mut m) else{return .None}
+    m.pending_io=.Some(s);.Some(IoGrant{seq:s,direction:d,max:cap})
+}
+// Call immediately after returned count, BEFORE observing cancel/deadline or decoding.
+// No concurrent socket call. If runtime cannot prove n<=grant on the actual syscall,
+// no future native capture may be enabled; this check cannot undo an oversize read.
+priv fn count_actual(mut m:Meter,move g:IoGrant,n:u64,after:u64)->bool{
+    if m.pending_io!=.Some(g.seq) || n>g.max || n>transport_left(m){
+        poison(mut m,.BadGrant);return false
+    }
+    m.pending_io=.None
+    if g.direction is .In{m.transport_in+=n}else{m.transport_out+=n}
+    if g.direction is .Out && n==0{poison(mut m,.Io);return false}
+    tick(mut m,after)
+}
+// Only for an explicitly proven no-byte syscall (EAGAIN / EINTR contract).
+// An application-message retry is NEVER authorized by this method.
+priv fn no_bytes_retry(mut m:Meter,move g:IoGrant,after:u64)->bool{
+    if m.pending_io!=.Some(g.seq){poison(mut m,.BadGrant);return false}
+    m.pending_io=.None;tick(mut m,after)
+}
+// For unknown-count I/O failure, poison then hard-close. Receipt marks count uncertain,
+// never says exact or within cap on an undocumented runtime return contract.
+// No refund of raw length even if body incomplete or socket fails.
+// Reserve inbound once at complete 5-byte identity prefix before deframer feed;
+// reserve outbound once after consuming exact phase token and before framing.
+priv fn reserve_raw(mut m:Meter,d:Dir,n:u64,now:u64)->Option<RawGrant>{
+    if !tick(mut m,now) || !m.connection_claimed || m.pending_raw.is_some(){
+        poison(mut m,.BadGrant);return .None
+    }
+    if n==0 || n>RAW_MAX || n>raw_left(m){poison(mut m,.Cap);return .None}
+    let .Some(s)=next_seq(mut m) else{return .None}
+    if d is .In{m.raw_reserved_in+=n}else{m.raw_reserved_out+=n}
+    m.pending_raw=.Some(s);.Some(RawGrant{seq:s,direction:d,len:n})
+}
+// Complete only after inbound exact deframer completion or fully flushed outgoing DATA.
+// A partial outbound TCP write may carry body prefix bytes; its raw reservation remains
+// whole and nonrefundable, while complete counters deliberately do not count it.
+priv fn complete_raw(mut m:Meter,move g:RawGrant,n:u64,now:u64)->bool{
+    if m.pending_raw!=.Some(g.seq) || n!=g.len{poison(mut m,.BadGrant);return false}
+    m.pending_raw=.None
+    if g.direction is .In{m.raw_complete_in+=n}else{m.raw_complete_out+=n}
+    tick(mut m,now)
+}

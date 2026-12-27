@@ -1,0 +1,256 @@
+// Post-handshake pure operation transcript guard. No live call path.
+// No public constructor or capability. Offline fixture IDs are not authority.
+namespace kaspa.captureguard
+
+const APP_OPERATION_MAX:u64=67108864
+const ABSOLUTE_MS:u64=900000
+const WAIT_MS:u64=120000
+const MAX_RANGE_HEADERS:u64=2048
+const MAX_RANGE_CANONICAL:u64=41943040
+const PROOF_ROUTE:u32=71
+const ORIGINAL_TN10_CURRENT_VERSION:u16=2
+const MAX_TN10_LEVELS:u64=251
+@derive(Copy,Eq)
+priv enum GuardStage{
+    InitialLocatorSend,InitialLocatorRead,RangeSend,RangeRead,RangeAckSend,RangeDoneRead,
+    ProofSend,ProofRead,FinalLocatorSend,FinalLocatorRead,ReadyCloseWithFinal,ReadyCloseWithoutFinal,CompleteWithFinal,CompleteWithoutFinal,Failed
+}
+@derive(Copy,Eq)
+priv enum SendKind {InitialLocator,Headers0,Ack0,Headers1,Ack1,Proof,FinalLocator}
+@derive(Copy,Eq)
+priv enum GuardError {Terminal,Clock,Elapsed,Timeout,Order,Pending,Token,Bounds,Malformed,Route,Locator,Header,HeaderTarget,HeaderVersion,Proof,Point,Interrupted}
+priv struct NextWire{
+    priv fixture_session:Vec<u8>,priv revision:u64,priv kind:SendKind,priv wire:Vec<u8>
+}
+priv struct Pending{
+    priv revision:u64,priv kind:SendKind,priv wire:Vec<u8>
+}
+priv struct Guard{
+    priv fixture_session:Vec<u8>,priv revision:u64,priv start_ms:u64,priv last_ms:u64,priv wait_from:u64,
+    priv stage:GuardStage,priv pending:Option<Pending>,priv error:Option<GuardError>,
+    priv bytes:u64,priv sent:u64,priv received:u64,priv locator:Vec<Vec<u8>>,
+    priv want_second:bool,priv want_final:bool,priv range_index:u64,priv ranges_done:u64,
+    priv range_headers:Vec<kaspa.peerheader.HeaderWitness>,priv range_canonical:u64,
+    priv high_work:Vec<u8>,priv proof:kaspa.captureproof.ProofSession,priv final_sink:Vec<u8>
+}
+priv struct GuardReview{
+    priv operation_bytes:u64,priv request_frames:u64,priv response_frames:u64,priv ranges:u64,
+    priv range_headers:u64,priv proof_chunks:u64,priv proof_refs:u64,priv proof_unique:u64,
+    priv claimed_point:Vec<u8>,priv claimed_high_work:Vec<u8>,priv final_locator_checked:bool,
+    priv original_validator_run:bool,priv actual_predecessor_authority:bool,priv current_adoption:bool
+}
+
+// Executable entry deliberately disabled. No CLI flags, env or transport.
+pub fn main()->u8{3}
+
+// Only private offline unit fixtures may construct a guard today. Future real
+// owner must join actual sealed handshake success + external one-use approved
+// socket scope; no public Boolean or fixture_session can activate a live path.
+priv fn start_for_fixture(id:[u8],start:u64,now:u64,second:bool,final_check:bool)->Option<Guard>{
+    if id.len()!=32 || now<start{return .None}
+    let nz=false;for b in id{if b!=0{nz=true}}
+    if !nz || now-start>=ABSOLUTE_MS{return .None}
+    .Some(Guard{fixture_session:cp(id),revision:0,start_ms:start,last_ms:now,wait_from:now,
+        stage:.InitialLocatorSend,pending:.None,error:.None,bytes:0,sent:0,received:0,locator:[],
+        want_second:second,want_final:final_check,range_index:0,ranges_done:0,range_headers:[],
+        range_canonical:0,high_work:[],proof:kaspa.captureproof.dormant(now),final_sink:[]})
+}
+priv fn terminal(g:Guard)->bool{
+    g.stage==.Failed || g.stage==.CompleteWithFinal || g.stage==.CompleteWithoutFinal
+}
+priv fn is_waiting(g:Guard)->bool{
+    g.stage==.InitialLocatorRead || g.stage==.RangeRead || g.stage==.RangeDoneRead ||
+    g.stage==.ProofRead || g.stage==.FinalLocatorRead
+}
+priv fn time_guard(mut g:Guard,now:u64)->Option<GuardError>{
+    if now<g.last_ms{return .Some(.Clock)}
+    if now-g.start_ms>=ABSOLUTE_MS{return .Some(.Elapsed)}
+    if is_waiting(g) && now-g.wait_from>=WAIT_MS{return .Some(.Timeout)}
+    g.last_ms=now;.None
+}
+priv fn poison(mut g:Guard,e:GuardError){
+    g.stage=.Failed;g.error=.Some(e);g.pending=.None;g.range_headers=[];
+    g.range_canonical=0;g.high_work=[];g.proof=kaspa.captureproof.dormant(g.last_ms)
+}
+priv fn no_wire(mut g:Guard,e:GuardError)->Result<NextWire,GuardError>{poison(mut g,e);.Err(e)}
+priv fn no_event(mut g:Guard,e:GuardError)->Result<(),GuardError>{poison(mut g,e);.Err(e)}
+priv fn budget(g:Guard,n:u64)->bool{
+    if g.bytes>APP_OPERATION_MAX{return false}
+    n<=ENVELOPE_MAX && n<=APP_OPERATION_MAX-g.bytes
+}
+priv fn raw_message(field:u32,route:u32,body:[u8])->Option<Vec<u8>>{
+    kaspa.peerstream.encode_envelope(kaspa.peerstream.Envelope{
+        payload_field:field,request_id:route,response_id:0,payload:cp(body)},ENVELOPE_MAX)
+}
+priv fn next_kind(g:Guard)->Option<SendKind>{
+    match g.stage{
+        .InitialLocatorSend=>.Some(.InitialLocator),
+        .RangeSend=>.Some(if g.range_index==0{.Headers0}else{.Headers1}),
+        .RangeAckSend=>.Some(if g.range_index==0{.Ack0}else{.Ack1}),
+        .ProofSend=>.Some(.Proof),
+        .FinalLocatorSend=>.Some(.FinalLocator),
+        _=>.None
+    }
+}
+priv fn planned_wire(g:Guard,k:SendKind)->Option<Vec<u8>>{
+    match k{
+        .InitialLocator | .FinalLocator=>raw_message(53,0,[]),
+        .Headers0=>{if g.locator.len()<2 || g.range_index!=0 || g.ranges_done!=0{return .None};raw_message(45,0,pair(g.locator[1],g.locator[0]))},
+        .Headers1=>{if g.locator.len()<3 || g.range_index!=1 || g.ranges_done!=1{return .None};raw_message(45,0,pair(g.locator[2],g.locator[1]))},
+        .Ack0 | .Ack1=>raw_message(42,0,[]),
+        .Proof=>{if g.locator.len()<2 || g.ranges_done<1 || g.ranges_done>2 || g.high_work.len()!=24{return .None};raw_message(48,PROOF_ROUTE,[])}
+    }
+}
+
+// One sealed token for the next exact allowed canonical outbound envelope;
+// stays pending until actual full write receipt. No raw generic send function.
+priv fn issue_next(mut g:Guard,now:u64)->Result<NextWire,GuardError>{
+    if terminal(g){return .Err(.Terminal)}
+    if time_guard(mut g,now) is .Some(e){return no_wire(mut g,e)}
+    if g.pending.is_some(){return no_wire(mut g,.Pending)}
+    let .Some(k)=next_kind(g) else{return no_wire(mut g,.Order)}
+    let .Some(raw)=planned_wire(g,k) else{return no_wire(mut g,.Malformed)}
+    if !budget(g,raw.len()) || g.revision==std.u64.MAX{return no_wire(mut g,.Bounds)}
+    g.revision+=1
+    g.pending=.Some(Pending{revision:g.revision,kind:k,wire:raw.clone()})
+    .Ok(NextWire{fixture_session:g.fixture_session.clone(),revision:g.revision,kind:k,wire:move raw})
+}
+// Accessible only in this private namespace to offline fixture tests. Future
+// socket owner must use one checked borrow, tied to actual complete I/O.
+priv fn next_wire_bytes(t:NextWire)->Vec<u8>{t.wire.clone()}
+
+priv fn record_sent(mut g:Guard,move t:NextWire,actual:[u8],now:u64)->Result<(),GuardError>{
+    if terminal(g){return .Err(.Terminal)}
+    if time_guard(mut g,now) is .Some(e){return no_event(mut g,e)}
+    let old=std.mem.replace<Option<Pending>>(mut g.pending,.None)
+    let .Some(p)=old else{return no_event(mut g,.Pending)}
+    if t.fixture_session!=g.fixture_session || t.revision!=p.revision || t.revision!=g.revision ||
+        t.kind!=p.kind || t.wire!=p.wire || cp(actual)!=p.wire{return no_event(mut g,.Token)}
+    let .Some(k)=next_kind(g) else{return no_event(mut g,.Order)}
+    if k!=p.kind{return no_event(mut g,.Token)}
+    if !budget(g,actual.len()){return no_event(mut g,.Bounds)}
+    g.bytes+=actual.len();g.sent+=1
+    g.wait_from=now
+    if k==.InitialLocator{g.stage=.InitialLocatorRead}
+    else if k==.Headers0 || k==.Headers1{g.stage=.RangeRead}
+    else if k==.Ack0 || k==.Ack1{g.stage=.RangeDoneRead}
+    else if k==.Proof{
+        let point=g.locator[g.locator.len()-1].clone()
+        let .Ok(a)=kaspa.captureproof.start_proof(11,PROOF_ROUTE,point,now) else{return no_event(mut g,.Proof)}
+        let .Some(w)=kaspa.peerstream.encode_envelope(a.request,ENVELOPE_MAX) else{return no_event(mut g,.Proof)}
+        if w!=p.wire{return no_event(mut g,.Token)}
+        g.proof=a.state;g.stage=.ProofRead
+    }else if k==.FinalLocator{g.stage=.FinalLocatorRead}
+    else{return no_event(mut g,.Order)}
+    .Ok(())
+}
+
+// Ordinary short range preliminary check: canonical exact header decode,
+// current original v2 for this current-service evidence, fixed immutable high
+// target, not required DAA, predecessor status, ordinary admission or proof trust.
+priv fn receive_range(mut g:Guard,body:[u8])->Option<GuardError>{
+    let .Some(b)=header_chunk_budget(body,false) else{return .Some(.Bounds)}
+    let .Some(rows)=kaspa.peerheader.decode_headers_chunk(body) else{return .Some(.Malformed)}
+    if rows.len()!=b.count || rows.len()==0 || rows.len()>CHUNK_HEADERS ||
+        rows.len()>MAX_RANGE_HEADERS-g.range_headers.len(){return .Some(.Bounds)}
+    let high=g.locator[g.range_index].clone();let low=g.locator[g.range_index+1].clone()
+    let found=false;let added:u64=0;let seen:Vec<Vec<u8>>=[]
+    let high_work:Vec<u8>=[]
+    for i in 0..rows.len(){
+        let h=rows[i].clone()
+        if h.canonical.len()>NESTED_MAX || h.canonical.len()>MAX_RANGE_CANONICAL-g.range_canonical-added{return .Some(.Bounds)}
+        if h.hash==low{return .Some(.Header)}
+        if h.header.version!=ORIGINAL_TN10_CURRENT_VERSION{return .Some(.HeaderVersion)}
+        if h.header.level_counts.len()==0 || h.header.level_counts.len()>MAX_TN10_LEVELS{return .Some(.Header)}
+        for r in g.range_headers{if h.hash==r.hash{return .Some(.Header)}}
+        for r in seen{if h.hash==r{return .Some(.Header)}}
+        seen.push(h.hash.clone());added+=h.canonical.len()
+        if h.hash==high{
+            let .Some(p)=kaspa.pow_validation.check_claimed_header(h.header,h.hash) else{return .Some(.HeaderTarget)}
+            if !p.passed{return .Some(.HeaderTarget)}
+            found=true;high_work=h.header.blue_work_be.clone()
+        }
+    }
+    if !found{return .Some(.Header)}
+    if g.range_index==0{g.high_work=move high_work}
+    for h in rows{g.range_headers.push(h.clone())}
+    g.range_canonical+=added;.None
+}
+
+priv fn receive_wire(mut g:Guard,raw:[u8],now:u64)->Result<(),GuardError>{
+    if terminal(g){return .Err(.Terminal)}
+    if time_guard(mut g,now) is .Some(e){return no_event(mut g,e)}
+    if g.pending.is_some(){return no_event(mut g,.Pending)}
+    if !is_waiting(g){return no_event(mut g,.Order)}
+    if !budget(g,raw.len()){return no_event(mut g,.Bounds)}
+    // Count even malformed attempted operation envelopes at this pure layer.
+    // The external socket owner separately counts every physical I/O + app frame,
+    // including handshake, keepalive, ignored inventory and automatic controls.
+    g.bytes+=raw.len();g.received+=1
+    let .Some(m)=kaspa.peerstream.decode_envelope(raw,ENVELOPE_MAX) else{return no_event(mut g,.Malformed)}
+    if m.request_id!=0{return no_event(mut g,.Route)}
+    let route=if g.stage==.ProofRead{PROOF_ROUTE}else{0u32}
+    if m.response_id!=route{return no_event(mut g,.Route)}
+    if g.stage==.InitialLocatorRead || g.stage==.FinalLocatorRead{
+        if m.payload_field!=54{return no_event(mut g,.Order)}
+        let .Some(l)=decode_locator(m.payload) else{return no_event(mut g,.Locator)}
+        if l.len()<2 || l.len()>MAX_LOCATOR{return no_event(mut g,.Locator)}
+        for h in l{let nz=false;for b in h{if b!=0{nz=true}};if !nz{return no_event(mut g,.Locator)}}
+        if g.stage==.InitialLocatorRead{
+            g.locator=move l;g.stage=.RangeSend
+        }else{
+            if l[l.len()-1]!=g.locator[g.locator.len()-1]{return no_event(mut g,.Point)}
+            g.final_sink=l[0].clone();g.stage=.ReadyCloseWithFinal
+        }
+    }else if g.stage==.RangeRead{
+        if m.payload_field!=41{return no_event(mut g,.Order)}
+        if receive_range(mut g,m.payload) is .Some(e){return no_event(mut g,e)}
+        g.stage=.RangeAckSend
+    }else if g.stage==.RangeDoneRead{
+        if m.payload_field!=43 || m.payload.len()!=0{return no_event(mut g,.Order)}
+        g.ranges_done+=1
+        if g.range_index==0 && g.want_second && g.locator.len()>=3{
+            g.range_index=1;g.stage=.RangeSend
+        }else{g.stage=.ProofSend}
+    }else if g.stage==.ProofRead{
+        if m.payload_field==64{
+            if header_chunk_budget(m.payload,true).is_none(){return no_event(mut g,.Bounds)}
+        }else if m.payload_field!=65 || m.payload.len()!=0{return no_event(mut g,.Order)}
+        let r=kaspa.captureproof.receive_proof(mut g.proof,m,now)
+        if r is .Ok(.Data){g.wait_from=now;return .Ok(())}
+        if !(r is .Ok(.Done)) || !kaspa.captureproof.completed_cross_matches(g.proof,g.range_headers){return no_event(mut g,.Proof)}
+        g.stage=if g.want_final{.FinalLocatorSend}else{.ReadyCloseWithoutFinal}
+    }else{return no_event(mut g,.Order)}
+    .Ok(())
+}
+priv fn interrupt(mut g:Guard){
+    if !terminal(g){poison(mut g,.Interrupted)}
+}
+// Explicit no-final choice only before any final request token. Never turn a
+// failed or partially sent final check into a complete result.
+priv fn finish_without_optional_final(mut g:Guard,now:u64)->Result<(),GuardError>{
+    if terminal(g){return .Err(.Terminal)}
+    if time_guard(mut g,now) is .Some(e){return no_event(mut g,e)}
+    if g.stage!=.FinalLocatorSend || g.pending.is_some(){return no_event(mut g,.Order)}
+    g.stage=.ReadyCloseWithoutFinal;.Ok(())
+}
+// Pure fixture close marker only. The real owner must instead join its sealed
+// one-close evidence, no unprocessed buffered application frames and no pending
+// send. An unseen post-close stream suffix is not part of a bounded capture.
+priv fn record_closed_for_fixture(mut g:Guard,now:u64)->Result<(),GuardError>{
+    if terminal(g){return .Err(.Terminal)}
+    if time_guard(mut g,now) is .Some(e){return no_event(mut g,e)}
+    if g.pending.is_some(){return no_event(mut g,.Pending)}
+    if g.stage==.ReadyCloseWithFinal{g.stage=.CompleteWithFinal}
+    else if g.stage==.ReadyCloseWithoutFinal{g.stage=.CompleteWithoutFinal}
+    else{return no_event(mut g,.Order)}
+    .Ok(())
+}
+priv fn review(g:Guard)->Option<GuardReview>{
+    if g.stage!=.CompleteWithFinal && g.stage!=.CompleteWithoutFinal{return .None}
+    let .Some(c)=kaspa.captureproof.completed_counts(g.proof) else{return .None}
+    .Some(GuardReview{operation_bytes:g.bytes,request_frames:g.sent,response_frames:g.received,
+        ranges:g.ranges_done,range_headers:g.range_headers.len(),proof_chunks:c.0,proof_refs:c.1,proof_unique:c.2,
+        claimed_point:g.locator[g.locator.len()-1].clone(),claimed_high_work:g.high_work.clone(),
+        final_locator_checked:g.stage==.CompleteWithFinal,original_validator_run:false,actual_predecessor_authority:false,current_adoption:false})
+}

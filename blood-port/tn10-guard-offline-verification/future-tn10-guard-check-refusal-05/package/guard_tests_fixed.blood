@@ -1,0 +1,191 @@
+// All tests in this file are proposed and UNRUN. No I/O or permission.
+// Source re-encoded public headers are genuine canonical data; synthetic
+// locators and response envelopes are offline fixtures, not a peer transcript.
+namespace kaspa.captureguard
+
+priv fn fixture_id(x:u8)->Vec<u8>{Vec.filled(32,x)}
+priv fn fixture_frame(field:u32,body:[u8],request:u32,response:u32)->Vec<u8>{
+    let .Some(r)=kaspa.peerstream.encode_envelope(kaspa.peerstream.Envelope{payload_field:field,request_id:request,response_id:response,payload:cp(body)},ENVELOPE_MAX) else{return []}
+    move r
+}
+priv fn fixture_push_var(mut out:Vec<u8>,v:u64){
+    let n=v
+    while n>=128{out.push(((n&127)|128).to_u8());n=n>>7}
+    out.push(n.to_u8())
+}
+priv fn fixture_header_field(mut out:Vec<u8>,h:[u8]){
+    out.push(10);fixture_push_var(mut out,h.len())
+    for b in h{out.push(b)}
+}
+priv fn first_range_body()->Vec<u8>{
+    let o:Vec<u8>=[];fixture_header_field(mut o,fixture_header_250());move o
+}
+priv fn second_range_body()->Vec<u8>{
+    let o:Vec<u8>=[];fixture_header_field(mut o,fixture_header_248());fixture_header_field(mut o,fixture_header_249());move o
+}
+priv fn fixture_send(mut g:Guard,expected:[u8],now:u64)->bool{
+    let .Ok(t)=issue_next(mut g,now) else{return false}
+    let w=next_wire_bytes(t)
+    if w!=cp(expected){return false}
+    record_sent(mut g,move t,w,now).is_ok()
+}
+priv fn fixture_to_range(mut g:Guard)->bool{
+    if !fixture_send(mut g,fixture_frame(53,[],0,0),1){return false}
+    receive_wire(mut g,fixture_frame(54,fixture_locator_payload(),0,0),2).is_ok()
+}
+priv fn fixture_to_proof(mut g:Guard)->bool{
+    if !fixture_to_range(mut g){return false}
+    let .Some(l)=decode_locator(fixture_locator_payload()) else{return false}
+    if !fixture_send(mut g,fixture_frame(45,pair(l[1],l[0]),0,0),3){return false}
+    if !receive_wire(mut g,fixture_frame(41,first_range_body(),0,0),4).is_ok(){return false}
+    if !fixture_send(mut g,fixture_frame(42,[],0,0),5){return false}
+    if !receive_wire(mut g,fixture_frame(43,[],0,0),6).is_ok(){return false}
+    if g.want_second{
+        if !fixture_send(mut g,fixture_frame(45,pair(l[2],l[1]),0,0),7){return false}
+        if !receive_wire(mut g,fixture_frame(41,second_range_body(),0,0),8).is_ok(){return false}
+        if !fixture_send(mut g,fixture_frame(42,[],0,0),9){return false}
+        if !receive_wire(mut g,fixture_frame(43,[],0,0),10).is_ok(){return false}
+    }
+    fixture_send(mut g,fixture_frame(48,[],71,0),11)
+}
+priv fn fixture_parent_budget(count:u64,level:u64)->Vec<u8>{
+    let run:Vec<u8>=[]
+    for i in 0..count{
+        run.push(10);run.push(34);run.push(10);run.push(32)
+        for j in 0..32{run.push((i+j).to_u8())}
+    }
+    run.push(16);fixture_push_var(mut run,level)
+    let header:Vec<u8>=[98];fixture_push_var(mut header,run.len())
+    for b in run{header.push(b)}
+    move header
+}
+
+test "disabled executable, private fixture constructor exact domain and time"{
+    assert main()==3
+    assert start_for_fixture([],0,0,true,true).is_none()
+    assert start_for_fixture(fixture_id(0),0,0,true,true).is_none()
+    assert start_for_fixture(fixture_id(1),10,9,true,true).is_none()
+    assert start_for_fixture(fixture_id(1),0,ABSOLUTE_MS,true,true).is_none()
+    assert start_for_fixture(fixture_id(1),0,ABSOLUTE_MS-1,true,true).is_some()
+}
+test "duplicate issue poisons and cannot review or resume"{
+    let .Some(g)=start_for_fixture(fixture_id(1),0,0,true,true) else{assert false;return}
+    let .Ok(t)=issue_next(mut g,1) else{assert false;return}
+    assert next_wire_bytes(t)==fixture_frame(53,[],0,0)
+    assert issue_next(mut g,2) is .Err(.Pending)
+    assert g.stage==.Failed && review(g).is_none()
+    assert record_sent(mut g,move t,fixture_frame(53,[],0,0),3) is .Err(.Terminal)
+}
+test "wrong session token and wire mismatch cannot record write"{
+    let .Some(a)=start_for_fixture(fixture_id(1),0,0,true,true) else{assert false;return}
+    let .Some(b)=start_for_fixture(fixture_id(2),0,0,true,true) else{assert false;return}
+    let .Ok(t)=issue_next(mut a,1) else{assert false;return}
+    let .Ok(other)=issue_next(mut b,1) else{assert false;return}
+    assert record_sent(mut b,move t,fixture_frame(53,[],0,0),2) is .Err(.Token)
+    assert b.stage==.Failed && review(b).is_none()
+    assert record_sent(mut a,move other,[],2) is .Err(.Token)
+    assert a.stage==.Failed
+    let .Some(c)=start_for_fixture(fixture_id(3),0,0,false,false) else{assert false;return}
+    let .Ok(u)=issue_next(mut c,1) else{assert false;return}
+    assert record_sent(mut c,move u,[1],2) is .Err(.Token)
+}
+test "incoming response while a send is pending poisons"{
+    let .Some(g)=start_for_fixture(fixture_id(1),0,0,true,true) else{assert false;return}
+    let .Ok(t)=issue_next(mut g,1) else{assert false;return}
+    assert receive_wire(mut g,fixture_frame(54,fixture_locator_payload(),0,0),2) is .Err(.Pending)
+    assert record_sent(mut g,move t,[],3) is .Err(.Terminal)
+}
+test "nonzero request route, wrong response route and wrong operation type refuse"{
+    for i in 0..3{
+        let .Some(g)=start_for_fixture(fixture_id(1),0,0,true,true) else{assert false;return}
+        assert fixture_send(mut g,fixture_frame(53,[],0,0),1)
+        let wire=if i==0{fixture_frame(54,fixture_locator_payload(),1,0)}else if i==1{fixture_frame(54,fixture_locator_payload(),0,1)}else{fixture_frame(41,[],0,0)}
+        assert receive_wire(mut g,wire,2).is_err()
+        assert g.stage==.Failed && review(g).is_none()
+    }
+}
+test "locator refuses short, duplicate, zero and out of scope hashes"{
+    let singleton:Vec<u8>=[10,34,10,32];for i in 0..32{singleton.push(7)}
+    let duplicate=singleton.clone();for b in singleton{duplicate.push(b)}
+    let zero=singleton.clone();zero.push(10);zero.push(34);zero.push(10);zero.push(32)
+    for i in 0..32{zero.push(0)}
+    let empty:Vec<u8>=[]
+    for bad in [empty,singleton,duplicate,zero]{
+        let .Some(g)=start_for_fixture(fixture_id(1),0,0,true,true) else{assert false;return}
+        assert fixture_send(mut g,fixture_frame(53,[],0,0),1)
+        assert receive_wire(mut g,fixture_frame(54,bad,0,0),2) is .Err(.Locator)
+    }
+}
+test "actual public source rows use exact narrow synthetic range wire, strict high fixed proof, and one ack"{
+    let .Some(g)=start_for_fixture(fixture_id(1),0,0,true,true) else{assert false;return}
+    assert fixture_to_proof(mut g)
+    assert g.stage==.ProofRead && g.ranges_done==2 && g.range_headers.len()==3
+    assert g.sent==6 && g.received==5
+    assert g.high_work.len()==24 && review(g).is_none()
+    assert issue_next(mut g,12) is .Err(.Order)
+}
+test "optional second range absent: one range and no proof authority"{
+    let .Some(g)=start_for_fixture(fixture_id(1),0,0,false,false) else{assert false;return}
+    assert fixture_to_proof(mut g)
+    assert g.stage==.ProofRead && g.ranges_done==1 && g.range_headers.len()==1
+    assert g.sent==4 && g.received==3 && review(g).is_none()
+}
+test "missing requested high and repeated second chunk refuse before proof"{
+    let .Some(g)=start_for_fixture(fixture_id(1),0,0,false,false) else{assert false;return}
+    let .Some(l)=decode_locator(fixture_locator_payload()) else{assert false;return}
+    assert fixture_to_range(mut g)
+    assert fixture_send(mut g,fixture_frame(45,pair(l[1],l[0]),0,0),3)
+    assert receive_wire(mut g,fixture_frame(41,second_range_body(),0,0),4) is .Err(.Header)
+    let .Some(h)=start_for_fixture(fixture_id(2),0,0,false,false) else{assert false;return}
+    assert fixture_to_range(mut h)
+    assert fixture_send(mut h,fixture_frame(45,pair(l[1],l[0]),0,0),3)
+    assert receive_wire(mut h,fixture_frame(41,first_range_body(),0,0),4).is_ok()
+    assert fixture_send(mut h,fixture_frame(42,[],0,0),5)
+    assert receive_wire(mut h,fixture_frame(41,first_range_body(),0,0),6) is .Err(.Order)
+}
+test "compressed RLE amplification preflight before actual header decoder"{
+    // Pure size-budget controls only, no complete Header or proof.
+    let .Some(n)=header_upper(fixture_parent_budget(32,251)) else{assert false;return}
+    assert n==206+251*8+32*251*32
+    assert header_upper(fixture_parent_budget(33,251)).is_none()
+    assert header_upper(fixture_parent_budget(40,255)).is_none()
+    assert header_upper(fixture_parent_budget(1,256)).is_none()
+    assert header_upper([98,255,255,255]).is_none()
+}
+test "proof exact route and explicit end cannot infer missing levels"{
+    let .Some(g)=start_for_fixture(fixture_id(1),0,0,false,true) else{assert false;return}
+    assert fixture_to_proof(mut g)
+    assert receive_wire(mut g,fixture_frame(65,[],0,70),12) is .Err(.Route)
+    let .Some(h)=start_for_fixture(fixture_id(2),0,0,false,true) else{assert false;return}
+    assert fixture_to_proof(mut h)
+    assert receive_wire(mut h,fixture_frame(65,[],0,71),12) is .Err(.Proof)
+    assert review(h).is_none()
+}
+test "proof chunk level0 at start refuses, no fake point or missing-level repair"{
+    let .Some(g)=start_for_fixture(fixture_id(1),0,0,false,true) else{assert false;return}
+    assert fixture_to_proof(mut g)
+    assert receive_wire(mut g,fixture_frame(64,first_range_body(),0,71),12) is .Err(.Proof)
+    assert review(g).is_none()
+}
+test "exact timeout, backwards time, absolute deadline and operation budget"{
+    let .Some(g)=start_for_fixture(fixture_id(1),0,0,false,true) else{assert false;return}
+    assert fixture_send(mut g,fixture_frame(53,[],0,0),1)
+    assert receive_wire(mut g,fixture_frame(54,fixture_locator_payload(),0,0),WAIT_MS+1) is .Err(.Timeout)
+    let .Some(h)=start_for_fixture(fixture_id(2),0,2,false,true) else{assert false;return}
+    assert issue_next(mut h,1) is .Err(.Clock)
+    let .Some(j)=start_for_fixture(fixture_id(3),0,ABSOLUTE_MS-1,false,true) else{assert false;return}
+    assert issue_next(mut j,ABSOLUTE_MS) is .Err(.Elapsed)
+    let .Some(k)=start_for_fixture(fixture_id(4),0,0,false,true) else{assert false;return}
+    k.bytes=APP_OPERATION_MAX-1 // pure private arithmetic fixture only
+    assert issue_next(mut k,1) is .Err(.Bounds)
+}
+test "early close, omit-final or interrupted proof can never yield a review"{
+    let .Some(g)=start_for_fixture(fixture_id(1),0,0,false,true) else{assert false;return}
+    assert record_closed_for_fixture(mut g,1) is .Err(.Order)
+    let .Some(h)=start_for_fixture(fixture_id(2),0,0,false,true) else{assert false;return}
+    assert fixture_to_proof(mut h)
+    assert finish_without_optional_final(mut h,12) is .Err(.Order) && review(h).is_none()
+    let .Some(j)=start_for_fixture(fixture_id(3),0,0,false,true) else{assert false;return}
+    interrupt(mut j)
+    assert g.stage==.Failed && j.stage==.Failed && review(j).is_none()
+}

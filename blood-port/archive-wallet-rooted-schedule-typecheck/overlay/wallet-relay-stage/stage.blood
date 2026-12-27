@@ -1,0 +1,129 @@
+// Original Rusty Kaspa v2.3.0 relay-only sweep stage boundary, before tx
+// materialization. Caller supplies already ordered, independently validated
+// v0 single-signature P2PK input amounts. No outpoints or actual drafts.
+namespace kaspa.wallet_relay_stage
+pub const MAX_INPUTS:u64=8192
+pub const MAX_STANDARD_MASS:u64=500000
+@derive(Copy,Eq)
+pub enum Network{Mainnet,Testnet10,Testnet12,Simnet,Devnet}
+@derive(Copy,Eq)
+pub enum Kind{Node,Edge,Final}
+@derive(Copy,Eq)
+pub enum Error{Bounds,Amount,Rate,FeeCap,RelayInsufficient,Nonstandard,Stages}
+@derive(Copy,Eq)
+pub enum NoOp{FewerThanTwo,Dust}
+@derive(Eq)
+pub struct Relay{
+    pub stage:u64,pub kind:Kind,pub first:u64,pub count:u64,
+    pub input_value:u64,pub fee:u64,pub output_value:u64,
+    pub noncontextual_mass:u64,pub relay_mass:u64,pub contextual_storage:u64,
+    pub standard_mass:u64
+}
+pub enum Outcome{NoTransaction(NoOp,u64),Complete(Schedule)}
+pub struct Schedule{
+    pub original_input_count:u64,pub original_input_value:u64,
+    pub stages:u64,pub transactions:Vec<Relay>,pub aggregate_fee:u64,
+    pub final_output:u64,pub aggregate_mass:u64
+}
+pub fn compound_surcharge(network:Network)->u64{
+    match network{.Mainnet=>100,.Testnet10=>100,.Testnet12=>100,.Simnet=>0,.Devnet=>0}
+}
+pub fn noncontextual_mass(count:u64)->Result<u64,Error>{
+    if count>MAX_INPUTS{return .Err(.Bounds)}
+    // v0 blank94, one unsigned standard 34-byte change output: 18+34,
+    // script version + script compute 36*10. Each empty v0 input incurs
+    // 52 serialized bytes + 66 signature allowance +1000 sigop mass.
+    // transient dimension: 4*estimated bytes, normalized by 0.5.
+    let size=94+52+118*count
+    let compute=size+360+1000*count
+    let transient=size*2
+    .Ok(if compute>transient{compute}else{transient})
+}
+pub fn relay_fits(count:u64,network:Network)->Result<bool,Error>{
+    let m=noncontextual_mass(count)?
+    .Ok(m+compound_surcharge(network)<=MAX_STANDARD_MASS)
+}
+priv fn relay_fee(count:u64,additional:u64,rate:u64)->Result<u64,Error>{
+    if rate>1000000{return .Err(.Rate)}
+    let relay=noncontextual_mass(count)?+additional
+    if relay>MAX_STANDARD_MASS{return .Err(.Nonstandard)}
+    let minimum=relay*100;let target=relay*rate
+    .Ok(if target>minimum{target}else{minimum})
+}
+@derive(Copy)
+priv struct Accumulator{count:u64,sum:u64,harmonic:u64}
+priv fn accumulate(mut a:Accumulator,value:u64)->Result<u64,Error>{
+    if value==0||value>kaspa.mass.max_sompi()-a.sum{return .Err(.Amount)}
+    a.sum+=value;a.count+=1;a.harmonic=a.harmonic.saturating_add(kaspa.mass.storage_param()/value)
+    .Ok(a.count)
+}
+priv fn materialize(a:Accumulator,stage:u64,first:u64,kind:Kind,network:Network,rate:u64)->Result<Relay,Error>{
+    let additional=if kind==Kind.Final{0}else{compound_surcharge(network)}
+    let fee=relay_fee(a.count,additional,rate)?
+    // Original intermediate generate_transaction rejects <=; final can
+    // equal fees but produces NoOp, handled before calling here.
+    if a.count==0||a.sum<=fee{return .Err(.RelayInsufficient)}
+    let output=a.sum-fee
+    // A single standard P2PK output and all standard P2PK inputs each have
+    // plurality1. Original consensus harmonic branch, streamed here to
+    // exceed the smaller existing 128-cell diagnostic helper.
+    let storage=(kaspa.mass.storage_param()/output).saturating_sub(a.harmonic)
+    let non=noncontextual_mass(a.count)?
+    let standard=(if storage>non{storage}else{non})+additional
+    if standard>MAX_STANDARD_MASS{return .Err(.Nonstandard)}
+    .Ok(Relay{stage:stage,kind:kind,first:first,count:a.count,input_value:a.sum,fee:fee,
+       output_value:output,noncontextual_mass:non,relay_mass:non+additional,
+       contextual_storage:storage,standard_mass:standard})
+}
+pub fn plan_relay_sweep(values:[u64],network:Network,rate:u64,cap:u64)->Result<Outcome,Error>{
+    if values.len()>MAX_INPUTS{return .Err(.Bounds)}
+    if cap>kaspa.mass.max_sompi(){return .Err(.FeeCap)}
+    if rate>1000000{return .Err(.Rate)}
+    let initial=Accumulator{count:0,sum:0,harmonic:0}
+    for v in values{accumulate(mut initial,v)?}
+    if initial.count<2{return .Ok(.NoTransaction(.FewerThanTwo,0))}
+    let stream=values.to_vec();let txs:Vec<Relay>=[];let fees:u64=0;let masses:u64=0
+    // Original Stage::new drains previous stage UTXO accumulator in order.
+    // The original overflow entry is stashed and consumed first on the
+    // next poll; with a supplied finite already-ordered sweep, keeping the
+    // cursor on that entry reproduces the exact source/stash order.
+    for stage in 0..4{
+        let first:u64=0;let cursor:u64=0;let stage_outputs:Vec<u64>=[]
+        let a=Accumulator{count:0,sum:0,harmonic:0}
+        while cursor<stream.len(){
+            if !relay_fits(a.count+1,network)?{
+                let node=materialize(a,stage,first,.Node,network,rate)?
+                if node.fee>cap-fees{return .Err(.FeeCap)}
+                fees+=node.fee;masses+=node.standard_mass
+                stage_outputs.push(node.output_value);txs.push(node)
+                first=cursor;a=Accumulator{count:0,sum:0,harmonic:0}
+            }else{accumulate(mut a,stream[cursor])?;cursor+=1}
+        }
+        if stage_outputs.len()>0{
+            let edge=materialize(a,stage,first,.Edge,network,rate)?
+            if edge.fee>cap-fees{return .Err(.FeeCap)}
+            fees+=edge.fee;masses+=edge.standard_mass
+            stage_outputs.push(edge.output_value);txs.push(edge)
+            stream=move stage_outputs
+        }else{
+            let final_fee=relay_fee(a.count,0,rate)?
+            if a.sum<final_fee{return .Err(.RelayInsufficient)}
+            let output=a.sum-final_fee
+            if output/603<100{
+                // Original context accumulates a fee estimate even when dust
+                // means no final emitted transaction. Do not return a partial
+                // schedule/candidate after prior stage nodes: fail closed.
+                if txs.len()!=0{return .Err(.RelayInsufficient)}
+                return .Ok(.NoTransaction(.Dust,final_fee))
+            }
+            let final_tx=materialize(a,stage,first,.Final,network,rate)?
+            if final_tx.fee>cap-fees{return .Err(.FeeCap)}
+            fees+=final_tx.fee;masses+=final_tx.standard_mass
+            if fees>initial.sum||output!=initial.sum-fees{return .Err(.Amount)}
+            txs.push(final_tx)
+            return .Ok(.Complete(Schedule{original_input_count:initial.count,original_input_value:initial.sum,
+                stages:stage+1,transactions:move txs,aggregate_fee:fees,final_output:output,aggregate_mass:masses}))
+        }
+    }
+    .Err(.Stages)
+}

@@ -1,0 +1,93 @@
+// Additive proposal for the existing compact-header read-only owner's fixture.
+// No status is minted. Canonical parent names are NOT local parent records.
+namespace kaspa.compact_header_index
+pub struct ParentPresence{
+ pub id:Vec<u8>,pub compact_header:bool,pub compact_ghostdag:bool,
+ pub ordinary_parents:bool,pub reach_parents:bool,
+ pub ordinary_reverse:bool,pub reach_reverse:bool,pub status_key_present:bool
+}
+pub struct ParentScopeRead{
+ pub revision:u64,pub active:Vec<u8>,pub generation:Vec<u8>,pub archive:Vec<u8>,
+ pub candidate:Vec<u8>,pub preimage_sha:Vec<u8>,pub local_candidate_parents:bool,
+ pub active_revision:u64,pub wal_pin:Vec<u8>,pub checkpoint_pin:Vec<u8>,
+ pub full_header_key:Vec<u8>,pub full_gd_key:Vec<u8>,pub full_header_present:bool,pub full_gd_present:bool,
+ pub candidate_status_key_present:bool,
+ pub candidate_compact:Compact,pub parents:Vec<ParentPresence>
+}
+// Sealed by the actual existing compact store owner, not by a report.
+// Complete WAL and checkpoint are retained for byte-for-byte final reread.
+// No concurrent writers under the existing serial fixture contract.
+pub struct CoherentCandidateSnapshot{
+ priv report:ParentScopeRead,priv file_ids:Files,priv wal:Vec<u8>,priv checkpoint:Vec<u8>,
+ priv source_path:str,priv source_id:FileId
+}
+pub fn candidate_snapshot_report(c:CoherentCandidateSnapshot)->ParentScopeRead{c.report.clone()}
+pub fn candidate_snapshot_recheck(c:CoherentCandidateSnapshot)->Result<(),Error> needs {std.sys.Fs}{
+ let a=c.report;let f=c.file_ids
+ guard(f)?
+ let .Ok(base)=try std.sys.Fs.read_regular_bounded_nofollow(f.checkpoint,kaspa.persist.MAX_IMAGE_BYTES)else{return .Err(.Path)}
+ if base.view_of()!=c.checkpoint||sha(c.checkpoint)!=a.checkpoint_pin{return .Err(.Stale)}
+ if !same(fid(c.source_path,false)?,c.source_id){return .Err(.Stale)}
+ let source=graph_source(c.source_path)?;if source.pin!=a.archive{return .Err(.Stale)}
+ let r=bound(f,a.active,a.revision)?;if r.wal!=c.wal||sha(c.wal)!=a.wal_pin||kaspa.persist.revision(r.current.snapshot)!=a.active_revision{return .Err(.Stale)}
+ let .Some(s)=r.selected else{return .Err(.MissingGeneration)};if generation(s)!=a.generation{return .Err(.Stale)}
+ let .Ok(last)=try std.sys.Fs.read_regular_bounded_nofollow(f.checkpoint,kaspa.persist.MAX_IMAGE_BYTES)else{return .Err(.Path)}
+ if last.view_of()!=c.checkpoint||!same(fid(c.source_path,false)?,c.source_id){return .Err(.Stale)}
+ guard(f)?;.Ok(())
+}
+// The only input identifying a header is its canonical hash; callers cannot
+// supply an expected parent list, synthetic status, or alternate source body.
+pub fn coherent_candidate_snapshot(dir:str,active:[u8],rev:u64,want:[u8],id:[u8],archive:str)->Result<CoherentCandidateSnapshot,Error> needs {std.sys.Fs}{
+ if id.len()!=32{return .Err(.Bounds)}
+ let f=files(dir)?;let sid=fid(archive,false)?
+ let .Ok(raw)=try std.sys.Fs.read_regular_bounded_nofollow(f.checkpoint,kaspa.persist.MAX_IMAGE_BYTES)else{return .Err(.Path)}
+ let checkpoint=cp(raw.view_of());let r=bound(f,active,rev)?;let .Some(s)=r.selected else{return .Err(.MissingGeneration)}
+ if generation(s)!=want{return .Err(.Stale)}
+ let src=graph_source(archive)?;let .Ok(base)=kaspa.persist.decode(checkpoint)else{return .Err(.Corrupt)}
+ let .Ok(cold_base)=kaspa.persist.reopen(f.checkpoint)else{return .Err(.Corrupt)}
+ if kaspa.persist.encode(cold_base)!=checkpoint{return .Err(.Stale)}
+ let anchor=coherent_snapshot(src,s,base,r,rev,active,want,id)?
+ let .Some(compact)=anchor.header.compact else{return .Err(.Missing)}
+ let x=archive_at(id,src.data,src.pin)?;let pre_sha=sha(x.preimage)
+ if anchor.header.source_sha!=.Some(pre_sha.clone()){return .Err(.Binding)}
+ let direct:Vec<Vec<u8>>=[];let entries:Vec<ParentPresence>=[]
+ if x.header.level_counts.len()>0{
+  let n=x.header.level_counts[0]
+  if n>16||x.header.parents.len()<32*n{return .Err(.Bounds)}
+  for i in 0..n{
+   let p=cp(x.header.parents[32*i..32*(i+1)])
+   if p==id||direct.contains(p){return .Err(.Binding)}
+   let q=coherent_snapshot(src,s,base,r,rev,active,want,p)?
+   let .Some(ok)=child_key(p,id,false)else{return .Err(.Bounds)}
+   let .Some(rk)=child_key(p,id,true)else{return .Err(.Bounds)}
+   let oe=kaspa.persist.get(s,ok);let re=kaspa.persist.get(s,rk)
+   if oe!=re||(oe.is_some()&&oe!=.Some([])){return .Err(.Corrupt)}
+   let .Some(sk)=kaspa.versioned_keys.new_key([23u8],p)else{return .Err(.Bounds)}
+   let status_present=kaspa.persist.get(s,kaspa.versioned_keys.bytes(sk)).is_some()
+   // This bounded reader has no original status schema/write owner; do
+   // not reinterpret a foreign status value as an authenticated parent.
+   if status_present{return .Err(.Corrupt)}
+   entries.push(ParentPresence{id:p.clone(),compact_header:q.header.compact.is_some(),compact_ghostdag:q.ghost.compact.is_some(),
+    ordinary_parents:q.ordinary.has,reach_parents:q.reach.has,ordinary_reverse:oe.is_some(),reach_reverse:re.is_some(),status_key_present:status_present})
+   direct.push(p.clone())
+  }
+ }
+ if anchor.ordinary.has&&(anchor.ordinary.parents!=.Some(direct.clone())||anchor.reach.parents!=.Some(direct.clone())){return .Err(.Binding)}
+ let .Some(status_key)=kaspa.versioned_keys.new_key([23u8],id)else{return .Err(.Bounds)}
+ let curr_status=kaspa.persist.get(s,kaspa.versioned_keys.bytes(status_key)).is_some()
+ if curr_status{return .Err(.Corrupt)}
+ // coherent_snapshot has already checked the genuine full-header
+ // and full-GD absence for this exact bounded owner. No full decoder
+ // exists here; presence of these foreign rows must have refused.
+ let q=CoherentCandidateSnapshot{report:ParentScopeRead{revision:rev,active:cp(active),generation:cp(want),archive:src.pin.clone(),candidate:cp(id),
+ preimage_sha:pre_sha.clone(),local_candidate_parents:anchor.ordinary.has,candidate_compact:compact.clone(),parents:move entries,
+ active_revision:kaspa.persist.revision(r.current.snapshot),wal_pin:sha(r.wal),checkpoint_pin:sha(checkpoint),
+ full_header_key:anchor.header.compressed_key.clone(),full_gd_key:anchor.ghost.full_key.clone(),full_header_present:false,full_gd_present:false,candidate_status_key_present:false},
+ file_ids:f.clone(),wal:r.wal.clone(),checkpoint:move checkpoint,source_path:archive.clone(),source_id:sid}
+ candidate_snapshot_recheck(q)?;.Ok(move q)
+}
+
+pub fn coherent_parent_view(dir:str,active:[u8],rev:u64,want:[u8],id:[u8],archive:str)->Result<ParentScopeRead,Error> needs {std.sys.Fs}{
+ let q=coherent_candidate_snapshot(dir,active,rev,want,id,archive)?
+ .Ok(candidate_snapshot_report(q))
+}

@@ -2,14 +2,14 @@
 
 This checkpoint is **measured against Rusty Kaspa v2.3.0**, commit `2607c4629fe3eddad4e957247c6955358fc96e04`. It does not establish a full port percentage.
 
-## Observed inventory at `4f4dfd8` (latest verified snapshot)
+## Observed inventory at `5816b4c` (PR #125)
 
-- Original inventory: **1,049 Rust files**, 71 Cargo manifests.
-- Published repo: **4,646 tracked files**, **1,781 Blood source/test files**, **1,607 distinct Blood contents**.
-- Verified public reference corpus: **257 pinned files**, including **239 Rust source files**.
-- Ivy’s reported **35/100** has a verified arithmetic basis and documented rubric in [PR #4](https://github.com/mrzeku2000XTTT/BLOOD-KASPA/pull/4). All 32 public source/receipt blobs independently match, but this is a retrospective engineering estimate, not a certified overall percentage. Nine later points depend on unpublished local packages. See the [review](blood-port/reviews/pr4-ivy-scorecard-audit.md) and [proposed 65 remaining gates](PORT-GATES.json).
+- Original inventory: **1,049 Rust files**, 71 Cargo manifests (pinned reference baseline).
+- Published repo: **5,957 tracked files**, **2,077 Blood source/test files**, **1,898 distinct Blood contents**. These counts are not coverage or a completion measure.
+- Ivy's earlier **35/100** retrospective estimate is preserved in [PR #4](https://github.com/mrzeku2000XTTT/BLOOD-KASPA/pull/4). The architect's current rough engineering judgment is **about 40/100**, not a computed or certified completion percentage. The 65 remaining acceptance gates remain open. No new certified points awarded.
+- New integrated evidence: [PR #122](https://github.com/mrzeku2000XTTT/BLOOD-KASPA/pull/122) configured cold boot/rebind, scoped archival RPC and cancellation; [PR #124](https://github.com/mrzeku2000XTTT/BLOOD-KASPA/pull/124) route-zero codec and chain-v2 RPC, narrow unsigned codec and old physical storage verification; [PR #125](https://github.com/mrzeku2000XTTT/BLOOD-KASPA/pull/125) actual received historical GHOSTDAG/depth replay, no write or current admission.
 
-The count of Rust reference pins is not port coverage. Blood file counts include tests and repeated package-local source. The full rewrite completion percentage remains unknown until a fixed upstream behavior inventory is mapped and deduplicated.
+The prior detailed domain inventory below remains historical context. New evidence has been mapped to the same mutually exclusive [proposed acceptance gates](PORT-GATES.json), without promoting partial tests to full acceptance. The full rewrite percentage is still unknown; 100 means complete independent node functionality, actual public synchronization, wallet/mining/RPC, operational reliability and audited release.
 
 ## Verified behavior and remaining gaps
 

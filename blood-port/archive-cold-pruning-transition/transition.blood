@@ -1,0 +1,59 @@
+// Source-qualified cold pruning transition prerequisite. The old marker is
+// only an explicitly modeled source sample, never an observed live pointer.
+namespace kaspa.archive_virtual_selection
+@derive(Copy,Eq) pub enum TransitionGate{DepthDeferred,AlreadyAtSample,HistoricalAdvance}
+@derive(Copy,Eq) pub enum TransitionError{UnknownPoint,NotSelectedChain,NotPruningSample,HistoryOrder,WrongHistory,DeferredHistoryProvided,Reference,CurrentAuthorityAbsent}
+pub struct ColdPruningTransition{priv active:u64,priv previous:u64,priv previous_id:Vec<u8>,priv next:Vec<u64>,priv target:u64,priv target_id:Vec<u8>,priv old_history:Vec<u64>,priv new_history:Vec<u64>,priv old_future:Vec<u64>,priv gate:TransitionGate}
+pub struct ColdPruningReport{pub active:u64,pub previous:u64,pub previous_id:Vec<u8>,pub next:Vec<u64>,pub target:u64,pub target_id:Vec<u8>,pub old_history:Vec<u64>,pub new_history:Vec<u64>,pub old_future:Vec<u64>,pub gate:TransitionGate,pub physical_marker_observed:bool,pub actual_write:bool,pub current_authority:bool}
+priv fn sample_lineage(samples:[u64],point:u64)->Option<Vec<u64>>{
+ if samples.len()==0||point>=samples.len()||samples[0]!=0{return .None}
+ let rev:Vec<u64>=[point];let p=point
+ while p!=0{let n=samples[p];if n>=p{return .None};rev.push(n);p=n}
+ let out:Vec<u64>=[];for i in 0..rev.len(){out.push(rev[rev.len()-1-i])};.Some(move out)
+}
+priv fn source_history(c:ColdPointContext,raw:[Vec<u8>])->Result<Vec<u64>,TransitionError>{
+ if raw.len()>MAX{return .Err(.HistoryOrder)};let rows:Vec<u64>=[]
+ for id in raw{
+  let .Ok(r)=archive_point_eligibility(c,id) else{return .Err(.UnknownPoint)}
+  if rows.len()>0&&c.links[r.row].score<=c.links[rows[rows.len()-1]].score{return .Err(.HistoryOrder)};rows.push(r.row)
+ };.Ok(move rows)
+}
+priv fn lineage_transition(samples:[u64],old:u64,target:u64)->Option<Vec<u64>>{
+ let prior=sample_lineage(samples,old)?;let after=sample_lineage(samples,target)?
+ if prior.len()>after.len()||after[0..prior.len()]!=prior{return .None};let out:Vec<u64>=[];for i in prior.len()..after.len(){out.push(after[i])};.Some(move out)
+}
+pub fn review_cold_pruning_transition(c:ColdPointContext,old_point:[u8],old:[Vec<u8>],proposed:[Vec<u8>])->Result<ColdPruningTransition,TransitionError>{
+ let .Ok(mark)=archive_point_eligibility(c,old_point) else{return .Err(.UnknownPoint)}
+ if mark.gate==.NotSelectedChain{return .Err(.NotSelectedChain)}
+ if mark.row!=0&&!mark.sampling_epoch_start{return .Err(.NotPruningSample)}
+ let id=mark.row;let a=c.source.active;let ref=c.source.archive
+ let .Ok(next)=kaspa.archive_pruning.next_points(ref.authority,a,id) else{return .Err(.Reference)}
+ let old_rows=source_history(c,old)?;let new_rows=source_history(c,proposed)?
+ // Original sanity guard #1: during IBD a selected sample can be
+ // too close to the sink; no advancement or completed history is claimed.
+ if mark.gate==.TooRecent{
+  if next.len()!=0{return .Err(.Reference)};if old_rows.len()!=0||new_rows.len()!=0{return .Err(.DeferredHistoryProvided)}
+  return .Ok(ColdPruningTransition{active:a,previous:id,previous_id:cp(old_point),next:[],target:id,target_id:cp(old_point),old_history:[],new_history:[],old_future:[],gate:.DepthDeferred})
+ }
+ let samples:Vec<u64>=[];for r in 0..a+1{samples.push(ref.history[r].sample)}
+ let .Some(prior)=sample_lineage(samples,id) else{return .Err(.Reference)}
+ let target=if next.len()==0{id}else{next[next.len()-1]}
+ let .Some(append)=lineage_transition(samples,id,target) else{return .Err(.Reference)}
+ if append!=next{return .Err(.Reference)}
+ // Exact declared source point, not unsampled depth ceiling or arbitrary
+ // caller target, is the end of a nonempty original advancement.
+ if next.len()!=0&&target!=c.source.point{return .Err(.Reference)}
+ let .Some(final_history)=sample_lineage(samples,target) else{return .Err(.Reference)}
+ if old_rows!=prior||new_rows!=final_history{return .Err(.WrongHistory)}
+ // Original pointed-history validation is separately applied to both
+ // old and proposed lists. A historical sample being depth-eligible
+ // does not authenticate an invented list, or make it a live point.
+ let .Ok(h0)=kaspa.archive_pruning.validate_history(ref.authority,id,a,old_rows) else{return .Err(.WrongHistory)}
+ let .Ok(h1)=kaspa.archive_pruning.validate_history(ref.authority,target,a,new_rows) else{return .Err(.WrongHistory)}
+ if kaspa.archive_pruning.history_points(h0)!=prior||kaspa.archive_pruning.history_points(h1)!=final_history{return .Err(.Reference)}
+ .Ok(ColdPruningTransition{active:a,previous:id,previous_id:cp(old_point),next:move next,target:target,target_id:ref.history[target].id.clone(),old_history:move prior,new_history:move final_history,old_future:kaspa.archive_pruning.future_points(h0),gate:if append.len()==0{TransitionGate.AlreadyAtSample}else{TransitionGate.HistoricalAdvance}})
+}
+pub fn cold_transition_report(t:ColdPruningTransition)->ColdPruningReport{
+ ColdPruningReport{active:t.active,previous:t.previous,previous_id:t.previous_id.clone(),next:t.next.clone(),target:t.target,target_id:t.target_id.clone(),old_history:t.old_history.clone(),new_history:t.new_history.clone(),old_future:t.old_future.clone(),gate:t.gate,physical_marker_observed:false,actual_write:false,current_authority:false}
+}
+pub fn request_cold_pruning_write(_t:ColdPruningTransition)->Result<(),TransitionError>{.Err(.CurrentAuthorityAbsent)}

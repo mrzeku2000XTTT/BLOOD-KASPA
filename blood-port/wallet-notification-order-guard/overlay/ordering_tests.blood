@@ -1,0 +1,66 @@
+namespace kaspa.wallet_bridge
+test "order actual forward archive converges exactly while arrival traces differ" {
+    let p=forward_fixture()
+    let .Ok(a)=audit_orders(p,[1]) else{assert false;return}
+    assert a.decision==.BothExact&&a.same_final_state&&!a.same_trace&&!a.current_authority
+    assert a.daa_first.snapshot_matches&&a.utxo_first.snapshot_matches&&a.daa_first.full==.Some(p.after)&&a.utxo_first.full==.Some(p.after)
+    assert a.daa_first.trace.len()==11&&a.utxo_first.trace.len()==11
+    assert a.daa_first.trace[0].phase==.Daa&&a.daa_first.trace[0].kind==kaspa.wallet_notify.Kind.Revived
+    assert a.utxo_first.trace[0].phase==.Utxo&&a.utxo_first.trace[0].kind==kaspa.wallet_notify.Kind.Removed
+    let .Ok(s)=common_exact_result(p,[1]) else{assert false;return}
+    let .Ok(b)=kaspa.wallet_notify.summary(s) else{assert false;return}
+    assert b.pending_count==5&&b.stasis_count==4&&b.classifier_disagrees==0&&!b.current_authority
+}
+test "order actual archive rollback converges to stale stored buckets and requires resnapshot" {
+    let p=reverse_fixture()
+    let .Ok(a)=audit_orders(p,[1]) else{assert false;return}
+    assert a.decision==.ConvergentSnapshotMismatch&&a.same_final_state&&a.same_trace
+    assert a.daa_first.classifier_disagrees==3&&a.utxo_first.classifier_disagrees==3
+    assert a.daa_first.trace.len()==8&&a.utxo_first.trace.len()==8
+    let .Some(f)=a.daa_first.full else{assert false;return}
+    assert f.pending==p.after.pending+132000000003&&f.stasis==p.after.stasis-132000000003
+    assert common_exact_result(p,[1]) is .Err(.NeedsResnapshot)
+    let .Ok(s)=reconcile_snapshot(p,[1]) else{assert false;return}
+    let .Ok(v)=kaspa.wallet_notify.summary(s) else{assert false;return}
+    assert v.classifier_disagrees==0&&v.stasis_count==3
+}
+priv fn order_row(daa:u64,coinbase:bool,bucket:kaspa.wallet_readonly.Maturity)->Row{
+    Row{watch:1,record:kaspa.utxostate.Record{tx_id:[17u8;32].to_vec(),index:3,amount:5,script_version:0,script:[32,172],daa_score:daa,coinbase:coinbase,covenant_id:.None},bucket:bucket}
+}
+priv fn order_pending()->Totals{Totals{mature:0,pending:5,stasis:0,mature_count:0,pending_count:1,stasis_count:0}}
+priv fn order_mature()->Totals{Totals{mature:5,pending:0,stasis:0,mature_count:1,pending_count:0,stasis_count:0}}
+priv fn order_stasis()->Totals{Totals{mature:0,pending:0,stasis:5,mature_count:0,pending_count:0,stasis_count:1}}
+test "order metadata near maturity boundary is genuinely order dependent" {
+    // At 150 the original accepted-145 row is pending. At 155 it
+    // would promote; if the acceptance change to 152 arrives first,
+    // the new score has not reached the new maturity threshold.
+    let p=Projection{before_daa:150,after_daa:155,before:order_pending(),after:order_pending(),
+        events:[Event{kind:.Updated,before:.Some(order_row(145,false,.Pending)),after:.Some(order_row(152,false,.Pending))}]}
+    let .Ok(a)=audit_orders(p,[1]) else{assert false;return}
+    assert a.decision==.OrderDependent&&!a.same_final_state&&!a.same_trace
+    assert !a.daa_first.snapshot_matches&&a.utxo_first.snapshot_matches
+    assert a.daa_first.full==.Some(order_mature())&&a.utxo_first.full==.Some(order_pending())
+    assert a.daa_first.trace.len()==2&&a.daa_first.trace[0].kind==kaspa.wallet_notify.Kind.Promoted&&a.daa_first.trace[1].kind==kaspa.wallet_notify.Kind.Updated
+    assert a.utxo_first.trace.len()==1&&a.utxo_first.trace[0].kind==kaspa.wallet_notify.Kind.Updated
+    assert a.daa_first.classifier_disagrees==1&&a.utxo_first.classifier_disagrees==0
+    assert common_exact_result(p,[1]) is .Err(.OrderMissing)
+}
+test "order never silently substitutes successful path when other order requires resnapshot" {
+    let p=Projection{before_daa:100,after_daa:200,before:order_stasis(),after:order_stasis(),
+        events:[Event{kind:.Updated,before:.Some(order_row(100,true,.Stasis)),after:.Some(order_row(160,true,.Stasis))}]}
+    let .Ok(a)=audit_orders(p,[1]) else{assert false;return}
+    assert a.decision==.OneRefused&&!a.same_final_state&&!a.same_trace
+    assert a.daa_first.refusal==.Some(.NeedsResnapshot)&&a.daa_first.step.is_none()
+    assert a.utxo_first.refusal.is_none()&&a.utxo_first.snapshot_matches&&a.utxo_first.full==.Some(order_stasis())
+    assert common_exact_result(p,[1]) is .Err(.NeedsResnapshot)
+}
+test "order both direct stasis leaps refuse and invalid endpoint totals stay invalid" {
+    let p=Projection{before_daa:100,after_daa:200,before:order_stasis(),after:order_mature(),
+        events:[Event{kind:.Maturity,before:.Some(order_row(100,true,.Stasis)),after:.Some(order_row(100,true,.Confirmed))}]}
+    let .Ok(a)=audit_orders(p,[1]) else{assert false;return}
+    assert a.decision==.BothRefused&&a.daa_first.refusal==.Some(.NeedsResnapshot)&&a.utxo_first.refusal==.Some(.NeedsResnapshot)
+    assert common_exact_result(p,[1]) is .Err(.NeedsResnapshot)
+    p.after.mature+=1
+    assert audit_orders(p,[1]) is .Err(.BadProjection)
+    assert common_exact_result(p,[1]) is .Err(.InvalidProjection)
+}

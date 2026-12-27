@@ -1,0 +1,112 @@
+// Isolated generation-bound decoded logical cache over existing versioned
+// diff journal. Never returns a cache hit before guarded exact disk reopen.
+namespace kaspa.diff_journal
+pub const CACHE_CAPACITY_LIMIT:u64=16
+priv struct CachedDiff{hash:Vec<u8>,row_key:Vec<u8>,value_sha:Vec<u8>,layout:u8,live:kaspa.utxo_diff_value.Diff,current_sha:Vec<u8>}
+pub struct CacheReader{priv files:ColumnFiles,priv generation:Vec<u8>,priv cap:u64,priv entries:Vec<CachedDiff>,priv poisoned:bool}
+pub struct CacheResult{pub generation:Vec<u8>,pub hash:Vec<u8>,pub current_sha:Vec<u8>,pub original_sha:Vec<u8>,pub layout:u8,pub adds:u64,pub removes:u64,pub hit:bool,pub cached:u64}
+pub struct CacheWrite{pub generation:Vec<u8>,pub invalidated:u64,pub retained:u64}
+@derive(Copy,Eq)pub enum CacheError{Binding,Stale,Incomplete,Corrupt,Bounds,Missing,Layout,Codec,UnknownCommit}
+priv fn cache_error(e:Error)->CacheError{
+ match e{.Binding=>.Stale,.Incomplete=>.Incomplete,.Shape=>.Bounds,.Refused=>.Layout,.CommitUnknown=>.UnknownCommit,.Corrupt=>.Corrupt,.Witness=>.Corrupt}
+}
+priv fn poison(mut r:CacheReader){r.entries=[];r.poisoned=true}
+pub fn cache_open(dir:str,pin:[u8],cap:u64)->Result<CacheReader,CacheError> needs {std.sys.Fs}{
+ if cap>CACHE_CAPACITY_LIMIT||pin.len()!=32{return .Err(.Bounds)}
+ let f=column_files(dir);if f is .Err(e){return .Err(cache_error(e))};let .Ok(files)=f else{return .Err(.Corrupt)}
+ let v=c_reopen(files,pin);if v is .Err(e){return .Err(cache_error(e))}
+ .Ok(CacheReader{files:move files,generation:physical_pin_copy(pin),cap:cap,entries:[],poisoned:false})
+}
+priv fn live(mut r:CacheReader,pin:[u8])->Result<kaspa.persist.Snapshot,CacheError> needs {std.sys.Fs}{
+ if r.poisoned{return .Err(.Stale)}
+ // Wrong request pin alone does not invalidate a still-valid newer cache.
+ if r.generation!=pin{return .Err(.Binding)}
+ let v=c_reopen(r.files,r.generation)
+ if v is .Err(e){poison(mut r);return .Err(cache_error(e))}
+ let .Ok(s)=v else{poison(mut r);return .Err(.Corrupt)};.Ok(move s)
+}
+priv fn lookup(s:kaspa.persist.Snapshot,id:[u8])->Result<CachedDiff,CacheError>{
+ if id.len()!=32{return .Err(.Bounds)}
+ let z=physical(s);let .Ok(x)=z else{return .Err(.Corrupt)}
+ let rows=kaspa.persist.diff_physical_rows(s);let keys:Vec<Vec<u8>>=[]
+ for row in rows{keys.push(row.key.clone())}
+ let k=kaspa.versioned_keys.utxo_diffs_layout()
+ let kind=kaspa.versioned_keys.classify(k,id,keys)
+ if kind is .Err(.Missing){return .Err(.Missing)}
+ let .Ok(mode)=kind else{return .Err(.Layout)}
+ let .Ok(physical_keys)=kaspa.versioned_keys.delete_keys(k,id) else{return .Err(.Layout)}
+ let version=if mode==.Legacy{0u8}else{1u8}
+ let key=physical_keys[if version==0{1u64}else{0u64}]
+ let .Some(raw)=kaspa.persist.get(s,key) else{return .Err(.Corrupt)}
+ let .Ok(d)=kaspa.diff_versioned_batch.read_diff(x,id) else{return .Err(.Codec)}
+ let .Ok(current)=kaspa.utxo_diff_value.encode_diff(d.diff,.Current) else{return .Err(.Codec)}
+ .Ok(CachedDiff{hash:physical_pin_copy(id),row_key:key.clone(),value_sha:c_sha(raw),layout:version,live:d.diff.clone(),current_sha:c_sha(current)})
+}
+priv fn view(r:CacheReader,d:CachedDiff,hit:bool)->CacheResult{
+ CacheResult{generation:r.generation.clone(),hash:d.hash.clone(),current_sha:d.current_sha.clone(),original_sha:d.value_sha.clone(),layout:d.layout,adds:d.live.add.len(),removes:d.live.remove.len(),hit,cached:r.entries.len()}
+}
+pub fn cache_get(mut r:CacheReader,pin:[u8],id:[u8])->Result<CacheResult,CacheError> needs {std.sys.Fs}{
+ if id.len()!=32{return .Err(.Bounds)}
+ let before=live(mut r,pin)?
+ for e in r.entries.clone(){
+  if e.hash==id{
+   let again=live(mut r,pin)?
+   if kaspa.persist.encode(before)!=kaspa.persist.encode(again){poison(mut r);return .Err(.Stale)}
+   return .Ok(view(r,e,true))
+  }
+ }
+ let result=lookup(before,id)
+ let again=live(mut r,pin)?
+ if kaspa.persist.encode(before)!=kaspa.persist.encode(again){poison(mut r);return .Err(.Stale)}
+ if result is .Err(e){return .Err(e)}
+ let .Ok(d)=result else{return .Err(.Corrupt)}
+ if r.cap>0{
+  // Simple bounded FIFO; no claim to replicate the Rust cache eviction
+  // policy. Only fully verified successful decoded values are retained.
+  let a:Vec<CachedDiff>=[]
+  let first=if r.entries.len()==r.cap{1u64}else{0u64}
+  for i in first..r.entries.len(){a.push(r.entries[i].clone())}
+  a.push(d.clone());r.entries=move a
+ }
+ .Ok(view(r,d,false))
+}
+priv fn apply_survivors(mut r:CacheReader,old:kaspa.persist.Snapshot,next:kaspa.persist.Snapshot,ids:[Vec<u8>],pin:[u8])->Result<CacheWrite,CacheError>{
+ let kept:Vec<CachedDiff>=[];let n:u64=0
+ for e in r.entries.clone(){
+  let found=for id in ids{if id==e.hash{break true}}else{false}
+  if found{n+=1;continue}
+  // Exact generation transition is already validated. Explicitly bind
+  // each untouched cached logical key to the same exact physical row.
+  let .Some(a)=kaspa.persist.get(old,e.row_key) else{poison(mut r);return .Err(.UnknownCommit)}
+  let .Some(b)=kaspa.persist.get(next,e.row_key) else{poison(mut r);return .Err(.UnknownCommit)}
+  if a!=b||c_sha(a)!=e.value_sha{poison(mut r);return .Err(.UnknownCommit)}
+  let .Ok(ks)=kaspa.versioned_keys.delete_keys(kaspa.versioned_keys.utxo_diffs_layout(),e.hash) else{poison(mut r);return .Err(.UnknownCommit)}
+  for k in ks{if kaspa.persist.get(old,k)!=kaspa.persist.get(next,k){poison(mut r);return .Err(.UnknownCommit)}}
+  kept.push(e.clone())
+ }
+ r.entries=move kept;r.generation=physical_pin_copy(pin)
+ .Ok(CacheWrite{generation:r.generation.clone(),invalidated:n,retained:r.entries.len()})
+}
+pub fn cache_migrate(mut r:CacheReader,before:[u8],after:[u8],ids:[Vec<u8>])->Result<CacheWrite,CacheError> needs {std.sys.Fs}{
+ let old=live(mut r,before)?
+ // Validate before calling actual prior committed migration; no cache
+ // publication from queue-time side effects, privately hold survivors.
+ let prepared=plan(old,old,ids,before,after,false)
+ if prepared is .Err(e){return .Err(cache_error(e))}
+ let p=apply(r.files.checkpoint,r.files.wal,old,ids,before,after,false)
+ if p is .Err{poison(mut r);return .Err(.UnknownCommit)}
+ let .Ok(next)=p else{poison(mut r);return .Err(.UnknownCommit)}
+ let .Ok(cold)=c_reopen(r.files,after) else{poison(mut r);return .Err(.UnknownCommit)}
+ if kaspa.persist.encode(cold)!=kaspa.persist.encode(next){poison(mut r);return .Err(.UnknownCommit)}
+ apply_survivors(mut r,old,cold,ids,after)
+}
+pub fn cache_clear(mut r:CacheReader,before:[u8],after:[u8],range_plan:[u8])->Result<CacheWrite,CacheError> needs {std.sys.Fs}{
+ let old=live(mut r,before)?
+ let .Ok(p)=column_prepare(old,before) else{return .Err(.Corrupt)}
+ let rep=column_report(p);if rep.after!=after||rep.pin!=range_plan{return .Err(.Binding)}
+ let x=column_clear_disk(r.files.dir,before,after,range_plan)
+ if x is .Err{poison(mut r);return .Err(.UnknownCommit)}
+ let .Ok(_)=c_reopen(r.files,after) else{poison(mut r);return .Err(.UnknownCommit)}
+ let n=r.entries.len();r.entries=[];r.generation=physical_pin_copy(after)
+ .Ok(CacheWrite{generation:r.generation.clone(),invalidated:n,retained:0})
+}

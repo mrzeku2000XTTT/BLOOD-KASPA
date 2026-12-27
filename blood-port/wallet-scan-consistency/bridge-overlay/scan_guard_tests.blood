@@ -1,0 +1,62 @@
+namespace kaspa.wallet_bridge
+priv fn subset(p:Projection,target:bool)->Vec<kaspa.wallet_notify.Notice>{
+    let out:Vec<kaspa.wallet_notify.Notice>=[]
+    for e in p.events{
+        let side=if target{e.after.clone()}else{e.before.clone()}
+        if side is .Some(r){out.push(notice(r))}
+    };move out
+}
+test "scan real after snapshot duplicate response has zero rediscovery and exact full balance" {
+    let p=forward_fixture();let .Ok(a)=audit(p,[1]) else{assert false;return}
+    let after=subset(p,true)
+    let .Ok(b)=audit_scan(a.step.state,p,[1],p.after_daa,after) else{assert false;return}
+    assert b.snapshot_matches&&b.candidate_full==p.after&&!b.current_authority&&b.classifier_disagrees==0
+    assert b.extension.inserted==0&&b.extension.ignored==9&&b.extension.discovery.len()==0
+}
+test "scan real lost additions recover six outputs with only two pending discovery groups"{
+    let p=forward_fixture();let common:Vec<kaspa.wallet_notify.Notice>=[]
+    for e in p.events{if e.kind==.Maturity{if e.after is .Some(r){common.push(notice(r))}}}
+    // Explicit partial watched state as a controlled loss case, not actual
+    // historical receipt ordering: the six additions were not observed.
+    let .Ok(s)=seed(.Devnet,p.after_daa,[1],common) else{assert false;return}
+    let .Ok(a)=audit_scan(s,p,[1],p.after_daa,subset(p,true)) else{assert false;return}
+    assert a.snapshot_matches&&a.candidate_full==p.after&&a.extension.inserted==6&&a.extension.ignored==3
+    assert a.extension.discovery.len()==2
+    for d in a.extension.discovery{assert d.bucket==.Pending&&d.outpoints.len()==1}
+    let .Ok(n)=require_scan_match(s,p,[1],p.after_daa,subset(p,true)) else{assert false;return}
+    assert kaspa.wallet_notify.summary(n)==kaspa.wallet_notify.summary(a.extension.state)
+}
+test "scan stale before response would resurrect two removed outputs and cannot pass guard" {
+    let p=forward_fixture();let .Ok(a)=audit(p,[1]) else{assert false;return}
+    let old=subset(p,false)
+    let .Ok(b)=audit_scan(a.step.state,p,[1],p.before_daa,old) else{assert false;return}
+    assert !b.snapshot_matches&&b.extension.inserted==2&&b.extension.ignored==3
+    assert b.extension.discovery.len()==2
+    for d in b.extension.discovery{assert d.bucket==.Confirmed}
+    assert b.candidate_full.mature==p.after.mature+88000000002&&b.candidate_full.mature_count==p.after.mature_count+2
+    assert require_scan_match(a.step.state,p,[1],p.before_daa,old) is .Err(.NeedsResnapshot)
+    let .Ok(s)=reconcile_snapshot(p,[1]) else{assert false;return}
+    assert kaspa.wallet_notify.summary(s)==kaspa.wallet_notify.summary(a.step.state)
+}
+test "scan missed removals stay stale under even a fresh scan, explicit resnapshot required" {
+    let p=forward_fixture();let .Ok(t)=prepared(p,[1]) else{assert false;return}
+    let .Ok(d)=kaspa.wallet_notify.daa_changed(t.before,p.after_daa) else{assert false;return}
+    let .Ok(a)=kaspa.wallet_notify.apply(d.state,[],t.added) else{assert false;return}
+    let .Ok(b)=audit_scan(a.state,p,[1],p.after_daa,subset(p,true)) else{assert false;return}
+    assert !b.snapshot_matches&&b.extension.inserted==0&&b.extension.ignored==9
+    assert b.candidate_full.mature==p.after.mature+88000000002&&b.candidate_full.mature_count==p.after.mature_count+2
+    assert require_scan_match(a.state,p,[1],p.after_daa,subset(p,true)) is .Err(.NeedsResnapshot)
+}
+test "scan old DAA partition and partial response cannot masquerade as target snapshot"{
+    let p=forward_fixture();let .Ok(s)=kaspa.wallet_notify.start(.Devnet,p.after_daa,[1]) else{assert false;return}
+    let after=subset(p,true)
+    let .Ok(a)=audit_scan(s,p,[1],p.before_daa,after) else{assert false;return}
+    assert !a.snapshot_matches&&a.classifier_disagrees==3
+    assert a.candidate_full.pending==p.after.pending-132000000003&&a.candidate_full.stasis==p.after.stasis+132000000003
+    assert require_scan_match(s,p,[1],p.before_daa,after) is .Err(.NeedsResnapshot)
+    let .Ok(b)=audit_scan(s,p,[1],p.after_daa,after) else{assert false;return}
+    assert b.snapshot_matches&&b.classifier_disagrees==0&&b.candidate_full==p.after
+    assert require_scan_match(s,p,[1],p.after_daa,after[0..8]) is .Err(.NeedsResnapshot)
+    let r=notice(basic(99,p.after_daa,.Pending))
+    assert audit_scan(s,p,[1],p.after_daa,[r]) is .Err(.BadProjection)
+}

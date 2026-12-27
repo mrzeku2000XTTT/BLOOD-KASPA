@@ -1,0 +1,32 @@
+# SDK-like scan extension and bounded archive resnapshot consistency
+
+This small source-only overlay extends the already verified typed wallet notification reducer and historical notification bridge. It implements the missing scan-overlap behavior and a fail-closed consistency gate against the exact original changed-outpoint fixture. It does not start a real scan, subscribe to network updates, operate a wallet, or reconstruct current authority.
+
+## Original SDK rule
+
+The original v2.3.0 scanner registers the watched address set before awaiting GetUtxosByAddresses, because notifications can arrive before the RPC response. UtxoContext::extend_from_scan then inserts only vacant outpoints into its map. Existing entries are ignored, including their existing accepting DAA and maturity bucket. Newly inserted rows are classified using the scan's captured DAA, not a later DAA from the asynchronous processor. Newly discovered Pending and Confirmed rows are grouped by transaction ID for discovery; Stasis rows are registered but do not emit discovery yet.
+
+The Blood extension implements that subset exactly for ordinary read-only synthetic watched rows, reusing the pinned classifier and exact existing notification state. Discovery grouping is deterministic by full transaction ID (and outpoint inside each group), pending then mature. It does not assert the exact upstream randomized group iteration order, implement address derivation, mutate SDK outgoing transaction state, issue discovery messages to users, resolve timestamps, or copy the mature vector's tie ordering. Unknown scan scope and immutable payload conflicts are refused as conservative input guards. The scan has 128-row response and 256-retained-row diagnostic bounds, with existing typed state's 32 watched slots. Every failure is non-mutating.
+
+## Why a separate consistency gate is necessary
+
+The SDK extension itself is a vacant-only merge, **not an authoritative replacement**. An old scan response can insert an outpoint just removed by a notification; a fresh scan cannot delete an existing outpoint when a removal notification was lost. A scan captured at an old DAA can also classify newly learned stasis/pending rows differently from the latest complete snapshot. These cases require a verified resnapshot, rather than claiming the scan fixed the account.
+
+The bridge-side audit accepts only the exact changed-outpoint subset from the previous verified projection (five old, nine new, eleven unique), validates the old/new archived full recorded balance delta, checks input/current scan rows against the exact known original identities and metadata, applies the scan extension to a copy, then compares both the resulting full diagnostic balance and every resulting affected record/bucket with the target snapshot. A match gate returns only the locally exact target result; a mismatch returns NeedsResnapshot. Explicit resnapshot remains in the earlier bridge and is never an implicit fallback. These controlled loss/overlap scenarios do not infer the original archived notification arrival order.
+
+## Concrete verification
+
+From the prior real row4996→5000 changed-outpoint fixture:
+- An exact fresh scan after the complete notification result sees all nine affected target outpoints as duplicates; it emits no new discovery, preserves the target complete balances.
+- A deliberately partial model missing all six additions recovers them through the exact fresh scan. It ignores three extant rows; four new coinbase stasis outputs produce no group, while two actual pending additions produce two transaction discovery groups. Complete recorded balance totals reconcile exactly.
+- A stale old-root response against the latest model would erroneously resurrect the two historical removed mature outputs, adding 88,000,000,002 sompi and two counts to the diagnostic mature total. The gate refuses. Likewise a deliberately missed removal cannot be repaired by simply merging the fresh scan: it refuses and needs the explicit prior snapshot-rebuild path.
+- A response classified at old DAA 4994 instead of target DAA 4996 leaves three coinbase rows stasis rather than pending (132,000,000,003 sompi in the wrong diagnostic category). The gate refuses. A correct target-DAA scan matches; an incomplete response or unrelated outpoint fails.
+- Synthetic tests independently verify captured-DAA classification, exact metadata preservation for duplicates, grouped pending/mature discoveries (two distinct output indices under one transaction ID), zero discovery for stasis, repeat-scan idempotence, and strict nonmutating conflict/scope refusal.
+
+## Pinned sources and reproduction
+
+Pinned Rusty Kaspa v2.3.0 reference 2607c4629fe3eddad4e957247c6955358fc96e04 and Blood-Kaspa base e92799b88f240d2413a6d310ac3ae37d7d09b0a5. Original [registration before scan RPC](https://github.com/kaspanet/rusty-kaspa/blob/2607c4629fe3eddad4e957247c6955358fc96e04/wallet/core/src/utxo/scan.rs#L84-L96), [captured-DAA insertion and grouping](https://github.com/kaspanet/rusty-kaspa/blob/2607c4629fe3eddad4e957247c6955358fc96e04/wallet/core/src/utxo/context.rs#L447-L503), and [register and scan helper](https://github.com/kaspanet/rusty-kaspa/blob/2607c4629fe3eddad4e957247c6955358fc96e04/wallet/core/src/utxo/context.rs#L744-L754) are hash-pinned. The original Rust SDK was not executed; comparison is source-derived using the prior independent original archived fixture proof.
+
+Use already available local checkouts/toolchain and existing receipt files. Set BLOOD to absolute Blood 0.0.22 with native compiler/runtime, NODE_CHECKOUT, RUST_CHECKOUT, REDUCER_SOURCE (the previous exact typed reducer source), BRIDGE_SOURCE (the previous exact historical bridge source), ARCHIVE_RECEIPT (existing original source-receipt.json SHA256 67c5e580fe55a943ca97bfb64addc67b0dfb42d920832b5db5a44c6c78d6bd53), and EVENT_RECEIPT (existing prior archive event verification.json SHA256 b43d9c814af79e1844677aed4868bd5ec24c942bec1ac47a1854c101ca17b978). Run ./test.sh.
+
+This script verifies/reuses the prior compact fixture directly from existing receipts, pins all prior source dependencies plus the exact original scanner, and overlays the new code only into a fresh small staging tree. Both prior and new native/VM tests run; no full corpus copies/materialization or node builds occur. No real wallet, keys, funds, signing, public peer connections, broadcast, repository writes, or live subscription are involved. Current authority is always false.

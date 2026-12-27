@@ -1,0 +1,53 @@
+// Compare bounded changed-outpoint scan extension with the independently
+// verified complete archive target. This is not a live scan or authority.
+namespace kaspa.wallet_bridge
+
+pub struct ScanAudit{
+    pub extension:kaspa.wallet_notify.ScanExtension,pub candidate_full:Totals,pub expected_full:Totals,
+    pub snapshot_matches:bool,pub classifier_disagrees:u64,pub current_authority:bool
+}
+priv fn same_metadata(a:Row,b:Row)->bool{body(a,b)&&a.record.daa_score==b.record.daa_score}
+priv fn known_row(p:Projection,r:Row)->bool{
+    for e in p.events{
+        if e.before is .Some(a){if same_metadata(a,r){return true}}
+        if e.after is .Some(b){if same_metadata(b,r){return true}}
+    };false
+}
+priv fn in_scope(s:kaspa.wallet_notify.State,p:Projection)->bool{
+    let .Ok(q)=kaspa.wallet_notify.summary(s) else{return false}
+    if q.daa!=p.after_daa{return false}
+    let count:u64=0
+    for e in p.events{
+        let r=if e.before is .Some(a){a.clone()}else if e.after is .Some(b){b.clone()}else{return false}
+        if kaspa.wallet_notify.lookup(s,r.record.tx_id,r.record.index) is .Some(t){
+            if !known_row(p,Row{watch:t.watch,record:t.record.clone(),bucket:t.bucket}){return false}
+            count+=1
+        }
+    }
+    count==q.mature_count+q.pending_count+q.stasis_count
+}
+// Partial, stale and missed-notification cases may be audited, but every
+// row must belong to the exact before/after projection's bounded subset.
+pub fn audit_scan(s:kaspa.wallet_notify.State,p:Projection,slots:[u64],captured_daa:u64,notices:[kaspa.wallet_notify.Notice])->Result<ScanAudit,Error>{
+    let t=prepared(p,slots)?
+    if !in_scope(s,p)||notices.len()>128{return .Err(.BadProjection)}
+    for n in notices{
+        let .Some(w)=n.watch else{return .Err(.BadProjection)}
+        // Bucket here is not used in the immutable/metadata comparison.
+        if !known_row(p,Row{watch:w,record:n.record.clone(),bucket:.Stasis}){return .Err(.BadProjection)}
+    }
+    let .Ok(a)=kaspa.wallet_notify.extend_scan(s,captured_daa,notices) else{return .Err(.Reducer)}
+    let .Ok(q)=kaspa.wallet_notify.summary(a.state) else{return .Err(.Reducer)}
+    let full=merge(p.before,summary(t.before)?,cast(q))?
+    let matched=full==p.after
+    for e in p.events{
+        if e.after is .Some(r){if !row_matches(a.state,r){matched=false}}
+        else if e.before is .Some(r){if kaspa.wallet_notify.lookup(a.state,r.record.tx_id,r.record.index).is_some(){matched=false}}
+    }
+    .Ok(ScanAudit{extension:move a,candidate_full:full,expected_full:p.after,snapshot_matches:matched,classifier_disagrees:q.classifier_disagrees,current_authority:false})
+}
+pub fn require_scan_match(s:kaspa.wallet_notify.State,p:Projection,slots:[u64],captured_daa:u64,notices:[kaspa.wallet_notify.Notice])->Result<kaspa.wallet_notify.State,Error>{
+    let a=audit_scan(s,p,slots,captured_daa,notices)?
+    if !a.snapshot_matches{return .Err(.NeedsResnapshot)}
+    .Ok(a.extension.state.clone())
+}

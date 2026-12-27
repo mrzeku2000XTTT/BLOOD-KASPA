@@ -1,0 +1,107 @@
+// Both possible endpoint-consistent notification schedules are local diagnostics.
+// The original processor handles DAA and UTXO events in arrival order.
+namespace kaspa.wallet_bridge
+
+@derive(Copy,Eq)
+pub enum Decision{BothExact,ConvergentSnapshotMismatch,OrderDependent,OneRefused,BothRefused}
+@derive(Copy,Eq)
+pub enum GateError{InvalidProjection,OrderMissing,NeedsResnapshot}
+@derive(Copy,Eq)
+pub enum Phase{Daa,Utxo}
+pub struct Trace{
+    pub phase:Phase,pub kind:kaspa.wallet_notify.Kind,pub watch:u64,pub key:Vec<u8>,
+    pub before_bucket:Option<kaspa.wallet_readonly.Maturity>,pub after_bucket:Option<kaspa.wallet_readonly.Maturity>,
+    pub before_daa:Option<u64>,pub after_daa:Option<u64>
+}
+pub struct Trial{
+    pub step:Option<Step>,pub refusal:Option<Error>,pub full:Option<Totals>,
+    pub snapshot_matches:bool,pub classifier_disagrees:u64,pub trace:Vec<Trace>
+}
+pub struct OrderAudit{
+    pub decision:Decision,pub daa_first:Trial,pub utxo_first:Trial,
+    pub same_final_state:bool,pub same_trace:bool,pub current_authority:bool
+}
+priv fn utxo_first_schedule(s:kaspa.wallet_notify.State,p:Projection,t:Prepared)->Result<Step,Error>{
+    let .Ok(b)=kaspa.wallet_notify.apply(s,t.removed,t.added) else{return .Err(.Reducer)}
+    let d=kaspa.wallet_notify.daa_changed(b.state,p.after_daa)
+    if d is .Err(.NeedsResnapshot){return .Err(.NeedsResnapshot)}
+    let .Ok(a)=d else{return .Err(.Reducer)}
+    .Ok(Step{state:move a.state,daa_events:move a.transitions,utxo_events:move b.transitions,ignored:b.ignored})
+}
+priv fn trace_events(mut out:Vec<Trace>,phase:Phase,events:[kaspa.wallet_notify.Transition]){
+    for e in events{
+        let a:Option<kaspa.wallet_readonly.Maturity>=if e.old is .Some(t){.Some(t.bucket)}else{.None}
+        let b:Option<kaspa.wallet_readonly.Maturity>=if e.new is .Some(t){.Some(t.bucket)}else{.None}
+        let ad:Option<u64>=if e.old is .Some(t){.Some(t.record.daa_score)}else{.None}
+        let bd:Option<u64>=if e.new is .Some(t){.Some(t.record.daa_score)}else{.None}
+        out.push(Trace{phase:phase,kind:e.kind,watch:e.watch,key:e.key.clone(),before_bucket:a,after_bucket:b,before_daa:ad,after_daa:bd})
+    }
+}
+priv fn one(p:Projection,source:Prepared,result:Result<Step,Error>,first:Phase)->Result<Trial,Error>{
+    if result is .Err(e){return .Ok(Trial{step:.None,refusal:.Some(e),full:.None,snapshot_matches:false,classifier_disagrees:0,trace:[]})}
+    let .Ok(s)=result else{return .Err(.Reducer)}
+    let .Ok(q)=kaspa.wallet_notify.summary(s.state) else{return .Err(.Reducer)}
+    let full=merge(p.before,summary(source.before)?,cast(q))?
+    let matched=full==p.after
+    for e in p.events{
+        if e.after is .Some(r){if !row_matches(s.state,r){matched=false}}
+        else if e.before is .Some(r){if kaspa.wallet_notify.lookup(s.state,r.record.tx_id,r.record.index).is_some(){matched=false}}
+    }
+    let trace:Vec<Trace>=[]
+    if first==.Daa{
+        trace_events(mut trace,.Daa,s.daa_events);trace_events(mut trace,.Utxo,s.utxo_events)
+    }else{
+        trace_events(mut trace,.Utxo,s.utxo_events);trace_events(mut trace,.Daa,s.daa_events)
+    }
+    .Ok(Trial{step:.Some(s.clone()),refusal:.None,full:.Some(full),snapshot_matches:matched,classifier_disagrees:q.classifier_disagrees,trace:move trace})
+}
+priv fn eq_tracked(a:Option<kaspa.wallet_notify.Tracked>,b:Option<kaspa.wallet_notify.Tracked>)->bool{
+    if a is .Some(x){
+        if b is .Some(y){
+            let r=Row{watch:x.watch,record:x.record.clone(),bucket:x.bucket}
+            let s=Row{watch:y.watch,record:y.record.clone(),bucket:y.bucket}
+            body(r,s)&&x.record.daa_score==y.record.daa_score&&x.bucket==y.bucket
+        }else{false}
+    }else{b.is_none()}
+}
+priv fn same_state(a:kaspa.wallet_notify.State,b:kaspa.wallet_notify.State,p:Projection)->bool{
+    let .Ok(x)=kaspa.wallet_notify.summary(a) else{return false};let .Ok(y)=kaspa.wallet_notify.summary(b) else{return false}
+    if x!=y{return false}
+    for e in p.events{
+        let r=if e.before is .Some(v){v.clone()}else if e.after is .Some(v){v.clone()}else{return false}
+        if !eq_tracked(kaspa.wallet_notify.lookup(a,r.record.tx_id,r.record.index),kaspa.wallet_notify.lookup(b,r.record.tx_id,r.record.index)){return false}
+    }
+    true
+}
+priv fn traces_equal(a:[Trace],b:[Trace])->bool{
+    if a.len()!=b.len(){return false}
+    for i in 0..a.len(){
+        let x=a[i];let y=b[i]
+        if x.phase!=y.phase||x.kind!=y.kind||x.watch!=y.watch||x.key!=y.key||
+           x.before_bucket!=y.before_bucket||x.after_bucket!=y.after_bucket||x.before_daa!=y.before_daa||x.after_daa!=y.after_daa{return false}
+    };true
+}
+pub fn audit_orders(p:Projection,slots:[u64])->Result<OrderAudit,Error>{
+    let t=prepared(p,slots)?
+    let a=one(p,t,schedule(t.before,p,t),.Daa)?
+    let b=one(p,t,utxo_first_schedule(t.before,p,t),.Utxo)?
+    let same=false;let traces=false
+    let decision=if a.step is .Some(x){
+        if b.step is .Some(y){
+            same=same_state(x.state,y.state,p)
+            traces=traces_equal(a.trace,b.trace)
+            if !same{Decision.OrderDependent}else if a.snapshot_matches&&b.snapshot_matches{Decision.BothExact}else{Decision.ConvergentSnapshotMismatch}
+        }else{Decision.OneRefused}
+    }else if b.step.is_some(){Decision.OneRefused}else{Decision.BothRefused}
+    .Ok(OrderAudit{decision:decision,daa_first:move a,utxo_first:move b,same_final_state:same,same_trace:traces,current_authority:false})
+}
+// A caller without the notification ordering may use ONLY a locally
+// convergent snapshot-matching final state. Never returns a synthesized
+// event trace or authority. Divergence and refused schedules stay explicit.
+pub fn common_exact_result(p:Projection,slots:[u64])->Result<kaspa.wallet_notify.State,GateError>{
+    let .Ok(a)=audit_orders(p,slots) else{return .Err(.InvalidProjection)}
+    if a.decision==.OrderDependent{return .Err(.OrderMissing)}
+    if a.decision!=.BothExact{return .Err(.NeedsResnapshot)}
+    let .Some(s)=a.daa_first.step else{return .Err(.NeedsResnapshot)}
+    .Ok(s.state.clone())
+}

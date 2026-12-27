@@ -1,0 +1,87 @@
+namespace kaspa.wallet_bridge
+test "real 4996 to 5000 notification delta reconciles the full rooted wallet balances" {
+    let p=forward_fixture();let .Ok(a)=audit(p,[1]) else{assert false;return}
+    assert a.snapshot_matches&&a.bucket_disagreements==0&&!a.current_authority
+    assert a.notification_full==p.after&&a.expected_full==p.after
+    assert a.step.daa_events.len()==3&&a.step.utxo_events.len()==8&&a.step.ignored==0
+    for e in a.step.daa_events{assert e.kind==kaspa.wallet_notify.Kind.Revived}
+    for i in 0..8{assert a.step.utxo_events[i].kind==if i<2{kaspa.wallet_notify.Kind.Removed}else{kaspa.wallet_notify.Kind.Added}}
+    let .Ok(t)=kaspa.wallet_notify.summary(a.step.state) else{assert false;return}
+    assert t.mature_count==0&&t.pending_count==5&&t.stasis_count==4
+    // Identical notification replay neither credits again nor emits artificial transitions.
+    let .Ok(r)=replay(a.step.state,p,[1]) else{assert false;return}
+    assert r.daa_events.len()==0&&r.utxo_events.len()==0&&r.ignored==8
+    assert kaspa.wallet_notify.summary(r.state)==.Ok(t)
+}
+test "real reverse notifications keep three buckets stale until explicit snapshot restoration" {
+    let p=forward_fixture();let q=reverse_fixture()
+    let .Ok(a)=audit(p,[1]) else{assert false;return}
+    let .Ok(b)=audit(q,[1]) else{assert false;return}
+    assert !b.snapshot_matches&&b.bucket_disagreements==3&&!b.current_authority
+    assert b.step.daa_events.len()==0&&b.step.utxo_events.len()==8
+    assert b.notification_full.mature==q.after.mature&&b.notification_full.mature_count==q.after.mature_count
+    assert b.notification_full.pending==q.after.pending+132000000003&&b.notification_full.pending_count==q.after.pending_count+3
+    assert b.notification_full.stasis==q.after.stasis-132000000003&&b.notification_full.stasis_count==q.after.stasis_count-3
+    let .Ok(r)=replay(a.step.state,q,[1]) else{assert false;return}
+    assert kaspa.wallet_notify.summary(r.state)==kaspa.wallet_notify.summary(b.step.state)
+    // Explicit resnapshot (not replay) recovers both earlier balance categories
+    // and exact changed subset. No failure/rollback claims are concealed.
+    let .Ok(restored)=reconcile_snapshot(q,[1]) else{assert false;return}
+    let .Ok(t)=kaspa.wallet_notify.summary(restored) else{assert false;return}
+    assert t.classifier_disagrees==0&&t.mature_count==2&&t.pending_count==0&&t.stasis_count==3
+    let .Ok(again)=replay(restored,p,[1]) else{assert false;return}
+    assert kaspa.wallet_notify.summary(again.state)==kaspa.wallet_notify.summary(a.step.state)
+    assert again.daa_events.len()==3&&again.utxo_events.len()==8
+}
+priv fn basic(x:u8,daa:u64,bucket:kaspa.wallet_readonly.Maturity)->Row{
+    let r:Vec<u8>=[0u8;32].to_vec();r[31]=x
+    Row{watch:1,record:kaspa.utxostate.Record{tx_id:move r,index:0,amount:5,script_version:0,script:[32,172],daa_score:daa,coinbase:false,covenant_id:.None},bucket:bucket}
+}
+priv fn mature()->Totals{Totals{mature:5,pending:0,stasis:0,mature_count:1,pending_count:0,stasis_count:0}}
+priv fn pending()->Totals{Totals{mature:0,pending:5,stasis:0,mature_count:0,pending_count:1,stasis_count:0}}
+test "same-outpoint metadata update preserves bucket rather than claiming snapshot parity"{
+    let p=Projection{before_daa:150,after_daa:150,before:mature(),after:pending(),
+        events:[Event{kind:.Updated,before:.Some(basic(1,30,.Confirmed)),after:.Some(basic(1,149,.Pending))}]}
+    let .Ok(a)=audit(p,[1]) else{assert false;return}
+    assert !a.snapshot_matches&&a.bucket_disagreements==1&&a.notification_full==mature()
+    assert a.step.daa_events.len()==0&&a.step.utxo_events.len()==1&&a.step.utxo_events[0].kind==kaspa.wallet_notify.Kind.Updated
+    let .Some(e)=a.step.utxo_events[0].new else{assert false;return}
+    assert e.record.daa_score==149&&e.bucket==.Confirmed
+    let .Ok(s)=reconcile_snapshot(p,[1]) else{assert false;return}
+    let .Ok(v)=kaspa.wallet_notify.summary(s) else{assert false;return}
+    assert v.pending==5&&v.pending_count==1&&v.classifier_disagrees==0
+}
+test "invalid projection total duplicate outpoint or false metadata change cannot pass adapter"{
+    let p=forward_fixture()
+    p.after.pending+=1
+    assert audit(p,[1]) is .Err(.BadProjection)
+    let p=forward_fixture();p.events.push(p.events[0].clone())
+    assert audit(p,[1]) is .Err(.BadProjection)
+    let p=Projection{before_daa:150,after_daa:150,before:mature(),after:pending(),
+        events:[Event{kind:.Updated,before:.Some(basic(1,30,.Confirmed)),after:.Some(basic(2,149,.Pending))}]}
+    assert audit(p,[1]) is .Err(.BadProjection)
+    let p=Projection{before_daa:150,after_daa:150,before:mature(),after:pending(),
+        events:[Event{kind:.Maturity,before:.Some(basic(1,30,.Confirmed)),after:.Some(basic(1,149,.Pending))}]}
+    assert audit(p,[1]) is .Err(.BadProjection)
+}
+test "unrepresentable direct stasis jump requests resnapshot but target snapshot is explicit" {
+    let a=basic(1,100,.Stasis);a.record.coinbase=true
+    let b=a.clone();b.bucket=.Confirmed
+    let p=Projection{before_daa:100,after_daa:200,before:Totals{mature:0,pending:0,stasis:5,mature_count:0,pending_count:0,stasis_count:1},after:mature(),
+        events:[Event{kind:.Maturity,before:.Some(move a),after:.Some(move b)}]}
+    assert audit(p,[1]) is .Err(.NeedsResnapshot)
+    let .Ok(s)=reconcile_snapshot(p,[1]) else{assert false;return}
+    let .Ok(v)=kaspa.wallet_notify.summary(s) else{assert false;return}
+    assert v.mature==5&&v.mature_count==1&&v.classifier_disagrees==0
+}
+test "replay refuses an unrelated or partial reducer state"{
+    let p=forward_fixture()
+    let .Ok(s)=kaspa.wallet_notify.start(.Devnet,p.before_daa,[1]) else{assert false;return}
+    assert replay(s,p,[1]) is .Err(.BadProjection)
+    let .Ok(a)=audit(p,[1]) else{assert false;return}
+    let r=basic(255,p.after_daa,.Pending)
+    let .Ok(x)=kaspa.wallet_notify.apply(a.step.state,[],[notice(r)]) else{assert false;return}
+    assert replay(x.state,p,[1]) is .Err(.BadProjection)
+    let .Ok(y)=kaspa.wallet_notify.daa_changed(a.step.state,p.after_daa+1) else{assert false;return}
+    assert replay(y.state,p,[1]) is .Err(.BadProjection)
+}

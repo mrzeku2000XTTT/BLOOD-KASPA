@@ -1,0 +1,63 @@
+// Exact consumer of the previous receipt-gated historical index query.
+// Share established canonical wire parser and exact sealed query producer.
+namespace kaspa.wallet_cli
+priv const QUERY_FILE_MAX:u64=32769
+priv fn decode_query_wire(raw:[u8])->Result<Vec<QueryBalance>,Error>{
+    if raw.len()==0||raw.len()>4096{return .Err(.NotificationMalformed)}
+    let f=pfields(raw)?;pshape(f,[import_r(1,2,true)])?
+    if f.len()==0||f.len()>14{return .Err(.NotificationMalformed)}
+    let q:Vec<QueryBalance>=[]
+    for item in f{
+        let sub=pfields(item.data)?
+        pshape(sub,[import_r(1,2,false),import_r(2,0,false)])?
+        let a=ptext(sub,1)?;let amount=import_uint_or(sub,2,0)
+        q.push(QueryBalance{address:move a,amount:amount})
+    }
+    // Reuse the original response encoder: canonical address, duplicate
+    // watch refusal, original field order, default-zero omission. Error
+    // fields and unknown fields are refused above rather than normalized.
+    let .Ok(b)=query_balance_wire(q) else{return .Err(.NotificationMalformed)}
+    if b!=raw{return .Err(.NotificationMalformed)}
+    .Ok(move q)
+}
+priv struct ParsedQuery{receipt_digest:str,payload_digest:str,count:u64}
+priv fn inspect_query(raw:[u8],addresses:[str])->Result<ParsedQuery,Error>{
+    if raw.len()==0||raw.len()>=QUERY_FILE_MAX||addresses.len()==0||addresses.len()>13{return .Err(.NotificationMalformed)}
+    let v=try{std.json.decode_value_bytes(raw,20)?}catch{std.json.Bad{..}=>return .Err(.NotificationMalformed)}
+    if im_string(v,"mode")?!="historical-notification-receipt-index-query"||
+       im_string(v,"responseStatus")?!="VerifiedHistoricalProjection"||
+       im_string(v,"resultSemantics")?!="AllIndexedUnspentAmountsNotSpendableBalance"||
+       im_string(v,"queryOrder")?!="OriginalRequestOrder"||!im_bool(v,"historicalOnly")?||
+       !im_bool(v,"canonicalEnvelopeVerified")?||!im_bool(v,"exactSealedArchiveProvenanceVerified")?{
+       return .Err(.NotificationScope)
+    }
+    for k in ["currentAuthority","liveBalanceAvailable","actualRpcExchange","subscriptionEstablished","notificationsApplied","ownershipVerified","persistentWrites"]{
+        if im_bool(v,k)?{return .Err(.NotificationScope)}
+    }
+    if im_string(im_get(v,"source")?,"scope")?!="AuthenticatedHistoricalFixtureRoot"{return .Err(.NotificationScope)}
+    let digest=im_string(v,"receiptSha256")?
+    if unhex_str(digest,32)?.len()!=32{return .Err(.NotificationMalformed)}
+    let response=im_get(v,"rpcResponse")?
+    if im_string(response,"messageType")?!="protowire.GetBalancesByAddressesResponseMessage"{return .Err(.NotificationScope)}
+    let b=unhex_str(im_string(response,"payloadHex")?,4096)?
+    let pd=im_string(response,"sha256")?
+    if pd!=hex(std.crypto.sha256(b)){return .Err(.NotificationMalformed)}
+    let q=decode_query_wire(b)?
+    if q.len()!=addresses.len(){return .Err(.NotificationProvenance)}
+    for i in 0..q.len(){if q[i].address!=addresses[i]{return .Err(.NotificationProvenance)}}
+    .Ok(ParsedQuery{receipt_digest:move digest,payload_digest:move pd,count:q.len()})
+}
+priv fn verify_query_file(receipt_path:str,query_path:str,old:EventSnapshot,now:EventSnapshot,addresses:[str])->Result<str,Error> needs {std.sys.Fs}{
+    if query_path.len()==0||query_path.len()>2048{return .Err(.NotificationMalformed)}
+    let .Ok(f)=try std.sys.Fs.read_regular_bounded_nofollow(query_path,QUERY_FILE_MAX) else{return .Err(.NotificationMalformed)}
+    let raw=f.view_of();if raw.len()==0{return .Err(.NotificationMalformed)}
+    let end=raw.len();if raw[end-1]==10{end-=1}
+    if end==0||end>=QUERY_FILE_MAX{return .Err(.NotificationMalformed)}
+    let b=raw[0..end];let p=inspect_query(b,addresses)?
+    // Exact original query recomputes the verified receipt from BOTH sealed
+    // roots, then computes after-state balances again. Raw equality rejects
+    // any rehashed valid wire forgery and any normalized/extra JSON field.
+    let expected=query_export_file(receipt_path,old,now,addresses)?
+    if b!=std.bytes.of_str(expected){return .Err(.NotificationProvenance)}
+    .Ok("{\"mode\":\"historical-notification-receipt-query-verification\",\"receiptSha256\":\"${p.receipt_digest}\",\"rpcPayloadSha256\":\"${p.payload_digest}\",\"entryCount\":${p.count},\"canonicalQueryEnvelopeVerified\":true,\"canonicalTypedResponseRoundtripped\":true,\"exactSealedArchiveProvenanceVerified\":true,\"exactReceiptBindingVerified\":true,\"originalRequestOrderVerified\":true,\"historicalOnly\":true,\"currentAuthority\":false,\"liveBalanceAvailable\":false,\"actualRpcExchange\":false,\"subscriptionEstablished\":false,\"notificationsApplied\":false,\"ownershipVerified\":false,\"persistentWrites\":false}")
+}

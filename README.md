@@ -10,6 +10,16 @@ Coding agents: start with [ARCHITECT.json](ARCHITECT.json) and [AGENTS.md](AGENT
 
 ## Latest development checkpoint
 
+### Owner-integration wave 8
+
+- [Cold archival status RPC](blood-port/archive-dynamic-locator-cold-status-rpc/README.md): actual 20 isolated native HTTP/2 connections, original scoped sink/blue and typed current refusals, six pre-listen invalid-state refusals; exact persisted high/inverse scope6 and candidate copies unchanged.
+- [Qualified index RPC wire](blood-port/receipt-qualified-index-rpc/README.md): 50 actual local native calls, 35 exact official protobuf replies, nine original blocks and 18 transactions, stale equal-root scoped identities and current requests denied.
+- [Genuine cold sibling rollback](blood-port/archive-cold-sibling-rollback/README.md) and [canonical reapply](blood-port/archive-cold-chain-reapply/README.md): authentic source/body/versioned rows, canonical 660 rollback to657 and separate fresh reapply, exact original images; sibling661 not eligible for canonical writes.
+- [Full header/compact coherence](blood-port/archive-full-compact-coherence/README.md) and [paired historical parent relations](blood-port/archive-paired-parent-relations/README.md): original header hashes and exact physical keys/lineage, explicit incomplete-parent refusal; retained generation and actual process-crash checks. Not full original compressed storage or serde/RocksDB parity.
+- [Native typed receipt-gated wallet query](blood-port/native-wallet-notification-query/README.md) and [query consumer](blood-port/native-wallet-query-consumer/README.md): exact original historical indexed balances and official protobuf bytes; valid rehashed wrong amount refused by exact source provenance. No live wallet, state write or signing.
+
+All development gates are independent source-scoped archival verification, not current admission or public synchronization.
+
 ### Owner-integration wave 7
 
 Ivy PR #119 was separately reviewed and merged: [actual native archived provider and requester in both protocol versions](blood-port/reviews/ivy-pr119/README.md).

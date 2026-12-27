@@ -1,0 +1,5 @@
+# Independent route-zero catchup codec verification
+
+The source-pinned trusted-body catchup review and codec reproduce against BLOOD-KASPA main `863236d8110552b1d7902f38f9a589c7f546bafb`. Re-ran the upstream audit, generated the 32-file stage from source, checked both frozen and newly generated stage manifests, and ran Blood 0.0.22 with verdict caching disabled. Check passed, lint found zero issues, all seven VM and all seven compiled native release tests executed and passed. The earlier package receipt correctly describes the original VM-only run; this review supplies the later native evidence.
+
+The seven-row request is unchanged across interruption and retry. Three pairs of original blocks share byte-identical body messages despite having different header IDs; positions map to independently checked local headers, not identities encoded by body messages. A genuine different-root body is refused. Neither the codec nor its tests clear a durable missing-data marker, run trusted body tasks, issue admission authority or synchronize with a peer.

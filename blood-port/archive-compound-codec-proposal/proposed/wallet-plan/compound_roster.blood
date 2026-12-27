@@ -1,0 +1,77 @@
+// Archive-only source stage roster binding. No transaction creation,
+// no provisional UTXO or accepted state mutation, no key/signing authority.
+// The later materializer must use existing ordered scheduling proof.
+namespace kaspa.wallet_plan
+pub const MAX_COMPOUND_ORIGINAL_KEYS:u64=8192
+pub const MAX_COMPOUND_ORIGINAL_GROUPS:u64=19
+pub struct ArchiveRelayGroup{pub keys:Vec<kaspa.utxo_availability.Key>}
+pub struct CompoundArchiveRoster{
+    priv row:u64,priv root:Vec<u8>,priv block_id:[u8;32],
+    priv groups:Vec<Vec<kaspa.utxostate.Record>>,priv count:u64,priv total:u64
+}
+pub fn compound_roster_count(r:CompoundArchiveRoster)->u64{r.count}
+pub fn compound_roster_total(r:CompoundArchiveRoster)->u64{r.total}
+pub fn compound_roster_group_count(r:CompoundArchiveRoster)->u64{r.groups.len()}
+pub fn compound_roster_row(r:CompoundArchiveRoster)->u64{r.row}
+pub fn compound_roster_root(r:CompoundArchiveRoster)->Vec<u8>{r.root.clone()}
+priv fn compound_key_bytes(k:kaspa.utxo_availability.Key)->Vec<u8>{
+    let v:Vec<u8>=[];v.push_bytes(k.id);v.push_u32_le(k.index);move v
+}
+priv fn validate_compound_key_groups(groups:[ArchiveRelayGroup])->Result<u64,Error>{
+    if groups.len()==0||groups.len()>MAX_COMPOUND_ORIGINAL_GROUPS{return .Err(.Bounds)}
+    let all:Vec<kaspa.txlab.RelaySourceOutpoint>=[];let counts:Vec<u64>=[]
+    // Bounded conversion into the shared codec-level source shape guard.
+    // Validate counts before allocation; the shared guard checks the exact
+    // original partition and global outpoint identity across every group.
+    for g in groups{
+        if g.keys.len()==0||g.keys.len()>kaspa.txlab.MAX_ARCHIVE_RELAY_INPUTS||
+            g.keys.len()>MAX_COMPOUND_ORIGINAL_KEYS-all.len(){return .Err(.Bounds)}
+        counts.push(g.keys.len())
+        for k in g.keys{all.push(kaspa.txlab.RelaySourceOutpoint{id:k.id,index:k.index})}
+    }
+    match kaspa.txlab.archive_relay_source_group_shape(all,counts){
+        .Ok(n)=>.Ok(n),.Err(.Bounds)=>.Err(.Bounds),.Err(.Duplicate)=>.Err(.DuplicatePriority)
+    }
+}
+priv fn same_compound_record(a:kaspa.utxostate.Record,b:kaspa.utxostate.Record)->bool{
+    a.tx_id==b.tx_id&&a.index==b.index&&a.amount==b.amount&&
+    a.script_version==b.script_version&&a.script==b.script&&
+    a.daa_score==b.daa_score&&a.coinbase==b.coinbase&&a.covenant_id==b.covenant_id
+}
+pub fn bind_archive_compound_roster(e:Eligible,b:kaspa.historical_indexed.Bound,
+    s:kaspa.utxo_availability.FullState,groups:[ArchiveRelayGroup])->Result<CompoundArchiveRoster,Error>{
+    if !same_root(b,s)||e.row!=kaspa.historical_indexed.at(b)||
+       e.root!=kaspa.historical_indexed.root(b)||e.block_id!=kaspa.historical_indexed.block_id(b){return .Err(.WrongAnchor)}
+    let count=validate_compound_key_groups(groups)?
+    let eligible:std.BTreeMap<Vec<u8>,kaspa.utxostate.Record>=std.BTreeMap.new()
+    for r in e.eligible{
+        let k=key_bytes(r)
+        if eligible.contains(k){return .Err(.WrongAnchor)}
+        eligible.insert(move k,r.clone())
+    }
+    let result:Vec<Vec<kaspa.utxostate.Record>>=[];let total:u64=0
+    // Keep existing prove_available cap128. Ordered chunks all bind the
+    // same actual archive root and global key set; no caller-fed UTXOs.
+    for g in groups{
+        let rows:Vec<kaspa.utxostate.Record>=[];let at:u64=0
+        while at<g.keys.len(){
+            let end=if g.keys.len()-at>kaspa.utxo_availability.MAX_INPUTS{at+kaspa.utxo_availability.MAX_INPUTS}else{g.keys.len()}
+            let .Ok(p)=kaspa.utxo_availability.prove_available(s,g.keys[at..end]) else{return .Err(.IneligiblePriority)}
+            if !p.fixture_authenticated||p.live_admission_allowed||p.scope!=kaspa.utxo_availability.Scope.ArchiveFixtureRoot||
+               p.row!=e.row||p.root!=e.root||p.inputs.len()!=end-at{return .Err(.WrongAnchor)}
+            for i in 0..p.inputs.len(){
+                let expected=g.keys[at+i];let row=p.inputs[i]
+                let .Some(w)=eligible.get_cloned(compound_key_bytes(expected)) else{return .Err(.IneligiblePriority)}
+                if key(row)!=.Some(expected)||!same_compound_record(row,w){return .Err(.WrongAnchor)}
+                // Explicit narrower Schnorr source-only subset; e.eligible
+                // already required actual wallet and archive maturity.
+                if row.script_version!=0||row.script.len()!=34||row.script[0]!=32||row.script[33]!=172||row.covenant_id.is_some(){return .Err(.UnsupportedScript)}
+                if row.amount==0||row.amount>kaspa.mass.max_sompi()-total{return .Err(.Amount)}
+                total+=row.amount;rows.push(row.clone())
+            };at=end
+        }
+        result.push(move rows)
+    }
+    .Ok(CompoundArchiveRoster{row:e.row,root:e.root.clone(),block_id:e.block_id,
+       groups:move result,count:count,total:total})
+}

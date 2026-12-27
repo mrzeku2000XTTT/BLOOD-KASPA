@@ -1,0 +1,124 @@
+// Pure private scheduling gate on the exact sealed original roster.
+// This creates no transaction object, outpoint, provisional UTXO,
+// accepted state, external command, key or signing authority.
+namespace kaspa.wallet_plan
+
+// The bounded original sweep is at most 19 stage-zero groups of 446
+// among 8192 original inputs; their numeric outputs fit ONE final group.
+priv const MAX_ARCHIVE_BOUND_SWEEP_STAGES:u64=2
+priv const MAX_ARCHIVE_BOUND_SWEEP_STEPS:u64=20
+@derive(Copy,Eq)
+priv enum ArchiveCompoundScheduleError{
+    WrongAnchor,SourceOrder,Schedule(kaspa.wallet_relay_stage.Error),Mismatch
+}
+priv struct ArchiveCompoundSweepPlan{
+    priv roster:CompoundArchiveRoster,
+    priv schedule:kaspa.wallet_relay_stage.Schedule,
+    priv rate:u64,priv fee_ceiling:u64
+}
+priv enum ArchiveCompoundSweepOutcome{
+    NoTransaction(kaspa.wallet_relay_stage.NoOp,u64),
+    Complete(ArchiveCompoundSweepPlan)
+}
+// Recheck the private original-only order commitment before the numeric
+// scheduler sees ANY amounts. Equal-value key substitutions/reordering
+// are not interchangeable. No caller-facing amount-only entrypoint.
+priv fn compound_schedule_values(r:CompoundArchiveRoster)->Result<Vec<u64>,ArchiveCompoundScheduleError>{
+    if r.count==0||r.count>MAX_COMPOUND_ORIGINAL_KEYS||r.groups.len()==0||
+       r.groups.len()>MAX_COMPOUND_ORIGINAL_GROUPS||r.order_audit.len()!=32{
+        return .Err(.SourceOrder)
+    }
+    let groups:Vec<ArchiveRelayGroup>=[];let values:Vec<u64>=[];let bytes:Vec<u8>=[];let total:u64=0
+    for group in r.groups{
+        if group.len()==0||group.len()>kaspa.txlab.MAX_ARCHIVE_RELAY_INPUTS||
+           group.len()>MAX_COMPOUND_ORIGINAL_KEYS-values.len(){return .Err(.SourceOrder)}
+        let keys:Vec<kaspa.utxo_availability.Key>=[]
+        for row in group{
+            let .Some(k)=key(row) else{return .Err(.SourceOrder)}
+            if row.amount==0||row.amount>kaspa.mass.max_sompi()-total||
+               !append_compound_order_record(mut bytes,row){return .Err(.SourceOrder)}
+            total+=row.amount;values.push(row.amount);keys.push(k)
+        }
+        groups.push(ArchiveRelayGroup{keys:move keys})
+    }
+    let .Ok(count)=validate_compound_key_groups(groups) else{return .Err(.SourceOrder)}
+    if count!=r.count||count!=values.len()||total!=r.total||bytes.len()!=98*count||
+       std.crypto.sha256(bytes)!=r.order_audit{return .Err(.SourceOrder)}
+    .Ok(move values)
+}
+// The trusted pure scheduler alone computes original standard SDK
+// mass/fees/relay surplus. This separate private geometric check binds
+// the returned numerical schedule to exact roster group boundaries,
+// verifies conservation and the caller's cap, and refuses any reordered,
+// skipped, duplicated or incomplete stage. No historical serialized
+// storage mass or provisional output records are created here.
+priv fn compound_schedule_matches(r:CompoundArchiveRoster,
+    schedule:kaspa.wallet_relay_stage.Schedule,cap:u64)->bool{
+    // This validator accepts no detached numeric vector, even internally.
+    // Re-derive it from the same opaque ordered original roster.
+    let .Ok(values)=compound_schedule_values(r) else{return false}
+    let expected_stages=if r.groups.len()==1{1u64}else{2u64}
+    if values.len()!=r.count||schedule.original_input_count!=r.count||
+       schedule.original_input_value!=r.total||schedule.stages!=expected_stages||
+       schedule.stages>MAX_ARCHIVE_BOUND_SWEEP_STAGES||
+       schedule.transactions.len()==0||schedule.transactions.len()>MAX_ARCHIVE_BOUND_SWEEP_STEPS||
+       cap>kaspa.mass.max_sompi(){return false}
+    let stream=move values;let pos:u64=0;let fees:u64=0;let masses:u64=0
+    for stage in 0..schedule.stages{
+        let cursor:u64=0;let produced_amounts:Vec<u64>=[]
+        let final_stage=stage+1==schedule.stages
+        while pos<schedule.transactions.len()&&schedule.transactions[pos].stage==stage{
+            let t=schedule.transactions[pos]
+            if cursor>stream.len()||t.first!=cursor||t.count==0||
+               t.count>kaspa.txlab.MAX_ARCHIVE_RELAY_INPUTS||t.count>stream.len()-cursor{return false}
+            if stage==0&&(pos>=r.groups.len()||t.count!=r.groups[pos].len()){return false}
+            let last=cursor+t.count==stream.len()
+            let kind=if final_stage{kaspa.wallet_relay_stage.Kind.Final}else if last{kaspa.wallet_relay_stage.Kind.Edge}else{kaspa.wallet_relay_stage.Kind.Node}
+            if t.kind!=kind||(final_stage&&!last)||(!final_stage&&!last&&t.count!=kaspa.txlab.MAX_ARCHIVE_RELAY_INPUTS){return false}
+            let sum:u64=0
+            for value in stream[cursor..cursor+t.count]{
+                if value==0||value>kaspa.mass.max_sompi()-sum{return false}
+                sum+=value
+            }
+            // Current archive scope is Devnet: surcharge zero; no user
+            // supplied network profile, no duplicated original fee algorithm.
+            let .Ok(non)=kaspa.wallet_relay_stage.noncontextual_mass(t.count) else{return false}
+            let standard=if t.contextual_storage>non{t.contextual_storage}else{non}
+            if t.input_value!=sum||t.fee>=sum||t.output_value!=sum-t.fee||
+               t.fee>cap-fees||t.standard_mass>kaspa.wallet_relay_stage.MAX_STANDARD_MASS||
+               t.noncontextual_mass!=non||t.relay_mass!=non||t.standard_mass!=standard{return false}
+            fees+=t.fee;masses+=t.standard_mass
+            // Only numeric amounts for the next pure sweep-stage check.
+            // Never a UTXO Record, outpoint, ID or availability proof.
+            produced_amounts.push(t.output_value)
+            cursor+=t.count;pos+=1
+        }
+        if cursor!=stream.len()||produced_amounts.len()==0||
+           (stage==0&&pos!=r.groups.len())||
+           (!final_stage&&produced_amounts.len()<2)||
+           (final_stage&&produced_amounts.len()!=1){return false}
+        stream=move produced_amounts
+    }
+    pos==schedule.transactions.len()&&stream.len()==1&&
+       fees==schedule.aggregate_fee&&masses==schedule.aggregate_mass&&
+       fees<=r.total&&stream[0]==r.total-fees&&
+       schedule.final_output==stream[0]
+}
+priv fn bind_archive_compound_sweep(roster:CompoundArchiveRoster,b:kaspa.historical_indexed.Bound,
+    s:kaspa.utxo_availability.FullState,rate:u64,cap:u64)->Result<ArchiveCompoundSweepOutcome,ArchiveCompoundScheduleError>{
+    if !kaspa.utxo_availability.matches_archive_bound(b,s)||
+       roster.row!=kaspa.historical_indexed.at(b)||
+       roster.root!=kaspa.historical_indexed.root(b)||
+       roster.block_id!=kaspa.historical_indexed.block_id(b){return .Err(.WrongAnchor)}
+    let values=compound_schedule_values(roster)?
+    let result=kaspa.wallet_relay_stage.plan_relay_sweep(values,.Devnet,rate,cap)
+    if result is .Err(e){return .Err(.Schedule(e))}
+    let .Ok(outcome)=result else{return .Err(.Mismatch)}
+    match outcome{
+        .NoTransaction(reason,estimate)=>.Ok(.NoTransaction(reason,estimate)),
+        .Complete(schedule)=>{
+            if !compound_schedule_matches(roster,schedule,cap){return .Err(.Mismatch)}
+            .Ok(.Complete(ArchiveCompoundSweepPlan{roster:roster.clone(),schedule:move schedule,rate:rate,fee_ceiling:cap}))
+        }
+    }
+}

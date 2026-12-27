@@ -1,0 +1,100 @@
+// Local scoped dispatcher in existing RPC parity owner. The original current
+// dispatcher and Reply type remain unchanged; archival route is separate.
+namespace kaspa.rpc_parity
+priv const CURRENT_RPC_PATH:str="/protowire.RPC/MessageStream"
+priv const ARCHIVE_RPC_PREFIX:str="/blood.archive.v1.ChainArchive/MessageStream_"
+pub const LOCAL_RPC_STREAM_LIMIT:u64=65536+80
+pub enum ScopeRoute {Current,Archive(Vec<u8>)}
+priv fn path_nibble(b:u8)->Option<u8>{
+ if b>=48&&b<=57{return .Some(b-48)}
+ if b>=97&&b<=102{return .Some(b-87)}
+ .None
+}
+pub fn scope_route(path:str)->Option<ScopeRoute>{
+ if path==CURRENT_RPC_PATH{return .Some(.Current)}
+ let p=std.bytes.of_str(path);let prefix=std.bytes.of_str(ARCHIVE_RPC_PREFIX)
+ if p.len()!=prefix.len()+64||p[0..prefix.len()]!=prefix{return .None}
+ let h:Vec<u8>=[];let off=prefix.len()
+ for i in 0..32{
+    let .Some(a)=path_nibble(p[off+i*2]) else{return .None}
+    let .Some(b)=path_nibble(p[off+i*2+1]) else{return .None}
+    h.push(a*16+b)
+ }
+ .Some(.Archive(move h))
+}
+// Use the established canonical parser for explicit fixture pin commands.
+pub fn archive_route_for_pin(pin:str)->Option<ScopeRoute>{
+ if pin.len()!=64{return .None}
+ let p=std.text.Builder.new();p.push_str(ARCHIVE_RPC_PREFIX);p.push_str(pin)
+ scope_route(p.finish())
+}
+priv fn dispatch_scoped_owner(a:Option<Adapter>,route:ScopeRoute,arch:Option<kaspa.archiveindex.ReadSession>,
+ cat:str,checkpoint:str,wal:str,wire:[u8])->kaspa.rpc_lab.Reply needs {std.sys.Fs}{
+ // Current TN10 requests always use the existing verified genesis adapter
+ // even if an archived session happens to be present. No fallback.
+ if route is .Current{
+    let .Some(current)=a else{return .Unsupported}
+    return dispatch(current,wire)
+ }
+ let .Archive(expected)=route else{return .Unsupported}
+ let .Some(s)=arch else{return .Unsupported}
+ if kaspa.archiveindex.read_identity(s).pin!=expected{return .Unsupported}
+ let .Some(_)=request(wire) else{return .Malformed}
+ let r=kaspa.archiveindex.project_archive_rpc(cat,checkpoint,wal,s,wire)
+ if r is .Err(.Stale)||r is .Err(.Unsupported){return .Unsupported}
+ let .Ok(out)=r else{return .Malformed}
+ // Keep the actual node's existing RPC per-message ceiling.
+ if out.len()>MAX_MESSAGE{return .Malformed}
+ .Message(move out)
+}
+// Prior public method signature and behavior unchanged.
+pub fn dispatch_scoped(a:Adapter,route:ScopeRoute,arch:Option<kaspa.archiveindex.ReadSession>,
+ cat:str,checkpoint:str,wal:str,wire:[u8])->kaspa.rpc_lab.Reply needs {std.sys.Fs}{
+ dispatch_scoped_owner(.Some(a),route,arch,cat,checkpoint,wal,wire)
+}
+// Bounded private *local* gRPC record stream, no HTTP/2/network. Parse all
+// exact messages through the existing dispatcher and buffer before emitting
+// any response. A late malformed/unsupported request cannot leak partial
+// archived output or perform a write. This is a testable local process
+// envelope consumer, not a new live transport.
+priv fn dispatch_record_batch_owner(a:Option<Adapter>,route:ScopeRoute,arch:Option<kaspa.archiveindex.ReadSession>,
+ cat:str,checkpoint:str,wal:str,records:[u8])->kaspa.rpc_lab.Reply needs {std.sys.Fs}{
+ if records.len()==0||records.len()>LOCAL_RPC_STREAM_LIMIT{return .Malformed}
+ let at:u64=0;let seen:Vec<u64>=[];let out:Vec<u8>=[]
+ while at<records.len(){
+    if seen.len()>=MAX_CALLS{return .Malformed}
+    let .Complete(n)=kaspa.grpc_record.inspect_record(records,at,MAX_MESSAGE) else{return .Malformed}
+    let .Some(raw)=kaspa.grpc_record.deframe_exact(records[at..at+n],MAX_MESSAGE) else{return .Malformed}
+    at+=n
+    let .Some(req)=request(raw) else{return .Malformed}
+    for id in seen{if id==req.id{return .Malformed}}
+    seen.push(req.id)
+    let reply=dispatch_scoped_owner(a,route,arch,cat,checkpoint,wal,raw)
+    if reply is .Malformed{return .Malformed}
+    if reply is .Unsupported{return .Unsupported}
+    let .Message(bytes)=reply else{return .Malformed}
+    let .Some(frame)=kaspa.grpc_record.frame_message(bytes,MAX_MESSAGE) else{return .Malformed}
+    if frame.len()>LOCAL_RPC_STREAM_LIMIT-out.len(){return .Malformed}
+    for b in frame{out.push(b)}
+ }
+ // A prepared full archive batch must still be current at the exact scoped
+ // read identity immediately before stdout. Nothing is emitted earlier.
+ if route is .Archive(_){
+    let .Some(s)=arch else{return .Unsupported}
+    if kaspa.archiveindex.read_still_active(cat,checkpoint,wal,s).is_err(){return .Unsupported}
+ }
+ .Message(move out)
+}
+// Prior wrapper retains exact behavior; same private frame loop.
+pub fn dispatch_record_batch(a:Adapter,route:ScopeRoute,arch:Option<kaspa.archiveindex.ReadSession>,
+ cat:str,checkpoint:str,wal:str,records:[u8])->kaspa.rpc_lab.Reply needs {std.sys.Fs}{
+ dispatch_record_batch_owner(.Some(a),route,arch,cat,checkpoint,wal,records)
+}
+// New archive-only front never constructs a current lab Adapter. Route must
+// be explicitly archive; existing sealed session pin and final cold check
+// still guard each reply and the entire prepared bounded record batch.
+pub fn dispatch_archive_record_batch(route:ScopeRoute,s:kaspa.archiveindex.ReadSession,
+ cat:str,checkpoint:str,wal:str,records:[u8])->kaspa.rpc_lab.Reply needs {std.sys.Fs}{
+ if !(route is .Archive(_)){return .Unsupported}
+ dispatch_record_batch_owner(.None,route,.Some(s),cat,checkpoint,wal,records)
+}

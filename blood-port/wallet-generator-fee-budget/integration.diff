@@ -1,0 +1,172 @@
+--- a/blood-port/wallet-watch-unsigned/package.blood
++++ b/blood-port/wallet-watch-unsigned/package.blood
+@@ -1,5 +1,5 @@
+ Package{name:"kaspa_wallet_watch_unsigned",entry:"kaspa.wallet_plan.main",src:".",caps:[.Fs,.Env,.Stdio],test_caps:[],
+- deps:[Dep{name:"kaspa_wallet_readonly_context"},Dep{name:"kaspa_wallet_readonly_cli",caps:[.Fs]},
++ deps:[Dep{name:"kaspa_wallet_versioned_mass_estimate"},Dep{name:"kaspa_wallet_sdk_iterator"},Dep{name:"kaspa_wallet_readonly_context"},Dep{name:"kaspa_wallet_readonly_cli",caps:[.Fs]},
+  Dep{name:"kaspa_address"},Dep{name:"kaspa_utxo_state"},Dep{name:"kaspa_historical_indexed_state_replay"},
+  Dep{name:"kaspa_archive_indexed_persistent_state",caps:[.Fs]},Dep{name:"kaspa_utxo_availability_evidence"},
+  Dep{name:"kaspa_rpc_transaction_admission"},Dep{name:"kaspa_txcodec"},Dep{name:"kaspa_mempool_validation"},
+--- a/blood-port/wallet-watch-unsigned/selection.blood
++++ b/blood-port/wallet-watch-unsigned/selection.blood
+@@ -18,7 +18,7 @@
+ pub struct Estimate{estimated_size:u64,compute:u64,transient:u64,min_relay_fee:u64,archive_storage:u64,sdk_storage:u64}
+ pub struct Plan{
+     priv eligible:Eligible,priv selected:Vec<kaspa.utxostate.Record>,priv draft:kaspa.rpc_transaction_admission.Draft,
+-    priv estimate:Estimate,priv total:u64,priv amount:u64,priv fee:u64,priv change:u64
++    priv estimate:Estimate,priv budget:FeeQuote,priv rate:u64,priv total:u64,priv amount:u64,priv fee:u64,priv change:u64
+ }
+ pub fn candidate_count(e:Eligible)->u64{e.eligible.len()}
+ pub fn candidate_total(e:Eligible)->u64{e.total}
+@@ -92,44 +92,46 @@
+ pub fn estimate_v0(input_amounts:[u64],input_script_lengths:[u64],output_amounts:[u64],output_script_lengths:[u64])->Result<Estimate,Error>{
+     if input_amounts.len()==0||input_amounts.len()>128||input_amounts.len()!=input_script_lengths.len()||
+        output_amounts.len()==0||output_amounts.len()>2||output_amounts.len()!=output_script_lengths.len(){return .Err(.Bounds)}
+-    let size:u64=94+118*input_amounts.len();let spk:u64=0
+     let ins:Vec<kaspa.mass.Cell>=[];let outs:Vec<kaspa.mass.Cell>=[]
++    let sdk_ins:Vec<kaspa.wallet_mass_estimate.Input>=[];let sdk_outs:Vec<kaspa.wallet_mass_estimate.Output>=[]
+     for j in 0..input_amounts.len(){
+         if input_script_lengths[j]!=34{return .Err(.UnsupportedScript)}
+         ins.push(kaspa.mass.Cell{amount:input_amounts[j],plurality:1})
++        sdk_ins.push(kaspa.wallet_mass_estimate.Input{witness_bytes:0,commitment:.Sigops(1),amount:input_amounts[j],prior_script_bytes:34,covenant:false})
+     }
+     for j in 0..output_amounts.len(){
+         let n=output_script_lengths[j]
+         if n!=34&&n!=35{return .Err(.UnsupportedScript)}
+-        size+=18+n;spk+=2+n;let .Some(k)=kaspa.mass.plurality(n,false) else{return .Err(.Amount)}
++        let .Some(k)=kaspa.mass.plurality(n,false) else{return .Err(.Amount)}
+         outs.push(kaspa.mass.Cell{amount:output_amounts[j],plurality:k})
++        sdk_outs.push(kaspa.wallet_mass_estimate.Output{value:output_amounts[j],script_bytes:n,covenant:false})
+     }
+-    let compute=size+spk*10+1000*input_amounts.len();let transient=4*size
+-    let min=kaspa.mempool_validation.minimum_fee(kaspa.mempool_validation.fee_mass(compute,transient),100000)
++    let .Ok(sdk)=kaspa.wallet_mass_estimate.estimate(0,sdk_ins,sdk_outs,0,1,0) else{return .Err(.Amount)}
+     let .Some(historical)=kaspa.mass.calculate(false,ins,outs,10000) else{return .Err(.Amount)}
+-    let .Some(current)=kaspa.mass.calculate(false,ins,outs,kaspa.mass.storage_param()) else{return .Err(.Amount)}
+-    .Ok(Estimate{estimated_size:size,compute:compute,transient:transient,min_relay_fee:min,archive_storage:historical,sdk_storage:current})
++    .Ok(Estimate{estimated_size:sdk.full.estimated_bytes,compute:sdk.full.compute,transient:sdk.full.transient,
++        min_relay_fee:sdk.min_relay_heuristic,archive_storage:historical,sdk_storage:sdk.storage_exact})
+ }
+-priv fn order_candidates(e:Eligible,p:Payment)->Result<Vec<kaspa.utxostate.Record>,Error>{
++priv fn candidate_intake(e:Eligible,p:Payment)->Result<kaspa.wallet_iterator.Intake,Error>{
+     if p.priority.len()>p.max_inputs{return .Err(.SelectionLimit)}
+-    let out:Vec<kaspa.utxostate.Record>=[];let seen:std.BTreeMap<Vec<u8>,bool>=std.BTreeMap.new()
++    let preferred:Vec<kaspa.utxostate.Record>=[];let seen:std.BTreeMap<Vec<u8>,bool>=std.BTreeMap.new()
+     let sorted=e.eligible.clone()
+     if p.order==Order.LargestFirst{sorted.sort_by(desc)}
+-    // Exact explicit priorities first; SDK source iterator filters already
+-    // consumed priority entries. Never trust caller supplied UTXO values.
+     for k in p.priority{
+         let found=for r in sorted{
+             if key(r)==.Some(k){
+                 let b=key_bytes(r)
+                 if seen.contains(b){return .Err(.DuplicatePriority)}
+-                seen.insert(move b,true);out.push(r.clone());break true
++                seen.insert(move b,true);preferred.push(r.clone());break true
+             }
+         }else{false};if !found{return .Err(.IneligiblePriority)}
+     }
+-    for r in sorted{if !seen.contains(key_bytes(r)){out.push(r.clone())}}
+-    .Ok(move out)
++    .Ok(kaspa.wallet_iterator.intake(sorted,preferred))
+ }
+ pub fn select_unsigned(e:Eligible,b:kaspa.historical_indexed.Bound,s:kaspa.utxo_availability.FullState,p:Payment)->Result<Plan,Error>{
++    select_unsigned_with_budget(e,b,s,p,FeeBudget{sompi_per_mass:0,priority_sompi:0})
++}
++pub fn select_unsigned_with_budget(e:Eligible,b:kaspa.historical_indexed.Bound,s:kaspa.utxo_availability.FullState,p:Payment,budget:FeeBudget)->Result<Plan,Error>{
++    if !valid_budget(budget)||budget.priority_sompi>p.explicit_fee{return .Err(.FeeCap)}
+     if !same_root(b,s)||e.row!=kaspa.historical_indexed.at(b)||e.root!=kaspa.historical_indexed.root(b)||e.block_id!=kaspa.historical_indexed.block_id(b){return .Err(.WrongAnchor)}
+     if p.max_inputs==0||p.max_inputs>128{return .Err(.Bounds)}
+     if p.amount==0||p.amount>kaspa.mass.max_sompi()||p.explicit_fee==0||p.explicit_fee>p.fee_ceiling{return .Err(.FeeCap)}
+@@ -142,11 +144,11 @@
+     let .Ok(dest)=kaspa.wallet_readonly.script_for_address(.Devnet,p.recipient) else{return .Err(.InvalidAddress)}
+     let .Ok(change_script)=kaspa.wallet_readonly.script_for_address(.Devnet,p.change_address) else{return .Err(.InvalidAddress)}
+     if sdk_output_dust(p.amount,dest.script.len())?{return .Err(.DustOutput)}
+-    let ordered=order_candidates(e,p)?
++    let ordered=candidate_intake(e,p)?
+     let chosen:Vec<kaspa.utxostate.Record>=[];let keys:Vec<kaspa.utxo_availability.Key>=[]
+     let amounts:Vec<u64>=[];let scripts:Vec<u64>=[];let sum:u64=0
+-    for r in ordered{
+-        if chosen.len()>=p.max_inputs{break}
++    while chosen.len()<p.max_inputs{
++        let .Some(r)=kaspa.wallet_iterator.poll(mut ordered) else{break}
+         if r.amount>kaspa.mass.max_sompi()-sum{return .Err(.Amount)}
+         sum+=r.amount;chosen.push(r.clone())
+         let .Some(k)=key(r) else{return .Err(.Encoding)}
+@@ -159,7 +161,9 @@
+         let oa:Vec<u64>=[p.amount];let ol:Vec<u64>=[dest.script.len()]
+         if change>0{oa.push(change);ol.push(change_script.script.len())}
+         let est=estimate_v0(amounts,scripts,oa,ol)?
+-        if est.compute>500000||est.transient>1000000||est.archive_storage>500000||est.sdk_storage>500000||p.explicit_fee<est.min_relay_fee{continue}
++        if standard_mass(est)>500000||est.archive_storage>500000{continue}
++        let pricing=quote_fee(est,budget)?
++        if p.explicit_fee<pricing.total_floor{continue}
+         // Re-prove every chosen record in supplied actual root and check
+         // exact input order and values before building a new unsigned draft.
+         let .Ok(proof)=kaspa.utxo_availability.prove_available(s,keys) else{return .Err(.WrongAnchor)}
+@@ -179,7 +183,7 @@
+         if review.input_total!=sum||review.output_total!=sum-p.explicit_fee||review.fee!=p.explicit_fee||!review.storage_mass_matches||
+            !review.coinbase_maturity_verified||!review.sequence_finalized||review.signatures_verified||review.live_admission_allowed||
+            kaspa.rpc_transaction_admission.review(d).witness!=kaspa.rpc_transaction_admission.WitnessState.Unsigned{return .Err(.Review)}
+-        return .Ok(Plan{eligible:e.clone(),selected:move chosen,draft:move d,estimate:est,total:sum,amount:p.amount,fee:p.explicit_fee,change:change})
++        return .Ok(Plan{eligible:e.clone(),selected:move chosen,draft:move d,estimate:est,budget:pricing,rate:budget.sompi_per_mass,total:sum,amount:p.amount,fee:p.explicit_fee,change:change})
+     }
+     if sum<need{return .Err(.SelectionLimit)};.Err(.NoFeasiblePrefix)
+ }
+--- a/blood-port/wallet-watch-unsigned/entry.blood
++++ b/blood-port/wallet-watch-unsigned/entry.blood
+@@ -36,8 +36,8 @@
+         list="${list}{\"txid\":${jhex(a.tx_id)},\"index\":${a.index},\"amountSompi\":\"${a.amount}\",\"acceptingDaa\":${a.daa_score},\"coinbase\":${if a.coinbase{"true"}else{"false"}}}"
+     }
+     list="${list}]"
+-    let e=p.eligible
+-    .Ok("{\"mode\":\"public-archive-watch-only-unsigned\",\"network\":\"devnet-reference\",\"row\":${e.row},\"root\":${jhex(e.root)},\"blockId\":${jhex(e.block_id)},\"walletMatureSompi\":\"${candidate_balance(e).mature}\",\"eligibleSompi\":\"${candidate_total(e)}\",\"eligibleCount\":${candidate_count(e)},\"excludedImmature\":${e.immature},\"excludedUnsupported\":${e.unsupported},\"selectedInputs\":${list},\"inputSompi\":\"${p.total}\",\"recipientSompi\":\"${p.amount}\",\"feeSompi\":\"${p.fee}\",\"changeSompi\":\"${p.change}\",\"estimatedSignedBytes\":${s.estimated_size},\"estimatedComputeMass\":${s.compute},\"estimatedTransientMass\":${s.transient},\"sdkMinRelayHeuristicSompi\":\"${s.min_relay_fee}\",\"historicalStorageMass\":${s.archive_storage},\"sdkStorageMassDiagnostic\":${s.sdk_storage},\"unsignedTransactionId\":${jhex(r.id)},\"unsignedFullHash\":${jhex(r.full_hash)},\"canonicalUnsignedHex\":${jhex(canonical)},\"rpcUnsignedProjectionHex\":${jhex(wire)},\"signaturesVerified\":false,\"ownershipVerified\":false,\"liveAdmissionAllowed\":false}")
++    let e=p.eligible;let b=p.budget
++    .Ok("{\"mode\":\"public-archive-watch-only-unsigned\",\"network\":\"devnet-reference\",\"row\":${e.row},\"root\":${jhex(e.root)},\"blockId\":${jhex(e.block_id)},\"walletMatureSompi\":\"${candidate_balance(e).mature}\",\"eligibleSompi\":\"${candidate_total(e)}\",\"eligibleCount\":${candidate_count(e)},\"excludedImmature\":${e.immature},\"excludedUnsupported\":${e.unsupported},\"selectedInputs\":${list},\"inputSompi\":\"${p.total}\",\"recipientSompi\":\"${p.amount}\",\"feeSompi\":\"${p.fee}\",\"changeSompi\":\"${p.change}\",\"estimatedSignedBytes\":${s.estimated_size},\"estimatedComputeMass\":${s.compute},\"estimatedTransientMass\":${s.transient},\"sdkMinRelayHeuristicSompi\":\"${s.min_relay_fee}\",\"feeBudget\":{\"standardMass\":${b.exact_standard_mass},\"rateSompiPerMass\":${p.rate},\"relayFloorSompi\":\"${b.relay_floor}\",\"rateFloorSompi\":\"${b.rate_floor}\",\"prioritySompi\":\"${b.priority_sompi}\",\"requiredFloorSompi\":\"${b.total_floor}\",\"liveFeeQuote\":false},\"historicalStorageMass\":${s.archive_storage},\"sdkStorageMassDiagnostic\":${s.sdk_storage},\"unsignedTransactionId\":${jhex(r.id)},\"unsignedFullHash\":${jhex(r.full_hash)},\"canonicalUnsignedHex\":${jhex(canonical)},\"rpcUnsignedProjectionHex\":${jhex(wire)},\"signaturesVerified\":false,\"ownershipVerified\":false,\"liveAdmissionAllowed\":false}")
+ }
+ priv fn number(s:str)->Option<u64>{
+     if s.len()==0||s.len()>20{return .None}
+@@ -75,7 +75,7 @@
+     let a:Vec<str>=[];for i in 0..80{let .Some(s)=std.sys.Env.arg(i) else{break};a.push(s)}
+     if std.sys.Env.arg(80).is_some(){return error(.Bounds)}
+     if a.len()==1&&a[0]=="--help"{
+-        return emit("blood-wallet-watch-unsigned: public fixture drafts only, no wallet keys/signing.\nwatch-create <network> [address ...]\nwatch-add <token> <address>\nwatch-remove <token> <address>\nwatch-show <token>\narchive-plan <existing-prefix> <4996|5000> <watch-token> <recipient> <watched-change> <amount-sompi> <fee-sompi> <fee-ceiling-sompi> <smallest|largest> <max-inputs> [txid:index ...]\ncurrent-plan <existing-tn10-prefix> <testnet-watch-token> (unavailable while unsynced)\nWatch list token is public, checksummed, immutable; no automatic files written.",0)
++        return emit("blood-wallet-watch-unsigned: public fixture drafts only, no wallet keys/signing.\nwatch-create <network> [address ...]\nwatch-add <token> <address>\nwatch-remove <token> <address>\nwatch-show <token>\narchive-plan <existing-prefix> <4996|5000> <watch-token> <recipient> <watched-change> <amount-sompi> <fee-sompi> <fee-ceiling-sompi> <smallest|largest> <max-inputs> [txid:index ...]\narchive-plan-budget <existing-prefix> <4996|5000> <watch-token> <recipient> <watched-change> <amount-sompi> <fixed-fee-sompi> <fee-ceiling-sompi> <smallest|largest> <max-inputs> <rate-sompi-per-mass> <priority-sompi> [txid:index ...]\ncurrent-plan <existing-tn10-prefix> <testnet-watch-token> (unavailable while unsynced)\nWatch list token is public, checksummed, immutable; no automatic files written.",0)
+     }
+     if a.len()>=2&&a[0]=="watch-create"{
+         let .Some(n)=kaspa.wallet_cli.parse_network(a[1]) else{return error(.WrongNetwork)}
+@@ -96,7 +96,7 @@
+         let current=current_refusal(a[1],w);if current is .Err(e){return error(e)}
+         let .Ok(j)=current else{return error(.UnavailableCurrent)};return emit(j,3)
+     }
+-    if a.len()>=11&&a[0]=="archive-plan"{
++    if (a.len()>=11&&a[0]=="archive-plan")||(a.len()>=13&&a[0]=="archive-plan-budget"){
+         let .Some(row)=number(a[2]) else{return error(.UnsupportedArchive)}
+         let r=from_token(a[3]);if r is .Err(e){return error(e)}
+         let .Ok(w)=r else{return error(.Encoding)}
+@@ -105,15 +105,23 @@
+         let .Some(ceiling)=number(a[8]) else{return error(.FeeCap)}
+         let order=if a[9]=="smallest"{Order.SmallestFirst}else if a[9]=="largest"{Order.LargestFirst}else{return error(.Bounds)}
+         let .Some(max)=number(a[10]) else{return error(.Bounds)}
++        let policy=FeeBudget{sompi_per_mass:0,priority_sompi:0}
++        let start:u64=11
++        if a[0]=="archive-plan-budget"{
++            let .Some(rate)=number(a[11]) else{return error(.FeeCap)}
++            let .Some(priority_fee)=number(a[12]) else{return error(.FeeCap)}
++            policy.sompi_per_mass=rate;policy.priority_sompi=priority_fee;start=13
++            if !valid_budget(policy)||policy.priority_sompi>fee{return error(.FeeCap)}
++        }
+         let priorities:Vec<kaspa.utxo_availability.Key>=[]
+-        for j in 11..a.len(){let .Some(k)=priority_key(a[j]) else{return error(.Encoding)};priorities.push(k)}
++        for j in start..a.len(){let .Some(k)=priority_key(a[j]) else{return error(.Encoding)};priorities.push(k)}
+         let p=Payment{recipient:a[4].clone(),change_address:a[5].clone(),amount:amount,explicit_fee:fee,fee_ceiling:ceiling,
+           order:order,max_inputs:max,priority:move priorities}
+         let x=rooted_archive(a[1],row);if x is .Err(e){return error(e)}
+         let .Ok(root)=x else{return error(.WrongAnchor)}
+         let z=candidates(root.bound,root.state,w);if z is .Err(e){return error(e)}
+         let .Ok(e)=z else{return error(.Review)}
+-        let y=select_unsigned(e,root.bound,root.state,p);if y is .Err(v){return error(v)}
++        let y=if a[0]=="archive-plan"{select_unsigned(e,root.bound,root.state,p)}else{select_unsigned_with_budget(e,root.bound,root.state,p,policy)};if y is .Err(v){return error(v)}
+         let .Ok(plan)=y else{return error(.Review)}
+         let .Ok(json)=plan_json(plan) else{return error(.Review)}
+         return emit(json,0)

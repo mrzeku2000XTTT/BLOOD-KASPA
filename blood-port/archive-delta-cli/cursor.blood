@@ -1,0 +1,64 @@
+// Offline archival query grammar. Cursor is a deterministic pagination
+// binding, not a MAC or a chain capability. The typed reader always
+// validates the actual immutable/active generation again.
+namespace kaspa.archive_delta_cli
+pub const MAX_LINE:u64=512
+pub const MAX_REQUESTS:u64=64
+pub struct QueryRequest{pub old_row:u64,pub new_row:u64,pub from:Vec<u8>,pub to:Vec<u8>,pub removing:bool,pub limit:u64,pub offset:u64}
+priv fn cp(a:[u8])->Vec<u8>{let v:Vec<u8>=[];v.push_bytes(a);move v}
+priv fn le(mut a:Vec<u8>,v:u64,n:u64){for i in 0..n{a.push(((v>>(8*i))&255).to_u8())}}
+priv fn number(a:[u8],p:u64,n:u64)->u64{let v:u64=0;for i in 0..n{v|=a[p+i].to_u64()<<(8*i)};v}
+pub fn hex(a:[u8])->str{let s=std.text.Builder.new();for b in a{s.push_hex(b.to_u64(),2,.Lower)};s.finish()}
+priv fn nib(b:u8)->Option<u8>{if b>=48&&b<=57{return .Some(b-48)};if b>=97&&b<=102{return .Some(b-87)};.None}
+priv fn unhex(a:[u8],n:u64)->Option<Vec<u8>>{if a.len()!=2*n{return .None};let out:Vec<u8>=[];for i in 0..n{out.push(nib(a[2*i])?*16+nib(a[2*i+1])?)};.Some(move out)}
+priv fn dec(a:[u8],max:u64)->Option<u64>{
+ if a.len()==0||a.len()>20||(a.len()>1&&a[0]==48){return .None}
+ let v:u64=0
+ for b in a{if b<48||b>57{return .None};let d=(b-48).to_u64();if d>max||v>(max-d)/10{return .None};v=v*10+d}
+ .Some(v)
+}
+priv fn prefix(r:QueryRequest,offset:u64)->Vec<u8>{
+ let v=cp(b"KBCDEL01");le(mut v,r.old_row,8);le(mut v,r.new_row,8)
+ v.push_bytes(r.from);v.push_bytes(r.to);v.push(if r.removing{1u8}else{0u8})
+ le(mut v,r.limit,2);le(mut v,offset,8);move v
+}
+pub fn cursor(r:QueryRequest,offset:u64)->Option<Vec<u8>>{
+ if r.from.len()!=32||r.to.len()!=32||r.limit==0||r.limit>128||offset==0||offset>5001||r.old_row<321||r.old_row>5000||r.new_row<321||r.new_row>5000{return .None}
+ let b=prefix(r,offset);let pin=std.crypto.sha256(b);b.push_bytes(pin);.Some(move b)
+}
+priv fn offset_for(r:QueryRequest,t:[u8])->Option<u64>{
+ if t==b"-"{return .Some(0)}
+ let a=unhex(t,131)?;let n=number(a,89+2,8)
+ // 8 magic, 8 +8 rows, 32+32 generations, one direction, two limit, eight offset, 32 checksum.
+ let exact=cursor(r,n)?;if a!=exact{return .None};.Some(n)
+}
+priv fn fields(raw:[u8])->Option<Vec<Vec<u8>>>{
+ if raw.len()==0||raw.len()>MAX_LINE{return .None}
+ let a:Vec<Vec<u8>>=[];let start:u64=0
+ for i in 0..raw.len(){
+  if raw[i]==32{if i==start||a.len()>=7{return .None};a.push(cp(raw[start..i]));start=i+1}
+  else if raw[i]<33||raw[i]>126{return .None}
+ }
+ if start==raw.len(){return .None};a.push(cp(raw[start..raw.len()]));if a.len()!=8{return .None};.Some(move a)
+}
+pub fn parse_line(raw:[u8])->Option<QueryRequest>{
+ let f=fields(raw)?;if f[0]!=b"archive-delta"{return .None}
+ let old=dec(f[1],5000)?;let new=dec(f[3],5000)?;if old<321||new<321{return .None}
+ let a=unhex(f[2],32)?;let b=unhex(f[4],32)?;if a==Vec.filled(32,0u8)||b==Vec.filled(32,0u8){return .None}
+ let remove=if f[5]==b"R"{true}else if f[5]==b"A"{false}else{return .None}
+ let n=dec(f[6],128)?;if n==0{return .None}
+ let r=QueryRequest{old_row:old,new_row:new,from:move a,to:move b,removing:remove,limit:n,offset:0}
+ r.offset=offset_for(r,f[7])?;.Some(move r)
+}
+pub fn parse_batch(raw:[u8])->Option<Vec<Option<QueryRequest>>>{
+ if raw.len()==0||raw.len()>(MAX_LINE+1)*MAX_REQUESTS||raw[raw.len()-1]!=10{return .None}
+ let out:Vec<Option<QueryRequest>>=[];let at:u64=0
+ for i in 0..raw.len(){if raw[i]==10{if out.len()>=MAX_REQUESTS{return .None};out.push(parse_line(raw[at..i]));at=i+1}}
+ .Some(move out)
+}
+// The existing sealed full replay accepts at most ten extra checkpoints.
+pub fn retained(q:[Option<QueryRequest>])->Option<Vec<u64>>{
+ let rows:Vec<u64>=[]
+ for x in q{if x is .Some(r){for n in [r.old_row,r.new_row]{if !rows.contains(n){if rows.len()>=10{return .None};rows.push(n)}}}}
+ rows.sort();.Some(move rows)
+}

@@ -1,0 +1,77 @@
+// Read-only pub typed reconciliation contract. No write, notification
+// dispatch, consensus or current authority. Uses previously sealed readers.
+namespace kaspa.archive_indexed_disk
+pub const RECONCILE_HISTORY_LIMIT:u64=128
+pub struct ChainDeltaPage{
+ pub from:Vec<u8>,pub to:Vec<u8>,pub common:ChainReadRef,pub removed_count:u64,pub added_count:u64,
+ pub offset:u64,pub next:Option<u64>,pub removing:bool,pub entries:Vec<ChainReadRef>,pub archive_only:bool,pub current_admission_allowed:bool
+}
+pub struct ChainDelta{priv old:ChainReader,priv active:ChainReader,priv common:ChainReadRef}
+priv fn reconcile_state(dir:str,m:ChainMarker)->Result<Marker,Error> needs {std.sys.Fs}{
+ let .Some(f)=path(dir,"manifest-",m.state_generation) else{return .Err(.Path)}
+ let b=read(f,MANIFEST_LEN)?;if sha(b)!=m.state_generation{return .Err(.Corrupt)}
+ let .Some(s)=parse(b) else{return .Err(.Corrupt)}
+ if s.revision!=m.revision||s.row!=m.row{return .Err(.Identity)};.Ok(move s)
+}
+// The old reader may open an otherwise valid staged orphan; prove it lies
+// in the active marker's exact immutable predecessor chain before using it.
+// Recheck every intervening marker and paired state generation, not every
+// intermediate physical page. The endpoint typed readers already checked
+// their complete maps and exact states.
+priv fn reconcile_lineage(old:ChainReadPhysical,new:ChainReadPhysical)->Result<(),Error> needs {std.sys.Fs}{
+ if old.prefix!=new.prefix||old.marker.source!=new.marker.source||old.marker.revision>new.marker.revision{return .Err(.Identity)}
+ if new.marker.revision-old.marker.revision>RECONCILE_HISTORY_LIMIT{return .Err(.Bounds)}
+ let m=new.marker.clone();let pin=new.generation.clone();let s=reconcile_state(new.prefix,m)?
+ while m.revision>old.marker.revision{
+  let .Some(p)=path(new.prefix,"chain-manifest-",m.previous) else{return .Err(.Path)}
+  let raw=read(p,CHAIN_MANIFEST_LEN)?;if sha(raw)!=m.previous{return .Err(.Corrupt)}
+  let .Some(parent)=chain_parse(raw) else{return .Err(.Corrupt)}
+  if parent.revision!=m.revision-1||parent.source!=m.source||parent.state_generation!=s.previous{return .Err(.Identity)}
+  pin=m.previous.clone();m=move parent;s=reconcile_state(new.prefix,m)?
+ }
+ if pin!=old.generation||chain_marker_bytes(m)!=old.bytes{return .Err(.Stale)}
+ .Ok(())
+}
+priv fn reconcile_guard(d:ChainDelta,from:[u8],to:[u8])->Result<(),Error> needs {std.sys.Fs}{
+ reader_guard(d.old.physical,from)?;reader_guard(d.active.physical,to)?
+ reconcile_lineage(d.old.physical,d.active.physical)
+}
+// Both endpoint paths originate from the exact same immutable full Proof;
+// they cannot diverge and re-converge on the same selected-parent ID.
+// Binary search for the last common selected index using the real stored
+// maps. Equality is checked at the selected index, not by state root alone.
+pub fn chain_reconcile(old:ChainReader,active:ChainReader,from:[u8],to:[u8])->Result<ChainDelta,Error> needs {std.sys.Fs}{
+ if !(old.physical.mode is .HistoricalArchive)||!(active.physical.mode is .ActiveArchive){return .Err(.Authority)}
+ reader_guard(old.physical,from)?;reader_guard(active.physical,to)?;reconcile_lineage(old.physical,active.physical)?
+ let .Some(gen)=reader_forward(old.physical,0)? else{return .Err(.Corrupt)}
+ if reader_forward(active.physical,0)?!=.Some(gen){return .Err(.Identity)}
+ let lo=0u64;let hi=(if old.status.highest<active.status.highest{old.status.highest}else{active.status.highest})+1
+ while hi-lo>1{
+  let mid=lo+(hi-lo)/2
+  let .Some(a)=reader_forward(old.physical,mid)? else{return .Err(.Corrupt)}
+  if reader_forward(active.physical,mid)?==.Some(a){lo=mid}else{hi=mid}
+ }
+ let .Some(id)=reader_forward(old.physical,lo)? else{return .Err(.Corrupt)}
+ if reader_lookup_height(old.physical,from,lo)?!=.Some(id.clone())||reader_lookup_height(active.physical,to,lo)?!=.Some(id.clone()){return .Err(.Identity)}
+ let d=ChainDelta{old:old.clone(),active:active.clone(),common:ChainReadRef{height:lo,id:move id}}
+ reconcile_guard(d,from,to)?;.Ok(move d)
+}
+// Offset zero starts a reverse-tip-first removal page, or an ascending
+// common-child-first addition page. Pages are tied to exact from/to generation
+// pins, not to a tip or root which could recur. Current authority always false.
+pub fn chain_reconcile_page(d:ChainDelta,from:[u8],to:[u8],removing:bool,offset:u64,limit:u64)->Result<ChainDeltaPage,Error> needs {std.sys.Fs}{
+ reconcile_guard(d,from,to)?
+ let nr=d.old.status.highest-d.common.height;let na=d.active.status.highest-d.common.height
+ let count=if removing{nr}else{na};let v=if removing{d.old.physical.clone()}else{d.active.physical.clone()}
+ if limit==0||limit>CHAIN_READ_LIMIT||offset>count{return .Err(.Bounds)}
+ let end=offset+(if limit>count-offset{count-offset}else{limit})
+ let out:Vec<ChainReadRef>=[]
+ for i in offset..end{
+   let index=if removing{d.old.status.highest-i}else{d.common.height+1+i}
+   let .Some(id)=reader_forward(v,index)? else{return .Err(.Corrupt)}
+   if reader_reverse(v,id)?!=.Some(index){return .Err(.Identity)}
+   out.push(ChainReadRef{height:index,id:move id})
+ }
+ reconcile_guard(d,from,to)?
+ .Ok(ChainDeltaPage{from:cp(from),to:cp(to),common:d.common.clone(),removed_count:nr,added_count:na,offset:offset,next:if end==count{.None}else{.Some(end)},removing,entries:move out,archive_only:true,current_admission_allowed:false})
+}

@@ -1,0 +1,77 @@
+// Cold path through the physically persisted (qualified archive-only) branch/lane history.
+// No tree rebuilding from an in-memory leaf inventory and no current import authorization.
+namespace kaspa.archive_virtual_selection
+@derive(Copy,Eq) pub enum ColdProofError{Bounds,Missing,Scope,Source,Branch,Lane,Verification}
+pub struct ColdLaneProof{pub row:u64,pub block:Vec<u8>,pub lane_key:Vec<u8>,pub lane_tip:Option<Vec<u8>>,pub lane_score:Option<u64>,pub branch_root:Vec<u8>,pub sequence:Vec<u8>,pub payload:Vec<u8>,pub parent_sequence:Vec<u8>,pub shortcut_sequence:Vec<u8>,pub proof:Vec<u8>,pub current_authority:bool}
+priv fn cold_bit(k:[u8],d:u64)->bool{k[d/8]&(128u8>>(d%8).to_u8())!=0}
+priv fn cold_prefix(k:[u8],d:u64)->Vec<u8>{let p=cp(k);for i in d..256{p[i/8]&=255u8^(128u8>>(i%8).to_u8())};p}
+priv fn cold_branch(i:ArchiveTypedImage,target:u64,depth:u64,k:[u8])->Option<Vec<u8>>{
+ if depth>=256{return .None};let logical:Vec<u8>=[depth.to_u8()];logical.push_bytes(cold_prefix(k,depth))
+ // Both archived rows are canonical under the exact persisted active tip and
+ // original selected parent 655->657->660. The floor is 657. First exact
+ // match of descending predecessor scores wins, including a tombstone.
+ if target==660{let key=joint_version_key(71,logical,660,false)?;if archive_image_kv(i,key) is .Some(v){return .Some(v.clone())}}
+ let key=joint_version_key(71,logical,657,false)?;archive_image_kv(i,key)
+}
+priv fn cold_tip(i:ArchiveTypedImage,target:u64,k:[u8])->Option<(Vec<u8>,u64)>{
+ if target==660{if archived_lane_tip(i,660,k) is .Some(v){return .Some((v,qualified_smt_pin(660)?.blue))}}
+ .Some((archived_lane_tip(i,657,k)?,qualified_smt_pin(657)?.blue))
+}
+priv fn cold_collapsed(v:[u8])->Option<Vec<u8>>{
+ if v.len()!=64{return .None};let key:[u8;32]=[0u8;32];let tag=b"SeqCommitActiveCollapsedNode";for j in 0..tag.len(){key[j]=tag[j]};.Some(cp(std.hash.blake3_keyed(key,v)))
+}
+priv fn cold_build(i:ArchiveTypedImage,row:u64,key:[u8])->Option<(Option<Vec<u8>>,Option<u64>,Vec<u8>,Vec<u8>)>{
+ if key.len()!=32||i.row<row||(row!=657&&row!=660){return .None}
+ let e=kaspa.kip21_smt.engine();let bitmap=Vec.filled(32,255u8);let siblings:Vec<Vec<u8>>=[];let terminal:Vec<u8>=[0]
+ let found=cold_tip(i,row,key);let tip:Option<Vec<u8>>=.None;let score:Option<u64>=.None;let leaf:Option<Vec<u8>>=.None
+ for d in 0..256{
+  let v=cold_branch(i,row,d,key)??[]
+  if v.len()==0{if found.is_some(){return .None};break}
+  if v.len()==64{
+   if v[0..32]==key{
+    let (t,b)=found?;let h=kaspa.kip21_smt.lane_leaf(t,b)?;if v[32..64]!=h{return .None}
+    terminal=[1,d.to_u8()];tip=.Some(t.clone());score=.Some(b);leaf=.Some(h)
+   }else{if found.is_some(){return .None};terminal=[2,d.to_u8()];terminal.push_bytes(v)}
+   break
+  }
+  if v.len()!=32{return .None}
+  let other=cp(key);other[d/8]^=128u8>>(d%8).to_u8()
+  let sibling:Option<Vec<u8>>=.None
+  if d==255{
+   if cold_tip(i,row,other) is .Some((t,b)){let x=other.clone();x.push_bytes(kaspa.kip21_smt.lane_leaf(t,b)?);sibling=cold_collapsed(x)}
+   if found is .Some((t,b)){leaf=kaspa.kip21_smt.lane_leaf(t,b);tip=.Some(t.clone());score=.Some(b)}
+  }else{
+   let n=cold_branch(i,row,d+1,other)??[]
+   if n.len()==32{sibling=.Some(n)}else if n.len()==64{sibling=cold_collapsed(n)}else if n.len()!=0{return .None}
+  }
+  if sibling is .Some(h){if h==kaspa.kip21_smt.empty_at(e,255-d)?{return .None};bitmap[d/8]&=255u8^(1u8<<(d%8).to_u8());siblings.push(h)}
+ }
+ let proof=bitmap;proof.push_bytes(terminal);for x in siblings{proof.push_bytes(x)}
+ let .Ok(root)=kaspa.kip21_smt.proof_root(e,key,leaf,proof) else{return .None}
+ let p=qualified_smt_pin(row)?;if root!=p.root{return .None}
+ // A second independent binding from the actual stored root cell, not the declared pin alone.
+ let v=cold_branch(i,row,0,key)?;let actual=if v.len()==32{v}else{cold_collapsed(v)?};if root!=actual{return .None}
+ .Some((tip,score,proof,root))
+}
+// Require exact canonical header identity and root from the previously sealed original history.
+// Header source is pure public pinned archive bytes, not a network response.
+priv fn cold_header(w:[u8],row:u64,id:[u8])->Option<kaspa.header.Header>{
+ let pre=source_pre_next(w,row)?;if !kaspa.header.matches_preimage_hash(pre,id){return .None};kaspa.header.parse_preimage(pre)
+}
+pub fn archive_cold_lane_proof(i:ArchiveTypedImage,headers:[u8],row:u64,key:[u8])->Result<ColdLaneProof,ColdProofError>{
+ if key.len()!=32{return .Err(.Bounds)};if row!=657&&row!=660||row>i.row{return .Err(.Scope)}
+ if headers.len()!=708426||sha(headers)!=source_pin(){return .Err(.Source)}
+ let .Some(p)=qualified_smt_pin(row) else{return .Err(.Scope)}
+ let .Some(meta)=archived_lane_metadata(i,row) else{return .Err(.Missing)}
+ let .Some(pin)=joint_evidence(row) else{return .Err(.Source)}
+ let .Some(head)=cold_header(headers,row,p.block) else{return .Err(.Source)}
+ let parent_id=if row==657{qualified_claim_fixture().parent_id}else{qualified_claim_fixture().qualified_id}
+ let .Some(parent)=cold_header(headers,p.parent_row,parent_id) else{return .Err(.Source)}
+ let .Some(sc)=cold_header(headers,456,meta.shortcut) else{return .Err(.Source)}
+ if head.level_counts.len()==0||head.level_counts[0]==0||head.parents.len()<32||head.parents[0..32]!=parent_id||head.utxo_commitment!=pin.root||head.accepted_id_merkle_root!=pin.seq||head.blue_score!=p.blue||meta.shortcut!=p.shortcut||meta.active_count!=p.count||meta.payload_context!=p.payload{return .Err(.Source)}
+ let .Some((tip,last,proof,root))=cold_build(i,row,key) else{return .Err(.Verification)}
+ let .Some(ar)=kaspa.seqcommit.activity_root_hash(sc.accepted_id_merkle_root,root) else{return .Err(.Verification)}
+ let .Some(s)=kaspa.seqcommit.seq_state_root(ar,meta.payload_context) else{return .Err(.Verification)}
+ if kaspa.seqcommit.seq_commit(parent.accepted_id_merkle_root,s)!=.Some(head.accepted_id_merkle_root.clone()){return .Err(.Verification)}
+ .Ok(ColdLaneProof{row:row,block:p.block.clone(),lane_key:cp(key),lane_tip:tip,lane_score:last,branch_root:root,sequence:head.accepted_id_merkle_root.clone(),payload:meta.payload_context,parent_sequence:parent.accepted_id_merkle_root.clone(),shortcut_sequence:sc.accepted_id_merkle_root.clone(),proof:proof,current_authority:false})
+}

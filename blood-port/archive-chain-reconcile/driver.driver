@@ -1,0 +1,107 @@
+namespace kaspa.full_archive_joint
+priv fn show(s:str)->u8 needs {std.sys.Stdio}{
+ if (try std.sys.Stdio.write_out(std.bytes.of_str(s))) is .Err{return 1};0
+}
+priv fn check_pair(d:kaspa.archive_indexed_disk.ChainDelta,old:[Vec<u8>],new:[Vec<u8>],a:[u8],b:[u8],size:u64)->bool needs {std.sys.Fs}{
+ let shared:u64=0
+ let min=if old.len()<new.len(){old.len()}else{new.len()}
+ while shared<min&&old[shared]==new[shared]{shared+=1}
+ if shared==0{return false}
+ for direction in [true,false]{
+  let total=if direction{old.len()-shared}else{new.len()-shared}
+  let at:u64=0
+  while true{
+   let .Ok(page)=kaspa.archive_indexed_disk.chain_reconcile_page(d,a,b,direction,at,size) else{return false}
+   if page.from!=a||page.to!=b||page.common.height+1!=shared||page.common.id!=old[shared-1]||page.removed_count!=old.len()-shared||page.added_count!=new.len()-shared||page.offset!=at||page.removing!=direction||!page.archive_only||page.current_admission_allowed{return false}
+   let n=if size<total-at{size}else{total-at}
+   if page.entries.len()!=n{return false}
+   for i in 0..n{
+     let h=if direction{old.len()-1-at-i}else{shared+at+i}
+     let id=if direction{old[h]}else{new[h]}
+     if page.entries[i].height!=h||page.entries[i].id!=id{return false}
+   }
+   at+=n
+   if at==total{if page.next.is_some(){return false};break}
+   if page.next!=.Some(at){return false}
+  }
+ }
+ true
+}
+priv fn hstr(b:[u8])->str{let t=std.text.Builder.new();for v in b{t.push_hex(v.to_u64(),2,.Lower)};t.finish()}
+priv fn corrupt_control(path:str,d:kaspa.archive_indexed_disk.ChainDelta,old:[u8],now:[u8])->bool needs {std.sys.Fs}{
+ let .Ok(raw)=try std.sys.Fs.read_regular_bounded_nofollow(path,8388608) else{return false}
+ let exact:Vec<u8>=[];exact.push_bytes(raw.view_of());if exact.len()==0{return false}
+ let damaged=exact.clone();damaged[0]^=1
+ if (try std.sys.Fs.write(path,damaged)) is .Err{return false}
+ let refused=kaspa.archive_indexed_disk.chain_reconcile_page(d,old,now,false,0,5) is .Err(.Corrupt)
+ if (try std.sys.Fs.write_durable(path,exact,std.os.SyncMode.Stable)) is .Err{return false}
+ refused&&(kaspa.archive_indexed_disk.chain_reconcile_page(d,old,now,false,0,5) is .Ok)
+}
+priv fn suite(dir:str)->u8 needs {std.sys.Fs,std.sys.Stdio}{
+ let .Some(seed)=kaspa.genesis_bootstrap.bootstrap(.Devnet) else{return 3}
+ let .Some(source)=fixture() else{return 3}
+ let .Ok(p)=kaspa.archive_full.replay_with_retained(seed,source,[691u64,692,695]) else{return 4}
+ if show("FULL_5000_VERIFIED\n")!=0{return 1}
+ let route=kaspa.archive_selected_oracle.route()
+ let .Ok(w)=kaspa.archive_indexed_disk.bind_chain(p,route[0]) else{return 5}
+ let .Ok(first)=kaspa.archive_indexed_disk.initialize_chain(dir,w) else{return 6}
+ let active=first.clone()
+ let history:Vec<kaspa.archive_indexed_disk.ChainReader>=[]
+ let pins:Vec<Vec<u8>>=[]
+ let prior:Option<kaspa.archive_indexed_disk.ChainReader>=.None
+ let olddelta:Option<kaspa.archive_indexed_disk.ChainDelta>=.None
+ let cases:u64=0
+ for step in 0..route.len(){
+  let .Ok(w)=kaspa.archive_indexed_disk.bind_chain(p,route[step]) else{return 5}
+  if step>0{
+    let .Ok(previous)=kaspa.archive_indexed_disk.bind_chain(p,route[step-1]) else{return 5}
+    let .Some(t)=kaspa.full_archive_evidence.prove_transition(p,route[step-1],route[step]) else{return 5}
+    let .Ok(plan)=kaspa.archive_indexed_disk.prepare_chain(t,previous,active,w) else{return 6}
+    let .Ok(next)=kaspa.archive_indexed_disk.commit_chain(dir,plan) else{return 6}
+    active=move next
+  }
+  let .Some(expected)=kaspa.archive_selected_oracle.state_pin(step) else{return 7}
+  let pin=expected.joint_generation
+  if kaspa.archive_indexed_disk.chain_report(active).generation!=pin{return 7}
+  let .Ok(held)=kaspa.archive_indexed_disk.open_chain_reader(dir,w,pin,.ActiveArchive) else{return 8}
+  let .Ok(historical)=kaspa.archive_indexed_disk.open_chain_reader(dir,w,pin,.HistoricalArchive) else{return 8}
+  let .Some(current_ids)=kaspa.archive_selected_oracle.chain_ids(route[step]) else{return 7}
+  history.push(historical.clone());pins.push(pin.clone())
+  if prior is .Some(r){
+   if !(kaspa.archive_indexed_disk.chain_reader_status(r,pins[step-1]) is .Err(.Stale)){return 9}
+   let .Some(d)=olddelta else{return 9}
+   if !(kaspa.archive_indexed_disk.chain_reconcile_page(d,pins[step-1],pins[step-1],true,0,1) is .Err(.Stale)){return 9}
+  }
+  if !(kaspa.archive_indexed_disk.chain_reconcile(held,held,pin,pin) is .Err(.Authority)){return 10}
+  if !(kaspa.archive_indexed_disk.chain_reconcile(historical,historical,pin,pin) is .Err(.Authority)){return 10}
+  let self_delta:Option<kaspa.archive_indexed_disk.ChainDelta>=.None
+  for i in 0..step+1{
+   let .Some(ids)=kaspa.archive_selected_oracle.chain_ids(route[i]) else{return 7}
+   let .Ok(d)=kaspa.archive_indexed_disk.chain_reconcile(history[i],held,pins[i],pin) else{return 11}
+   if !check_pair(d,ids,current_ids,pins[i],pin,5)||!check_pair(d,ids,current_ids,pins[i],pin,128){return 12}
+   if !(kaspa.archive_indexed_disk.chain_reconcile_page(d,pins[i],pin,false,0,0) is .Err(.Bounds))||!(kaspa.archive_indexed_disk.chain_reconcile_page(d,pins[i],pin,false,0,129) is .Err(.Bounds))||
+      !(kaspa.archive_indexed_disk.chain_reconcile_page(d,pins[i],pin,true,5002,1) is .Err(.Bounds))||!(kaspa.archive_indexed_disk.chain_reconcile_page(d,pins[i],[],true,0,1) is .Err(.Stale)){return 13}
+   if i==step{self_delta=.Some(d.clone())}
+   if show("PAIR ${i} ${step} ${route[i]} ${route[step]}\n")!=0{return 1};cases+=1
+  }
+  prior=.Some(held.clone());olddelta=self_delta
+  if show("GENERATION ${step} ${route[step]}\n")!=0{return 1}
+ }
+ if cases!=21{return 15}
+ let .Some(r)=prior else{return 16}
+ let last=pins[pins.len()-1]
+ let .Ok(d)=kaspa.archive_indexed_disk.chain_reconcile(history[0],r,pins[0],last) else{return 16}
+ // Intermediate rev2 is neither endpoint. Its physical or paired state
+ // manifest damage must refuse even though both typed endpoint maps remain.
+ if !corrupt_control("${dir}-chain-manifest-${hstr(pins[2])}",d,pins[0],last){return 17}
+ let .Some(mid)=kaspa.archive_selected_oracle.state_pin(2) else{return 17}
+ if !corrupt_control("${dir}-manifest-${hstr(mid.utxo_manifest_sha256)}",d,pins[0],last){return 18}
+ if show("INTERMEDIATE_LINEAGE_CORRUPTION_REFUSED_2\n")!=0{return 1}
+ show("SEALED_DELTA_ALL_21\n")
+}
+priv fn run()->u8 needs {std.sys.Fs,std.sys.Env,std.sys.Stdio}{
+ let .Some(dir)=std.sys.Env.arg(0) else{return 2}
+ if std.sys.Env.arg(1).is_some(){return 2}
+ suite(dir)
+}
+pub fn main()->u8{provide{std.sys.Host}{run()}}

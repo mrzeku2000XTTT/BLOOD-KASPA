@@ -80,6 +80,13 @@ class PublicCorpusTests(unittest.TestCase):
                 corpus.install("target", corpus.CODEC_SHA256, source)
             self.assertEqual(target.read_bytes(), b"keep")
 
+    def test_wrpc_address_pin_exact_allowlist(self):
+        name = "rpc/wrpc/server/src/address.rs"
+        pins = json.loads(corpus.MANIFEST.read_bytes())
+        self.assertEqual(pins[name], "372dbc39279ca66bb37fa2b05357180c5ef39f3c4e45692af43c3ff7aed0bc18")
+        self.assertIn(name, corpus.ALLOWED)
+        self.assertFalse(any(Path("rpc/wrpc/server/src/service.rs").is_relative_to(p) for p in corpus.ALLOWED))
+
     def test_unsafe_path_is_rejected(self):
         with self.assertRaises(ValueError):
             corpus.local_path(self.root, "../outside")

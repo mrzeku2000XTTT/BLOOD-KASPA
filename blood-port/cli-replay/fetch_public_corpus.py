@@ -95,6 +95,7 @@ ALLOWED = (
     "rpc/grpc/core/src/convert",
     "rpc/grpc/examples/simple_client",
     "rpc/service/src",
+    "rpc/wrpc/server/src/address.rs",
     "testing/integration/src/consensus_integration_tests.rs",
     "testing/integration/testdata",
     "utils/src/binary_heap.rs",

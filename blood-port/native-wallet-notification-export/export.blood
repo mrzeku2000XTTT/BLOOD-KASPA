@@ -1,0 +1,95 @@
+// Historical notification payload export only. No transport envelope,
+// registration, live event, fabricated arrival sequence, or mutation.
+namespace kaspa.wallet_cli
+priv struct WireExport{added:u64,removed:u64,updated:u64,maturity:Vec<Event>,payload:Vec<u8>}
+priv fn nnum(mut o:Vec<u8>,f:u64,v:u64){
+    if v!=0{notify_put(mut o,f*8);notify_put(mut o,v)}
+}
+priv fn ntext(mut o:Vec<u8>,f:u64,t:str){
+    if t.len()>0{notify_msg(mut o,f,std.bytes.of_str(t))}
+}
+priv fn bytes_cmp(a:[u8],b:[u8])->std.Ordering{
+    let n=if a.len()<b.len(){a.len()}else{b.len()}
+    for i in 0..n{if a[i]<b[i]{return .Less};if a[i]>b[i]{return .Greater}}
+    if a.len()<b.len(){.Less}else if a.len()>b.len(){.Greater}else{.Equal}
+}
+priv fn address_cmp(a:str,b:str)->std.Ordering{bytes_cmp(std.bytes.of_str(a),std.bytes.of_str(b))}
+priv fn outpoint_cmp(a:WatchRow,b:WatchRow)->std.Ordering{
+    let x=a.record.tx_id.clone();x.push_u32_le(a.record.index)
+    let y=b.record.tx_id.clone();y.push_u32_le(b.record.index)
+    bytes_cmp(x,y)
+}
+// Exact protowire RpcUtxosByAddressesEntry (without verbose data).
+priv fn notify_entry(w:WatchRow)->Result<Vec<u8>,Error>{
+    let r=w.record
+    if r.tx_id.len()!=32||r.script.len()>8192{return .Err(.Binding)}
+    let .Ok(a)=kaspa.wallet_readonly.address_for_script(.Devnet,r.script_version,r.script) else{return .Err(.Watch)}
+    if a!=w.address{return .Err(.Watch)}
+    let outpoint:Vec<u8>=[];ntext(mut outpoint,1,hex(r.tx_id));nnum(mut outpoint,2,r.index.to_u64())
+    let spk:Vec<u8>=[];nnum(mut spk,1,r.script_version.to_u64());ntext(mut spk,2,hex(r.script))
+    let utxo:Vec<u8>=[];nnum(mut utxo,1,r.amount);notify_msg(mut utxo,2,spk);nnum(mut utxo,3,r.daa_score)
+    if r.coinbase{nnum(mut utxo,4,1)}
+    if r.covenant_id is .Some(c){
+        if c.len()!=32{return .Err(.Binding)}
+        ntext(mut utxo,6,hex(c))
+    }
+    let o:Vec<u8>=[];ntext(mut o,1,a);notify_msg(mut o,2,outpoint);notify_msg(mut o,3,utxo)
+    .Ok(move o)
+}
+priv fn wire_export(events:[Event])->Result<WireExport,Error>{
+    if events.len()>128{return .Err(.Usage)}
+    let add:Vec<WatchRow>=[];let remove:Vec<WatchRow>=[];let maturity:Vec<Event>=[];let updates:u64=0
+    let seen:std.BTreeMap<Vec<u8>,bool>=std.BTreeMap.new()
+    for e in events{
+        let k=if e.before is .Some(r){event_key(r.record)?}else if e.after is .Some(r){event_key(r.record)?}else{return .Err(.Binding)}
+        if seen.contains(k){return .Err(.Binding)};seen.insert(move k,true)
+        match e.kind{
+            .Removed=>{if e.after.is_some(){return .Err(.Binding)};let .Some(r)=e.before else{return .Err(.Binding)};remove.push(r.clone())},
+            .Added=>{if e.before.is_some(){return .Err(.Binding)};let .Some(r)=e.after else{return .Err(.Binding)};add.push(r.clone())},
+            .Updated=>{let .Some(a)=e.before else{return .Err(.Binding)};let .Some(b)=e.after else{return .Err(.Binding)}
+                if !stable(a,b)||a.record.daa_score==b.record.daa_score{return .Err(.Binding)}
+                remove.push(a.clone());add.push(b.clone());updates+=1},
+            .Maturity=>{let .Some(a)=e.before else{return .Err(.Binding)};let .Some(b)=e.after else{return .Err(.Binding)}
+                if !stable(a,b)||a.record.daa_score!=b.record.daa_score||a.maturity==b.maturity{return .Err(.Binding)}
+                maturity.push(e.clone())}
+        }
+    }
+    add.sort_by(outpoint_cmp);remove.sort_by(outpoint_cmp)
+    let bytes:Vec<u8>=[]
+    for r in add{notify_msg(mut bytes,1,notify_entry(r)?);if bytes.len()>65536{return .Err(.Usage)}}
+    for r in remove{notify_msg(mut bytes,2,notify_entry(r)?);if bytes.len()>65536{return .Err(.Usage)}}
+    .Ok(WireExport{added:add.len(),removed:remove.len(),updated:updates,maturity:move maturity,payload:move bytes})
+}
+priv fn payload_json(name:str,payload:[u8])->str{
+    let d=std.crypto.sha256(payload)
+    "{\"messageType\":\"${name}\",\"payloadHex\":${jhex(payload)},\"sha256\":${jhex(d)}}"
+}
+priv fn source_json(a:EventSnapshot)->str{
+    let b=a.root.bound
+    "{\"scope\":\"AuthenticatedHistoricalFixtureRoot\",\"archiveRow\":${kaspa.historical_indexed.at(b)},\"blockId\":${jhex(kaspa.historical_indexed.block_id(b))},\"utxoRoot\":${jhex(kaspa.historical_indexed.root(b))},\"daa\":${kaspa.historical_indexed.daa(b)},\"completeUtxoRows\":${kaspa.historical_indexed.count(b)}}"
+}
+priv fn export_projection(old:EventSnapshot,now:EventSnapshot,addresses:[str])->Result<str,Error>{
+    let c=checked_events(old,now,addresses)?
+    let w=wire_export(c.events)?
+    let watches:Vec<str>=[]
+    for a in addresses{watches.push(a.clone())};watches.sort_by(address_cmp)
+    let list="["
+    for i in 0..watches.len(){if i!=0{list="${list},"};list="${list}\"${watches[i]}\""}
+    list="${list}]"
+    let maturity="["
+    for i in 0..w.maturity.len(){if i!=0{maturity="${maturity},"};maturity="${maturity}${event_json(w.maturity[i])}"}
+    maturity="${maturity}]"
+    let utxos=if w.added==0&&w.removed==0{"null"}else{payload_json("protowire.UtxosChangedNotificationMessage",w.payload)}
+    let before_daa=kaspa.wallet_readonly.snapshot_daa(old.snapshot);let after_daa=kaspa.wallet_readonly.snapshot_daa(now.snapshot)
+    let daa="null"
+    if before_daa!=after_daa{
+        let d:Vec<u8>=[];nnum(mut d,1,after_daa)
+        daa=payload_json("protowire.VirtualDaaScoreChangedNotificationMessage",d)
+    }
+    // Hash only a canonical UTF-8 object, with all provenance and payloads
+    // embedded; the digest is integrity metadata, never a signature.
+    let receipt="{\"schema\":\"blood.wallet.historical-notification-export.v1\",\"rustReference\":\"2607c4629fe3eddad4e957247c6955358fc96e04\",\"rpcProtoSha256\":\"0527905aee91dd1f65615e2ab1147794d8f1a73f38f0989fafe23618a75dec06\",\"archiveReferenceSha256\":\"67c5e580fe55a943ca97bfb64addc67b0dfb42d920832b5db5a44c6c78d6bd53\",\"network\":\"devnet-reference\",\"before\":${source_json(old)},\"after\":${source_json(now)},\"watchAddresses\":${list},\"addedCount\":${w.added},\"removedCount\":${w.removed},\"pairedMetadataUpdates\":${w.updated},\"maturityDiagnostics\":${maturity},\"utxosChanged\":${utxos},\"virtualDaaEndpoint\":${daa},\"payloadOrder\":\"CanonicalOutpointSetsNotArrivalOrder\",\"actualNotificationOrderKnown\":false,\"actualTransportFramesObserved\":false,\"historicalOnly\":true,\"currentAuthority\":false,\"ownershipVerified\":false,\"liveBalanceAvailable\":false,\"persistentWrites\":false,\"receiptIntegrityOnly\":true}"
+    if receipt.len()>262144{return .Err(.Usage)}
+    let digest=std.crypto.sha256(std.bytes.of_str(receipt))
+    .Ok("{\"receipt\":${receipt},\"receiptSha256\":${jhex(digest)}}")
+}

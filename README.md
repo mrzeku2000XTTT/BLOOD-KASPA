@@ -10,6 +10,13 @@ Coding agents: start with [ARCHITECT.json](ARCHITECT.json) and [AGENTS.md](AGENT
 
 ## Latest development checkpoint
 
+### Owner-integration wave 6
+
+- [Full native archival acquisition after actual locator reset](blood-port/archive-dynamic-locator-admission/README.md): ordinary and old tip313→320 reset receive 108 original bodies/216 transactions, recover identical historical state203→422; 149 requests/525 replies in seven isolated native runs, including five refused. Original local row319 companion is independently pinned, not counted as received. No persisted state/current authority.
+- [Native historical notification export](blood-port/native-wallet-notification-export/README.md): original protobuf UTXO and DAA messages byte-matched via protoc, 23 cold CLI scenarios, 165 original fixture bytesets preserved. No claimed historical event order or live subscription.
+- [Cold real body/sequence verification](blood-port/archive-cold-body-sequence/README.md): both actual siblings660/661 recompute exact KIP21 from signed accepted activity and prior physical state; independently calculated lane/root/context and 12 new refusal controls. No state writes or current authority.
+- [VirtualState typed framing review](blood-port/virtual-state-typed-record-review/README.md): complete bounded original-source-derived field framing and compiled special SeqCommit/Pre conversion adapter. No actual serde/bincode library parity claimed; read-only.
+
 ### Owner-integration wave 5
 
 - [Actual native dynamic locator reset](blood-port/archive-dynamic-locator-resume/README.md): existing compiled receiver, 8 isolated scripted-peer sessions and 178 exact locator frames; previous row320 preserved, reset changed high219 to220. Diagnostic only, not a new full acquisition run.

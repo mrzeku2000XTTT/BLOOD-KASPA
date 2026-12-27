@@ -10,6 +10,15 @@ Coding agents: start with [ARCHITECT.json](ARCHITECT.json) and [AGENTS.md](AGENT
 
 ## Latest development checkpoint
 
+### Source reconciliation wave 4
+
+- [Versioned diff generation-aware cache](blood-port/utxo-diff-generation-cache-reader/README.md) and [bounded singleton history](blood-port/versioned-singleton-history/README.md): exact original methods, native crash and stale read refusal, preserved 65 WAL generations. Singleton codec is synthetic, not real VirtualState consensus state.
+- [Cold pruning eligibility](blood-port/archive-cold-point-eligibility/README.md), [sample transition](blood-port/archive-cold-pruning-transition/README.md), and [joined readiness](blood-port/archive-cold-joined-readiness/README.md): exact original historical ancestry/point constraints without admission authority.
+- [Historical wallet notification bridge](blood-port/wallet-archive-notification-bridge/README.md), [event order](blood-port/wallet-notification-order-guard/README.md), and [scan reconciliation](blood-port/wallet-scan-consistency/README.md): explicit classification and stale-scan refusals; no historical arrival order inferred or live balance authority.
+- [Receipt partition](blood-port/archive-sequence-receipt-partition/README.md) and [actual archived row222 assembly](blood-port/archive-receipt-assembly-regression/README.md): exact original positive sequence and independently calculated counterfactual missing-outpoint refusal; original archive contains no genuine declines.
+
+Source-only bounded verification; public sync is not claimed.
+
 ### Source reconciliation wave 3
 
 - [Durable UTXO-diff column clear](blood-port/utxo-diff-column-purge/README.md): exact original prefix behavior and eight native crash boundaries.

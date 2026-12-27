@@ -1,0 +1,153 @@
+// Offline bridge from finite archive projection rows to typed notification reducer.
+// The caller must establish the archive root outside this diagnostic adapter.
+namespace kaspa.wallet_bridge
+
+@derive(Copy,Eq)
+pub enum Error{BadProjection,Overflow,NeedsResnapshot,Reducer}
+@derive(Copy,Eq)
+pub enum Kind{Removed,Added,Updated,Maturity}
+pub struct Row{pub watch:u64,pub record:kaspa.utxostate.Record,pub bucket:kaspa.wallet_readonly.Maturity}
+pub struct Event{pub kind:Kind,pub before:Option<Row>,pub after:Option<Row>}
+@derive(Copy,Eq)
+pub struct Totals{
+    pub mature:u64,pub pending:u64,pub stasis:u64,
+    pub mature_count:u64,pub pending_count:u64,pub stasis_count:u64
+}
+pub struct Projection{
+    pub before_daa:u64,pub after_daa:u64,pub before:Totals,pub after:Totals,pub events:Vec<Event>
+}
+priv struct Prepared{
+    before:kaspa.wallet_notify.State,after:kaspa.wallet_notify.State,
+    removed:Vec<kaspa.wallet_notify.Notice>,added:Vec<kaspa.wallet_notify.Notice>
+}
+pub struct Step{
+    pub state:kaspa.wallet_notify.State,
+    pub daa_events:Vec<kaspa.wallet_notify.Transition>,pub utxo_events:Vec<kaspa.wallet_notify.Transition>,pub ignored:u64
+}
+pub struct Audit{
+    pub step:Step,pub notification_full:Totals,pub expected_full:Totals,
+    pub snapshot_matches:bool,pub bucket_disagreements:u64,pub current_authority:bool
+}
+priv fn key(r:Row)->Result<Vec<u8>,Error>{
+    if r.record.tx_id.len()!=32{return .Err(.BadProjection)}
+    let k=r.record.tx_id.clone();k.push_u32_le(r.record.index);.Ok(move k)
+}
+priv fn body(a:Row,b:Row)->bool{
+    a.watch==b.watch&&a.record.tx_id==b.record.tx_id&&a.record.index==b.record.index&&
+    a.record.amount==b.record.amount&&a.record.script_version==b.record.script_version&&
+    a.record.script==b.record.script&&a.record.coinbase==b.record.coinbase&&a.record.covenant_id==b.record.covenant_id
+}
+priv fn notice(r:Row)->kaspa.wallet_notify.Notice{
+    kaspa.wallet_notify.Notice{watch:.Some(r.watch),record:r.record.clone()}
+}
+priv fn cast(s:kaspa.wallet_notify.Summary)->Totals{
+    Totals{mature:s.mature,pending:s.pending,stasis:s.stasis_diagnostic,mature_count:s.mature_count,pending_count:s.pending_count,stasis_count:s.stasis_count}
+}
+priv fn summary(s:kaspa.wallet_notify.State)->Result<Totals,Error>{
+    let .Ok(v)=kaspa.wallet_notify.summary(s) else{return .Err(.Reducer)}
+    .Ok(cast(v))
+}
+priv fn field(full:u64,before:u64,after:u64)->Result<u64,Error>{
+    if before>full{return .Err(.BadProjection)}
+    let v=full-before;if after>std.u64.MAX-v{return .Err(.Overflow)};.Ok(v+after)
+}
+priv fn merge(full:Totals,before:Totals,after:Totals)->Result<Totals,Error>{
+    .Ok(Totals{mature:field(full.mature,before.mature,after.mature)?,
+        pending:field(full.pending,before.pending,after.pending)?,stasis:field(full.stasis,before.stasis,after.stasis)?,
+        mature_count:field(full.mature_count,before.mature_count,after.mature_count)?,
+        pending_count:field(full.pending_count,before.pending_count,after.pending_count)?,
+        stasis_count:field(full.stasis_count,before.stasis_count,after.stasis_count)?})
+}
+priv fn row_matches(s:kaspa.wallet_notify.State,w:Row)->bool{
+    if kaspa.wallet_notify.lookup(s,w.record.tx_id,w.record.index) is .Some(t){
+        body(w,Row{watch:t.watch,record:t.record.clone(),bucket:t.bucket})&&t.record.daa_score==w.record.daa_score&&t.bucket==w.bucket
+    }else{false}
+}
+priv fn seed(n:kaspa.wallet_readonly.Network,daa:u64,slots:[u64],rows:[kaspa.wallet_notify.Notice])->Result<kaspa.wallet_notify.State,Error>{
+    let .Ok(s)=kaspa.wallet_notify.start(n,daa,slots) else{return .Err(.BadProjection)}
+    let .Ok(r)=kaspa.wallet_notify.apply(s,[],rows) else{return .Err(.Reducer)}
+    if r.ignored!=0||r.transitions.len()!=rows.len(){return .Err(.BadProjection)}
+    .Ok(move r.state)
+}
+priv fn prepared(p:Projection,slots:[u64])->Result<Prepared,Error>{
+    if p.events.len()>128{return .Err(.BadProjection)}
+    let before:Vec<kaspa.wallet_notify.Notice>=[];let after:Vec<kaspa.wallet_notify.Notice>=[]
+    let remove:Vec<kaspa.wallet_notify.Notice>=[];let add:Vec<kaspa.wallet_notify.Notice>=[]
+    let seen:std.BTreeMap<Vec<u8>,bool>=std.BTreeMap.new()
+    for e in p.events{
+        let k=if e.before is .Some(a){key(a)?}else if e.after is .Some(b){key(b)?}else{return .Err(.BadProjection)}
+        if seen.contains(k){return .Err(.BadProjection)};seen.insert(move k,true)
+        if e.before is .Some(a){before.push(notice(a))}
+        if e.after is .Some(b){after.push(notice(b))}
+        match e.kind{
+            .Removed=>{if e.after.is_some(){return .Err(.BadProjection)};let .Some(a)=e.before else{return .Err(.BadProjection)};remove.push(notice(a))},
+            .Added=>{if e.before.is_some(){return .Err(.BadProjection)};let .Some(b)=e.after else{return .Err(.BadProjection)};add.push(notice(b))},
+            .Updated=>{let .Some(a)=e.before else{return .Err(.BadProjection)};let .Some(b)=e.after else{return .Err(.BadProjection)}
+                if !body(a,b)||a.record.daa_score==b.record.daa_score{return .Err(.BadProjection)}
+                remove.push(notice(a));add.push(notice(b))},
+            .Maturity=>{let .Some(a)=e.before else{return .Err(.BadProjection)};let .Some(b)=e.after else{return .Err(.BadProjection)}
+                if !body(a,b)||a.record.daa_score!=b.record.daa_score||a.bucket==b.bucket{return .Err(.BadProjection)}}
+        }
+    }
+    // The archive corpus uses the pinned Devnet reference classification.
+    let s=seed(.Devnet,p.before_daa,slots,before)?;let t=seed(.Devnet,p.after_daa,slots,after)?
+    for e in p.events{
+        if e.before is .Some(r){if !row_matches(s,r){return .Err(.BadProjection)}}
+        if e.after is .Some(r){if !row_matches(t,r){return .Err(.BadProjection)}}
+    }
+    if merge(p.before,summary(s)?,summary(t)?)?!=p.after{return .Err(.BadProjection)}
+    .Ok(Prepared{before:move s,after:move t,removed:move remove,added:move add})
+}
+// One explicit local schedule: advance DAA first, then process the typed
+// remove/add notification. The real historical network ordering is unknown.
+priv fn schedule(s:kaspa.wallet_notify.State,p:Projection,t:Prepared)->Result<Step,Error>{
+    let d=kaspa.wallet_notify.daa_changed(s,p.after_daa)
+    if d is .Err(.NeedsResnapshot){return .Err(.NeedsResnapshot)}
+    let .Ok(a)=d else{return .Err(.Reducer)}
+    let .Ok(b)=kaspa.wallet_notify.apply(a.state,t.removed,t.added) else{return .Err(.Reducer)}
+    .Ok(Step{state:move b.state,daa_events:move a.transitions,utxo_events:move b.transitions,ignored:b.ignored})
+}
+pub fn audit(p:Projection,slots:[u64])->Result<Audit,Error>{
+    let t=prepared(p,slots)?
+    let s=schedule(t.before,p,t)?
+    let .Ok(q)=kaspa.wallet_notify.summary(s.state) else{return .Err(.Reducer)}
+    let full=merge(p.before,summary(t.before)?,cast(q))?
+    let matched=full==p.after
+    for e in p.events{
+        if e.after is .Some(r){
+            if !row_matches(s.state,r){matched=false}
+        }else if e.before is .Some(r){
+            if kaspa.wallet_notify.lookup(s.state,r.record.tx_id,r.record.index).is_some(){matched=false}
+        }
+    }
+    .Ok(Audit{step:move s,notification_full:full,expected_full:p.after,snapshot_matches:matched,bucket_disagreements:q.classifier_disagrees,current_authority:false})
+}
+priv fn side_matches(s:kaspa.wallet_notify.State,p:Projection,after:bool)->bool{
+    let .Ok(total)=kaspa.wallet_notify.summary(s) else{return false}
+    if total.daa!=if after{p.after_daa}else{p.before_daa}{return false}
+    let count:u64=0
+    for e in p.events{
+        let want=if after{e.after.clone()}else{e.before.clone()}
+        if want is .Some(r){
+            let .Some(t)=kaspa.wallet_notify.lookup(s,r.record.tx_id,r.record.index) else{return false}
+            if !body(r,Row{watch:t.watch,record:t.record.clone(),bucket:t.bucket})||r.record.daa_score!=t.record.daa_score{return false}
+            count+=1
+        }else{
+            let absent=if after{e.before.clone()}else{e.after.clone()}
+            if absent is .Some(r){if kaspa.wallet_notify.lookup(s,r.record.tx_id,r.record.index).is_some(){return false}}
+        }
+    }
+    count==total.mature_count+total.pending_count+total.stasis_count
+}
+pub fn replay(s:kaspa.wallet_notify.State,p:Projection,slots:[u64])->Result<Step,Error>{
+    let t=prepared(p,slots)?
+    // Accept only the exact changed-outpoint roster from the source or
+    // target projection side. Stored buckets may differ after rollback.
+    if !side_matches(s,p,false)&&!side_matches(s,p,true){return .Err(.BadProjection)}
+    schedule(s,p,t)
+}
+// Explicitly rebuild the changed-outpoint subset from the projection's
+// after root records; never called implicitly by audit or replay.
+pub fn reconcile_snapshot(p:Projection,slots:[u64])->Result<kaspa.wallet_notify.State,Error>{
+    let t=prepared(p,slots)?;.Ok(move t.after)
+}

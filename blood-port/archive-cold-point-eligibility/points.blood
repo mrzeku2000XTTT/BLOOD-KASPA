@@ -1,0 +1,61 @@
+// Original pruning point eligibility and score-floor/ceiling traversal on
+// an authenticated cold archive, not a sample history mutation/adoption.
+namespace kaspa.archive_virtual_selection
+@derive(Copy,Eq) pub enum PointGate{Genesis,EligibleDepth,NotSelectedChain,TooRecent}
+@derive(Copy,Eq) pub enum ColdPointError{UnknownOrFuture,AboveTip,InvalidContext,NoCurrentAuthority}
+@derive(Copy) priv struct ScoreLink{score:u64,parent:u64}
+pub struct ColdPointBracket{pub active:u64,pub active_score:u64,pub threshold:u64,pub highest_eligible:u64,pub highest_eligible_score:u64,pub first_at_or_above:u64,pub first_score:u64,pub exact_threshold:bool,pub declared_pruning_point:u64,pub current_authority:bool}
+pub struct ColdPointReport{pub row:u64,pub id:Vec<u8>,pub score:u64,pub active:u64,pub gate:PointGate,pub sampling_epoch_start:bool,pub eligible:bool,pub current_authority:bool}
+pub struct ColdPointContext{priv source:ColdTraversalContext,priv links:Vec<ScoreLink>,priv selected:Vec<bool>}
+// Exact original lowest_chain_block_above_or_equal_to_blue_score:
+// use >= threshold on the predecessor, stop strictly below it. A caller
+// threshold above known tip refuses instead of asserting/panicking.
+priv fn lowest_score(rows:[ScoreLink],tip:u64,threshold:u64)->Option<u64>{
+ if rows.len()==0||tip>=rows.len()||rows[tip].score<threshold{return .None};let cur=tip
+ while cur!=0{let p=rows[cur].parent;if p>=cur||rows[p].score>=rows[cur].score{return .None};if rows[p].score<threshold{break};cur=p};.Some(cur)
+}
+priv fn selected_set(rows:[ScoreLink],tip:u64)->Option<Vec<bool>>{
+ if rows.len()==0||tip>=rows.len()||rows[0].score!=0{return .None}
+ let on=Vec.filled(rows.len(),false);let p=tip
+ while p!=0{on[p]=true;let n=rows[p].parent;if n>=p||rows[n].score>=rows[p].score{return .None};p=n};on[0]=true;.Some(move on)
+}
+priv fn point_gate(row:u64,on_chain:bool,score:u64,tip_score:u64,depth:u64)->PointGate{
+ // Original genesis exception precedes both chain and distance checks.
+ if row==0{return .Genesis}
+ if !on_chain{return .NotSelectedChain}
+ if score>tip_score||tip_score-score<depth{return .TooRecent};.EligibleDepth
+}
+priv fn gate_ok(g:PointGate)->bool{g==.Genesis||g==.EligibleDepth}
+priv fn bracket_floor(rows:[ScoreLink],tip:u64,depth:u64)->Option<(u64,u64,u64)>{
+ if tip>=rows.len(){return .None};let threshold=if rows[tip].score<depth{0}else{rows[tip].score-depth}
+ let at=lowest_score(rows,tip,threshold)?;let high=if rows[at].score==threshold{at}else{rows[at].parent}
+ if high>at||rows[high].score>threshold{return .None};.Some((threshold,high,at))
+}
+pub fn open_cold_points(move c:ColdTraversalContext)->Result<ColdPointContext,ColdPointError>{
+ let links:Vec<ScoreLink>=[];let n=c.active+1
+ for i in 0..n{let r=c.archive.history[i];links.push(ScoreLink{score:r.score,parent:r.selected})}
+ let .Some(sel)=selected_set(links,c.active) else{return .Err(.InvalidContext)}
+ for i in 0..n{if sel[i]!=chain(c.archive.authority,i,c.active){return .Err(.InvalidContext)}}
+ .Ok(ColdPointContext{source:move c,links:move links,selected:move sel})
+}
+pub fn archive_lowest_at_score(c:ColdPointContext,threshold:u64)->Result<u64,ColdPointError>{
+ let tip=c.source.active;if threshold>c.links[tip].score{return .Err(.AboveTip)}
+ let .Some(x)=lowest_score(c.links,tip,threshold) else{return .Err(.InvalidContext)};.Ok(x)
+}
+pub fn archive_pruning_bracket(c:ColdPointContext)->Result<ColdPointBracket,ColdPointError>{
+ let tip=c.source.active;let .Some((threshold,high,at))=bracket_floor(c.links,tip,kaspa.archive_pruning.P) else{return .Err(.InvalidContext)}
+ let declared=c.source.point;let ts=c.links[tip].score
+ if !gate_ok(point_gate(high,c.selected[high],c.links[high].score,ts,kaspa.archive_pruning.P))||!gate_ok(point_gate(declared,c.selected[declared],c.links[declared].score,ts,kaspa.archive_pruning.P)){return .Err(.InvalidContext)}
+ .Ok(ColdPointBracket{active:tip,active_score:ts,threshold:threshold,highest_eligible:high,highest_eligible_score:c.links[high].score,first_at_or_above:at,first_score:c.links[at].score,exact_threshold:c.links[at].score==threshold,declared_pruning_point:declared,current_authority:false})
+}
+// Only hashes actually present by the sealed archive cutoff are eligible for
+// historical evaluation. Future known headers cannot use prior disk authority.
+pub fn archive_point_eligibility(c:ColdPointContext,id:[u8])->Result<ColdPointReport,ColdPointError>{
+ if id.len()!=32{return .Err(.UnknownOrFuture)};let row:Option<u64>=.None;let tip=c.source.active
+ for i in 0..tip+1{if c.source.archive.history[i].id==id{row=.Some(i);break}}
+ let .Some(n)=row else{return .Err(.UnknownOrFuture)}
+ let s=c.links[n].score;let g=point_gate(n,c.selected[n],s,c.links[tip].score,kaspa.archive_pruning.P)
+ let epoch=n!=0&&s/kaspa.archive_pruning.F>c.links[c.links[n].parent].score/kaspa.archive_pruning.F
+ .Ok(ColdPointReport{row:n,id:cp(id),score:s,active:tip,gate:g,sampling_epoch_start:epoch,eligible:gate_ok(g),current_authority:false})
+}
+pub fn request_eligible_point_adoption(_c:ColdPointContext)->Result<(),ColdPointError>{.Err(.NoCurrentAuthority)}

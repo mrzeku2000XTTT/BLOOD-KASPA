@@ -1,0 +1,170 @@
+// Synthetic codec owner: exact original test adapter tags aa/ bb and
+// legacy wrapping+10 conversion. NOT real VirtualState serialization.
+namespace kaspa.singleton_history
+@derive(Copy,Eq)pub enum Error{Path,Corrupt,Incomplete,Stale,MissingGeneration,Missing,Decode,Bounds,Binding,Unknown}
+pub struct Review{pub before:Vec<u8>,pub after:Vec<u8>,pub pin:Vec<u8>,pub from_revision:u64,pub to_revision:u64,pub action:u8,pub origin:kaspa.singleton_item.Origin,pub result:Option<u8>,pub reads:Vec<Vec<u8>>,pub physical_ops:u64}
+pub struct SPlan{priv report:Review,priv batch:kaspa.persist.Batch,priv after_image:kaspa.persist.Snapshot}
+priv fn cp(b:[u8])->Vec<u8>{let x:Vec<u8>=[];x.push_bytes(b);move x}
+priv fn sha(b:[u8])->Vec<u8>{cp(std.crypto.sha256(b))}
+pub fn generation(s:kaspa.persist.Snapshot)->Vec<u8>{let v=cp(b"KBSGLGEN");v.push_bytes(kaspa.persist.encode(s));sha(v)}
+priv fn live_key()->Vec<u8>{kaspa.singleton_item.live_key(kaspa.singleton_item.virtual_state_layout())}
+priv fn legacy_key()->Vec<u8>{let .Some(k)=kaspa.singleton_item.legacy_key(kaspa.singleton_item.virtual_state_layout()) else{return []};move k}
+priv fn owned(s:kaspa.persist.Snapshot)->kaspa.singleton_item.Snapshot{
+ let rows:Vec<kaspa.singleton_item.Physical>=[];let dec:Vec<kaspa.singleton_item.DecodeClaim>=[]
+ for r in kaspa.persist.singleton_rows(s){
+  rows.push(kaspa.singleton_item.Physical{key:r.key.clone(),raw:r.value.clone()})
+  if r.key==live_key()||r.key==legacy_key(){
+   let good:Option<Vec<u8>>=.None
+   if r.key==live_key(){if r.value.len()==2&&r.value[0]==187{good=.Some(r.value.clone())}}
+   else if r.value.len()==2&&r.value[0]==170{good=.Some([187u8,((r.value[1].to_u64()+10)&255).to_u8()])}
+   dec.push(kaspa.singleton_item.DecodeClaim{key:r.key.clone(),raw:r.value.clone(),canonical:move good})
+  }
+ };kaspa.singleton_item.Snapshot{cache:.None,rows:move rows,decodes:move dec}
+}
+priv fn le(mut a:Vec<u8>,n:u64,w:u64){for i in 0..w{a.push(((n>>(8*i))&255).to_u8())}}
+pub fn prepare(s:kaspa.persist.Snapshot,expected:[u8],action:u8,arg:u8)->Result<SPlan,Error>{
+ if generation(s)!=expected{return .Err(.Stale)}
+ let l=kaspa.singleton_item.virtual_state_layout();let o=owned(s)
+ let p=if action==0{kaspa.singleton_item.read_plan(l,o)}else if action==1{kaspa.singleton_item.write_plan(l,o,[187u8,arg])}else if action==3{kaspa.singleton_item.remove_plan(l,o)}else if action==2{
+  let .Ok(q)=kaspa.singleton_item.read_plan(l,o) else{return .Err(.Binding)}
+  let r=kaspa.singleton_item.report(q)
+  if r.failure==.Some(.Missing){return .Err(.Missing)}
+  if r.failure.is_some(){return .Err(.Decode)}
+  let .Some(v)=r.value else{return .Err(.Decode)}
+  if v.len()!=2||v[0]!=187{return .Err(.Decode)}
+  kaspa.singleton_item.update_plan(l,o,.Some(v.clone()),.Some([187u8,((v[1].to_u64()+arg.to_u64())&255).to_u8()]))
+ }else{return .Err(.Bounds)}
+ let .Ok(plan)=p else{return .Err(.Binding)};let r=kaspa.singleton_item.report(plan)
+ if r.failure==.Some(.Missing){return .Err(.Missing)};if r.failure.is_some(){return .Err(.Decode)}
+ let original=kaspa.persist.singleton_rows(s);let working=original.clone();let count:u64=0
+ let intent=cp(b"KBSGLINT")
+ for x in r.steps{
+   intent.push(x.kind);le(mut intent,x.key.len(),2);intent.push_bytes(x.key)
+   if x.value is .Some(v){intent.push(1);le(mut intent,v.len(),4);intent.push_bytes(v)}else{intent.push(0)}
+   if x.kind==2{continue}
+   if x.kind>1||(x.key!=live_key()&&x.key!=legacy_key()){return .Err(.Binding)}
+   let out:Vec<kaspa.persist.Row>=[]
+   for row in working{if row.key!=x.key{out.push(row.clone())}}
+   if x.kind==0{let .Some(v)=x.value else{return .Err(.Binding)};if x.key!=live_key(){return .Err(.Binding)};out.push(kaspa.persist.Row{key:x.key.clone(),value:v.clone()})}
+   working=move out;count+=1
+ }
+ let remove:Vec<kaspa.persist.Row>=[];let add:Vec<kaspa.persist.Row>=[]
+ for x in original{
+  let same=for y in working{if x.key==y.key&&x.value==y.value{break true}}else{false}
+  if !same{remove.push(x.clone())}
+ }
+ for y in working{if kaspa.persist.get(s,y.key)!=.Some(y.value.clone()){add.push(y.clone())}}
+ let batch=kaspa.persist.Batch{remove:move remove,add:move add}
+ let after=if count==0{s.clone()}else{let .Ok(t)=kaspa.persist.stage(s,kaspa.persist.revision(s),batch) else{return .Err(.Bounds)};t.clone()}
+ let target=generation(after);let b=cp(b"KBSGLPIN");b.push(action);b.push(arg);b.push_bytes(expected);b.push_bytes(target);b.push_bytes(sha(intent))
+ let result:Option<u8>=if r.value is .Some(v){if v.len()!=2||v[0]!=187{return .Err(.Decode)};.Some(v[1])}else{.None}
+ .Ok(SPlan{report:Review{before:cp(expected),after:move target,pin:sha(b),from_revision:kaspa.persist.revision(s),to_revision:kaspa.persist.revision(after),action:action,origin:r.origin,result:result,reads:r.reads.clone(),physical_ops:count},batch:move batch,after_image:move after})
+}
+pub fn report(p:SPlan)->Review{p.report.clone()}
+priv fn hex(x:[u8])->str{let s=std.text.Builder.new();for v in x{s.push_hex(v.to_u64(),2,.Lower)};s.finish()}
+@derive(Copy)priv struct FileId{dev:u64,inode:u64}
+priv struct Files{dir:str,checkpoint:str,wal:str,root:FileId,cpid:FileId,walid:FileId}
+priv fn fid(p:str,d:bool)->Result<FileId,Error> needs {std.sys.Fs}{
+ let .Ok(s)=try std.sys.Fs.lstat(p) else{return .Err(.Path)}
+ if d{if !(s.kind is .Dir){return .Err(.Path)}}else if !(s.kind is .File)||s.nlink!=1{return .Err(.Path)}
+ .Ok(FileId{dev:s.dev,inode:s.inode})
+}
+priv fn same(a:FileId,b:FileId)->bool{a.dev==b.dev&&a.inode==b.inode}
+priv fn root(dir:str)->Result<FileId,Error> needs {std.sys.Fs}{
+ if dir.len()<24||dir.len()>1700||dir.byte(0)!=47{return .Err(.Path)}
+ let p=std.path.OsPath.from_str(dir);if p.has_nul(){return .Err(.Path)}
+ let .Some(leaf)=p.file_name() else{return .Err(.Path)}
+ let .Ok(n)=try std.path.OsPath.from_bytes(leaf).to_str() else{return .Err(.Path)}
+ let prefix="singleton-history-lab-";if n.len()<=prefix.len(){return .Err(.Path)}
+ for i in 0..prefix.len(){if n.byte(i)!=prefix.byte(i){return .Err(.Path)}}
+ let .Ok(resolved)=try std.sys.Fs.resolve(dir) else{return .Err(.Path)}
+ if resolved!=dir{return .Err(.Path)};fid(dir,true)
+}
+priv fn files(dir:str)->Result<Files,Error> needs {std.sys.Fs}{
+ let a=root(dir)?;let checkpoint="${dir}/singleton.cp";let wal="${dir}/singleton.wal"
+ let b=fid(checkpoint,false)?;let c=fid(wal,false)?;if same(b,c){return .Err(.Path)}
+ .Ok(Files{dir:dir.clone(),checkpoint,wal,root:a,cpid:b,walid:c})
+}
+priv fn guard(f:Files)->Result<(),Error> needs {std.sys.Fs}{
+ let a=files(f.dir)?;if !same(a.root,f.root)||!same(a.cpid,f.cpid)||!same(a.walid,f.walid){return .Err(.Path)};.Ok(())
+}
+pub fn seed(dir:str,s:kaspa.persist.Snapshot,pin:[u8])->Result<(),Error> needs {std.sys.Fs}{
+ let _=root(dir)?;if generation(s)!=pin||kaspa.persist.revision(s)!=0{return .Err(.Binding)}
+ let .Ok(actual)=kaspa.journal.create_pair("${dir}/singleton.cp","${dir}/singleton.wal",kaspa.persist.singleton_rows(s)) else{return .Err(.Unknown)}
+ if generation(actual)!=pin{return .Err(.Unknown)};.Ok(())
+}
+priv struct Cold{current:kaspa.journal.Replay,selected:Option<kaspa.persist.Snapshot>,wal:Vec<u8>}
+priv fn load(f:Files,revision:u64)->Result<Cold,Error> needs {std.sys.Fs}{
+ guard(f)?
+ let .Ok(s)=kaspa.persist.reopen(f.checkpoint) else{return .Err(.Corrupt)}
+ let .Ok(w)=try std.sys.Fs.read_regular_bounded_nofollow(f.wal,kaspa.journal.MAX_WAL) else{return .Err(.Corrupt)}
+ let raw=cp(w.view_of())
+ let .Ok(r)=kaspa.journal.replay_at(s,raw,revision) else{return .Err(.Corrupt)}
+ guard(f)?;.Ok(Cold{current:move r.current,selected:move r.selected,wal:move raw})
+}
+priv fn bound(f:Files,pin:[u8],revision:u64)->Result<Cold,Error> needs {std.sys.Fs}{
+ let r=load(f,revision)?;if r.current.incomplete_tail{return .Err(.Incomplete)}
+ if generation(r.current.snapshot)!=pin{return .Err(.Stale)};.Ok(move r)
+}
+pub struct ColdView{pub active:Vec<u8>,pub generation:Vec<u8>,pub revision:u64,pub row_count:u64,pub live:Option<Vec<u8>>,pub legacy:Option<Vec<u8>>,pub value:Option<u8>,pub failure:Option<kaspa.singleton_item.Failure>,pub frames:u64}
+pub fn historical(dir:str,active:[u8],revision:u64,want:[u8])->Result<ColdView,Error> needs {std.sys.Fs}{
+ let f=files(dir)?;let r=bound(f,active,revision)?
+ let .Some(s)=r.selected else{return .Err(.MissingGeneration)}
+ if generation(s)!=want{return .Err(.Stale)}
+ let .Ok(p)=kaspa.singleton_item.read_plan(kaspa.singleton_item.virtual_state_layout(),owned(s)) else{return .Err(.Binding)}
+ let q=kaspa.singleton_item.report(p);let v:Option<u8>=if q.value is .Some(b){.Some(b[1])}else{.None}
+ let fresh=bound(f,active,revision)?;if fresh.wal!=r.wal{return .Err(.Stale)}
+ let .Some(selected)=fresh.selected else{return .Err(.MissingGeneration)};if generation(selected)!=want{return .Err(.Stale)}
+ .Ok(ColdView{active:cp(active),generation:cp(want),revision:revision,row_count:kaspa.persist.count(s),live:kaspa.persist.get(s,live_key()),legacy:kaspa.persist.get(s,legacy_key()),value:v,failure:q.failure,frames:r.current.frames})
+}
+pub fn plan_disk(dir:str,before:[u8],action:u8,arg:u8)->Result<Review,Error> needs {std.sys.Fs}{
+ let f=files(dir)?;let r=bound(f,before,0)?;let p=prepare(r.current.snapshot,before,action,arg)?
+ let again=bound(f,before,0)?;if r.wal!=again.wal{return .Err(.Stale)}
+ if report(p).physical_ops>0&&r.current.frames>=kaspa.journal.MAX_FRAMES{return .Err(.Bounds)};.Ok(report(p))
+}
+pub fn apply(dir:str,before:[u8],after:[u8],plan:[u8],action:u8,arg:u8)->Result<Review,Error> needs {std.sys.Fs}{
+ let f=files(dir)?;let r=bound(f,before,0)?;let p=prepare(r.current.snapshot,before,action,arg)?
+ let q=report(p);if q.after!=after||q.pin!=plan{return .Err(.Binding)}
+ let again=bound(f,before,0)?;if r.wal!=again.wal{return .Err(.Stale)}
+ if q.physical_ops==0{return .Ok(move q)}
+ if r.current.frames>=kaspa.journal.MAX_FRAMES{return .Err(.Bounds)}
+ let .Ok(result)=kaspa.journal.append_commit(f.checkpoint,f.wal,kaspa.persist.revision(r.current.snapshot),p.batch) else{return .Err(.Unknown)}
+ if kaspa.persist.encode(result)!=kaspa.persist.encode(p.after_image){return .Err(.Unknown)}
+ let .Ok(check)=bound(f,after,q.to_revision) else{return .Err(.Unknown)}
+ if kaspa.persist.encode(check.current.snapshot)!=kaspa.persist.encode(result){return .Err(.Unknown)}
+ .Ok(move q)
+}
+pub struct RecoveryInfo{pub generation:Vec<u8>,pub wal_pin:Vec<u8>,pub valid_bytes:u64,pub total:u64,pub incomplete:bool,pub revision:u64}
+pub fn recovery_info(dir:str)->Result<RecoveryInfo,Error> needs {std.sys.Fs}{
+ let f=files(dir)?;let r=load(f,0)?
+ .Ok(RecoveryInfo{generation:generation(r.current.snapshot),wal_pin:sha(r.wal),valid_bytes:r.current.valid_bytes,total:r.wal.len(),incomplete:r.current.incomplete_tail,revision:kaspa.persist.revision(r.current.snapshot)})
+}
+pub fn reconcile(dir:str,before:[u8],uncertain:[u8])->Result<RecoveryInfo,Error> needs {std.sys.Fs}{
+ let f=files(dir)?;let r=load(f,0)?
+ if generation(r.current.snapshot)!=before||sha(r.wal)!=uncertain{return .Err(.Stale)}
+ if !r.current.incomplete_tail{return .Err(.Binding)}
+ let quarantine="${dir}/quarantine-${hex(uncertain)}.wal"
+ let st=try std.sys.Fs.lstat(quarantine)
+ if st is .Ok{
+  let _=fid(quarantine,false)?
+  let .Ok(old)=try std.sys.Fs.read_regular_bounded_nofollow(quarantine,kaspa.journal.MAX_WAL) else{return .Err(.Path)}
+  if old.view_of()!=r.wal{return .Err(.Binding)}
+ }else{
+  if st is .Err(e){if !(e.kind is .NotFound){return .Err(.Path)}}
+  if (try std.sys.Fs.write_durable(quarantine,r.wal,std.os.SyncMode.Stable)) is .Err{return .Err(.Unknown)}
+ }
+ let .Ok(sealed)=try std.sys.Fs.read_regular_bounded_nofollow(quarantine,kaspa.journal.MAX_WAL) else{return .Err(.Unknown)}
+ if sealed.view_of()!=r.wal{return .Err(.Unknown)}
+ let again=load(f,0)?;if again.wal!=r.wal||generation(again.current.snapshot)!=before||!again.current.incomplete_tail||again.current.valid_bytes!=r.current.valid_bytes{return .Err(.Stale)}
+ let complete=cp(r.wal[0..r.current.valid_bytes])
+ // Keep original revision-zero checkpoint and every complete frame
+ // exactly unchanged; only replace classified incomplete suffix after
+ // quarantining its complete raw bytes.
+ if (try std.sys.Fs.write_durable(f.wal,complete,std.os.SyncMode.Stable)) is .Err{return .Err(.Unknown)}
+ let .Ok(updated)=files(dir) else{return .Err(.Unknown)}
+ if !same(updated.root,f.root)||!same(updated.cpid,f.cpid){return .Err(.Unknown)}
+ let .Ok(check_archive)=try std.sys.Fs.read_regular_bounded_nofollow(quarantine,kaspa.journal.MAX_WAL) else{return .Err(.Unknown)}
+ if check_archive.view_of()!=r.wal{return .Err(.Unknown)}
+ let .Ok(info)=recovery_info(dir) else{return .Err(.Unknown)}
+ if info.incomplete||info.generation!=before||info.wal_pin!=sha(complete){return .Err(.Unknown)};.Ok(move info)
+}

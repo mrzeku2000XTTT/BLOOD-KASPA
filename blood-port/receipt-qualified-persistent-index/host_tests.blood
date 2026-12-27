@@ -1,0 +1,103 @@
+namespace kaspa.archiveindex
+test "vm new catalogue refuses wrong scope before authority or disk" {
+    let .Some(main)=kaspa.genesis_bootstrap.bootstrap(.Mainnet) else{assert false;return}
+    assert verify(main,[]) is .Err(.Unsupported)
+    let old:Vec<u8>=Vec.filled(153,0u8)
+    for k in 0..8{old[k]=b"KBAIDX01"[k]}
+    old[8]=1
+    assert decode(old).is_none()
+}
+test "native actual qualified row222 state and selected sibling commit via original checkpoint WAL" {
+    provide {std.sys.Host} {
+        let dir=std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let cat=dir.join("qualified.idx")?;let cp_path=dir.join("active.cp")?;let wal=dir.join("active.wal")?
+        let legacy=dir.join("legacy-scope.idx")?
+        let .Some(seed)=kaspa.genesis_bootstrap.bootstrap(.Devnet) else{assert false;return}
+        let source=fixture()
+        let .Ok(v)=verify(seed,source) else{assert false;return}
+        let i=index(v)
+        assert index_digest(i)==cat_digest()&&index_bytes(i).len()==exact_cat_bytes()
+        assert version_count(i)==exact_versions()&&page_counts(i)==exact_pages()
+        let .Some(b)=block(i,222) else{assert false;return}
+        assert b.root==root222()&&b.sequence==seq222()&&b.id==id222()
+        for row in 1..LAST+1{
+            let .Some(x)=block(i,row) else{assert false;return}
+            assert row_for_hash(i,x.id)==.Some(row)
+        }
+        let .Ok(_)=publish_index(cat,v) else{assert false;return}
+        let .Ok(initial)=initialize(cat,cp_path,wal,v,220) else{assert false;return}
+        assert initial.clean&&initial.revision==0&&initial.row==220&&initial.count==217&&initial.root==root220()
+        assert initial.selected_path_digest==path0()&&digest((std.sys.Fs.read(cp_path)?).view_of())==image0()
+        let saved_cat=std.sys.Fs.read(cat)?;let saved_cp=std.sys.Fs.read(cp_path)?;let saved_wal=std.sys.Fs.read(wal)?
+        // Attempt to obtain the next immutable storage proof with an
+        // incorrect original source while the real active files already exist.
+        let altered=source.clone();let n=altered[215].header_preimage.len()-1
+        altered[215].header_preimage[n]^=1u8
+        assert verify(seed,altered) is .Err(_)
+        assert std.sys.Fs.read(cat)?==saved_cat&&std.sys.Fs.read(cp_path)?==saved_cp&&std.sys.Fs.read(wal)?==saved_wal
+        let .Some(old_rows)=state_rows(v,220) else{assert false;return}
+        let .Some(new_rows)=state_rows(v,222) else{assert false;return}
+        let .Some(sibling)=state_rows(v,221) else{assert false;return}
+        let .Ok(ns)=kaspa.utxostate.from_rows(new_rows) else{assert false;return}
+        let .Ok(os)=kaspa.utxostate.from_rows(old_rows) else{assert false;return}
+        let .Ok(ss)=kaspa.utxostate.from_rows(sibling) else{assert false;return}
+        assert kaspa.utxostate.equal(ns,ss)
+        let removed:u64=0;let added:u64=0
+        for r in old_rows{
+            if kaspa.utxostate.get(ns,r.tx_id,r.index) is .Some(x){if same(r,x){continue}}
+            removed+=1
+        }
+        for r in new_rows{
+            if kaspa.utxostate.get(os,r.tx_id,r.index) is .Some(x){if same(r,x){continue}}
+            added+=1
+        }
+        assert removed==expected_state_remove()&&added==expected_state_add()
+        let .Ok(first)=plan(v,220,222,0) else{assert false;return}
+        let p=plan_path(first)
+        assert p.common==220&&p.removed.len()==0&&p.added==[222u64]
+        assert digest(before_image(first))==image0()&&digest(after_image(first))==image1()
+        let .Ok(done)=commit(cat,cp_path,wal,v,first) else{assert false;return}
+        assert done.clean&&done.revision==1&&done.row==222&&done.count==224&&done.root==root222()&&done.sequence==seq222()&&done.hash==id222()&&done.selected_path_digest==path1()
+        let .Ok(reopened)=reopen_active(cat,cp_path,wal,v) else{assert false;return}
+        assert reopened.row==222&&reopened.selected_path_digest==path1()
+        // Two genuine siblings: identical UTXOs and sequencing roots but
+        // different selected tip. A state-root-only commit would miss this.
+        let .Ok(second)=plan(v,222,221,1) else{assert false;return}
+        let p2=plan_path(second)
+        assert p2.common==220&&p2.removed==[222u64]&&p2.added==[221u64]
+        assert digest(before_image(second))==image1()&&digest(after_image(second))==image2()
+        let .Ok(d2)=commit(cat,cp_path,wal,v,second) else{assert false;return}
+        assert d2.clean&&d2.row==221&&d2.revision==2&&d2.count==224&&d2.root==root222()&&d2.sequence==seq222()&&d2.hash==id221()&&d2.selected_path_digest==path2()
+        assert d2.selected_path_digest!=done.selected_path_digest
+        let cp2=std.sys.Fs.read(cp_path)?;let wal2=std.sys.Fs.read(wal)?
+        // Same UTXO root as first's completed generation, but stale plan
+        // must not be accepted as same selected tip or appended.
+        assert commit(cat,cp_path,wal,v,first) is .Err(_)
+        assert std.sys.Fs.read(cat)?==saved_cat&&std.sys.Fs.read(cp_path)?==cp2&&std.sys.Fs.read(wal)?==wal2
+        // Wrong-scope catalogue with valid recomputed checksum cannot enter
+        // the new scope; no active state mutation even if submitted to commit.
+        let bytes=index_bytes(i)
+        bytes[7]=49u8;bytes[8]=1u8
+        let d=digest(bytes[0..bytes.len()-32])
+        for k in 0..32{bytes[bytes.len()-32+k]=d[k]}
+        std.sys.Fs.write(legacy,bytes)?
+        let stored_legacy=std.sys.Fs.read(legacy)?
+        let .Ok(third)=plan(v,221,222,2) else{assert false;return}
+        assert commit(legacy,cp_path,wal,v,third) is .Err(.Digest)
+        assert std.sys.Fs.read(legacy)?==stored_legacy&&std.sys.Fs.read(cp_path)?==cp2&&std.sys.Fs.read(wal)?==wal2
+        let p3=plan_path(third)
+        assert p3.common==220&&p3.removed==[221u64]&&p3.added==[222u64]
+        assert digest(before_image(third))==image2()&&digest(after_image(third))==image3()
+        let .Ok(d3)=commit(cat,cp_path,wal,v,third) else{assert false;return}
+        assert d3.clean&&d3.row==222&&d3.revision==3&&d3.root==root222()&&d3.selected_path_digest==path3()
+        let cp3=std.sys.Fs.read(cp_path)?;let wal3=std.sys.Fs.read(wal)?
+        assert commit(cat,cp_path,wal,v,third) is .Ok(_)
+        assert std.sys.Fs.read(cp_path)?==cp3&&std.sys.Fs.read(wal)?==wal3
+        let .Ok(c)=checkpoint(cat,cp_path,wal,v,third) else{assert false;return}
+        assert c.clean&&c.row==222&&c.revision==3&&c.root==root222()
+        assert digest((std.sys.Fs.read(cp_path)?).view_of())==image3()
+        let .Ok(end)=reopen_active(cat,cp_path,wal,v) else{assert false;return}
+        assert end.clean&&end.hash==id222()&&end.count==224&&end.selected_path_digest==path3()
+    }
+}

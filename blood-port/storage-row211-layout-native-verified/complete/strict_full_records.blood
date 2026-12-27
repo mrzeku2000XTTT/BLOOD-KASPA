@@ -1,0 +1,136 @@
+// Proposed bounded original full-value decoder for immutable archival
+// serializer witnesses. Not a storage writer or a public current importer.
+namespace kaspa.archive_complete
+@derive(Copy)priv struct Full211Cursor{priv at:u64}
+priv fn f211_read(data:[u8],mut c:Full211Cursor,n:u64)->Option<Vec<u8>>{
+ if c.at>data.len()||n>data.len()-c.at{return .None}
+ let b=cp(data[c.at..c.at+n]);c.at+=n;.Some(move b)
+}
+priv fn f211_uint(data:[u8],mut c:Full211Cursor,n:u64)->Option<u64>{
+ if n>8{return .None}
+ let x=f211_read(data,mut c,n)?;let a:u64=0
+ for i in 0..n{a|=x[i].to_u64()<<(8*i)}
+ .Some(a)
+}
+priv fn f211_ids(data:[u8],mut c:Full211Cursor,cap:u64)->Option<Vec<Vec<u8>>>{
+ let n=f211_uint(data,mut c,8)?
+ if c.at>data.len()||n>cap||n>(data.len()-c.at)/32{return .None};let ids:Vec<Vec<u8>>=[]
+ for _ in 0..n{
+  let x=f211_read(data,mut c,32)?;if ids.contains(x){return .None};ids.push(x)
+ };.Some(move ids)
+}
+// Original cached hash is NOT the serialized preimage itself. Reconstruct
+// exact canonical original preimage from decoded complete fields.
+priv fn f211_header_preimage(h:OriginalHeaderFields)->Option<Vec<u8>>{
+ if h.parents.len()==0||h.parents.len()>255||h.hash.len()!=32||h.work_le.len()!=24||
+    h.hash_merkle_root.len()!=32||h.accepted_id_merkle_root.len()!=32||h.utxo_commitment.len()!=32||h.pruning.len()!=32{return .None}
+ let total=h.parents[h.parents.len()-1].cumulative.to_u64()
+ let prev:u64=0;let refs:u64=0;let old:Vec<Vec<u8>>=[]
+ for r in h.parents{
+  let n=r.cumulative.to_u64()
+  if n<=prev||r.parents.len()==0||!h211_ids_valid(r.parents,81)||(prev>0&&old==r.parents){return .None}
+  if prev==0&&r.parents.contains(Vec.filled(32,254u8)){return .None}
+  refs+=(n-prev)*r.parents.len();if refs>384{return .None}
+  prev=n;old=r.parents.clone()
+ }
+ let work=h211_rev(h.work_le);let at:u64=0
+ while at<work.len()&&work[at]==0{at+=1}
+ let plen=182+8*total+32*refs+(work.len()-at)
+ if plen>16384{return .None}
+ let b:Vec<u8>=[];h211_width(mut b,h.version.to_u64(),2);h211_width(mut b,total,8)
+ let last:u64=0
+ for r in h.parents{
+  let n=r.cumulative.to_u64()
+  for _ in last..n{h211_hash_vec(mut b,r.parents)};last=n
+ }
+ b.push_bytes(h.hash_merkle_root);b.push_bytes(h.accepted_id_merkle_root);b.push_bytes(h.utxo_commitment)
+ h211_width(mut b,h.timestamp,8);h211_width(mut b,h.bits.to_u64(),4);h211_width(mut b,h.nonce,8)
+ h211_width(mut b,h.daa,8);h211_width(mut b,h.score,8)
+ h211_width(mut b,work.len()-at,8);b.push_bytes(work[at..work.len()]);b.push_bytes(h.pruning)
+ if b.len()!=plen{return .None}
+ .Some(move b)
+}
+// Parse actual fixed-integer original bincode byte shape, then require
+// canonical compressed runs, exact end, and cached header hash parity.
+// Block level is parsed but structurally not authorized here.
+priv fn f211_header_decode(raw:[u8])->Option<OriginalHeaderFields>{
+ if raw.len()<250||raw.len()>16384{return .None}
+ let c=Full211Cursor{at:0}
+ let id=f211_read(raw,mut c,32)?;let ver=f211_uint(raw,mut c,2)?;let n=f211_uint(raw,mut c,8)?
+ if n==0||n>255{return .None}
+ let rs:Vec<OriginalParentRun>=[];let prev:u64=0;let refs:u64=0;let prior:Vec<Vec<u8>>=[]
+ for _ in 0..n{
+  let level=f211_uint(raw,mut c,1)?;let ps=f211_ids(raw,mut c,81)?
+  if level<=prev||ps.len()==0||(prev>0&&ps==prior)||(prev==0&&ps.contains(Vec.filled(32,254u8))){return .None};refs+=(level-prev)*ps.len();if refs>384{return .None}
+  rs.push(OriginalParentRun{cumulative:level.to_u8(),parents:ps.clone()});prev=level;prior=ps.clone()
+ }
+ let root=f211_read(raw,mut c,32)?;let seq=f211_read(raw,mut c,32)?;let utxo=f211_read(raw,mut c,32)?
+ let ts=f211_uint(raw,mut c,8)?;let bits=f211_uint(raw,mut c,4)?;let nonce=f211_uint(raw,mut c,8)?;let daa=f211_uint(raw,mut c,8)?
+ let work=f211_read(raw,mut c,24)?;let score=f211_uint(raw,mut c,8)?;let pp=f211_read(raw,mut c,32)?;let lvl=f211_uint(raw,mut c,1)?
+ if c.at!=raw.len(){return .None}
+ let h=OriginalHeaderFields{hash:id.clone(),version:ver.to_u16(),parents:move rs,hash_merkle_root:move root,
+ accepted_id_merkle_root:move seq,utxo_commitment:move utxo,timestamp:ts,bits:bits.to_u32(),nonce,daa,work_le:move work,score,pruning:move pp,block_level:lvl.to_u8()}
+ let pre=f211_header_preimage(h)?;if !kaspa.header.matches_preimage_hash(pre,id)||h211_header_layout(h)!=raw{return .None}
+ .Some(move h)
+}
+// Full GhostdagData physical framing. Original HashMap iteration order is
+// not guaranteed; validate all entries, reject duplicates instead of
+// silently overwriting, then normalize by ID for a semantic comparison.
+priv fn f211_ghost_decode(raw:[u8])->Option<OriginalGhostFields>{
+ if raw.len()<88||raw.len()>16384{return .None}
+ let c=Full211Cursor{at:0}
+ let score=f211_uint(raw,mut c,8)?;let work=f211_read(raw,mut c,24)?;let selected=f211_read(raw,mut c,32)?
+ let blues=f211_ids(raw,mut c,21)?;let reds=f211_ids(raw,mut c,64)?
+ if blues.len()==0||blues[0]!=selected||blues.len()+reds.len()>64{return .None}
+ for k in reds{if blues.contains(k){return .None}}
+ let n=f211_uint(raw,mut c,8)?
+ // Original Custom450 regular merge shape and exact bincode map width.
+ // No unbounded map count or surplus bytes, with full-ID duplicate checks.
+ if n>1+(blues.len()-1)*21||c.at>raw.len()||n!=(raw.len()-c.at)/34||(raw.len()-c.at)%34!=0{return .None}
+ let sizes:Vec<OriginalAnticoneSize>=[];let ids:Vec<Vec<u8>>=[]
+ for _ in 0..n{
+  let id=f211_read(raw,mut c,32)?;let size=f211_uint(raw,mut c,2)?
+  if size>20||ids.contains(id){return .None}
+  ids.push(id.clone());sizes.push(OriginalAnticoneSize{id:move id,size:size.to_u16()})
+ }
+ if c.at!=raw.len(){return .None}
+ sizes.sort_by{a,b=>h211_hash_order(a.id,b.id)}
+ let g=OriginalGhostFields{score,work_le:move work,selected:move selected,blues:move blues,reds:move reds,sparse_by_hash:move sizes}
+ if !h211_regular_gd_shape(g){return .None};.Some(move g)
+}
+pub struct Supplied211RecordReport{
+ pub id:Vec<u8>,pub source:Vec<u8>,pub join_pin:Vec<u8>,
+ pub full_header_key:Vec<u8>,pub full_gd_key:Vec<u8>,
+ pub supplied_header_sha:Vec<u8>,pub supplied_raw_gd_sha:Vec<u8>,pub normalized_gd_pin:Vec<u8>,
+ pub decoded_exact_scope:bool,pub supplied_layout_only:bool,pub physical_present:bool,
+ pub actual_status:bool,pub actual_write:bool,pub current_admission:bool
+}
+pub struct Supplied211RecordReview{priv report:Supplied211RecordReport}
+// Caller-supplied raw bytes may be independent serializers/tests. Even
+// an exact match cannot establish that the current/prior owner stored them.
+// The sealed preview is required; public reports cannot mint this review.
+pub fn read_supplied_header211_records(p:Header211RecordPreview,hb:[u8],gb:[u8])->Result<Supplied211RecordReview,Error>{
+ let a=header211_record_report(p)
+ if !a.historical_skip_pow_only||a.pow_meets_target||a.persisted||a.actual_status||a.actual_write||a.current_admission||
+    a.header.block_level!=0||a.missing.len()!=10{return .Err(.Binding)}
+ // Same sealed exact layout size is known before any caller decoding.
+ // A legal sparse iteration permutation cannot alter fixed map length.
+ let want_gd=88+32*(a.ghost.blues.len()+a.ghost.reds.len())+34*a.ghost.sparse_by_hash.len()
+ if hb.len()!=a.predicted_header_layout_length||gb.len()!=want_gd||a.normalized_ghost_length!=want_gd+8{return .Err(.Binding)}
+ let .Some(h)=f211_header_decode(hb)else{return .Err(.Metadata)}
+ let .Some(g)=f211_ghost_decode(gb)else{return .Err(.Metadata)}
+ let .Some(pre)=f211_header_preimage(h)else{return .Err(.Metadata)}
+ // Full fixed header bytes include block level (not in canonical hash).
+ // For original full GD, normalized semantic bytes are order-independent
+ // across legal original serialized map orders and exact all fields.
+ if h.hash!=a.candidate||sha(pre)!=a.preimage_sha||h.block_level!=a.header.block_level||
+    h.score!=g.score||h.work_le!=g.work_le||h.parents.len()==0||!h.parents[0].parents.contains(g.selected)||
+    h211_header_layout(h)!=hb||
+    h211_header_layout(h)!=h211_header_layout(a.header)||sha(hb)!=a.predicted_header_layout_sha||
+    h211_compact_header(h)!=h211_compact_header(a.header)||h211_compact_ghost(g)!=h211_compact_ghost(a.ghost)||
+    h211_normalized_ghost(g)!=h211_normalized_ghost(a.ghost)||sha(h211_normalized_ghost(g))!=a.normalized_ghost_pin{return .Err(.Binding)}
+ .Ok(Supplied211RecordReview{report:Supplied211RecordReport{id:a.candidate.clone(),source:a.source.clone(),join_pin:a.join_pin.clone(),
+ full_header_key:a.full_header_key.clone(),full_gd_key:a.full_gd_key.clone(),supplied_header_sha:sha(hb),supplied_raw_gd_sha:sha(gb),normalized_gd_pin:a.normalized_ghost_pin.clone(),
+ decoded_exact_scope:true,supplied_layout_only:true,physical_present:false,actual_status:false,actual_write:false,current_admission:false}})
+}
+pub fn supplied_header211_record_report(r:Supplied211RecordReview)->Supplied211RecordReport{r.report.clone()}

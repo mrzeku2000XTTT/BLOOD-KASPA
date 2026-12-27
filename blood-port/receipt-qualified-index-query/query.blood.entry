@@ -1,0 +1,86 @@
+// Local query CLI: only clean sealed archive reads, no network, no writer
+// invocation. Separate test entrypoint initializes/advances private files.
+namespace kaspa.archiveindex
+priv fn hex(a:[u8])->str{
+ let b=std.text.Builder.new();for x in a{b.push_hex(x.to_u64(),2,.Lower)};b.finish()
+}
+priv fn q(a:[u8])->str{"\"${hex(a)}\""}
+priv fn unhex(s:str)->Option<Vec<u8>>{
+ if s.len()!=64{return .None};let b:Vec<u8>=[]
+ for k in 0..32{
+    let x=s.byte(k*2);let y=s.byte(k*2+1)
+    if !(x>=48&&x<=57||x>=97&&x<=102)||!(y>=48&&y<=57||y>=97&&y<=102){return .None}
+    b.push(((if x<=57{x-48}else{x-87})<<4)|(if y<=57{y-48}else{y-87}))
+ };.Some(move b)
+}
+priv fn out(s:str)->u8 needs {std.sys.Stdio}{
+ try {std.sys.Stdio.write_out(std.bytes.of_str("${s}\n"))?;0} catch {std.sys.IoError{..}=>4}
+}
+priv fn err(e:str)->u8 needs {std.sys.Stdio}{std.sys.Stdio.eprintln(e);2}
+priv fn jbool(b:bool)->str{if b{"true"}else{"false"}}
+priv fn nums(a:[u64])->str{
+ let t="[";for k in 0..a.len(){if k!=0{t="${t},"};t="${t}${a[k]}"};"${t}]"
+}
+priv fn hashes(a:[Vec<u8>])->str{
+ let t="[";for k in 0..a.len(){if k!=0{t="${t},"};t="${t}${q(a[k])}"};"${t}]"
+}
+priv fn ident(a:ReadIdentity)->str{
+ "{\"readIdentity\":${q(a.pin)},\"catalogue\":${q(a.catalogue)},\"source\":${q(a.source)},\"snapshot\":${q(a.snapshot)},\"revision\":${a.revision},\"row\":${a.row},\"blockId\":${q(a.hash)},\"root\":${q(a.root)},\"sequence\":${q(a.sequence)},\"path\":${q(a.path)},\"utxos\":${a.count},\"archivalOnly\":true,\"skipPow\":true,\"currentAdmissionAllowed\":false,\"currentSpendabilityKnown\":false}"
+}
+priv fn block_json(r:BlockRead)->str{
+ let b=r.indexed;let h=r.header
+ let height=if r.selected_height is .Some(k){"${k}"}else{"null"}
+ let txs=""
+ for k in 0..r.body.transactions.len(){
+  let x=r.body.transactions[k];let t=x.tx
+  if k!=0{txs="${txs},"}
+  txs="${txs}{\"id\":${q(x.id)},\"fullHash\":${q(x.full_hash)},\"canonical\":${q(x.canonical)},\"version\":${t.version},\"inputs\":${t.inputs.len()},\"outputs\":${t.outputs.len()},\"subnet\":${q(t.subnet)},\"gas\":${t.gas},\"lockTime\":${t.lock_time},\"storageMass\":${t.storage_mass},\"payload\":${q(t.payload)}}"
+ }
+ "{\"kind\":\"GetBlock\",\"view\":${ident(r.identity)},\"block\":{\"row\":${b.row},\"selectedParentRow\":${b.parent},\"hash\":${q(b.id)},\"merkle\":${q(b.merkle)},\"root\":${q(b.root)},\"sequence\":${q(b.sequence)},\"headerDigest\":${q(b.header_digest)},\"bodyDigest\":${q(b.body_digest)},\"headerVersion\":${h.version},\"levelCounts\":${nums(h.level_counts)},\"parents\":${q(h.parents)},\"timestamp\":${h.timestamp},\"bits\":${h.bits},\"nonce\":${h.nonce},\"daaScore\":${h.daa_score},\"blueScore\":${h.blue_score},\"blueWork\":${q(h.blue_work_be)},\"pruningPoint\":${q(h.pruning_point)},\"headerPreimage\":${q(r.exact_header)},\"bodyWire\":${q(r.exact_body)},\"onSelectedChain\":${jbool(r.selected)},\"selectedHeight\":${height},\"transactions\":[${txs}]}}"
+}
+priv fn record_json(r:kaspa.utxostate.Record)->str{
+ let c=if r.covenant_id is .Some(v){q(v)}else{"null"}
+ "{\"id\":${q(r.tx_id)},\"index\":${r.index},\"value\":${r.amount},\"version\":${r.script_version},\"script\":${q(r.script)},\"daa\":${r.daa_score},\"coinbase\":${jbool(r.coinbase)},\"covenantId\":${c}}"
+}
+priv fn chain_json(r:ChainRead)->str{
+ let rows=""
+ for k in 0..r.records.len(){if k!=0{rows="${rows},"};rows="${rows}${record_json(r.records[k])}"}
+ "{\"kind\":\"GetChainState\",\"view\":${ident(r.identity)},\"selectedRows\":${nums(r.path_rows)},\"selectedHashes\":${hashes(r.path_ids)},\"entries\":[${rows}]}"
+}
+priv fn verified_fixture()->Result<Verified,Error>{
+ let .Some(seed)=kaspa.genesis_bootstrap.bootstrap(.Devnet) else{return .Err(.Archive)}
+ verify(seed,fixture())
+}
+priv fn query()->u8 needs {std.sys.Fs,std.sys.Env,std.sys.Stdio}{
+ let .Some(mode)=std.sys.Env.arg(0) else{return err("mode")}
+ if mode!="status"&&mode!="GetBlock"&&mode!="GetChainState"{return err("unsupported")}
+ let cat="qualified.idx";let c="active.cp";let w="active.wal"
+ let .Ok(v)=verified_fixture() else{return err("proof")}
+ if mode=="status"{
+    if std.sys.Env.arg(1).is_some(){return err("args")}
+    let .Ok(r)=read_status(cat,c,w,v) else{return err("read refused")}
+    return out("{\"kind\":\"status\",\"view\":${ident(r)}}")
+ }
+ let .Some(pin)=std.sys.Env.arg(1) else{return err("identity")}
+ let .Some(expected)=unhex(pin) else{return err("identity")}
+ let opened=open_read(cat,c,w,v,expected)
+ if opened is .Err(.Stale){return err("stale read identity")}
+ let .Ok(s)=opened else{return err("read refused")}
+ let response=""
+ if mode=="GetBlock"{
+    let .Some(a)=std.sys.Env.arg(2) else{return err("hash")}
+    if std.sys.Env.arg(3).is_some(){return err("args")}
+    let .Some(id)=unhex(a) else{return err("hash")}
+    let .Ok(b)=get_block(s,id) else{return err("block refused")}
+    response=block_json(b)
+ }else{
+    if std.sys.Env.arg(2).is_some(){return err("args")}
+    let .Ok(b)=get_chain_state(s) else{return err("chain refused")}
+    response=chain_json(b)
+ }
+ // Serialized one-writer lab contract. Re-read the exact active identity
+ // immediately before emitting; a stale in-memory read never passes.
+ if read_still_active(cat,c,w,s) is .Err(_){return err("stale read identity")}
+ out(response)
+}
+pub fn main()->u8{provide {std.sys.Host}{query()}}

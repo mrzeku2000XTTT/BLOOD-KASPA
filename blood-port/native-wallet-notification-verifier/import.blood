@@ -1,0 +1,162 @@
+// Native historical receipt verification only: decode, canonical round-trip,
+// independently regenerate from sealed roots. Never apply a notification.
+namespace kaspa.wallet_cli
+priv const IMPORT_MAX_INNER:u64=262144
+priv const IMPORT_MAX_ENVELOPE:u64=262239
+priv const IMPORT_MAX_FILE:u64=262240
+
+priv fn unhex_str(s:str,max_bytes:u64)->Result<Vec<u8>,Error>{
+    if s.len()%2!=0||s.len()/2>max_bytes{return .Err(.NotificationMalformed)}
+    let out:Vec<u8>=[]
+    for i in 0..s.len()/2{
+        let a=s.byte(2*i);let b=s.byte(2*i+1)
+        let hi=if a>=48&&a<=57{a-48}else if a>=97&&a<=102{a-87}else{return .Err(.NotificationMalformed)}
+        let lo=if b>=48&&b<=57{b-48}else if b>=97&&b<=102{b-87}else{return .Err(.NotificationMalformed)}
+        out.push(hi*16+lo)
+    };.Ok(move out)
+}
+priv fn pfields(raw:[u8])->Result<Vec<ImportField>,Error>{
+    let .Ok(f)=import_fields(raw) else{return .Err(.NotificationMalformed)};.Ok(move f)
+}
+priv fn pshape(f:[ImportField],rules:[ImportRule])->Result<(),Error>{
+    if import_shape(f,rules) is .Err(.Malformed){return .Err(.NotificationMalformed)};.Ok(())
+}
+priv fn ptext(f:[ImportField],n:u64)->Result<str,Error>{
+    let .Some(x)=import_field(f,n) else{return .Err(.NotificationMalformed)}
+    let .Ok(s)=import_str_value(x.data) else{return .Err(.NotificationMalformed)};.Ok(move s)
+}
+priv fn pnested(f:[ImportField],n:u64)->Result<Vec<ImportField>,Error>{
+    let .Some(x)=import_field(f,n) else{return .Err(.NotificationMalformed)}
+    pfields(x.data)
+}
+priv fn decode_entry(raw:[u8])->Result<WatchRow,Error>{
+    let f=pfields(raw)?;pshape(f,[import_r(1,2,false),import_r(2,2,false),import_r(3,2,false)])?
+    let a=ptext(f,1)?
+    let op=pnested(f,2)?;pshape(op,[import_r(1,2,false),import_r(2,0,false)])?
+    let id=unhex_str(ptext(op,1)?,32)?;let index=import_uint_or(op,2,0)
+    if id.len()!=32||index>4294967295{return .Err(.NotificationMalformed)}
+    let u=pnested(f,3)?;pshape(u,[import_r(1,0,false),import_r(2,2,false),import_r(3,0,false),import_r(4,0,false),import_r(6,2,false)])?
+    let spk=pnested(u,2)?;pshape(spk,[import_r(1,0,false),import_r(2,2,false)])?
+    let version=import_uint_or(spk,1,0);let script=unhex_str(ptext(spk,2)?,8192)?
+    let coinbase=import_uint_or(u,4,0);if coinbase>1||version>65535{return .Err(.NotificationMalformed)}
+    let cov:Option<Vec<u8>>=.None
+    if import_field(u,6).is_some(){let k=unhex_str(ptext(u,6)?,32)?;if k.len()!=32{return .Err(.NotificationMalformed)};cov=.Some(move k)}
+    let r=kaspa.utxostate.Record{tx_id:move id,index:index.to_u32(),amount:import_uint_or(u,1,0),
+        script_version:version.to_u16(),script:move script,daa_score:import_uint_or(u,3,0),coinbase:coinbase==1,covenant_id:move cov}
+    let w=WatchRow{address:a.clone(),record:move r,maturity:.Confirmed}
+    // The original export encoder validates canonical address/script and
+    // canonical field order/default omission. Parse must round-trip exactly.
+    let .Ok(check)=notify_entry(w) else{return .Err(.NotificationMalformed)}
+    if check!=raw{return .Err(.NotificationMalformed)}
+    .Ok(move w)
+}
+@derive(Copy,Eq)
+priv struct ParsedWire{added:u64,removed:u64,pairs:u64}
+priv fn decode_utxos(raw:[u8])->Result<ParsedWire,Error>{
+    if raw.len()==0||raw.len()>65536{return .Err(.NotificationMalformed)}
+    let f=pfields(raw)?
+    let add:Vec<WatchRow>=[];let remove:Vec<WatchRow>=[];let seen_remove=false
+    let bytes:Vec<u8>=[]
+    // Top-level list bounds differ from the prior wallet query shape cap;
+    // preserve its strict primitive reader, then bound each repeated list to 128.
+    for item in f{
+        if item.wire!=2{return .Err(.NotificationMalformed)}
+        let w=decode_entry(item.data)?
+        if item.number==1{
+            if seen_remove||add.len()>=128{return .Err(.NotificationMalformed)}
+            if add.len()>0&&outpoint_cmp(add[add.len()-1],w)!=.Less{return .Err(.NotificationMalformed)}
+            add.push(w.clone())
+        }else if item.number==2{
+            seen_remove=true;if remove.len()>=128{return .Err(.NotificationMalformed)}
+            if remove.len()>0&&outpoint_cmp(remove[remove.len()-1],w)!=.Less{return .Err(.NotificationMalformed)}
+            remove.push(w.clone())
+        }else{return .Err(.NotificationMalformed)}
+        notify_msg(mut bytes,item.number,notify_entry(w)?)
+    }
+    if bytes!=raw{return .Err(.NotificationMalformed)}
+    let known:std.BTreeMap<Vec<u8>,WatchRow>=std.BTreeMap.new()
+    for r in remove{known.insert(event_key(r.record)?,r.clone())}
+    let pairs:u64=0
+    for a in add{
+        if known.get_cloned(event_key(a.record)?) is .Some(r){
+            if !stable(a,r)||a.record.daa_score==r.record.daa_score{return .Err(.NotificationMalformed)}
+            pairs+=1
+        }
+    }
+    .Ok(ParsedWire{added:add.len(),removed:remove.len(),pairs:pairs})
+}
+priv fn decode_daa(raw:[u8])->Result<u64,Error>{
+    if raw.len()>11{return .Err(.NotificationMalformed)}
+    let f=pfields(raw)?;pshape(f,[import_r(1,0,false)])?
+    let n=import_uint_or(f,1,0);let b:Vec<u8>=[];nnum(mut b,1,n)
+    if b!=raw{return .Err(.NotificationMalformed)};.Ok(n)
+}
+priv fn im_get(v:std.json.Value,k:str)->Result<std.json.Value,Error>{
+    try{.Ok(std.json.Value.get(v,k)?)}catch{std.NotFound{}=>.Err(.NotificationMalformed)}
+}
+priv fn im_string(v:std.json.Value,k:str)->Result<str,Error>{
+    let .Some(x)=std.json.Value.as_str(im_get(v,k)?) else{return .Err(.NotificationMalformed)};.Ok(move x)
+}
+priv fn im_num(v:std.json.Value,k:str)->Result<u64,Error>{
+    let .Some(x)=std.json.Value.as_u64(im_get(v,k)?) else{return .Err(.NotificationMalformed)};.Ok(x)
+}
+priv fn im_bool(v:std.json.Value,k:str)->Result<bool,Error>{
+    let .Some(x)=std.json.Value.as_bool(im_get(v,k)?) else{return .Err(.NotificationMalformed)};.Ok(x)
+}
+priv fn im_payload(v:std.json.Value,typ:str)->Result<Option<Vec<u8>>,Error>{
+    if v is .Null{return .Ok(.None)}
+    if im_string(v,"messageType")?!=typ{return .Err(.NotificationScope)}
+    let b=unhex_str(im_string(v,"payloadHex")?,65536)?
+    if im_string(v,"sha256")?!=hex(std.crypto.sha256(b)){return .Err(.NotificationMalformed)}
+    .Ok(.Some(move b))
+}
+priv struct Imported{digest:str,counts:ParsedWire,utxo_present:bool,daa_present:bool}
+priv fn inspect_receipt(raw:[u8])->Result<Imported,Error>{
+    if raw.len()==0||raw.len()>IMPORT_MAX_ENVELOPE{return .Err(.NotificationMalformed)}
+    let outer=try{std.json.decode_value_bytes(raw,20)?}catch{std.json.Bad{..}=>return .Err(.NotificationMalformed)}
+    let q=im_get(outer,"receipt")?
+    // Explicitly reject unsupported or live scope; rehashing cannot turn
+    // a historical receipt into a live notification.
+    if im_string(q,"schema")?!="blood.wallet.historical-notification-export.v1"||
+       im_string(q,"network")?!="devnet-reference"||!im_bool(q,"historicalOnly")?||!im_bool(q,"receiptIntegrityOnly")?||
+       im_string(q,"payloadOrder")?!="CanonicalOutpointSetsNotArrivalOrder"{return .Err(.NotificationScope)}
+    for k in ["actualNotificationOrderKnown","actualTransportFramesObserved","currentAuthority","ownershipVerified","liveBalanceAvailable","persistentWrites"]{
+        if im_bool(q,k)?{return .Err(.NotificationScope)}
+    }
+    // Exact canonical envelope uses a fixed header/footer and preserves
+    // the original object bytes, so hashes are not parser reserialization.
+    let digest=im_string(outer,"receiptSha256")?
+    if unhex_str(digest,32)?.len()!=32{return .Err(.NotificationMalformed)}
+    let head=std.bytes.of_str("{\"receipt\":")
+    let tail=std.bytes.of_str(",\"receiptSha256\":\"${digest}\"}")
+    if raw.len()<=head.len()+tail.len()||raw[0..head.len()]!=head||raw[raw.len()-tail.len()..raw.len()]!=tail{return .Err(.NotificationMalformed)}
+    let data=raw[head.len()..raw.len()-tail.len()]
+    if data.len()>IMPORT_MAX_INNER{return .Err(.NotificationMalformed)}
+    if hex(std.crypto.sha256(data))!=digest{return .Err(.NotificationMalformed)}
+    let counts=ParsedWire{added:0,removed:0,pairs:0}
+    let u=im_payload(im_get(q,"utxosChanged")?,"protowire.UtxosChangedNotificationMessage")?
+    if u is .Some(raw_msg){counts=decode_utxos(raw_msg)?}
+    if counts.added!=im_num(q,"addedCount")?||counts.removed!=im_num(q,"removedCount")?||counts.pairs!=im_num(q,"pairedMetadataUpdates")?{return .Err(.NotificationMalformed)}
+    let before=im_get(q,"before")?;let after=im_get(q,"after")?
+    if im_string(before,"scope")?!="AuthenticatedHistoricalFixtureRoot"||im_string(after,"scope")?!="AuthenticatedHistoricalFixtureRoot"{return .Err(.NotificationScope)}
+    let bd=im_num(before,"daa")?;let ad=im_num(after,"daa")?
+    let d=im_payload(im_get(q,"virtualDaaEndpoint")?,"protowire.VirtualDaaScoreChangedNotificationMessage")?
+    if d is .Some(raw_msg){if bd==ad||decode_daa(raw_msg)?!=ad{return .Err(.NotificationMalformed)}}
+    else if bd!=ad{return .Err(.NotificationMalformed)}
+    .Ok(Imported{digest:move digest,counts:counts,utxo_present:u.is_some(),daa_present:d.is_some()})
+}
+priv fn verify_export_file(path:str,old:EventSnapshot,now:EventSnapshot,addresses:[str])->Result<str,Error> needs {std.sys.Fs}{
+    if path.len()==0||path.len()>2048{return .Err(.NotificationMalformed)}
+    let .Ok(f)=try std.sys.Fs.read_regular_bounded_nofollow(path,IMPORT_MAX_FILE) else{return .Err(.NotificationMalformed)}
+    let raw=f.view_of();if raw.len()==0{return .Err(.NotificationMalformed)}
+    let end=raw.len();if raw[end-1]==10{end-=1};if end==0||end>IMPORT_MAX_ENVELOPE{return .Err(.NotificationMalformed)}
+    let b=raw[0..end]
+    let imported=inspect_receipt(b)?
+    // A correct standalone hash and canonical wire payload do NOT prove
+    // authority. Independently regenerate the complete export from the
+    // sealed persisted old/now roots and requested watches. Strict raw
+    // equality also rejects unknown/duplicate fields and noncanonical JSON.
+    let expected=export_projection(old,now,addresses)?
+    if b!=std.bytes.of_str(expected){return .Err(.NotificationProvenance)}
+    .Ok("{\"mode\":\"historical-notification-export-verification\",\"receiptSha256\":\"${imported.digest}\",\"addedCount\":${imported.counts.added},\"removedCount\":${imported.counts.removed},\"pairedMetadataUpdates\":${imported.counts.pairs},\"utxosChangedPayloadRoundtripped\":${jb(imported.utxo_present)},\"virtualDaaEndpointRoundtripped\":${jb(imported.daa_present)},\"canonicalEnvelopeVerified\":true,\"exactSealedArchiveProvenanceVerified\":true,\"historicalOnly\":true,\"actualNotificationOrderKnown\":false,\"actualTransportFramesObserved\":false,\"currentAuthority\":false,\"liveBalanceAvailable\":false,\"ownershipVerified\":false,\"notificationsApplied\":false,\"persistentWrites\":false}")
+}

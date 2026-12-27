@@ -10,6 +10,18 @@ Coding agents: start with [ARCHITECT.json](ARCHITECT.json) and [AGENTS.md](AGENT
 
 ## Latest development checkpoint
 
+### Owner-integration wave 7
+
+Ivy PR #119 was separately reviewed and merged: [actual native archived provider and requester in both protocol versions](blood-port/reviews/ivy-pr119/README.md).
+
+- [Reset-aware acquisition, durable commit and offline reopen](blood-port/archive-dynamic-locator-joint/README.md): actual native 9 isolated peer sessions/1,338 frames, real process kill after staged publication, existing typed joint writer recovers original 320 state and reverses it. Fresh native cold reads with no open peer, exact map and UTXO records, final 156 storage files match independent oracle.
+- [Qualified archive index crash recovery](blood-port/receipt-qualified-index-crash/README.md) and [cold read consumer](blood-port/receipt-qualified-index-query/README.md): actual 3 process kills and exact equal-root sibling replay/rollover; 34 cold native processes, nine original blocks, 18 transactions and 665 typed UTXOs, stale or corrupt data refused without writes.
+- [Cold body/sequence physical persistence](blood-port/archive-cold-sequence-persistence/README.md): exact two genuine original 660/661 SMT version rows; canonical 660 existing writer commit, cold10 exact keys and distinct sibling keys absent, 118,418-byte original image.
+- [Native historical notification verifier](blood-port/native-wallet-notification-verifier/README.md): actual source-bound original-schema receipt consumer, 38 subprocess checks; canonical rehashed forged amount refused.
+- [Exact pinned VirtualState fixture migration](blood-port/virtual-state-fixture-eager-migration/README.md) and [archival compact-header sidecar](blood-port/archive-compact-header-sidecar/README.md): 276 native calls/16 synthetic fixture process kills, 162 calls/4 actual archived compact cuts. No general original serde/bincode-library parity asserted.
+
+All source-only bounded verification of actual existing archive owners, not current state admission or public synchronization.
+
 ### Owner-integration wave 6
 
 - [Full native archival acquisition after actual locator reset](blood-port/archive-dynamic-locator-admission/README.md): ordinary and old tip313→320 reset receive 108 original bodies/216 transactions, recover identical historical state203→422; 149 requests/525 replies in seven isolated native runs, including five refused. Original local row319 companion is independently pinned, not counted as received. No persisted state/current authority.

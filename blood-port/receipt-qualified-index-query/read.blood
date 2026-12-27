@@ -1,0 +1,100 @@
+// Existing archive index owner's private bounded offline read session.
+// Clean recovered journal + freshly sealed original source; no current authority.
+namespace kaspa.archiveindex
+pub struct ReadIdentity {
+    pub pin:Vec<u8>,pub catalogue:Vec<u8>,pub source:Vec<u8>,pub snapshot:Vec<u8>,
+    pub revision:u64,pub row:u64,pub hash:Vec<u8>,pub root:Vec<u8>,
+    pub sequence:Vec<u8>,pub path:Vec<u8>,pub count:u64
+}
+pub struct ReadSession {
+    priv verified:Verified,priv identity:ReadIdentity,priv physical:kaspa.persist.Snapshot
+}
+pub struct BlockRead {
+    pub identity:ReadIdentity,pub indexed:Block,pub header:kaspa.header.Header,
+    pub body:kaspa.peerblockbody.BodyWitness,pub exact_header:Vec<u8>,pub exact_body:Vec<u8>,
+    pub selected:bool,pub selected_height:Option<u64>
+}
+pub struct ChainRead {
+    pub identity:ReadIdentity,pub path_rows:Vec<u64>,pub path_ids:Vec<Vec<u8>>,
+    pub records:Vec<kaspa.utxostate.Record>
+}
+priv fn read_pin(i:Index,v:View,s:kaspa.persist.Snapshot)->ReadIdentity{
+    let img=digest(kaspa.persist.encode(s));let raw=cp(b"KBAREAD1")
+    put(mut raw,i.digest);put(mut raw,i.source_digest);le(mut raw,v.revision,8);le(mut raw,v.row,4)
+    put(mut raw,v.hash);put(mut raw,v.root);put(mut raw,v.sequence);put(mut raw,v.selected_path_digest)
+    le(mut raw,v.count,2);put(mut raw,img)
+    ReadIdentity{pin:digest(raw),catalogue:i.digest.clone(),source:i.source_digest.clone(),snapshot:move img,
+      revision:v.revision,row:v.row,hash:v.hash.clone(),root:v.root.clone(),sequence:v.sequence.clone(),path:v.selected_path_digest.clone(),count:v.count}
+}
+priv fn open_clean(cat:str,checkpoint:str,wal:str,v:Verified)->Result<ReadSession,Error> needs {std.sys.Fs}{
+    if !distinct(cat,checkpoint,wal){return .Err(.Paths)}
+    if !(reopen_index(cat,v) is .Ok){return .Err(.Digest)}
+    let .Ok(r)=kaspa.journal.recover(checkpoint,wal) else{return .Err(.Journal)}
+    if r.incomplete_tail{return .Err(.IncompleteTail)}
+    let .Ok(a)=view(v,r.snapshot,true) else{return .Err(.Identity)}
+    .Ok(ReadSession{identity:read_pin(v.index,a,r.snapshot),verified:v.clone(),physical:r.snapshot.clone()})
+}
+// Status is the only unpinned operation. The resulting digest is an
+// informational historical read identity, NOT a consensus/import permit.
+pub fn read_status(cat:str,checkpoint:str,wal:str,v:Verified)->Result<ReadIdentity,Error> needs {std.sys.Fs}{
+    let .Ok(s)=open_clean(cat,checkpoint,wal,v) else{return .Err(.Identity)}
+    .Ok(s.identity.clone())
+}
+pub fn open_read(cat:str,checkpoint:str,wal:str,v:Verified,expected:[u8])->Result<ReadSession,Error> needs {std.sys.Fs}{
+    if expected.len()!=32{return .Err(.Identity)}
+    let r=open_clean(cat,checkpoint,wal,v)
+    if r is .Err(e){return .Err(e)}
+    let .Ok(s)=r else{return .Err(.Identity)}
+    if expected!=s.identity.pin{return .Err(.Stale)}
+    .Ok(move s)
+}
+pub fn read_still_active(cat:str,checkpoint:str,wal:str,s:ReadSession)->Result<ReadIdentity,Error> needs {std.sys.Fs}{
+    let .Ok(now)=open_read(cat,checkpoint,wal,s.verified,s.identity.pin) else{return .Err(.Stale)}
+    if kaspa.persist.encode(now.physical)!=kaspa.persist.encode(s.physical){return .Err(.Stale)}
+    .Ok(s.identity.clone())
+}
+pub fn read_identity(s:ReadSession)->ReadIdentity{s.identity.clone()}
+pub fn get_block(s:ReadSession,id:[u8])->Result<BlockRead,Error>{
+    if id.len()!=32{return .Err(.Identity)}
+    let i=s.verified.index
+    let .Some(row)=row_for_hash(i,id) else{return .Err(.Missing)}
+    // Genesis is an index sentinel rather than a stored source body.
+    if row==0{return .Err(.Unsupported)}
+    let .Some(b)=block(i,row) else{return .Err(.Missing)}
+    let raw=s.verified.sources[row-1]
+    if raw.id!=id||b.id!=id||digest(raw.header_preimage)!=b.header_digest||digest(raw.body_wire)!=b.body_digest||
+       !kaspa.header.matches_preimage_hash(raw.header_preimage,id){return .Err(.Identity)}
+    let .Some(h)=kaspa.header.parse_preimage(raw.header_preimage) else{return .Err(.Identity)}
+    if h.hash_merkle_root!=b.merkle||h.utxo_commitment!=b.root||h.accepted_id_merkle_root!=b.sequence||
+       h.daa_score!=b.daa||h.blue_score!=b.blue||h.blue_work_be!=b.work{return .Err(.Identity)}
+    let .Some(body)=kaspa.peerblockbody.decode_body(raw.body_wire) else{return .Err(.Archive)}
+    if body.hash_merkle_root!=b.merkle{return .Err(.Identity)}
+    let .Some(chain)=selected_chain(i,s.identity.row) else{return .Err(.Identity)}
+    let height:Option<u64>=.None
+    for k in 0..chain.len(){if chain[k]==row{height=.Some(k)}}
+    .Ok(BlockRead{identity:s.identity.clone(),indexed:move b,header:move h,body:move body,
+       exact_header:raw.header_preimage.clone(),exact_body:raw.body_wire.clone(),selected:height.is_some(),selected_height:height})
+}
+pub fn get_chain_state(s:ReadSession)->Result<ChainRead,Error>{
+    let i=s.verified.index;let a=s.identity
+    let .Some(path)=selected_chain(i,a.row) else{return .Err(.Identity)}
+    if path_digest(i,a.row)!=.Some(a.path.clone()){return .Err(.Identity)}
+    let ids:Vec<Vec<u8>>=[]
+    for row in path{
+        if row==0{ids.push(i.genesis.clone())}else{
+            let .Some(b)=block(i,row) else{return .Err(.Identity)}
+            ids.push(b.id.clone())
+        }
+    }
+    let .Some(records)=state_rows(s.verified,a.row) else{return .Err(.Identity)}
+    if records.len()!=a.count||kaspa.persist.count(s.physical)!=a.count+4{return .Err(.Identity)}
+    // The existing opaque archive proof was already checked against the
+    // complete physical checkpoint. Bind each queried typed version again.
+    for r in records{
+        let .Ok(.Some(indexed))=lookup(i,a.row,r.tx_id,r.index) else{return .Err(.Identity)}
+        let .Some(value)=row_value(r) else{return .Err(.Identity)}
+        let .Some(key)=kaspa.utxokey.encode_key(r.tx_id,r.index) else{return .Err(.Identity)}
+        if row_value(indexed)!=.Some(value.clone())||kaspa.persist.get(s.physical,pref(27,key))!=.Some(value){return .Err(.Identity)}
+    }
+    .Ok(ChainRead{identity:a.clone(),path_rows:move path,path_ids:move ids,records:move records})
+}

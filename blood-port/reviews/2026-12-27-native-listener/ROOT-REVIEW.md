@@ -1,0 +1,4 @@
+# Root receipt and reproducible executable review
+The exact six frozen package hashes matched. Captured sanitized output records a second fresh same-source native build, exact binary SHA256 2743cc94f21b2d75bf0e0e270a6b5c90eddfef18c87dc4fe444613258a0424aa.
+
+The exact binary matches PR129 archive verification. Actual configured listener verifier returned exit 0 with explicit PASS for five runs, 12 preflight refusals, occupied port cleanup, SIGKILL/recovery and exact RPC replies. Derived 65 fixed replies from pinned 13-per-run assertions, not a reconstructed raw receipt. The later sanitizer TypeError is captured separately; the raw ephemeral receipt (SHA 1fa1167b2e43a979ec28930a8d6af0d33ffb3dc19d74f5eb3768d723463eded0) and executable were not retained. Root reviewed source and exact captured results, no third build/reexecution. No public peer or current state authority.

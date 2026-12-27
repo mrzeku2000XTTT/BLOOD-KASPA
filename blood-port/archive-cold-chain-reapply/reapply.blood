@@ -1,0 +1,53 @@
+// One exact cold archival selected-chain transition, retaining original
+// rollback and commit owners. Header geometry alone never issues a writer.
+namespace kaspa.archive_virtual_selection
+@derive(Copy,Eq) pub enum ColdChainError{Scope,Source,Path,Selection,State,Missing,Stale,CommitUnknown,Noncanonical,CurrentAuthorityAbsent}
+@derive(Copy,Eq) pub enum ColdChainAction{Rewind,Reapply}
+pub struct ColdChainDelta{pub from:u64,pub to:u64,pub common:u64,pub removed:Vec<Vec<u8>>,pub added:Vec<Vec<u8>>,pub truncated:bool}
+pub struct ColdChainCycle{priv rewind:ColdArchiveRollbackPermit,priv forward:ColdArchiveCommitPermit,priv removal:ColdChainDelta,priv addition:ColdChainDelta,priv rejected:ColdChainDelta}
+pub struct ColdChainCycleReport{pub removal:ColdChainDelta,pub addition:ColdChainDelta,pub rejected:ColdChainDelta,pub rejected_writable:bool,pub current_authority:bool}
+// Original DagTraversalManager::calculate_chain_path semantics: removal
+// tip-first, addition ancestor-first, excluding common point. Optional
+// addition limit is diagnostic only and never used to construct a permit.
+priv fn cold_chain_path(c:Context,from:u64,to:u64,limit:Option<u64>)->Result<ColdChainDelta,ColdChainError>{
+ if from>=c.history.len()||to>=c.history.len(){return .Err(.Scope)}
+ let removed:Vec<Vec<u8>>=[];let walk:Vec<Vec<u8>>=[];let common=from;let at=to
+ while !chain(c.authority,common,to){removed.push(c.history[common].id.clone());let prev=c.history[common].selected;if prev>=common||removed.len()>MAX{return .Err(.Path)};common=prev}
+ while at!=common{walk.push(c.history[at].id.clone());let prev=c.history[at].selected;if prev>=at||walk.len()>MAX{return .Err(.Path)};at=prev}
+ let added:Vec<Vec<u8>>=[];let cap=if limit is .Some(n){if n<walk.len(){n}else{walk.len()}}else{walk.len()}
+ for i in 0..cap{added.push(walk[walk.len()-1-i].clone())}
+ .Ok(ColdChainDelta{from:from,to:to,common:common,removed:move removed,added:move added,truncated:cap!=walk.len()})
+}
+pub fn cold_archive_chain_geometry(p:ColdPointContext,from:u64,to:u64,limit:Option<u64>)->Result<ColdChainDelta,ColdChainError>{
+ cold_chain_path(p.source.archive,from,to,limit)
+}
+// Require authenticated predecessor, exact writer permit, and separately
+// authenticated sibling comparison from this same source. No ledger status
+// may be inferred from a geometric chain path.
+pub fn prepare_cold_chain_cycle(p:ColdPointContext,q:ColdSiblingChoice,w:ColdArchiveCommitPermit)->Result<ColdChainCycle,ColdChainError>{
+ if p.source.active!=657||q.ancestor!=657||q.canonical!=660||q.sibling!=661{return .Err(.Scope)}
+ let c=p.source.archive
+ if c.history[657].id!=q.ancestor_id||c.history[660].id!=q.canonical_id||c.history[661].id!=q.sibling_id||c.history[660].work!=q.work||c.history[661].work!=q.work||rank(c,660,661)!=.Greater{return .Err(.Selection)}
+ let .Ok(remove)=cold_chain_path(c,660,657,.None) else{return .Err(.Path)}
+ let .Ok(add)=cold_chain_path(c,657,660,.None) else{return .Err(.Path)}
+ let .Ok(reject)=cold_chain_path(c,660,661,.None) else{return .Err(.Path)}
+ if remove.common!=657||add.common!=657||reject.common!=657||remove.removed!=[q.canonical_id.clone()]||remove.added.len()!=0||add.removed.len()!=0||add.added!=[q.canonical_id.clone()]||reject.removed!=remove.removed||reject.added!=[q.sibling_id.clone()]||remove.truncated||add.truncated||reject.truncated{return .Err(.Path)}
+ let .Ok(rewind)=prepare_cold_common_ancestor_rollback(q,w,q.ancestor_id) else{return .Err(.State)}
+ .Ok(ColdChainCycle{rewind:move rewind,forward:w.clone(),removal:move remove,addition:move add,rejected:move reject})
+}
+pub fn cold_chain_cycle_report(p:ColdChainCycle)->ColdChainCycleReport{ColdChainCycleReport{removal:p.removal.clone(),addition:p.addition.clone(),rejected:p.rejected.clone(),rejected_writable:false,current_authority:false}}
+// A bounded two-state cycle over the previous owner's exact durable image.
+// Reopening derives the actual completed state from bytes, not a caller flag.
+// Each action is independently idempotent, never initializes missing files.
+pub fn execute_cold_chain_cycle(path:str,p:ColdChainCycle,action:ColdChainAction,target:[u8])->Result<ArchiveTypedImage,ColdChainError> needs {std.sys.Fs}{
+ let expected=if action==.Rewind{p.rewind.selected.ancestor_id.clone()}else{p.rewind.selected.canonical_id.clone()}
+ if target==p.rewind.selected.sibling_id{return .Err(.Noncanonical)};if target!=expected{return .Err(.Selection)}
+ let .Ok(raw)=archive_image_read(path) else{return .Err(.Missing)}
+ if raw!=p.forward.old.base&&raw!=p.forward.old.advanced{return .Err(.Stale)}
+ let out=if action==.Rewind{let .Ok(r)=apply_cold_archive_rollback(path,p.rewind) else{return .Err(.CommitUnknown)};r}else{let .Ok(r)=persist_bound_canonical_archive(path,p.forward) else{return .Err(.CommitUnknown)};r}
+ let .Ok(actual)=archive_image_read(path) else{return .Err(.CommitUnknown)}
+ let exact=if action==.Rewind{p.forward.old.base}else{p.forward.old.advanced}
+ if actual!=exact||out.row!=(if action==.Rewind{657}else{660}){return .Err(.CommitUnknown)}
+ .Ok(move out)
+}
+pub fn request_cold_cycle_current(_p:ColdChainCycle)->Result<(),ColdChainError>{.Err(.CurrentAuthorityAbsent)}

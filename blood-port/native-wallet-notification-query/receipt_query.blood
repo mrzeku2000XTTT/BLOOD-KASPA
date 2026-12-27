@@ -1,0 +1,63 @@
+// Receipt-gated offline historical UTXO-index query. The exact same
+// private sealed-source verification is shared with the existing CLI.
+namespace kaspa.wallet_cli
+
+priv struct QueryBalance{address:str,amount:u64}
+priv fn complete_balance(b:kaspa.wallet_readonly.Balance)->Result<u64,Error>{
+    // Rust's index adds every entry.amount, not merely mature/spendable
+    // outputs. Cross-check all three classified historical buckets.
+    amount_change(amount_change(b.mature,b.pending,true)?,b.stasis_amount_diagnostic,true)
+}
+priv fn query_sums(rows:std.BTreeMap<Vec<u8>,WatchRow>,addresses:[str],watches:[kaspa.wallet_readonly.WatchBalance])->Result<Vec<QueryBalance>,Error>{
+    if addresses.len()==0||addresses.len()>14||watches.len()!=addresses.len(){return .Err(.Usage)}
+    let sums:std.BTreeMap<str,u64>=std.BTreeMap.new()
+    for i in 0..addresses.len(){
+        let a=addresses[i]
+        let .Ok(s)=kaspa.wallet_readonly.script_for_address(.Devnet,a) else{return .Err(.Watch)}
+        let .Ok(c)=kaspa.wallet_readonly.address_for_script(.Devnet,s.version,s.script) else{return .Err(.Watch)}
+        if c!=a||sums.contains(a)||watches[i].address!=a{return .Err(.Watch)}
+        sums.insert(a.clone(),0)
+    }
+    for kv in rows.entries_cloned(){
+        let w=kv.1
+        let .Some(n)=sums.get_cloned(w.address) else{return .Err(.Binding)}
+        sums.insert(w.address.clone(),amount_change(n,w.record.amount,true)?)
+    }
+    let out:Vec<QueryBalance>=[]
+    for i in 0..addresses.len(){
+        let a=addresses[i];let .Some(n)=sums.get_cloned(a) else{return .Err(.Binding)}
+        if n!=complete_balance(watches[i].balance)?{return .Err(.Binding)}
+        out.push(QueryBalance{address:a.clone(),amount:n})
+    };.Ok(move out)
+}
+priv fn query_balance_wire(entries:[QueryBalance])->Result<Vec<u8>,Error>{
+    // Original GetBalancesByAddressesResponseMessage field 1 repeated
+    // RpcBalancesByAddressesEntry; absence of its error field and omission
+    // of the default zero balance agree with the original conversion.
+    // Preserve the caller's query order, unlike the canonical receipt roster.
+    if entries.len()==0||entries.len()>14{return .Err(.Usage)}
+    let out:Vec<u8>=[];let seen:std.BTreeMap<str,bool>=std.BTreeMap.new()
+    for e in entries{
+        let .Ok(s)=kaspa.wallet_readonly.script_for_address(.Devnet,e.address) else{return .Err(.Watch)}
+        let .Ok(c)=kaspa.wallet_readonly.address_for_script(.Devnet,s.version,s.script) else{return .Err(.Watch)}
+        if c!=e.address||seen.contains(e.address){return .Err(.Watch)};seen.insert(c.clone(),true)
+        let msg:Vec<u8>=[];ntext(mut msg,1,c);nnum(mut msg,2,e.amount);notify_msg(mut out,1,msg)
+        if out.len()>4096{return .Err(.Usage)}
+    };.Ok(move out)
+}
+priv fn query_export_file(path:str,old:EventSnapshot,now:EventSnapshot,addresses:[str])->Result<str,Error> needs {std.sys.Fs}{
+    // Verification reads the receipt once and regenerates exact canonical
+    // producer bytes against both sealed roots. Query follows, using the
+    // very same in-memory after-state rather than caller receipt values.
+    let verified=verified_export_file(path,old,now,addresses)?
+    let rows=event_rows(kaspa.utxo_availability.full_rows(now.root.state),addresses,kaspa.wallet_readonly.snapshot_daa(now.snapshot))?
+    let balances=query_sums(rows,addresses,kaspa.wallet_readonly.per_address(now.snapshot))?
+    let raw=query_balance_wire(balances)?
+    let list="["
+    for i in 0..balances.len(){
+        if i>0{list="${list},"}
+        list="${list}{\"address\":\"${balances[i].address}\",\"indexedUtxoTotalSompi\":\"${balances[i].amount}\"}"
+    }
+    list="${list}]"
+    .Ok("{\"mode\":\"historical-notification-receipt-index-query\",\"receiptSha256\":\"${verified.digest}\",\"canonicalEnvelopeVerified\":true,\"exactSealedArchiveProvenanceVerified\":true,\"source\":${source_json(now)},\"resultSemantics\":\"AllIndexedUnspentAmountsNotSpendableBalance\",\"queryOrder\":\"OriginalRequestOrder\",\"responseStatus\":\"VerifiedHistoricalProjection\",\"entries\":${list},\"rpcResponse\":${payload_json("protowire.GetBalancesByAddressesResponseMessage",raw)},\"historicalOnly\":true,\"currentAuthority\":false,\"liveBalanceAvailable\":false,\"actualRpcExchange\":false,\"subscriptionEstablished\":false,\"notificationsApplied\":false,\"ownershipVerified\":false,\"persistentWrites\":false}")
+}

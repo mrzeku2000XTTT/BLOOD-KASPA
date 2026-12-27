@@ -1,0 +1,83 @@
+// Existing compact owner, paired original parent-row projections.
+// Full ordinary direct parent list required. No trusted ORIGIN fallback.
+namespace kaspa.compact_header_index
+pub struct RelationReport{pub before:Vec<u8>,pub after:Vec<u8>,pub plan:Vec<u8>,pub from_revision:u64,pub to_revision:u64,pub id:Vec<u8>,pub ordinary_key:Vec<u8>,pub reach_key:Vec<u8>,pub value:Vec<u8>}
+priv struct RelPlan{priv report:RelationReport,priv batch:kaspa.persist.Batch,priv next:kaspa.persist.Snapshot}
+pub fn relation_key(id:[u8],reach:bool)->Option<Vec<u8>>{if id.len()!=32{return .None};let prefix:Vec<u8>=if reach{[17u8,18]}else{[18u8,0]};let k=kaspa.versioned_keys.new_key(prefix,id)?;.Some(kaspa.versioned_keys.bytes(k))}
+pub fn decode_parents(b:[u8])->Option<Vec<Vec<u8>>>{
+ if b.len()<8{return .None};let n=uint(b,0,8);if n==0||n>128||b.len()!=8+32*n{return .None}
+ let ps:Vec<Vec<u8>>=[];for i in 0..n{let x=cp(b[8+32*i..8+32*(i+1)]);if ps.contains(x){return .None};ps.push(move x)};.Some(move ps)
+}
+priv fn relation_value(h:kaspa.header.Header)->Option<Vec<u8>>{
+ if h.level_counts.len()==0{return .None};let n=h.level_counts[0]
+ if n==0||n>128||h.parents.len()<32*n{return .None}
+ let b:Vec<u8>=[];le(mut b,n,8);b.push_bytes(h.parents[0..32*n]);if decode_parents(b).is_none(){return .None};.Some(move b)
+}
+priv fn compact_member(s:kaspa.persist.Snapshot,id:[u8])->bool{
+ let .Some(k)=header_key(id)else{return false};let .Some(v)=kaspa.persist.get(s,k)else{return false};row_pair(id,sha(v))
+}
+priv fn relation_members(s:kaspa.persist.Snapshot,id:[u8],v:[u8])->bool{
+ if !compact_member(s,id){return false};let .Some(ps)=decode_parents(v)else{return false}
+ for p in ps{if p==id||!compact_member(s,p){return false}};true
+}
+priv fn relation_valid(s:kaspa.persist.Snapshot)->bool{
+ let compact:u64=0;let ordinary:u64=0;let reach:u64=0
+ for r in kaspa.persist.singleton_rows(s){
+  if r.key.len()==33&&r.key[0]==9{
+   if r.value.len()!=28||!row_pair(r.key[1..33],sha(r.value)){return false};compact+=1
+  }else if r.key.len()==34&&((r.key[0]==18&&r.key[1]==0)||(r.key[0]==17&&r.key[1]==18)){
+   let id=r.key[2..34];if !relations_pair(id,sha(r.value))||!relation_members(s,id,r.value){return false}
+   let .Some(other)=relation_key(id,r.key[0]==18)else{return false}
+   if kaspa.persist.get(s,other)!=.Some(r.value.clone()){return false}
+   if r.key[0]==18{ordinary+=1}else{reach+=1}
+  }else{return false}
+ }
+ compact<=13&&ordinary<=5&&reach==ordinary&&kaspa.persist.revision(s)==compact+ordinary
+}
+priv fn rel_prepare(s:kaspa.persist.Snapshot,before:[u8],id:[u8],header:FullSource)->Result<RelPlan,Error>{
+ if generation(s)!=before{return .Err(.Stale)};if !valid_image(s){return .Err(.Corrupt)}
+ if id!=header.id||!compact_member(s,id){return .Err(.Missing)}
+ let .Some(hk)=header_key(id)else{return .Err(.Bounds)};if kaspa.persist.get(s,hk)!=.Some(compact_value(header.header)){return .Err(.Binding)}
+ let .Some(value)=relation_value(header.header)else{return .Err(.Binding)}
+ if !relations_pair(id,sha(value))||!relation_members(s,id,value){return .Err(.Binding)}
+ let .Some(a)=relation_key(id,false)else{return .Err(.Bounds)};let .Some(b)=relation_key(id,true)else{return .Err(.Bounds)}
+ if kaspa.persist.get(s,a).is_some()||kaspa.persist.get(s,b).is_some(){return .Err(.Binding)}
+ let batch=kaspa.persist.Batch{remove:[],add:[kaspa.persist.Row{key:a.clone(),value:value.clone()},kaspa.persist.Row{key:b.clone(),value:value.clone()}]}
+ let .Ok(next)=kaspa.persist.stage(s,kaspa.persist.revision(s),batch)else{return .Err(.Bounds)}
+ if !valid_image(next){return .Err(.Corrupt)};let after=generation(next)
+ let q=cp(b"KBHCRP01");q.push_bytes(before);q.push_bytes(after);q.push_bytes(a);q.push_bytes(b);q.push_bytes(sha(value));q.push_bytes(sha(header.preimage))
+ .Ok(RelPlan{report:RelationReport{before:cp(before),after:move after,plan:sha(q),from_revision:kaspa.persist.revision(s),to_revision:kaspa.persist.revision(next),id:cp(id),ordinary_key:move a,reach_key:move b,value:move value},batch:move batch,next:move next})
+}
+pub fn relation_plan(dir:str,before:[u8],id:[u8],archive:str)->Result<RelationReport,Error> needs {std.sys.Fs}{
+ let f=files(dir)?;let r=bound(f,before,0)?;let source=open_full(archive,id)?;let p=rel_prepare(r.current.snapshot,before,id,source)?
+ let again=bound(f,before,0)?;if again.wal!=r.wal{return .Err(.Stale)};.Ok(p.report.clone())
+}
+pub fn relation_apply(dir:str,before:[u8],after:[u8],plan:[u8],id:[u8],archive:str,fixture_only:bool)->Result<RelationReport,Error> needs {std.sys.Fs}{
+ if !fixture_only{return .Err(.Binding)}
+ let f=files(dir)?;let r=bound(f,before,0)?;let source=open_full(archive,id)?;let p=rel_prepare(r.current.snapshot,before,id,source)?;let q=p.report.clone()
+ if q.after!=after||q.plan!=plan{return .Err(.Binding)}
+ let other=open_full(archive,id)?;if other.preimage!=source.preimage||other.archive!=source.archive{return .Err(.Stale)}
+ let again=bound(f,before,0)?;if again.wal!=r.wal{return .Err(.Stale)}
+ let .Ok(real)=kaspa.journal.append_commit(f.checkpoint,f.wal,q.from_revision,p.batch)else{return .Err(.Unknown)}
+ if kaspa.persist.encode(real)!=kaspa.persist.encode(p.next){return .Err(.Unknown)}
+ let .Ok(check)=bound(f,after,q.to_revision)else{return .Err(.Unknown)}
+ if kaspa.persist.encode(check.current.snapshot)!=kaspa.persist.encode(real){return .Err(.Unknown)};.Ok(move q)
+}
+pub struct ParentReview{pub active:Vec<u8>,pub generation:Vec<u8>,pub revision:u64,pub frames:u64,pub first:u64,pub first_pin:Vec<u8>,pub predecessor:Vec<u8>,pub ordinary_lineage:Vec<u8>,pub reach_lineage:Vec<u8>,pub id:Vec<u8>,pub ordinary_key:Vec<u8>,pub reach_key:Vec<u8>,pub value:Vec<u8>,pub parents:Vec<Vec<u8>>,pub source_pin:Vec<u8>}
+pub fn parent_lookup(dir:str,active:[u8],rev:u64,want:[u8],id:[u8],archive:str)->Result<ParentReview,Error> needs {std.sys.Fs}{
+ let f=files(dir)?;let r=bound(f,active,rev)?;let .Some(s)=r.selected else{return .Err(.MissingGeneration)}
+ if generation(s)!=want{return .Err(.Stale)}
+ let .Some(a)=relation_key(id,false)else{return .Err(.Bounds)};let .Some(b)=relation_key(id,true)else{return .Err(.Bounds)}
+ let .Some(v)=kaspa.persist.get(s,a)else{return .Err(.Missing)}
+ if kaspa.persist.get(s,b)!=.Some(v.clone())||!relation_members(s,id,v){return .Err(.Corrupt)}
+ let src=open_full(archive,id)?;if relation_value(src.header)!=.Some(v.clone()){return .Err(.Binding)}
+ let .Some(hk)=header_key(id)else{return .Err(.Bounds)};if kaspa.persist.get(s,hk)!=.Some(compact_value(src.header)){return .Err(.Binding)}
+ let .Ok(base)=kaspa.persist.reopen(f.checkpoint) else{return .Err(.Corrupt)}
+ let l=full_lineage(base,r,rev,a,v)?;let other=full_lineage(base,r,rev,b,v)?
+ if l.pins!=other.pins||l.first!=other.first||l.pins[rev]!=want||l.pins[l.pins.len()-1]!=active{return .Err(.Corrupt)}
+ let again=bound(f,active,rev)?;if again.wal!=r.wal{return .Err(.Stale)}
+ let .Some(t)=again.selected else{return .Err(.MissingGeneration)};if generation(t)!=want||kaspa.persist.get(t,a)!=.Some(v.clone())||kaspa.persist.get(t,b)!=.Some(v.clone()){return .Err(.Stale)}
+ let again_source=open_full(archive,id)?;if again_source.preimage!=src.preimage||again_source.archive!=src.archive{return .Err(.Stale)}
+ let .Some(parents)=decode_parents(v)else{return .Err(.Corrupt)}
+ .Ok(ParentReview{active:cp(active),generation:cp(want),revision:rev,frames:r.current.frames,first:l.first,first_pin:l.first_pin.clone(),predecessor:l.predecessor.clone(),ordinary_lineage:l.seal.clone(),reach_lineage:other.seal.clone(),id:cp(id),ordinary_key:move a,reach_key:move b,value:move v,parents:move parents,source_pin:sha(src.preimage)})
+}

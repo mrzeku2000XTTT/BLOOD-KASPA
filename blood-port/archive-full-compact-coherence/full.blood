@@ -1,0 +1,64 @@
+// Read-only source-backed exact full/compact archive pairing.
+// Full means canonical BlockHash preimage, NOT Rust compressed DB value.
+namespace kaspa.compact_header_index
+pub struct FullReview{pub active:Vec<u8>,pub generation:Vec<u8>,pub revision:u64,pub frames:u64,pub first_revision:u64,pub first_generation:Vec<u8>,pub predecessor:Vec<u8>,pub lineage:Vec<Vec<u8>>,pub lineage_pin:Vec<u8>,pub id:Vec<u8>,pub key:Vec<u8>,pub value:Vec<u8>,pub archive_sha:Vec<u8>,pub archive_row:u64,pub frame_offset:u64,pub source_pin:Vec<u8>,pub preimage:Vec<u8>,pub header:kaspa.header.Header}
+priv struct FullSource{priv id:Vec<u8>,priv archive:Vec<u8>,priv row:u64,priv at:u64,priv preimage:Vec<u8>,priv header:kaspa.header.Header}
+@derive(Copy)priv struct Location{priv row:u64,priv offset:u64,priv width:u64}
+priv fn archive_slice(id:[u8],data:[u8])->Result<FullSource,Error>{
+ // Immutable previously verified source is identified in whole. The
+ // independent offset table avoids another full-stream/header parser.
+ if data.len()!=708426||data[0..8]!=b"KBPFAU01"||uint(data,8,8)!=1200{return .Err(.Binding)}
+ let pin=sha(data);if hex(pin)!="6433399f4bb735394818ce02a6cd92453231846e7685a72791a26cb9398abf25"{return .Err(.Binding)}
+ let .Some(loc)=locate(id) else{return .Err(.Missing)}
+ if loc.offset>data.len()-40||loc.width>4096||loc.width>data.len()-loc.offset-40{return .Err(.Bounds)}
+ let at=loc.offset
+ if data[at..at+32]!=id||uint(data,at+32,8)!=loc.width{return .Err(.Binding)}
+ let raw=cp(data[at+40..at+40+loc.width]);if !source_pair(id,sha(raw)){return .Err(.Binding)}
+ let .Some(h)=kaspa.header.parse_preimage(raw) else{return .Err(.Decode)}
+ let .Some(hid)=kaspa.hash.header_hash(h) else{return .Err(.Decode)}
+ if hid!=id{return .Err(.Decode)}
+ if kaspa.header.preimage(h)!=.Some(raw.clone()){return .Err(.Decode)}
+ if !row_pair(id,sha(compact_value(h))){return .Err(.Binding)}
+ .Ok(FullSource{id:cp(id),archive:move pin,row:loc.row,at,preimage:move raw,header:move h})
+}
+priv fn open_full(path:str,id:[u8])->Result<FullSource,Error> needs {std.sys.Fs}{
+ let a=fid(path,false)?;let .Ok(resolved)=try std.sys.Fs.resolve(path) else{return .Err(.Path)};if path!=resolved{return .Err(.Path)}
+ let .Ok(data)=try std.sys.Fs.read_regular_bounded_nofollow(path,708426) else{return .Err(.Path)}
+ let x=archive_slice(id,data.view_of())?
+ let b=fid(path,false)?;if !same(a,b){return .Err(.Path)};.Ok(move x)
+}
+priv struct Lineage{priv pins:Vec<Vec<u8>>,priv first:u64,priv first_pin:Vec<u8>,priv predecessor:Vec<u8>,priv seal:Vec<u8>}
+priv fn full_lineage(base:kaspa.persist.Snapshot,r:Cold,revision:u64,key:[u8],value:[u8])->Result<Lineage,Error>{
+ let pins:Vec<Vec<u8>>=[];let first:u64=0;let found=false
+ // The existing native retained owner has already verified every frame
+ // and monotonic exact compact rows. Derive generation path and first
+ // actual presence in this same complete journal, not in source roster.
+ for i in 0..r.current.frames+1{
+  let .Ok(h)=kaspa.journal.replay_at(base,r.wal,i) else{return .Err(.Corrupt)}
+  let .Some(s)=h.selected else{return .Err(.Corrupt)}
+  pins.push(generation(s))
+  let v=kaspa.persist.get(s,key)
+  if v is .Some(b){if b!=value{return .Err(.Corrupt)};if !found{first=i;found=true}}else if found{return .Err(.Corrupt)}
+ }
+ if !found||first==0||first>revision||pins.len()!=r.current.frames+1{return .Err(.Binding)}
+ let b=cp(b"KBHCFL01");b.push_bytes(key);b.push_bytes(sha(value));le(mut b,revision,8);le(mut b,first,8);le(mut b,pins.len(),8);for p in pins{b.push_bytes(p)}
+ .Ok(Lineage{pins:pins.clone(),first,first_pin:pins[first].clone(),predecessor:pins[first-1].clone(),seal:sha(b)})
+}
+pub fn full_lookup(dir:str,active:[u8],revision:u64,want:[u8],id:[u8],archive:str)->Result<FullReview,Error> needs {std.sys.Fs}{
+ let .Some(key)=header_key(id) else{return .Err(.Bounds)}
+ let f=files(dir)?;let r=bound(f,active,revision)?;let .Some(s)=r.selected else{return .Err(.MissingGeneration)}
+ if generation(s)!=want{return .Err(.Stale)}
+ let .Some(value)=kaspa.persist.get(s,key) else{return .Err(.Missing)}
+ let header=open_full(archive,id)?
+ if compact_value(header.header)!=value{return .Err(.Binding)}
+ let .Ok(base)=kaspa.persist.reopen(f.checkpoint) else{return .Err(.Corrupt)}
+ let lineage=full_lineage(base,r,revision,key,value)?
+ if lineage.pins[revision]!=want||lineage.pins[lineage.pins.len()-1]!=active{return .Err(.Stale)}
+ // Re-read actual archive and exact complete journal before emitting
+ // a bound response. This is serialized lab, not a concurrency lock.
+ let other=open_full(archive,id)?;if other.archive!=header.archive||other.preimage!=header.preimage{return .Err(.Stale)}
+ let again=bound(f,active,revision)?;if again.wal!=r.wal{return .Err(.Stale)}
+ let .Some(t)=again.selected else{return .Err(.MissingGeneration)}
+ if generation(t)!=want||kaspa.persist.get(t,key)!=.Some(value.clone()){return .Err(.Stale)}
+ .Ok(FullReview{active:cp(active),generation:cp(want),revision,frames:r.current.frames,first_revision:lineage.first,first_generation:lineage.first_pin.clone(),predecessor:lineage.predecessor.clone(),lineage:lineage.pins.clone(),lineage_pin:lineage.seal.clone(),id:cp(id),key:move key,value:move value,archive_sha:header.archive.clone(),archive_row:header.row,frame_offset:header.at,source_pin:sha(header.preimage),preimage:header.preimage.clone(),header:header.header.clone()})
+}

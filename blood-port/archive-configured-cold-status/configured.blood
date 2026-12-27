@@ -1,0 +1,68 @@
+// Bounded dual-lane configured cold archived status: no peer acquisition,
+// current consensus, body/locator request service or durable state writer.
+namespace kaspa.archive_dynamic
+priv const ARCHIVE_SCOPE:str="custom450-cold-archive-v11"
+priv const PEER_NETWORK:str="kaspa-devnet-cold-archive-status-lab"
+priv const PEER_CLIENT:str="/BloodColdArchiveStatusClient:0.0.22/"
+priv const PEER_SERVER:str="/BloodColdArchiveStatus:0.0.22/"
+priv const PEER_CHALLENGE:u64=604
+priv fn text_bytes(s:str)->Vec<u8>{let out:Vec<u8>=[];for i in 0..s.len(){out.push(s.byte(i))};move out}
+priv fn scoped_peer_version(wall:i64)->Option<Vec<u8>>{kaspa.peerhandshake.encode_version(kaspa.peerhandshake.VersionInfo{protocol_version:11,services:0,timestamp_bits:std.i64.cast_unsigned(wall),address:.None,peer_id:Vec.filled(16,241u8),user_agent:text_bytes(PEER_SERVER),disable_relay_tx:true,subnetwork_id:.None,network:text_bytes(PEER_NETWORK)})}
+priv fn scoped_peer_gate(v:kaspa.peerhandshake.VersionInfo)->bool{v.protocol_version==11&&v.services==0&&v.address.is_none()&&v.subnetwork_id.is_none()&&v.disable_relay_tx&&v.peer_id==Vec.filled(16,240u8)&&v.user_agent==text_bytes(PEER_CLIENT)&&v.network==text_bytes(PEER_NETWORK)}
+priv struct ScopePeer{wall:i64,started:bool=false,version_seen:bool=false,ack_seen:bool=false,ready_sent:bool=false,ready:bool=false,pong:bool=false,rejected:bool=false}
+impl grpc.ServerHandler for ScopePeer{
+ fn start(mut h:Self,mut call:grpc.ServerCall) fails {grpc.Status}{if h.started||!call.path_eq(kaspa.archive_on_demand.PATH){fail grpc.Status.unimplemented("private cold archive peer status only")};call.negotiate_response_encoding(.IdentityOnly);let .Some(v)=scoped_peer_version(h.wall) else{fail grpc.Status.internal("archive status version unavailable")};call.send_message(v)?;h.started=true}
+ fn message(mut h:Self,mut call:grpc.ServerCall,raw:Vec<u8>) fails {grpc.Status}{try{scope_peer_handle(mut h,mut call,raw)?}catch{e=>{h.rejected=true;fail e}}}
+ fn half_close(mut h:Self,mut call:grpc.ServerCall) fails {grpc.Status}{if !h.pong{fail grpc.Status.failed_precondition("incomplete status-only archive handshake")};call.finish(grpc.Status.ok())}
+ fn cancel(mut h:Self,mut call:grpc.ServerCall,cause:grpc.CancelCause){h.started=true;if !h.pong{h.rejected=true}}
+}
+priv fn scope_peer_handle(mut h:ScopePeer,mut call:grpc.ServerCall,raw:Vec<u8>) fails {grpc.Status}{
+ if !h.ready_sent{
+  let .Some(m)=kaspa.peerhandshake.decode_message(raw) else{fail grpc.Status.invalid_argument("archive status identity required")}
+  if m is .Version(v){if h.version_seen||!scoped_peer_gate(v){fail grpc.Status.invalid_argument("dedicated archive status identity required")};h.version_seen=true;call.send_message(kaspa.peerhandshake.encode_verack())?}
+  else if m is .Verack{if h.ack_seen{fail grpc.Status.invalid_argument("duplicate Verack")};h.ack_seen=true}else{fail grpc.Status.invalid_argument("early Ready")}
+  if h.version_seen&&h.ack_seen{h.ready_sent=true;call.send_message(kaspa.peerhandshake.encode_ready())?};return
+ }
+ if !h.ready{if !(kaspa.peerhandshake.decode_message(raw) is .Some(.Ready)){fail grpc.Status.invalid_argument("expected Ready")};h.ready=true;call.send_message(kaspa.archive_on_demand.ping(false,PEER_CHALLENGE))?;return}
+ if !h.pong{if raw!=kaspa.archive_on_demand.ping(true,PEER_CHALLENGE){fail grpc.Status.failed_precondition("expected Pong")};h.pong=true;return}
+ // This endpoint never issues a current or archive body, locator, relay,
+ // discovery, pruning, mining or import response. One bounded keepalive only.
+ fail grpc.Status.unimplemented("archival peer status only; no data requests or current authority")
+}
+priv fn peer_one(a:ColdArgs,initial:ColdStatusView,move fd:std.os.Fd)->u8 needs {std.sys.Fs,std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Process,std.sys.Stdio} fails {std.sys.IoError}{
+ let .Some(v)=cold_status_open(a) else{std.sys.Net.close_quiet(move fd);return qerr("ColdArchiveBinding")};if !same(initial,v){std.sys.Net.close_quiet(move fd);return qerr("ColdArchiveBinding")}
+ let cfg=http.H2Config{mode:.Streaming,max_streams:1,max_body:65536,max_send_body:65536,max_buffered:65536,max_send_buffered:65536}
+ let sock:http.H2Socket=try{http.H2Socket.accept(move fd,cfg)?}catch{_=>{std.sys.Stdio.eprintln("ColdPeerH2");return 2}}
+ let conn=grpc.ServerConnection.new_with_limits(move sock,ScopePeer{wall:std.sys.Clock.wall().ns/1000000},grpc.EnvelopeLimits{max_recv_message_bytes:4096,max_send_message_bytes:4096})
+ let t=std.sys.Clock.now();while !conn.is_closed()&&std.sys.Clock.now()-t<20000000000{conn.poll(std.sys.Clock.now()+2000000)}
+ let closed=conn.is_closed();let (pong,rejected)=conn.dual_read<ScopePeer,(bool,bool)>(|h:ScopePeer|{(h.pong,h.rejected)});conn.close();if !closed{return qerr("ColdPeerTimeout")}
+ let .Some(w)=cold_status_open(a) else{return qerr("ColdArchiveBinding")};if !same(initial,w){return qerr("ColdArchiveBinding")}
+ mark("CONFIGURED COLD PEER CLOSED PID ${std.sys.Process.pid()} pong=${pong} rejected=${rejected} archivalOnly=true currentAdmission=false\n")?;0
+}
+priv fn configured_serve(a:ColdArgs,b:LocalBinding,rounds:u64)->u8 needs {std.sys.Fs,std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Process,std.sys.Stdio} fails {std.sys.IoError}{
+ let .Some(initial)=cold_status_open(a) else{return qerr("ColdArchiveBinding")}
+ let method="/blood.archive.v1.ColdChainArchive/MessageStream_${hex(initial.pin)}";let status="/blood.archive.v1.ColdChainArchive/ReadStatus_${hex(initial.pin)}"
+ let lp=std.sys.Net.listen(std.sys.SocketAddr.localhost(b.p2p),std.sys.ListenOptions{backlog:1,reuse_addr:false})?;defer std.sys.Net.close_quiet(move lp)
+ let lr=std.sys.Net.listen(std.sys.SocketAddr.localhost(b.rpc),std.sys.ListenOptions{backlog:1,reuse_addr:false})?;defer std.sys.Net.close_quiet(move lr)
+ let pp=std.sys.Net.local_port(lp)?;let rp=std.sys.Net.local_port(lr)?;let pid=std.sys.Process.pid();if pp==rp||pp<1024||rp<1024||(b.p2p!=0&&pp!=b.p2p)||(b.rpc!=0&&rp!=b.rpc){return qerr("ConfiguredPortBinding")}
+ mark("CONFIGURED COLD READY 127.0.0.1 P2P ${pp} RPC ${rp} PID ${pid} REV ${a.pins.revision} JOINT ${hex(initial.pin)} SCOPE ${ARCHIVE_SCOPE} archivalOnly=true currentAdmission=false\n")?
+ // Both sockets bound in one real process; bounded serialized alternating
+ // peer/status RPC rounds. Deliberately not a simultaneous production daemon.
+ for k in 0..rounds{
+  if !qwait(lp)?{return qerr("ColdPeerTimeout")};let fd=std.sys.Net.accept_nonblocking(lp)?;if peer_one(a,initial,move fd)?!=0{return 2}
+  if !qwait(lr)?{return qerr("ColdRpcTimeout")};let fd=std.sys.Net.accept_nonblocking(lr)?;if rpc_one(a,initial,move fd,method,status)?!=0{return 2}
+  mark("CONFIGURED COLD RPC CLOSED PID ${pid} ROUND ${k+1} archivalOnly=true currentAdmission=false\n")?
+ }
+ mark("CONFIGURED COLD CLOSED PID ${pid} readOnly=true currentAdmission=false\n")?;0
+}
+priv fn run_configured()->u8 needs {std.sys.Env,std.sys.Fs,std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Process,std.sys.Stdio}{
+ if std.sys.Env.arg(0)!=.Some("serve-configured-status"){return 3}
+ let .Some(c)=std.sys.Env.arg(1) else{return 3};let .Some(j)=std.sys.Env.arg(2) else{return 3};let .Some(l)=std.sys.Env.arg(3) else{return 3};let .Some(x)=std.sys.Env.arg(4) else{return 3};let .Some(t)=std.sys.Env.arg(5) else{return 3};let .Some(n)=std.sys.Env.arg(6) else{return 3}
+ if c.len()==0||j.len()==0||c==j||std.sys.Env.arg(7)!=.Some("--archive-skip-pow-read-only-copy")||std.sys.Env.arg(8)!=.Some("--scope=${ARCHIVE_SCOPE}")||std.sys.Env.arg(11).is_some(){return 3}
+ let .Some(pa)=std.sys.Env.arg(9) else{return 3};let .Some(ra)=std.sys.Env.arg(10) else{return 3};let .Ok(p)=try std.text.strip_prefix(pa,"--listen=") else{return 3};let .Ok(r)=try std.text.strip_prefix(ra,"--rpclisten=") else{return 3};let .Some(b)=configured_binding(p,r) else{return 3}
+ let .Some(rounds)=parse_count(n) else{return 3};if rounds>2{return 3};let .Ok(raw)=c_read(t,MAX_COLD_TAPE) else{return qerr("Query")};let .Some(pin)=query_parse(raw) else{return qerr("Query")}
+ try{configured_serve(ColdArgs{candidate:c,joint:j,local:l,extra:x,pins:move pin},b,rounds)?}catch{std.sys.IoError{..}=>qerr("ConfiguredColdIo")}
+}
+test "configured cold archive explicit local port pair"{
+ assert configured_binding("127.0.0.1:0","127.0.0.1:0").is_some();assert configured_binding("127.0.0.1:16611","127.0.0.1:16610").is_some();assert configured_binding("127.0.0.1:16611","127.0.0.1:16611").is_none();assert configured_binding("0.0.0.0:16611","127.0.0.1:16610").is_none();assert configured_binding("127.0.0.1:80","127.0.0.1:16610").is_none();assert configured_binding("127.0.0.1:016611","127.0.0.1:16610").is_none();assert configured_binding("[::1]:16611","127.0.0.1:16610").is_none()
+}

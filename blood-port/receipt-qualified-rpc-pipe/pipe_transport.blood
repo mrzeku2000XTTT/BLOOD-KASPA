@@ -1,0 +1,71 @@
+// Local bounded request-batch pipe transport for existing scoped RPC owner.
+// Outer framing is private IPC, not an HTTP/2 or official network protocol.
+// Request: u32 big-endian length + exact existing coalesced gRPC records.
+// Response: status byte + u32 BE length + complete framed messages (success),
+// or status-only response with zero payload (malformed/unsupported).
+namespace kaspa.rpc_parity
+pub const MAX_LOCAL_PIPE_BATCHES:u64=32
+@derive(Copy)
+priv enum PipeError {Truncated,InvalidLength,Io,Limit}
+priv fn pipe_length(n:u64)->Vec<u8>{
+ [(n>>24).to_u8(),((n>>16)&255).to_u8(),((n>>8)&255).to_u8(),(n&255).to_u8()]
+}
+priv fn decode_pipe_length(b:[u8])->Option<u64>{
+ if b.len()!=4{return .None}
+ let n=(b[0].to_u64()<<24)|(b[1].to_u64()<<16)|(b[2].to_u64()<<8)|b[3].to_u64()
+ if n==0||n>LOCAL_RPC_STREAM_LIMIT{return .None}
+ .Some(n)
+}
+priv fn framed_reply(r:kaspa.rpc_lab.Reply)->Option<Vec<u8>>{
+ let out:Vec<u8>=[]
+ if r is .Malformed{return .Some([1u8,0,0,0,0])}
+ if r is .Unsupported{return .Some([2u8,0,0,0,0])}
+ let .Message(b)=r else{return .None}
+ if b.len()==0||b.len()>LOCAL_RPC_STREAM_LIMIT{return .None}
+ out.push(0);for x in pipe_length(b.len()){out.push(x)}
+ for x in b{out.push(x)}
+ .Some(move out)
+}
+// One bounded read with no read-ahead into the next batch. A truncated
+// header/body EOF refuses the stream, and never dispatches partial input.
+priv fn pipe_read_n(n:u64,allow_eof:bool)->Result<Option<Vec<u8>>,PipeError> needs {std.sys.Stdio}{
+ if n==0||n>LOCAL_RPC_STREAM_LIMIT{return .Err(.InvalidLength)}
+ let out:Vec<u8>=[]
+ while out.len()<n{
+    let chunk=std.bytes.Bytes.new()
+    let rr=try std.sys.Stdio.read_in_max(mut chunk,n-out.len())
+    let .Ok(got)=rr else{return .Err(.Io)}
+    if got==0{
+       if allow_eof&&out.len()==0{return .Ok(.None)}
+       return .Err(.Truncated)
+    }
+    if got!=chunk.len()||got>n-out.len(){return .Err(.Io)}
+    for x in chunk.view_of(){out.push(x)}
+ }
+ .Ok(.Some(move out))
+}
+// One outstanding bounded batch. Blocking write_out is the transport
+// backpressure frontier: do not consume the next input header or allocate
+// another response until actual output returns. Dispatch owner rechecks
+// the archival session before emitting; no state mutation.
+pub fn pipe_run(a:Adapter,route:ScopeRoute,arch:Option<kaspa.archiveindex.ReadSession>,
+ cat:str,checkpoint:str,wal:str)->u8 needs {std.sys.Fs,std.sys.Stdio}{
+ let batches:u64=0
+ while batches<MAX_LOCAL_PIPE_BATCHES{
+    let h=pipe_read_n(4,true)
+    if h is .Ok(.None){return 0}
+    let .Ok(.Some(header))=h else{return 2}
+    let .Some(n)=decode_pipe_length(header) else{return 2}
+    let .Ok(.Some(body))=pipe_read_n(n,false) else{return 2}
+    let reply=dispatch_record_batch(a,route,arch,cat,checkpoint,wal,body)
+    let .Some(frame)=framed_reply(reply) else{return 3}
+    let r=try std.sys.Stdio.write_out(frame)
+    if r is .Err{return 4}
+    batches+=1
+ }
+ // Exact bounded lifecycle: EOF at the batch limit succeeds; any further
+ // input is rejected rather than silently accepted as another batch.
+ let h=pipe_read_n(4,true)
+ if h is .Ok(.None){return 0}
+ 2
+}

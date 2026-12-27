@@ -1,0 +1,69 @@
+namespace kaspa.archive_node_query
+priv const MAX_REQUEST:u64=128
+priv const MAX_HEADERS:u64=708426
+@derive(Copy) priv struct Var{value:u64,end:u64}
+priv struct Request{block:Vec<u8>,key:Vec<u8>,id:u64}
+priv fn cp(x:[u8])->Vec<u8>{let b:Vec<u8>=[];b.push_bytes(x);move b}
+priv fn varint(b:[u8],at:u64)->Option<Var>{
+ let value:u64=0;let pos=at
+ for n in 0..10{
+  if pos>=b.len(){return .None};let x=b[pos];pos+=1
+  if n==9&&x>1{return .None}
+  value|=((x&127).to_u64())<<(n*7)
+  if x<128{if n!=0&&x==0{return .None};return .Some(Var{value:value,end:pos})}
+ };.None
+}
+priv fn vput(mut b:Vec<u8>,n:u64){let x=n;while x>=128{b.push((x&127).to_u8()|128);x>>=7};b.push(x.to_u8())}
+priv fn num(mut b:Vec<u8>,field:u64,n:u64){vput(mut b,field*8);vput(mut b,n)}
+priv fn bytes(mut b:Vec<u8>,field:u64,v:[u8]){vput(mut b,field*8+2);vput(mut b,v.len());b.push_bytes(v)}
+// Bounded official KaspadRequest with id field101 and a single
+// GetSeqCommitLaneProofRequest payload (1118). Strict canonical encoding:
+ // no unknown/duplicate fields, 32-byte hashes, positive correlation id.
+priv fn request(w:[u8])->Option<Request>{
+ if w.len()==0||w.len()>MAX_REQUEST{return .None}
+ let at:u64=0;let id:u64=0;let payload:Vec<u8>=[]
+ while at<w.len(){
+  let tag=varint(w,at)?;at=tag.end;let v=varint(w,at)?;at=v.end
+  if tag.value==808&&id==0&&v.value>0{id=v.value}
+  else if tag.value==8946&&payload.len()==0&&v.value==68&&w.len()-at>=68{payload=cp(w[at..at+68]);at+=68}
+  else{return .None}
+ }
+ if id==0||payload.len()!=68{return .None}
+ let key:Vec<u8>=[];let block:Vec<u8>=[]
+ for off in [0u64,34u64]{
+  if payload[off+1]!=32{return .None}
+  if payload[off]==10&&block.len()==0{block=cp(payload[off+2..off+34])}
+  else if payload[off]==18&&key.len()==0{key=cp(payload[off+2..off+34])}
+  else{return .None}
+ }
+ if key.len()!=32||block.len()!=32{return .None};.Some(Request{block:move block,key:move key,id:id})
+}
+priv fn response(r:Request,p:kaspa.archive_virtual_selection.ColdLaneProof)->Option<Vec<u8>>{
+ if p.current_authority||p.block!=r.block||p.lane_key!=r.key||p.proof.len()<33||p.proof.len()>8290||p.parent_sequence.len()!=32||p.shortcut_sequence.len()!=32||p.payload.len()!=32{return .None}
+ let body:Vec<u8>=[];bytes(mut body,1,p.proof)
+ if p.lane_tip is .Some(t){
+  if t.len()!=32{return .None};bytes(mut body,2,t);num(mut body,3,p.lane_score?)
+ }else if p.lane_score.is_some(){return .None}
+ bytes(mut body,4,p.payload);bytes(mut body,5,p.parent_sequence);bytes(mut body,6,p.shortcut_sequence)
+ let out:Vec<u8>=[];num(mut out,101,r.id);bytes(mut out,1119,body);.Some(move out)
+}
+priv fn read(path:str,max:u64)->Option<Vec<u8>> needs {std.sys.Fs}{
+ let .Ok(v)=try std.sys.Fs.read_regular_bounded_nofollow(path,max) else{return .None};.Some(cp(v.view_of()))
+}
+priv fn reject(s:str)->u8 needs {std.sys.Stdio}{std.sys.Stdio.eprintln(s);2}
+priv fn out(x:[u8])->u8 needs {std.sys.Stdio}{let b=std.bytes.Bytes.new();for octet in x{b.push_byte(octet)};try{std.sys.Stdio.write_out(b.view_of())?;0}catch{std.sys.IoError{..}=>1}}
+priv fn run()->u8 needs {std.sys.Env,std.sys.Fs,std.sys.Stdio}{
+ if std.sys.Env.arg(0)==.Some("--help")&&std.sys.Env.arg(1).is_none(){return out(b"Offline archive node query only. Usage: bloodkaspad-archive-query --archive-skip-pow-only get-seq-commit-lane-proof IMAGE HEADERS REQUEST\nSuccess: binary KaspadResponse on stdout. No current authority, state writes or network.\n")}
+ if std.sys.Env.arg(0)==.Some("--version")&&std.sys.Env.arg(1).is_none(){return out(b"bloodkaspad-archive-query 0.1.0; Blood 0.0.22; archival-only\n")}
+ if std.sys.Env.arg(0)!=.Some("--archive-skip-pow-only")||std.sys.Env.arg(1)!=.Some("get-seq-commit-lane-proof")||std.sys.Env.arg(5).is_some(){return reject("ArchiveScopeRequired")}
+ let .Some(db)=std.sys.Env.arg(2) else{return reject("MissingImage")};let .Some(h)=std.sys.Env.arg(3) else{return reject("MissingHeaders")};let .Some(q)=std.sys.Env.arg(4) else{return reject("MissingRequest")}
+ let .Some(w)=read(q,MAX_REQUEST) else{return reject("InvalidRequestFile")}
+ let .Some(r)=request(w) else{return reject("MalformedRequest")}
+ let .Ok(i)=kaspa.archive_virtual_selection.reopen_archive_image(db) else{return reject("UnauthenticatedArchiveImage")}
+ let .Some(source)=read(h,MAX_HEADERS) else{return reject("InvalidHeaderSource")}
+ let p=kaspa.archive_virtual_selection.archive_cold_lane_proof_by_block(i,source,r.block,r.key)
+ if p is .Err(e){return reject(match e{.Bounds=>"Bounds",.Missing=>"Missing",.Scope=>"ArchivePointUnavailable",.Source=>"UnauthenticatedHeaderSource",.Branch=>"Branch",.Lane=>"Lane",.Verification=>"ProofVerification"})}
+ let .Ok(proof)=p else{return reject("ProofVerification")}
+ let .Some(encoding)=response(r,proof) else{return reject("ResponseBinding")};out(encoding)
+}
+pub fn main()->u8{provide {std.sys.Host}{run()}}

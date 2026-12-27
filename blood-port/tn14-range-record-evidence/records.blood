@@ -1,0 +1,45 @@
+// Offline prerelease wire records; never admit a pruning state or authorize a peer.
+namespace kaspa.tn14_range_records
+pub const OUTER_LIMIT:u64=2097160 // reuse bounded 2 MiB payload decoder; not upstream 40 MiB.
+@derive(Copy,Eq)
+pub enum Error{Start,Closed,Wire,Route,Malformed,Range(kaspa.tn14_ibd_range.Error)}
+pub struct Session{priv cursor:kaspa.tn14_ibd_range.Cursor,priv point:Vec<u8>,priv failed:bool,priv ended:bool}
+pub struct Observation{pub event:kaspa.tn14_ibd_range.Event,pub rows:Vec<kaspa.utxostate.Record>}
+pub fn open(profile:kaspa.tn14_profile.Identity,offer:[u8],local_id:[u8],ip:[u8],roster:[kaspa.peerhandshake.PeerKey],ua:bool,point:[u8],range_request:[u8])->Result<Session,Error>{
+ let .Ok(cursor)=kaspa.tn14_range_dispatch.inspect(profile,offer,local_id,ip,roster,ua,point,range_request) else{return .Err(.Start)}
+ let p:Vec<u8>=[];p.push_bytes(point)
+ .Ok(Session{cursor:move cursor,point:move p,failed:false,ended:false})
+}
+pub fn failed(s:Session)->bool{s.failed}
+pub fn finished_evidence(s:Session)->bool{s.ended&&!s.failed}
+pub fn root_import_allowed(s:Session)->bool{false}
+pub fn current_authority(s:Session)->bool{false}
+priv fn refuse(mut s:Session,e:Error)->Result<Observation,Error>{s.failed=true;.Err(e)}
+// One raw unrouted KaspadMessage. All records must validate before cursor movement.
+pub fn accept(mut s:Session,frame:[u8])->Result<Observation,Error>{
+ if s.failed||s.ended{return .Err(.Closed)}
+ let .Some(e)=kaspa.peerstream.decode_envelope(frame,OUTER_LIMIT) else{return refuse(mut s,.Wire)}
+ if e.payload_field!=25{return refuse(mut s,.Wire)}
+ if e.request_id!=0||e.response_id!=0{return refuse(mut s,.Route)}
+ let raw=kaspa.peerstream.encode_envelope(e,OUTER_LIMIT)
+ if raw is .None||raw!=.Some(copy_bytes(frame)){return refuse(mut s,.Wire)}
+ let .Some(rows)=kaspa.pruningimport.decode_chunk(e.payload) else{return refuse(mut s,.Malformed)}
+ // Restrict this opt-in lab to canonical sender bytes, not every legal protobuf spelling.
+ if kaspa.pruningimport.encode_chunk(rows)!=.Some(e.payload.clone()){return refuse(mut s,.Malformed)}
+ let keys:Vec<Vec<u8>>=[]
+ for row in rows{
+  let .Some(k)=kaspa.tn14_ibd_range.outpoint_key(row.tx_id,row.index) else{return refuse(mut s,.Malformed)}
+  keys.push(move k)
+ }
+ let r=kaspa.tn14_ibd_range.accept_keys(mut s.cursor,s.point,keys)
+ if r is .Err(e){return refuse(mut s,.Range(e))}
+ let .Ok(ev)=r else{return refuse(mut s,.Malformed)}
+ .Ok(Observation{event:ev,rows:move rows})
+}
+pub fn finish(mut s:Session,frame:[u8])->Result<(),Error>{
+ if s.failed||s.ended{return .Err(.Closed)}
+ let r=kaspa.tn14_ibd_range.end(mut s.cursor,s.point,frame)
+ if r is .Err(e){s.failed=true;return .Err(.Range(e))}
+ s.ended=true;.Ok(())
+}
+priv fn copy_bytes(data:[u8])->Vec<u8>{let v:Vec<u8>=[];v.push_bytes(data);move v}

@@ -1,0 +1,89 @@
+// Staged extension to the sealed header/body identity module. Neither original
+// header-bound source nor active-sequence source is modified.
+namespace kaspa.header_bound_lane
+
+@derive(Copy)
+pub enum JoinError {EmptySources,Bounds,WrongParent,SelfSource,DuplicateSource,InvalidOrdinal(u64),Order(u64),WrongCoinbaseRole,Identity(u64),Engine(kaspa.active_sequence.Error),CommitmentMismatch}
+pub struct SourcePlan {pub bound:Bound,pub ordinals:Vec<u64>}
+pub struct ProjectedSource {
+    pub source:kaspa.active_sequence.Source,
+    pub miner_payload_leaf:Vec<u8>,
+    pub content_verified:bool,pub accepted_past_authenticated:bool,pub current_authority:bool
+}
+pub struct SequencePreview {
+    priv next:kaspa.active_sequence.Branch,
+    pub receipt:kaspa.active_sequence.Receipt,
+    pub commitment_matches:bool,
+    pub accepted_past_authenticated:bool,pub current_authority:bool
+}
+priv fn join_bytes(a:[u8])->Vec<u8>{let out:Vec<u8>=[];out.push_bytes(a);move out}
+priv fn is_coinbase_lane(a:[u8])->bool{
+    if a.len()!=20||a[0]!=1{return false}
+    for i in 1..20{if a[i]!=0{return false}}
+    true
+}
+// An explicit ordinal selection, never a supplied txid, lane or miner payload.
+// The body is already content-bound; this cannot establish which transactions
+// were actually accepted by a selected chain or that source order was correct.
+pub fn project_source(b:Bound,ordinals:[u64],selected:bool)->Result<ProjectedSource,JoinError>{
+    let summary=kaspa.covenant_lane_body.summary(b.body)
+    if ordinals.len()>kaspa.active_sequence.MAX_ACTIVITY{return .Err(.Bounds)}
+    if selected&&(ordinals.len()==0||ordinals[0]!=0){return .Err(.WrongCoinbaseRole)}
+    let .Some(coinbase)=kaspa.covenant_lane_body.transaction(b.body,0) else{return .Err(.WrongCoinbaseRole)}
+    if !is_coinbase_lane(coinbase.subnet){return .Err(.WrongCoinbaseRole)}
+    let entries:Vec<kaspa.active_sequence.Accepted>=[]
+    let prev:u64=0;let position:u64=0
+    for ordinal in ordinals{
+        if ordinal>=summary.count{return .Err(.InvalidOrdinal(ordinal))}
+        if position>0&&ordinal<=prev{return .Err(.Order(ordinal))}
+        if ordinal==0&&!selected{return .Err(.WrongCoinbaseRole)}
+        let .Some(tx)=kaspa.covenant_lane_body.transaction(b.body,ordinal) else{return .Err(.InvalidOrdinal(ordinal))}
+        if (ordinal==0)!=is_coinbase_lane(tx.subnet){return .Err(.WrongCoinbaseRole)}
+        let .Some(id)=kaspa.tx_acceptance.identity(tx) else{return .Err(.Identity(ordinal))}
+        entries.push(kaspa.active_sequence.Accepted{ordinal,id:join_bytes(id.id),version:tx.version,lane_id:join_bytes(tx.subnet)})
+        prev=ordinal;position+=1
+    }
+    let s=kaspa.active_sequence.Source{id:b.id.clone(),blue_work_be:b.header.blue_work_be.clone(),miner_payload:coinbase.payload.clone(),accepted:move entries}
+    let .Some(leaf)=kaspa.active_sequence.miner_payload_leaf(s) else{return .Err(.Bounds)}
+    .Ok(ProjectedSource{source:move s,miner_payload_leaf:move leaf,content_verified:true,accepted_past_authenticated:false,current_authority:false})
+}
+priv fn direct_parent(h:kaspa.header.Header,id:[u8])->bool{
+    if id.len()!=32||h.level_counts.len()==0{return false}
+    for i in 0..h.level_counts[0]{
+        if h.parents[i*32..i*32+32]==id{return true}
+    }
+    false
+}
+// Preview from content-bound child and source headers/bodies. Invokes the real
+// active-lane reducer (Merkle branch and collapsed-node domains) and rejects
+// differing declared sequence. This DOES NOT authenticate even matching history.
+pub fn preview_sequence(e:kaspa.active_sequence.Engine,parent:kaspa.active_sequence.Branch,child:Bound,plans:[SourcePlan])->Result<SequencePreview,JoinError>{
+    if plans.len()==0{return .Err(.EmptySources)}
+    if plans.len()>kaspa.active_sequence.MAX_SOURCES{return .Err(.Bounds)}
+    let pm=kaspa.active_sequence.tip(parent)
+    if plans[0].bound.id!=pm.id||!direct_parent(child.header,pm.id){return .Err(.WrongParent)}
+    let projected:Vec<kaspa.active_sequence.Source>=[];let total:u64=0
+    let ids:Vec<Vec<u8>>=[]
+    for i in 0..plans.len(){
+        if plans[i].bound.id==child.id{return .Err(.SelfSource)}
+        if ids.contains(plans[i].bound.id){return .Err(.DuplicateSource)}
+        if plans[i].ordinals.len()>kaspa.active_sequence.MAX_ACTIVITY-total{return .Err(.Bounds)}
+        ids.push(plans[i].bound.id.clone())
+        let r=project_source(plans[i].bound,plans[i].ordinals,i==0)
+        if r is .Err(err){return .Err(err)}
+        let .Ok(p)=move r else{return .Err(.Bounds)}
+        if p.source.accepted.len()>kaspa.active_sequence.MAX_ACTIVITY-total{return .Err(.Bounds)}
+        total+=p.source.accepted.len()
+        projected.push(move p.source)
+    }
+    let b=kaspa.active_sequence.Block{id:child.id.clone(),selected:pm.id.clone(),timestamp:child.header.timestamp,daa:child.header.daa_score,blue:child.header.blue_score}
+    let t=kaspa.active_sequence.advance(e,parent,b,projected)
+    if t is .Err(err){return .Err(.Engine(err))}
+    let .Ok(result)=move t else{return .Err(.Bounds)}
+    let .Ok(next)=kaspa.active_sequence.require_commit(result,child.header.accepted_id_merkle_root) else{return .Err(.CommitmentMismatch)}
+    let receipt=kaspa.active_sequence.receipt(result)
+    .Ok(SequencePreview{next:move next,receipt:move receipt,commitment_matches:true,accepted_past_authenticated:false,current_authority:false})
+}
+// Caller may reuse the computed diagnostic branch; existing Branch is only
+// a commitment calculator and carries no current-consensus or admission permit.
+pub fn candidate_branch(p:SequencePreview)->kaspa.active_sequence.Branch{p.next.clone()}

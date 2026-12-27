@@ -1,0 +1,71 @@
+// Existing sealed selected-chain and acceptance receipt owner; official
+// v2 NONE verbosity explicitly requested, no fabricated full transaction
+// history or current virtual authority.
+namespace kaspa.archiveindex
+priv const ORIGINAL_ARCHIVE_BATCH:u64=640 // pinned Custom450 mergeset_size_limit=64 * 10
+priv struct V2Query{hash:Vec<u8>,verbosity:u64,confirmation:u64}
+priv fn v2_request(raw:[u8])->Option<V2Query>{
+ let pos:u64=0;let hash:Vec<u8>=[];let level:u64=3;let confirmation:u64=0
+ let saw_level=false;let saw_confirmation=false
+ while pos<raw.len(){
+    let k=qvar(raw,pos)?;let v=qvar(raw,k.end)?;pos=v.end
+    if k.n==10{
+       if hash.len()!=0||v.n!=64||v.n>raw.len()-pos{return .None}
+       hash=qhash(raw[pos..pos+v.n])?;pos+=v.n
+    }else if k.n==16{
+       if saw_level||v.n>3{return .None};saw_level=true;level=v.n
+    }else if k.n==24{
+       if saw_confirmation{return .None};saw_confirmation=true;confirmation=v.n
+    }else{return .None}
+ }
+ if hash.len()!=32{return .None}
+ .Some(V2Query{hash:move hash,verbosity:level,confirmation:confirmation})
+}
+priv fn archive_chain_v2(s:ReadSession,r:QReq)->Result<Vec<u8>,Error>{
+ let .Some(op)=v2_request(r.payload) else{return .Err(.Identity)}
+ // Original omitted verbosity is FULL; never silently substitute NONE.
+ if op.verbosity!=0{return .Ok(qfailure(r,"archive v2 supports explicit NONE verbosity only"))}
+ let .Some(start)=row_for_hash(s.verified.index,op.hash) else{return .Ok(qfailure(r,"block not found in bounded archive"))}
+ if start<FIRST_REWARD_ROW{return .Ok(qfailure(r,"archive v2 start outside bounded acceptance coverage"))}
+ let .Ok(active)=get_chain_state(s) else{return .Err(.Identity)}
+ if active.identity.pin!=s.identity.pin{return .Err(.Identity)}
+ let .Some(sink)=block(s.verified.index,active.identity.row) else{return .Err(.Identity)}
+ let .Some(path)=reorg(s.verified.index,start,active.identity.row) else{return .Err(.Identity)}
+ if path.added.len()>ORIGINAL_ARCHIVE_BATCH{return .Err(.Bounds)}
+ let count=path.added.len()
+ // Rust v2.3 only trims added tail when requested >0, and uses
+ // STRICT > confirmation threshold (not >=). Removed path unchanged.
+ if op.confirmation>0{
+    while count>0{
+       let .Some(last)=block(s.verified.index,path.added[count-1]) else{return .Err(.Identity)}
+       let distance=if sink.blue>=last.blue{sink.blue-last.blue}else{0u64}
+       if distance>op.confirmation{break}
+       count-=1
+    }
+ }
+ let body:Vec<u8>=[]
+ for row in path.removed{
+    let .Some(b)=block(s.verified.index,row) else{return .Err(.Identity)}
+    if row_for_hash(s.verified.index,b.id)!=.Some(row){return .Err(.Identity)}
+    qtext(mut body,1,hex(b.id))
+ }
+ // NONE still has one acceptance group with optional header hash for
+ // each added block. Original converter drops every empty transaction
+ // projection at NONE; never emit a fake accepted-ID or transaction.
+ let groups:Vec<Vec<u8>>=[];let merged:u64=0
+ for k in 0..count{
+    let row=path.added[k]
+    let .Some(f)=reward_frame(s.verified,row) else{return .Ok(qfailure(r,"archive v2 added path outside bounded acceptance coverage"))}
+    let .Ok(b)=get_block(s,f.id) else{return .Err(.Identity)}
+    if b.indexed.row!=row||b.indexed.parent!=f.selected||!b.selected||b.identity.pin!=s.identity.pin||f.sources.len()==0{return .Err(.Identity)}
+    // Original get_blocks_acceptance_data stops on merged-block total.
+    if f.sources.len()>ORIGINAL_ARCHIVE_BATCH-merged{break}
+    merged+=f.sources.len()
+    qtext(mut body,2,hex(b.indexed.id))
+    let hdr:Vec<u8>=[];qtext(mut hdr,2,hex(b.indexed.id))
+    let group:Vec<u8>=[];qbytes(mut group,2,hdr);groups.push(move group)
+ }
+ for group in groups{qbytes(mut body,3,group)}
+ if body.len()>QUERY_LIMIT{return .Err(.Bounds)}
+ .Ok(qwrap(r,body))
+}

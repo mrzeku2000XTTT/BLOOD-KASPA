@@ -1,0 +1,143 @@
+// Stable v2.3 trusted missing-anticone restore's distinct blank route.
+// Only a scoped offline archive review. No trusted/current permit, socket,
+// state mutation, caller-claimed successful trusted task or marker clear.
+namespace kaspa.trusted_restore
+pub const MAX_BATCH:u64=99
+pub const MAX_WIRE:u64=131072
+priv const MAX_HEADER_WIRE:u64=65536
+priv const WAIT_MS:u64=120000
+priv const MAX_RETRIES:u64=32
+@derive(Copy,Eq)
+pub enum Error{Source,Bounds,Image,Stale,Phase,Clock,Timeout,Route,BodyRoot,ExactBody}
+@derive(Copy,Eq)
+pub enum Phase{Ready,Receiving,BatchReviewed,ReviewComplete,Interrupted,Failed}
+priv fn cp(a:[u8])->Vec<u8>{let b:Vec<u8>=[];b.push_bytes(a);move b}
+priv fn hash(a:[u8])->Vec<u8>{cp(std.crypto.sha256(a))}
+priv fn zero_envelope(field:u32,payload:[u8])->Option<Vec<u8>>{kaspa.peerstream.encode_envelope(kaspa.peerstream.Envelope{payload_field:field,request_id:0,response_id:0,payload:cp(payload)},MAX_WIRE)}
+// The private trusted restore lane uses no route ID. Re-encode to enforce
+// canonical omitted zero scalars and reject duplicate/reordered outer fields.
+priv fn take_zero(wire:[u8],field:u32)->Option<Vec<u8>>{
+ if wire.len()==0||wire.len()>MAX_WIRE{return .None}
+ let .Some(m)=kaspa.peerstream.decode_envelope(wire,MAX_WIRE)else{return .None}
+ if m.payload_field!=field||m.request_id!=0||m.response_id!=0{return .None}
+ let .Some(c)=kaspa.peerstream.encode_envelope(m,MAX_WIRE)else{return .None};if c!=wire{return .None};.Some(m.payload.clone())
+}
+pub fn encode_request(hashes:[Vec<u8>])->Option<Vec<u8>>{
+ if hashes.len()==0||hashes.len()>MAX_BATCH{return .None}
+ let b:Vec<u8>=[];let seen:Vec<Vec<u8>>=[]
+ for h in hashes{if h.len()!=32||seen.contains(h){return .None};seen.push(h.clone());b.push_bytes([10u8,34u8,10u8,32u8]);b.push_bytes(h)}
+ zero_envelope(58,b)
+}
+pub fn decode_request(wire:[u8])->Option<Vec<Vec<u8>>>{
+ let .Some(b)=take_zero(wire,58)else{return .None};if b.len()==0||b.len()%36!=0||b.len()/36>MAX_BATCH{return .None}
+ let out:Vec<Vec<u8>>=[];let at:u64=0
+ while at<b.len(){if b[at..at+4]!=[10u8,34u8,10u8,32u8]{return .None};let h=cp(b[at+4..at+36]);if out.contains(h){return .None};out.push(move h);at+=36}
+ if encode_request(out)!=.Some(cp(wire)){return .None};.Some(move out)
+}
+// Structural response codec, not a trusted body validator. Actual list
+// position/root/source digest are additionally required below.
+pub fn response_payload(wire:[u8])->Option<Vec<u8>>{let .Some(b)=take_zero(wire,57)else{return .None};if b.len()==0{return .None};.Some(move b)}
+pub fn encode_response(payload:[u8])->Option<Vec<u8>>{if payload.len()==0||payload.len()>MAX_WIRE{return .None};zero_envelope(57,payload)}
+priv struct PinRow{priv row:u64,priv id:Vec<u8>,priv canonical:Vec<u8>,priv root:Vec<u8>,priv wire:Vec<u8>}
+priv struct PinPlan{priv point:u64,priv tip:u64,priv point_id:Vec<u8>,priv tip_id:Vec<u8>,priv rows:Vec<PinRow>,priv request_pin:Vec<u8>,priv list_pin:Vec<u8>}
+pub struct Plan{priv pin:PinPlan,priv image:Vec<u8>}
+priv fn le(mut b:Vec<u8>,n:u64){for i in 0..8{b.push(((n>>(i*8))&255).to_u8())}}
+priv fn image(pin:PinPlan)->Vec<u8>{
+ let b=cp(b"KBTRLS01");b.push_bytes(review_source_pin());le(mut b,pin.point);le(mut b,pin.tip);b.push_bytes(pin.point_id);b.push_bytes(pin.tip_id);le(mut b,pin.rows.len())
+ for r in pin.rows{le(mut b,r.row);for h in [r.id.clone(),r.canonical.clone(),r.root.clone(),r.wire.clone()]{b.push_bytes(h)}}
+ move b
+}
+pub fn open_original(point:u64,tip:u64,headers:[Vec<u8>])->Result<Plan,Error>{
+ // The only supported authority here is exact original archive source
+ // identification. It is NOT an authenticated processed-status owner.
+ let .Some(p)=expected(point,tip)else{return .Err(.Source)}
+ if p.rows.len()==0||headers.len()!=p.rows.len()||p.rows.len()>MAX_BATCH{return .Err(.Bounds)}
+ for i in 0..headers.len(){
+  if headers[i].len()==0||headers[i].len()>MAX_HEADER_WIRE{return .Err(.Bounds)}
+  let .Some(w)=kaspa.peerheader.decode_header(headers[i])else{return .Err(.Source)}
+  let r=p.rows[i]
+  if w.hash!=r.id||hash(w.canonical)!=r.canonical||w.header.hash_merkle_root!=r.root{return .Err(.Source)}
+ }
+ let hashes:Vec<Vec<u8>>=[];for r in p.rows{hashes.push(r.id.clone())}
+ let .Some(request)=encode_request(hashes)else{return .Err(.Source)};if hash(request)!=p.request_pin{return .Err(.Source)}
+ let b=image(p);if hash(b)!=p.list_pin{return .Err(.Image)}
+ .Ok(Plan{pin:move p,image:move b})
+}
+// Full immutable original missing-list remains available even after a
+// wire-review succeeds. No per-body shortened list or completion marker.
+pub fn list_image(p:Plan)->Vec<u8>{p.image.clone()}
+pub fn list_pin(p:Plan)->Vec<u8>{p.pin.list_pin.clone()}
+pub fn reopen_original(point:u64,tip:u64,headers:[Vec<u8>],stored:[u8])->Result<Plan,Error>{
+ let .Ok(p)=open_original(point,tip,headers)else{return .Err(.Source)}
+ if p.image!=stored{return .Err(.Image)};.Ok(move p)
+}
+pub struct Session{
+ priv owner:Plan,priv epoch:u64,priv attempts:u64,priv phase:Phase,
+ priv cursor:u64,priv batch_end:u64,priv now:u64,priv deadline:u64,
+ priv reviewed:Vec<bool>,priv unique:u64,priv replayed:u64
+}
+pub struct Observation{pub row:u64,pub block_id:Vec<u8>,pub body_wire_pin:Vec<u8>,pub repeated_review:bool,pub actual_trusted_task:bool,pub current_admission:bool}
+pub struct Report{pub phase:Phase,pub point:u64,pub tip:u64,pub full_rows:u64,pub list_pin:Vec<u8>,pub epoch:u64,pub attempts:u64,pub attempt_cursor:u64,pub unique_reviews:u64,pub repeated_reviews:u64,pub review_complete:bool,pub archival_only:bool,pub actual_trusted_tasks:bool,pub actual_runtime_status:bool,pub marker_clear_allowed:bool,pub current_admission:bool,pub transmit_allowed:bool}
+pub fn report(s:Session)->Report{Report{phase:s.phase,point:s.owner.pin.point,tip:s.owner.pin.tip,full_rows:s.owner.pin.rows.len(),list_pin:s.owner.pin.list_pin.clone(),epoch:s.epoch,attempts:s.attempts,attempt_cursor:s.cursor,unique_reviews:s.unique,repeated_reviews:s.replayed,review_complete:s.phase==.ReviewComplete,archival_only:true,actual_trusted_tasks:false,actual_runtime_status:false,marker_clear_allowed:false,current_admission:false,transmit_allowed:false}}
+pub fn original_list(s:Session)->Vec<u8>{s.owner.image.clone()}
+pub fn start(p:Plan,epoch:u64,now:u64)->Result<Session,Error>{
+ if epoch==0||now>std.u64.MAX-WAIT_MS{return .Err(.Bounds)}
+ let n=p.pin.rows.len();.Ok(Session{owner:p.clone(),epoch:epoch,attempts:1,phase:.Ready,cursor:0,batch_end:0,now:now,deadline:0,reviewed:Vec.filled(n,false),unique:0,replayed:0})
+}
+priv fn poison(mut s:Session,e:Error)->Error{s.phase=.Failed;e}
+priv fn advance(mut s:Session,now:u64)->bool{if now<s.now||now>std.u64.MAX-WAIT_MS{s.phase=.Failed;return false};s.now=now;true}
+pub fn begin_batch(mut s:Session,epoch:u64,now:u64)->Result<Vec<u8>,Error>{
+ if epoch!=s.epoch{return .Err(.Stale)}
+ if s.phase!=.Ready||s.cursor>=s.owner.pin.rows.len(){return .Err(poison(mut s,.Phase))}
+ if !advance(mut s,now){return .Err(.Clock)}
+ let last=s.cursor+MAX_BATCH;if last>s.owner.pin.rows.len(){last=s.owner.pin.rows.len()}
+ let ids:Vec<Vec<u8>>=[];for i in s.cursor..last{ids.push(s.owner.pin.rows[i].id.clone())}
+ let .Some(wire)=encode_request(ids)else{return .Err(poison(mut s,.Source))}
+ s.batch_end=last;s.deadline=now+WAIT_MS;s.phase=.Receiving;.Ok(move wire)
+}
+pub fn receive(mut s:Session,epoch:u64,wire:[u8],now:u64)->Result<Observation,Error>{
+ if epoch!=s.epoch{return .Err(.Stale)} // old response cannot poison new attempt
+ if s.phase!=.Receiving||s.cursor>=s.batch_end{return .Err(poison(mut s,.Phase))}
+ if !advance(mut s,now){return .Err(.Clock)}
+ if now>=s.deadline{return .Err(poison(mut s,.Timeout))}
+ let .Some(b)=response_payload(wire)else{return .Err(poison(mut s,.Route))}
+ let expected=s.owner.pin.rows[s.cursor]
+ if !kaspa.peerblockbody.matches_body_root(b,expected.root){return .Err(poison(mut s,.BodyRoot))}
+ // Source identity is stricter than Merkle alone: equal-root body payloads
+ // do not name a header, so this lab also binds exact independent wire pin.
+ if hash(wire)!=expected.wire{return .Err(poison(mut s,.ExactBody))}
+ let repeated=s.reviewed[s.cursor]
+ if repeated{s.replayed+=1}else{s.reviewed[s.cursor]=true;s.unique+=1}
+ s.cursor+=1;s.deadline=now+WAIT_MS;if s.cursor==s.batch_end{s.phase=.BatchReviewed}
+ .Ok(Observation{row:expected.row,block_id:expected.id.clone(),body_wire_pin:expected.wire.clone(),repeated_review:repeated,actual_trusted_task:false,current_admission:false})
+}
+// Caller cannot assert actual trusted task completion. This function only
+// joins the completed *wire review*. The persisted original missing list
+// still cannot be cleared; future native owner must require actual tasks.
+pub fn close_review_batch(mut s:Session,epoch:u64,now:u64)->Result<(),Error>{
+ if epoch!=s.epoch{return .Err(.Stale)}
+ if s.phase!=.BatchReviewed||s.cursor!=s.batch_end{return .Err(poison(mut s,.Phase))}
+ if !advance(mut s,now){return .Err(.Clock)}
+ s.phase=if s.cursor==s.owner.pin.rows.len(){.ReviewComplete}else{.Ready};.Ok(())
+}
+pub fn timeout(mut s:Session,epoch:u64,now:u64)->Result<(),Error>{
+ if epoch!=s.epoch{return .Err(.Stale)};if s.phase!=.Receiving{return .Err(.Phase)}
+ if !advance(mut s,now){return .Err(.Clock)}
+ if now>=s.deadline{return .Err(poison(mut s,.Timeout))};.Ok(())
+}
+pub fn interrupt(mut s:Session,epoch:u64)->Result<(),Error>{
+ if epoch!=s.epoch{return .Err(.Stale)}
+ if s.phase!=.Ready&&s.phase!=.Receiving&&s.phase!=.BatchReviewed{return .Err(.Phase)}
+ s.phase=.Interrupted;.Ok(())
+}
+// Retry the *whole* pinned list, with a strictly new local attempt epoch.
+// Prior in-memory observations are diagnostic only; every byte re-verified.
+// Cold reopen starts from the immutable image with zero observations.
+pub fn retry(mut s:Session,epoch:u64,now:u64)->Result<(),Error>{
+ if epoch<=s.epoch{return .Err(.Stale)}
+ if s.phase!=.Interrupted&&s.phase!=.Failed{return .Err(.Phase)}
+ if s.attempts>=MAX_RETRIES+1{return .Err(.Bounds)}
+ if !advance(mut s,now){return .Err(.Clock)}
+ s.epoch=epoch;s.attempts+=1;s.cursor=0;s.batch_end=0;s.deadline=0;s.phase=.Ready;.Ok(())
+}
+pub fn request_current(_s:Session)->Result<(),Error>{.Err(.Source)}

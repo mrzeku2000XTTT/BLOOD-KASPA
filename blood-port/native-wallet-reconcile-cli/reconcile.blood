@@ -1,0 +1,90 @@
+// Native read-only CLI adapter, never accepts caller-supplied notification rows.
+namespace kaspa.wallet_cli
+
+priv fn btot(b:kaspa.wallet_readonly.Balance)->kaspa.wallet_bridge.Totals{
+    kaspa.wallet_bridge.Totals{mature:b.mature,pending:b.pending,stasis:b.stasis_amount_diagnostic,
+        mature_count:b.mature_utxo_count,pending_count:b.pending_utxo_count,stasis_count:b.stasis_utxo_count}
+}
+priv fn sbtot(b:kaspa.wallet_notify.Summary)->kaspa.wallet_bridge.Totals{
+    kaspa.wallet_bridge.Totals{mature:b.mature,pending:b.pending,stasis:b.stasis_diagnostic,
+        mature_count:b.mature_count,pending_count:b.pending_count,stasis_count:b.stasis_count}
+}
+priv fn bkind(k:Change)->kaspa.wallet_bridge.Kind{
+    match k{.Removed=>.Removed,.Added=>.Added,.Updated=>.Updated,.Maturity=>.Maturity}
+}
+priv fn b_row(w:Option<WatchRow>,addresses:[str])->Result<Option<kaspa.wallet_bridge.Row>,Error>{
+    if w is .Some(r){
+        for i in 0..addresses.len(){
+            if r.address==addresses[i]{return .Ok(.Some(kaspa.wallet_bridge.Row{watch:i,record:r.record.clone(),bucket:r.maturity}))}
+        }
+        return .Err(.Binding)
+    };.Ok(.None)
+}
+priv fn b_projection(old:EventSnapshot,now:EventSnapshot,addresses:[str])->Result<kaspa.wallet_bridge.Projection,Error>{
+    let checked=checked_events(old,now,addresses)?
+    if checked.events.len()>128{return .Err(.Usage)}
+    let events:Vec<kaspa.wallet_bridge.Event>=[]
+    for e in checked.events{
+        events.push(kaspa.wallet_bridge.Event{kind:bkind(e.kind),before:b_row(e.before,addresses)?,after:b_row(e.after,addresses)?})
+    }
+    .Ok(kaspa.wallet_bridge.Projection{
+        before_daa:kaspa.wallet_readonly.snapshot_daa(old.snapshot),after_daa:kaspa.wallet_readonly.snapshot_daa(now.snapshot),
+        before:btot(checked.before),after:btot(checked.after),events:move events})
+}
+priv fn scan_rows(p:kaspa.wallet_bridge.Projection,target:bool)->Vec<kaspa.wallet_notify.Notice>{
+    let rows:Vec<kaspa.wallet_notify.Notice>=[]
+    for e in p.events{
+        let side=if target{e.after.clone()}else{e.before.clone()}
+        if side is .Some(r){rows.push(kaspa.wallet_notify.Notice{watch:.Some(r.watch),record:r.record.clone()})}
+    };move rows
+}
+priv fn totals_json(v:kaspa.wallet_bridge.Totals)->str{
+    "{\"matureSompi\":\"${v.mature}\",\"pendingSompi\":\"${v.pending}\",\"stasisSompiDiagnostic\":\"${v.stasis}\",\"matureCount\":${v.mature_count},\"pendingCount\":${v.pending_count},\"stasisCount\":${v.stasis_count}}"
+}
+priv fn decision_name(d:kaspa.wallet_bridge.Decision)->str{
+    match d{.BothExact=>"BothExact",.ConvergentSnapshotMismatch=>"ConvergentSnapshotMismatch",
+        .OrderDependent=>"OrderDependent",.OneRefused=>"OneRefused",.BothRefused=>"BothRefused"}
+}
+priv fn bridge_error(e:kaspa.wallet_bridge.Error)->str{
+    match e{.BadProjection=>"BadProjection",.Overflow=>"Overflow",.NeedsResnapshot=>"NeedsResnapshot",.Reducer=>"Reducer"}
+}
+priv struct ScanView{json:str,exact:bool}
+priv fn scan_view(s:kaspa.wallet_notify.State,p:kaspa.wallet_bridge.Projection,slots:[u64],target:bool)->Result<ScanView,Error>{
+    let daa=if target{p.after_daa}else{p.before_daa}
+    let result=kaspa.wallet_bridge.audit_scan(s,p,slots,daa,scan_rows(p,target))
+    if result is .Err(e){
+        return .Ok(ScanView{json:"{\"refusal\":\"${bridge_error(e)}\",\"matchesTarget\":false}",exact:false})
+    }
+    let .Ok(a)=result else{return .Err(.Binding)}
+    let x=a.extension
+    let text="{\"refusal\":null,\"capturedDaa\":${x.captured_daa},\"inserted\":${x.inserted},\"ignored\":${x.ignored},\"discoveryGroups\":${x.discovery.len()},\"classifierDisagrees\":${a.classifier_disagrees},\"matchesTarget\":${jb(a.snapshot_matches)},\"candidateFull\":${totals_json(a.candidate_full)}}"
+    .Ok(ScanView{json:move text,exact:a.snapshot_matches})
+}
+priv struct TrialView{json:str,fresh_exact:bool}
+priv fn trial_view(p:kaspa.wallet_bridge.Projection,slots:[u64],t:kaspa.wallet_bridge.Trial)->Result<TrialView,Error>{
+    if t.refusal is .Some(e){return .Ok(TrialView{json:"{\"refusal\":\"${bridge_error(e)}\",\"matchesTarget\":false,\"freshScan\":null,\"staleScan\":null}",fresh_exact:false})}
+    let .Some(s)=t.step else{return .Err(.Binding)}
+    let .Some(v)=t.full else{return .Err(.Binding)}
+    let fresh=scan_view(s.state,p,slots,true)?
+    let stale=scan_view(s.state,p,slots,false)?
+    let text="{\"refusal\":null,\"matchesTarget\":${jb(t.snapshot_matches)},\"classifierDisagrees\":${t.classifier_disagrees},\"daaTransitions\":${s.daa_events.len()},\"utxoTransitions\":${s.utxo_events.len()},\"traceLength\":${t.trace.len()},\"notificationFull\":${totals_json(v)},\"freshScan\":${fresh.json},\"staleScan\":${stale.json}}"
+    .Ok(TrialView{json:move text,fresh_exact:fresh.exact})
+}
+priv fn reconcile_projection(old:EventSnapshot,now:EventSnapshot,addresses:[str])->Result<str,Error>{
+    let p=b_projection(old,now,addresses)?
+    let slots:Vec<u64>=[];for i in 0..addresses.len(){slots.push(i)}
+    let .Ok(a)=kaspa.wallet_bridge.audit_orders(p,slots) else{return .Err(.Binding)}
+    let d=trial_view(p,slots,a.daa_first)?;let u=trial_view(p,slots,a.utxo_first)?
+    let convergent="null"
+    if a.decision==.BothExact&&d.fresh_exact&&u.fresh_exact{
+        let .Ok(s)=kaspa.wallet_bridge.common_exact_result(p,slots) else{return .Err(.Binding)}
+        let .Ok(q)=kaspa.wallet_notify.summary(s) else{return .Err(.Binding)}
+        convergent=totals_json(sbtot(q))
+    }
+    // Independently validate explicit target reconstruction as a diagnostic;
+    // never adopt it, mutate an archive, or claim latest current balance.
+    let .Ok(target)=kaspa.wallet_bridge.reconcile_snapshot(p,slots) else{return .Err(.Binding)}
+    let .Ok(v)=kaspa.wallet_notify.summary(target) else{return .Err(.Binding)}
+    let ar=old.snapshot;let br=now.snapshot
+    .Ok("{\"mode\":\"historical-watch-reconciliation\",\"beforeRow\":${kaspa.wallet_readonly.snapshot_row(ar)},\"beforeRoot\":${jhex(kaspa.wallet_readonly.snapshot_root(ar))},\"beforeDaa\":${p.before_daa},\"afterRow\":${kaspa.wallet_readonly.snapshot_row(br)},\"afterRoot\":${jhex(kaspa.wallet_readonly.snapshot_root(br))},\"afterDaa\":${p.after_daa},\"affectedOutpoints\":${p.events.len()},\"decision\":\"${decision_name(a.decision)}\",\"orderEvidence\":\"UnknownEndpointOnly\",\"sameFinalState\":${jb(a.same_final_state)},\"sameTrace\":${jb(a.same_trace)},\"beforeTotals\":${totals_json(p.before)},\"targetTotals\":${totals_json(p.after)},\"daaFirst\":${d.json},\"utxoFirst\":${u.json},\"convergentAffectedModel\":${convergent},\"requiresResnapshot\":${jb(convergent=="null")},\"explicitTargetSubsetDiagnostic\":${totals_json(sbtot(v))},\"explicitResnapshotApplied\":false,\"historicalOnly\":true,\"currentAuthority\":false,\"ownershipVerified\":false,\"liveBalanceAvailable\":false,\"actualNotificationOrderKnown\":false,\"persistentWrites\":false}")
+}

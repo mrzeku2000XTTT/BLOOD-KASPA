@@ -1,0 +1,32 @@
+// Original receiver's already sealed Local remains sole source of body-backed
+// local membership. Reconstruct independent header context from it.
+priv fn negotiate(mut ch:grpc.Channel,tx:grpc.CallSender,rx:grpc.CallReceiver,l:Local)->Result<Negotiated,Error> needs {std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Stdio} fails {grpc.Status,std.sys.IoError}{
+ let source:Vec<kaspa.archive_authority.HeaderInput>=[]
+ for n in l.nodes{source.push(kaspa.archive_authority.HeaderInput{id:n.id.clone(),preimage:n.canonical.clone()})}
+ let .Ok(a)=kaspa.archive_locator_resume.open_source(source) else{return .Err(.Local)}
+ let now=std.sys.Clock.now()/1000000
+ let .Ok(st)=kaspa.archive_locator_resume.start(a,11,now) else{return .Err(.LocatorBounds)}
+ let j=move st.journey
+ let request=st.request.clone()
+ // <=32 reset cycles and <=2*64 zooms each; conservative stream bound.
+ for _ in 0..4300{
+  let .Some(q)=kaspa.archive_on_demand.decode(request) else{return .Err(.Malformed)}
+  if q.payload_field!=53||q.request_id!=0||q.response_id!=0{return .Err(.LocatorRoute)}
+  send(mut ch,tx,53,0,q.payload)?
+  let raw=recv(mut ch,rx)?;mark("EVENT recv ${hex(raw)}\n")?
+  let time=std.sys.Clock.now()/1000000
+  let step=kaspa.archive_locator_resume.accept(mut j,raw,time)
+  if step is .Err(e){
+   return .Err(if e==.Route{.LocatorRoute}else if e==.Anchor{.UnknownIntersection}else if e==.LocalSource{.Local}else if e==.Malformed{.Malformed}else{.LocatorBounds})
+  }
+  let .Ok(r)=move step else{return .Err(.LocatorBounds)}
+  if r.current_authority||r.transmit_headers_allowed{return .Err(.Terminal)}
+  if r.negotiated{
+   if r.pruning_point!=l.point||!all_known(l,r.common)||all_known(l,r.sink)||r.request.is_some(){return .Err(.UnknownIntersection)}
+   mark("LOCATOR SOURCE BOUND reset=${r.restarts} zoom=${r.zooms} point=${hex(r.pruning_point)} common=${hex(r.common)} sink=${hex(r.sink)} currentAdmission=false\n")?
+   return .Ok(Negotiated{point:r.pruning_point.clone(),high:r.sink.clone(),low:r.common.clone(),zooms:r.zooms})
+  }
+  let .Some(next)=r.request else{return .Err(.UnknownIntersection)}
+  request=move next
+ };.Err(.LocatorProgress)
+}

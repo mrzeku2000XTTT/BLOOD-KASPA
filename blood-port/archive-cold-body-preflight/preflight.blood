@@ -1,0 +1,71 @@
+// Actual native read-only archived block body/state preflight. It joins
+// previous sealed header readiness to canonical body checks and existing
+// signature/UTXO state engine, never grants runtime or write authority.
+namespace kaspa.archive_virtual_selection
+@derive(Copy,Eq) pub enum ColdBodyError{Bounds,Readiness,Scope,Source,State,HeaderIdentity,ParentBody,ChildBody,ParentState,ChildState,Reward,CurrentAuthorityAbsent}
+pub struct ColdBodyInput{pub header:Vec<u8>,pub body:Vec<Vec<u8>>}
+pub struct ColdBlockPreflight{priv joined:JoinedArchiveReadiness,priv block:Vec<u8>,priv merkle:Vec<u8>,priv result_root:Vec<u8>,priv state_digest:Vec<u8>,priv sequence:Vec<u8>,priv utxos:u64,priv accepted:u64,priv own:u64,priv fee:u64,priv reward:u64}
+pub struct ColdBodyReport{pub active:u64,pub candidate:u64,pub block:Vec<u8>,pub merkle:Vec<u8>,pub result_root:Vec<u8>,pub state_digest:Vec<u8>,pub sequence:Vec<u8>,pub utxos:u64,pub accepted:u64,pub own:u64,pub fee:u64,pub reward:u64,pub archival_readiness_checked:bool,pub canonical_body_checked:bool,pub signature_and_state_checked:bool,pub reward_checked:bool,pub sequence_recomputed_here:bool,pub actual_state_write:bool,pub current_admission:bool}
+priv fn cold_body_bounds(b:ColdBodyInput)->bool{
+ if b.header.len()==0||b.header.len()>32768||b.body.len()==0||b.body.len()>128{return false}
+ let total:u64=0;for t in b.body{if t.len()==0||t.len()>1048576-total{return false};total+=t.len()};true
+}
+priv fn cold_body_facts(b:ColdBodyInput,h:kaspa.header.Header)->Option<BodyFacts>{
+ let .Accepted(t)=kaspa.block_body_validation.validate_body(b.body,h.hash_merkle_root,body_limits()) else{return .None}
+ let facts=parse_body(b.body,t)?;if coinbase_context(h,facts)!=.ArchiveStateChecked{return .None}
+ // Same source-bound version/zero-lock-time profile as the original narrow
+ // native archive engine. No unimplemented contextual policy granted.
+ for t in facts.txs{if t.lock_time!=0{return .None}}
+ .Some(facts)
+}
+priv fn cold_body_reward(p:BodyFacts,b:BodyFacts,h:kaspa.header.Header,source:[u8],proof:kaspa.sibling_transactions.ChildProof)->Option<u64>{
+ if kaspa.sibling_transactions.source_count(proof)!=1||kaspa.sibling_transactions.declined_count(proof)!=0{return .None}
+ let q=kaspa.sibling_transactions.source_receipt(proof,0)?
+ if q.row!=657||q.id!=source||q.declined.len()!=0||q.accepted.len()+1!=p.txs.len()||q.fees!=kaspa.sibling_transactions.fees(proof){return .None}
+ for j in 0..q.accepted.len(){let x=q.accepted[j];if x.ordinal!=j+1||x.id!=p.ids[j+1]||x.full_hash!=p.full[j+1]{return .None}}
+ let .Valid(pay)=kaspa.coinbase_reward.deserialize_payload(.Devnet,p.txs[0].payload) else{return .None}
+ if pay.subsidy!=44000000000{return .None}
+ let r=kaspa.coinbase_reward.account_rewards(.Devnet,h.daa_score,[kaspa.coinbase_reward.RewardRecord{block_id:cp(source),subsidy:pay.subsidy,total_fees:q.fees,non_daa:false}],[])?
+ let cb=b.txs[0];if r.has_red_reward||r.ordered_nonzero_blues.len()!=1||cb.outputs.len()!=1{return .None}
+ let v=r.ordered_nonzero_blues[0];let out=cb.outputs[0]
+ if v.block_id!=source||out.has_covenant||out.value!=v.amount||out.script!=pay.script_public_key||out.script_version!=pay.script_version{return .None};.Some(v.amount)
+}
+pub fn cold_block_preflight(p:ColdPointContext,i:ArchiveTypedImage,headers:[u8],claim:ReadinessClaim,parent:ColdBodyInput,child:ColdBodyInput)->Result<ColdBlockPreflight,ColdBodyError>{
+ // Claims never authorize a body computation. Re-run original parent,
+ // merge and pruning readiness before opening any accepted-state input.
+ let .Ok(joined)=join_archive_readiness(p,claim) else{return .Err(.Readiness)}
+ if i.row!=joined.active{return .Err(.State)}
+ if joined.active!=657||joined.selected!=657||joined.merges!=[657u64]||(joined.candidate!=660&&joined.candidate!=661){return .Err(.Scope)}
+ if !cold_body_bounds(parent)||!cold_body_bounds(child){return .Err(.Bounds)}
+ if headers.len()!=708426||sha(headers)!=source_pin(){return .Err(.Source)}
+ let .Some(old)=joint_evidence(657) else{return .Err(.State)};let .Some(target)=joint_evidence(660) else{return .Err(.State)}
+ if sha(i.state)!=old.digest||uint(i.state,0,8)!=.Some(old.count){return .Err(.State)}
+ // Exact original canonical header bytes and point-specific hash; 660
+ // and 661 share past state and sequence but not identity or body root.
+ let .Some(x)=source_pre_next(headers,joined.active) else{return .Err(.Source)}
+ let .Some(y)=source_pre_next(headers,joined.candidate) else{return .Err(.Source)}
+ if parent.header!=x||child.header!=y||!kaspa.header.matches_preimage_hash(x,joined.active_id)||!kaspa.header.matches_preimage_hash(y,joined.candidate_id){return .Err(.HeaderIdentity)}
+ let .Some(ph)=kaspa.header.parse_preimage(x) else{return .Err(.HeaderIdentity)}
+ let .Some(ch)=kaspa.header.parse_preimage(y) else{return .Err(.HeaderIdentity)}
+ if ph.utxo_commitment!=old.root||ph.accepted_id_merkle_root!=old.seq||ch.utxo_commitment!=target.root||ch.accepted_id_merkle_root!=target.seq||
+  ch.level_counts.len()==0||ch.level_counts[0]!=1||ch.parents[0..32]!=joined.active_id||ch.pruning_point!=joined.point_id{return .Err(.HeaderIdentity)}
+ let .Some(pb)=cold_body_facts(parent,ph) else{return .Err(.ParentBody)}
+ let .Some(cb)=cold_body_facts(child,ch) else{return .Err(.ChildBody)}
+ // Existing canonical archive snapshot parser consumes exact original
+ // body-bound rows from the actual persisted image, not an externally
+ // supplied claimed root or a second synthetic state database.
+ let anchor=cp(b"KBANCH01");little_next(mut anchor,657);anchor.push_bytes(joined.active_id);anchor.push_bytes(old.root);anchor.push_bytes(i.state)
+ let .Some(rs)=parse_state(anchor) else{return .Err(.ParentState)}
+ let .Ok(bound)=kaspa.sibling_transactions.bind_source(.Custom450,kaspa.sibling_transactions.ArchiveBlock{row:657,header:x.clone(),body:pb.raw.clone()},rs) else{return .Err(.ParentState)}
+ if kaspa.sibling_transactions.count(bound)!=old.count||kaspa.sibling_transactions.root(bound)!=old.root{return .Err(.ParentState)}
+ let .Ok(proof)=kaspa.sibling_transactions.accept_child(bound,[],kaspa.sibling_transactions.ArchiveBlock{row:joined.candidate,header:y.clone(),body:cb.raw.clone()}) else{return .Err(.ChildState)}
+ let result=kaspa.sibling_transactions.child_bound(proof);let .Some(digest)=state_digest_next(kaspa.sibling_transactions.rows(result)) else{return .Err(.ChildState)}
+ if kaspa.sibling_transactions.block_id(result)!=joined.candidate_id||kaspa.sibling_transactions.root(result)!=ch.utxo_commitment||kaspa.sibling_transactions.count(result)!=target.count||digest!=target.digest||
+  kaspa.sibling_transactions.own_spends(proof).len()+1!=cb.txs.len()||kaspa.sibling_transactions.accepted_count(proof)+1!=pb.txs.len(){return .Err(.ChildState)}
+ let .Some(reward)=cold_body_reward(pb,cb,ch,joined.active_id,proof) else{return .Err(.Reward)}
+ .Ok(ColdBlockPreflight{joined:move joined,block:cp(kaspa.sibling_transactions.block_id(result)),merkle:ch.hash_merkle_root.clone(),result_root:target.root.clone(),state_digest:move digest,sequence:ch.accepted_id_merkle_root.clone(),utxos:target.count,accepted:kaspa.sibling_transactions.accepted_count(proof),own:kaspa.sibling_transactions.own_spends(proof).len(),fee:kaspa.sibling_transactions.fees(proof),reward:reward})
+}
+pub fn cold_body_report(p:ColdBlockPreflight)->ColdBodyReport{
+ ColdBodyReport{active:p.joined.active,candidate:p.joined.candidate,block:p.block.clone(),merkle:p.merkle.clone(),result_root:p.result_root.clone(),state_digest:p.state_digest.clone(),sequence:p.sequence.clone(),utxos:p.utxos,accepted:p.accepted,own:p.own,fee:p.fee,reward:p.reward,archival_readiness_checked:true,canonical_body_checked:true,signature_and_state_checked:true,reward_checked:true,sequence_recomputed_here:false,actual_state_write:false,current_admission:false}
+}
+pub fn request_cold_body_write(_q:ColdBlockPreflight)->Result<(),ColdBodyError>{.Err(.CurrentAuthorityAbsent)}

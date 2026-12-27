@@ -10,6 +10,15 @@ Coding agents: start with [ARCHITECT.json](ARCHITECT.json) and [AGENTS.md](AGENT
 
 ## Latest development checkpoint
 
+### Owner-integration wave 5
+
+- [Actual native dynamic locator reset](blood-port/archive-dynamic-locator-resume/README.md): existing compiled receiver, 8 isolated scripted-peer sessions and 178 exact locator frames; previous row320 preserved, reset changed high219 to220. Diagnostic only, not a new full acquisition run.
+- [Receipt-qualified persistent archive index](blood-port/receipt-qualified-persistent-index/README.md): existing catalogue/journal owner verifies real 220→222 and reorg 222→221→222, four exact checkpoint images and no mutation on wrong evidence.
+- [Native wallet reconcile CLI](blood-port/native-wallet-reconcile-cli/README.md): actual cold historical wallet command, 21 subprocess calls and all 165 original archive/node fixture bytes preserved.
+- [Cold original body preflight](blood-port/archive-cold-body-preflight/README.md): genuine siblings660 and661, exact signed source/state/reward/body; 15 negative preflights and no status/current authority or writes.
+
+All use existing owner components. Independent reproduction on isolated historical inputs, not public synchronization.
+
 ### Source reconciliation wave 4
 
 - [Versioned diff generation-aware cache](blood-port/utxo-diff-generation-cache-reader/README.md) and [bounded singleton history](blood-port/versioned-singleton-history/README.md): exact original methods, native crash and stale read refusal, preserved 65 WAL generations. Singleton codec is synthetic, not real VirtualState consensus state.

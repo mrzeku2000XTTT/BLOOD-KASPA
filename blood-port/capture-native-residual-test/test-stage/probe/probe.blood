@@ -1,0 +1,221 @@
+// Future NATIVE TEST ONLY. No main, public API, endpoint parameter, capture,
+// protocol, wallet, filesystem, discovery, peer identity or consensus authority.
+// Deliberately independent local fixture oracle reads occur AFTER the test gate
+// has stopped; they must never be transplanted into a real capture owner.
+namespace kaspa.captureresidualtest
+
+priv const LIMIT:u64=67108864
+priv const WAIT_NS:u64=2000000000
+priv const IO_CHUNK:u64=16384
+priv struct Budget {
+    in_bytes:u64,
+    out_bytes:u64,
+    calls:u64=0,
+    stopped:bool=false,
+}
+priv fn remaining(b:Budget)->Option<u64>{
+    if b.in_bytes>LIMIT || b.out_bytes>LIMIT-b.in_bytes{return .None}
+    .Some(LIMIT-b.in_bytes-b.out_bytes)
+}
+priv fn admit(mut b:Budget,want:u64,is_write:bool)->Option<u64>{
+    if b.stopped{return .None}
+    let .Some(left)=remaining(b) else{b.stopped=true;return .None}
+    if want==0 || left==0 || (is_write && want>left){b.stopped=true;return .None}
+    let n=if want<left{want}else{left}
+    .Some(if n<IO_CHUNK{n}else{IO_CHUNK})
+}
+priv fn charge(mut b:Budget,max:u64,n:u64,is_write:bool)->bool{
+    let .Some(left)=remaining(b) else{b.stopped=true;return false}
+    if n>max || n>left{b.stopped=true;return false}
+    if is_write{b.out_bytes+=n}else{b.in_bytes+=n}
+    true
+}
+priv fn data(n:u64)->Vec<u8>{
+    let out:Vec<u8>=[]
+    for i in 0..n{out.push((i%251).to_u8())}
+    move out
+}
+priv fn local(port:u16)->std.sys.SocketAddr{std.sys.SocketAddr.localhost(port)}
+// Existing live loopback test does this exact localhost-only sequence.
+// Keep deadline and each FD ownership explicit in each case.
+priv fn listener()->std.os.Fd needs {std.sys.Net} fails {std.sys.IoError}{
+    std.sys.Net.listen(local(0),std.sys.ListenOptions{backlog:1,reuse_addr:false})?
+}
+priv fn connect(port:u16)->std.os.Fd needs {std.sys.Net} fails {std.sys.IoError}{
+    std.sys.Net.connect(local(port),.Some(std.os.Timespec{sec:2,nsec:0}))?
+}
+priv fn await_pending(fd:std.os.Fd,n:u64)->bool needs {std.sys.Net,std.sys.Clock} fails {std.sys.IoError}{
+    let start=std.sys.Clock.now()
+    loop{
+        let now=std.sys.Clock.now()
+        if now<start || now-start>=WAIT_NS{return false}
+        if std.sys.Net.readable(fd)? >= n{return true}
+    }
+}
+priv fn polled_read(fd:std.os.Fd,mut out:std.bytes.Bytes,n:u64)->Option<u64>
+    needs {std.sys.Net,std.sys.Poll,std.sys.Clock} fails {std.sys.IoError}{
+    let p=std.sys.Poll.open()?
+    let result:Result<Option<u64>,std.sys.IoError>=try{
+        std.sys.Poll.register_fd(mut p,fd.borrow(),std.sys.Token{raw:1},std.sys.Interest.of(.Readable))?
+        let events:Vec<std.sys.PollEvent>=[]
+        if std.sys.Poll.wait(mut p,mut events,.Some(WAIT_NS))?==0{.None}
+        else{.Some(std.sys.Net.recv_upto(fd,mut out,n)?)}
+    }
+    std.sys.Poll.close(mut p)?
+    match result{.Ok(v)=>move v,.Err(e)=>fail e}
+}
+// Read only via actual Net.recv_upto, with a tiny bounded residual. The
+// CancelSource hook deliberately fires AFTER positive syscall return, before
+// accounting; cancellation must never erase that observed count. No app parse.
+priv fn read_guard(fd:std.os.Fd,mut b:Budget,mut out:std.bytes.Bytes,want:u64,
+        cancel:std.tasks.CancelSource,cancel_after:bool)->Option<u64>
+        needs {std.sys.Net} fails {std.sys.IoError}{
+    if std.tasks.CancelSource.is_cancelled(cancel){b.stopped=true;return .None}
+    let .Some(max)=admit(mut b,want,false) else{return .None}
+    let before=out.len()
+    b.calls+=1
+    let n=std.sys.Net.recv_upto(fd,mut out,max)?
+    if cancel_after{std.tasks.CancelSource.cancel(cancel)}
+    // Count before honoring cancellation. Direct observer verifies buffer delta.
+    if !charge(mut b,max,n,false) || out.len()!=before+n {b.stopped=true;return .None}
+    if std.tasks.CancelSource.is_cancelled(cancel){b.stopped=true}
+    .Some(n)
+}
+// send_from sends the entire logical suffix, not an explicit count. Only the
+// exact allowed staging view may be presented, even with a large backing cap.
+priv fn write_guard(fd:std.os.Fd,mut b:Budget,raw:[u8],want:u64,
+        cancel:std.tasks.CancelSource,cancel_after:bool)->Option<u64>
+        needs {std.sys.Net} fails {std.sys.IoError}{
+    if std.tasks.CancelSource.is_cancelled(cancel){b.stopped=true;return .None}
+    let .Some(max)=admit(mut b,want,true) else{return .None}
+    if raw.len()<max{b.stopped=true;return .None}
+    let staging=std.bytes.Bytes.with_capacity(65536)
+    staging.push_bytes(raw[0..max])
+    if staging.len()!=max || staging.cap()<65536{b.stopped=true;return .None}
+    b.calls+=1
+    let n=std.sys.Net.send_from(fd,staging,0)?
+    if cancel_after{std.tasks.CancelSource.cancel(cancel)}
+    if !charge(mut b,max,n,true) || n==0{b.stopped=true;return .None}
+    if std.tasks.CancelSource.is_cancelled(cancel){b.stopped=true}
+    .Some(n)
+}
+// Deliberate independent oracle for this isolated test only. Consume exact
+// remaining fixture payload and EOF after peer shutdown; no capture code uses it.
+priv fn oracle(fd:std.os.Fd,expected:[u8])->bool
+    needs {std.sys.Net,std.sys.Poll,std.sys.Clock} fails {std.sys.IoError}{
+    let actual=std.bytes.Bytes.with_capacity(expected.len()+1)
+    let start=std.sys.Clock.now()
+    for i in 0..expected.len()+1{
+        let now=std.sys.Clock.now()
+        if now<start || now-start>=WAIT_NS{return false}
+        let got=actual.len()
+        if got>expected.len(){return false}
+        let .Some(n)=polled_read(fd,mut actual,expected.len()-got+1)? else{return false}
+        if n==0{return std.bytes.eq(actual.view_of(),expected)}
+        if n>expected.len()-got{return false}
+    }
+    false
+}
+priv fn residual_read()->bool needs {std.sys.Net,std.sys.Poll,std.sys.Clock} fails {std.sys.IoError}{
+    let l=listener()?;defer std.sys.Net.close_quiet(move l)
+    let port=std.sys.Net.local_port(l)?;if port==0{return false}
+    let a=connect(port)?;defer std.sys.Net.close_quiet(move a)
+    let peer=std.sys.Net.accept_nonblocking(l)?;defer std.sys.Net.close_quiet(move peer)
+    std.sys.Net.set_nonblocking(a,true)?
+    let d=data(4096);std.sys.Net.send(peer,d)?;std.sys.Net.shutdown_write(peer)?
+    // Prove all 4096 actually queued before attempting the residual-1 syscall.
+    if !await_pending(a,4096)?{return false}
+    let b=Budget{in_bytes:0,out_bytes:LIMIT-1}
+    let c=std.tasks.CancelSource.new();defer std.tasks.CancelSource.close(move c)
+    let out=std.bytes.Bytes.with_capacity(65536);out.push_bytes([253u8,254u8,255u8])
+    if out.cap()<65536 || out.len()!=3{return false}
+    if read_guard(a,mut b,mut out,16384,c,false)?!=.Some(1){return false}
+    if b.in_bytes!=1 || b.out_bytes!=LIMIT-1 || b.calls!=1 || remaining(b)!=.Some(0){return false}
+    if out.len()!=4 || !std.bytes.eq(out.view_of(),[253u8,254u8,255u8,0u8]){return false}
+    if read_guard(a,mut b,mut out,1,c,false)?.is_some() || !b.stopped || b.calls!=1{return false}
+    if std.sys.Net.readable(a)?!=4095{return false}
+    oracle(a,d[1..4096])?
+}
+priv fn partial_and_cancel_read()->bool needs {std.sys.Net,std.sys.Poll,std.sys.Clock} fails {std.sys.IoError}{
+    let l=listener()?;defer std.sys.Net.close_quiet(move l)
+    let port=std.sys.Net.local_port(l)?;if port==0{return false}
+    let a=connect(port)?;defer std.sys.Net.close_quiet(move a)
+    let peer=std.sys.Net.accept_nonblocking(l)?;defer std.sys.Net.close_quiet(move peer)
+    std.sys.Net.set_nonblocking(a,true)?
+    let c=std.tasks.CancelSource.new();defer std.tasks.CancelSource.close(move c)
+    let b=Budget{in_bytes:0,out_bytes:LIMIT-7}
+    let out=std.bytes.Bytes.with_capacity(65536)
+    // No bytes initially, a truly nonblocking call must fail WouldBlock
+    // without appending bytes. This independent syscall is a zero-byte oracle,
+    // not a capture-owner retry.
+    let no_bytes:bool=try{let _=std.sys.Net.recv_upto(a,mut out,7)?;false}catch{e=>e.kind is .WouldBlock}
+    if !no_bytes || out.len()!=0{return false}
+    std.sys.Net.send(peer,[10u8,11u8])?
+    if !await_pending(a,2)? || std.sys.Net.readable(a)?!=2{return false}
+    if read_guard(a,mut b,mut out,7,c,false)?!=.Some(2) || b.in_bytes!=2 || b.calls!=1{return false}
+    std.sys.Net.send(peer,[12u8,13u8,14u8])?;std.sys.Net.shutdown_write(peer)?
+    if !await_pending(a,3)?{return false}
+    if std.tasks.CancelSource.is_cancelled(c){return false}
+    if read_guard(a,mut b,mut out,5,c,true)?!=.Some(3){return false}
+    if !std.tasks.CancelSource.is_cancelled(c) || !b.stopped || b.in_bytes!=5 || remaining(b)!=.Some(2) || b.calls!=2{return false}
+    if !std.bytes.eq(out.view_of(),[10u8,11u8,12u8,13u8,14u8]){return false}
+    if read_guard(a,mut b,mut out,2,c,false)?.is_some() || b.calls!=2{return false}
+    oracle(a,[])?
+}
+priv fn residual_write()->bool needs {std.sys.Net,std.sys.Poll,std.sys.Clock} fails {std.sys.IoError}{
+    let l=listener()?;defer std.sys.Net.close_quiet(move l)
+    let port=std.sys.Net.local_port(l)?;if port==0{return false}
+    let a=connect(port)?;defer std.sys.Net.close_quiet(move a)
+    let peer=std.sys.Net.accept_nonblocking(l)?;defer std.sys.Net.close_quiet(move peer)
+    std.sys.Net.set_nonblocking(a,true)?
+    let c=std.tasks.CancelSource.new();defer std.tasks.CancelSource.close(move c)
+    // Entire logical flush 9 with residual8 refuses; no bytes written.
+    let blocked=Budget{in_bytes:LIMIT-8,out_bytes:0}
+    let d=data(4096)
+    if write_guard(a,mut blocked,d,9,c,false)?.is_some() || !blocked.stopped || blocked.calls!=0{return false}
+    if std.sys.Net.readable(peer)?!=0{return false}
+    // A separate budget fixture (not a restart of blocked production owner).
+    let b=Budget{in_bytes:LIMIT-1,out_bytes:0}
+    if write_guard(a,mut b,d,1,c,false)?!=.Some(1) || b.out_bytes!=1 || b.calls!=1{return false}
+    if write_guard(a,mut b,d[1..4096],1,c,false)?.is_some() || b.calls!=1 || !b.stopped{return false}
+    std.sys.Net.shutdown_write(a)?
+    oracle(peer,[0u8])?
+}
+priv fn partial_and_cancel_write()->bool needs {std.sys.Net,std.sys.Poll,std.sys.Clock} fails {std.sys.IoError}{
+    let l=listener()?;defer std.sys.Net.close_quiet(move l)
+    let port=std.sys.Net.local_port(l)?;if port==0{return false}
+    let a=connect(port)?;defer std.sys.Net.close_quiet(move a)
+    let peer=std.sys.Net.accept_nonblocking(l)?;defer std.sys.Net.close_quiet(move peer)
+    std.sys.Net.set_nonblocking(a,true)?
+    let c=std.tasks.CancelSource.new();defer std.tasks.CancelSource.close(move c)
+    let b=Budget{in_bytes:LIMIT-9,out_bytes:0};let d=data(9)
+    // Deterministic bounded successive writes, NOT a claim the kernel itself
+    // returned a short positive count. Each actual returned count is checked.
+    if write_guard(a,mut b,d,3,c,false)?!=.Some(3) || b.out_bytes!=3{return false}
+    if write_guard(a,mut b,d[3..9],2,c,true)?!=.Some(2) || b.out_bytes!=5{return false}
+    if !std.tasks.CancelSource.is_cancelled(c) || !b.stopped || b.calls!=2 || remaining(b)!=.Some(4){return false}
+    if write_guard(a,mut b,d[5..9],4,c,false)?.is_some() || b.calls!=2{return false}
+    std.sys.Net.shutdown_write(a)?
+    oracle(peer,d[0..5])?
+}
+test "native residual one recv observes complete kernel queue and exact unread suffix"{
+    provide{std.sys.Net.Live,std.sys.Poll.Live,std.sys.Clock.Live}{assert residual_read()?}
+}
+test "native recv short positive count EAGAIN and actual cancellation after return"{
+    provide{std.sys.Net.Live,std.sys.Poll.Live,std.sys.Clock.Live}{assert partial_and_cancel_read()?}
+}
+test "native residual one send exact staging and oversized whole buffer refuses"{
+    provide{std.sys.Net.Live,std.sys.Poll.Live,std.sys.Clock.Live}{assert residual_write()?}
+}
+test "native staged writes preserve actual counts despite cancellation before parse"{
+    provide{std.sys.Net.Live,std.sys.Poll.Live,std.sys.Clock.Live}{assert partial_and_cancel_write()?}
+}
+test "meter checked arithmetic rejects impossible seed without wrap"{
+    let big=Budget{in_bytes:std.u64.MAX,out_bytes:1}
+    assert admit(mut big,1,false).is_none() && big.stopped && big.calls==0
+    let sum=Budget{in_bytes:LIMIT-1,out_bytes:2}
+    assert admit(mut sum,1,true).is_none() && sum.stopped && sum.calls==0
+    let exact=Budget{in_bytes:LIMIT-1,out_bytes:0}
+    assert admit(mut exact,16384,false)==.Some(1)
+    assert !charge(mut exact,1,2,false) && exact.stopped && exact.in_bytes==LIMIT-1
+}

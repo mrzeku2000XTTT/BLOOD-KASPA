@@ -1,0 +1,58 @@
+namespace kaspa.diff_journal
+priv fn hex(x:[u8])->str{let b=std.text.Builder.new();for n in x{b.push_hex(n.to_u64(),2,.Lower)};b.finish()}
+priv fn nib(c:u8)->Option<u8>{if c>=48&&c<=57{return .Some(c-48)};if c>=97&&c<=102{return .Some(c-87)};.None}
+priv fn digest(a:str)->Option<Vec<u8>>{if a.len()!=64{return .None};let b:Vec<u8>=[];for i in 0..32{let hi=nib(a.byte(2*i))?;let lo=nib(a.byte(2*i+1))?;b.push(hi*16+lo)};.Some(move b)}
+priv fn status(cp:str,wal:str)->u8 needs {std.sys.Stdio,std.sys.Fs}{
+ let .Ok(x)=kaspa.journal.recover(cp,wal) else{return 4};let s=x.snapshot
+ let .Ok(im)=physical(s) else{return 5}
+ let g=hex(kaspa.diff_versioned_batch.generation_pin(im));let c=hex(kaspa.diff_versioned_batch.content_pin(im))
+ let line="revision=${kaspa.persist.revision(s)} rows=${kaspa.persist.count(s)} generation=${g} content=${c} incomplete=${x.incomplete_tail} wal_verified_bytes=${x.valid_bytes} current_admission=false\n"
+ if (try std.sys.Stdio.write_out(std.bytes.of_str(line))) is .Err{return 7}
+ 0
+}
+priv fn run()->u8 needs {std.sys.Env,std.sys.Stdio,std.sys.Fs}{
+ let .Some(cmd)=std.sys.Env.arg(0) else{return 2}; let .Some(dir)=std.sys.Env.arg(1) else{return 2}
+ if dir.len()==0||dir.len()>1800{return 2}
+ let cp="${dir}/versioned-diff.cp";let wal="${dir}/versioned-diff.wal"
+ if cmd=="status"{if std.sys.Env.arg(2).is_some(){return 2};return status(cp,wal)}
+ if cmd=="export-witness"||cmd=="checkpoint"{
+  let .Some(s)=std.sys.Env.arg(2) else{return 2};let .Some(src)=digest(s) else{return 2};if std.sys.Env.arg(3).is_some(){return 2}
+  let .Ok(x)=kaspa.journal.recover(cp,wal) else{return 4};if x.incomplete_tail{return 6}
+  let .Ok(im)=physical(x.snapshot) else{return 5};if kaspa.diff_versioned_batch.generation_pin(im)!=src{return 5}
+  if cmd=="export-witness"{
+   let bytes=kaspa.persist.encode(x.snapshot);if (try std.sys.Stdio.write_out(bytes)) is .Err{return 7};return 0
+  }
+  if !(kaspa.journal.checkpoint(cp,wal,kaspa.persist.revision(x.snapshot)) is .Ok){return 7};return status(cp,wal)
+ }
+ if cmd=="reconcile-incomplete"{
+  let .Some(s)=std.sys.Env.arg(2) else{return 2};let .Some(src)=digest(s) else{return 2}
+  let .Some(w)=std.sys.Env.arg(3) else{return 2};let .Some(wpin)=digest(w) else{return 2}
+  if std.sys.Env.arg(4)!=.Some("--discard-unacknowledged-test-tail")||std.sys.Env.arg(5).is_some(){return 2}
+  let .Ok(b)=try std.sys.Fs.read_regular_bounded_nofollow(wal,kaspa.journal.MAX_WAL) else{return 4}
+  if std.crypto.sha256(b.view_of())!=wpin{return 5}
+  let .Ok(x)=kaspa.journal.recover(cp,wal) else{return 4};if !x.incomplete_tail{return 6}
+  let .Ok(im)=physical(x.snapshot) else{return 5};if kaspa.diff_versioned_batch.generation_pin(im)!=src{return 5}
+  if !(kaspa.journal.discard_incomplete_tail(cp,wal,kaspa.persist.revision(x.snapshot)) is .Ok){return 7};return status(cp,wal)
+ }
+ if cmd!="seed"&&cmd!="migrate"&&cmd!="undo"{return 2}
+ let .Some(path)=std.sys.Env.arg(2) else{return 2}
+ let witness=if cmd=="migrate"&&path=="--from-journal"{
+  let .Ok(current)=kaspa.journal.recover(cp,wal) else{return 4};if current.incomplete_tail{return 6};current.snapshot.clone()
+ }else{let .Ok(snap)=kaspa.persist.reopen(path) else{return 4};snap.clone()}
+ let .Some(s)=std.sys.Env.arg(3) else{return 2};let .Some(src)=digest(s) else{return 2}
+ if cmd=="seed"{
+  if std.sys.Env.arg(4).is_some(){return 2};let .Ok(base)=physical(witness) else{return 5}
+  if kaspa.persist.revision(witness)!=0||kaspa.diff_versioned_batch.generation_pin(base)!=src{return 5}
+  if !(kaspa.journal.create_pair(cp,wal,kaspa.persist.diff_physical_rows(witness)) is .Ok){return 7};return status(cp,wal)
+ }
+ let .Some(d)=std.sys.Env.arg(4) else{return 2};let .Some(dst)=digest(d) else{return 2}
+ let ids:Vec<Vec<u8>>=[]
+ for i in 0..kaspa.diff_versioned_batch.MAX_BATCH+1{
+  let .Some(h)=std.sys.Env.arg(5+i) else{break};let .Some(v)=digest(h) else{return 2};ids.push(move v)
+ }
+ if ids.len()==0||ids.len()>kaspa.diff_versioned_batch.MAX_BATCH{return 2}
+ let a=apply(cp,wal,witness,ids,src,dst,cmd=="undo")
+ if a is .Err(e){return match e{.Witness=>4,.Binding=>5,.Incomplete=>6,.Corrupt=>4,.Shape=>5,.Refused=>5,.CommitUnknown=>7}}
+ status(cp,wal)
+}
+pub fn main()->u8{provide{std.sys.Host}{run()}}

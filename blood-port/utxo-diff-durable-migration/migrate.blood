@@ -1,0 +1,47 @@
+namespace kaspa.diff_journal
+@derive(Copy,Eq)pub enum Error{Witness,Binding,Incomplete,Corrupt,Shape,Refused,CommitUnknown}
+priv fn physical(s:kaspa.persist.Snapshot)->Result<kaspa.diff_versioned_batch.Image,Error>{
+ let a:Vec<kaspa.diff_versioned_batch.Physical>=[]
+ for row in kaspa.persist.diff_physical_rows(s){a.push(kaspa.diff_versioned_batch.Physical{key:row.key.clone(),raw:row.value.clone()})}
+ let .Ok(im)=kaspa.diff_versioned_batch.image(kaspa.persist.revision(s),a) else{return .Err(.Shape)}
+ .Ok(move im)
+}
+// Only the planner and its inverse determine the new image. The old journal
+// accepts one exact removal and/or addition per physical key, not ordered
+// deletes of a nonexistent key: coalesce by physical image, never by a logical hash.
+priv fn dbbatch(old:kaspa.persist.Snapshot,next:kaspa.diff_versioned_batch.Image)->kaspa.persist.Batch{
+ let a=kaspa.persist.diff_physical_rows(old);let b=kaspa.diff_versioned_batch.rows(next)
+ let rm:Vec<kaspa.persist.Row>=[];let ad:Vec<kaspa.persist.Row>=[]
+ for r in a{
+  let unchanged=for t in b{if t.key==r.key && t.raw==r.value{break true}}else{false}
+  if !unchanged{rm.push(r.clone())}
+ }
+ for t in b{
+  if kaspa.persist.get(old,t.key)!=.Some(t.raw.clone()){ad.push(kaspa.persist.Row{key:t.key.clone(),value:t.raw.clone()})}
+ };kaspa.persist.Batch{remove:move rm,add:move ad}
+}
+struct Prepared{batch:kaspa.persist.Batch,after:kaspa.persist.Snapshot}
+priv fn plan(old:kaspa.persist.Snapshot,witness:kaspa.persist.Snapshot,hashes:[Vec<u8>],src:[u8],dst:[u8],reverse:bool)->Result<Prepared,Error>{
+ let from=physical(old)?;let base=physical(witness)?
+ if kaspa.diff_versioned_batch.generation_pin(from)!=src{return .Err(.Binding)}
+ let req:Vec<kaspa.diff_versioned_batch.Request>=[]
+ for h in hashes{req.push(kaspa.diff_versioned_batch.Request{kind:2,hash:h.clone(),diff:.None})}
+ let .Ok(p)=kaspa.diff_versioned_batch.prepare(base,req) else{return .Err(.Refused)}
+ let result=if reverse{kaspa.diff_versioned_batch.rollback(from,p,.None)}else{kaspa.diff_versioned_batch.commit(from,p,.None)}
+ let .Ok(next)=result else{return .Err(.Binding)}
+ if kaspa.diff_versioned_batch.generation_pin(next)!=dst{return .Err(.Binding)}
+ let batch=dbbatch(old,next)
+ let .Ok(after)=kaspa.persist.stage(old,kaspa.persist.revision(old),batch) else{return .Err(.Shape)}
+ if kaspa.diff_versioned_batch.generation_pin(physical(after)?)!=dst{return .Err(.Binding)}
+ .Ok(Prepared{batch:move batch,after:move after})
+}
+pub fn apply(cp:str,wal:str,witness:kaspa.persist.Snapshot,hashes:[Vec<u8>],src:[u8],dst:[u8],reverse:bool)->Result<kaspa.persist.Snapshot,Error> needs {std.sys.Fs}{
+ let .Ok(recovered)=kaspa.journal.recover(cp,wal) else{return .Err(.Corrupt)}
+ if recovered.incomplete_tail{return .Err(.Incomplete)}
+ let p=plan(recovered.snapshot,witness,hashes,src,dst,reverse)?
+ let .Ok(actual)=kaspa.journal.append_commit(cp,wal,kaspa.persist.revision(recovered.snapshot),p.batch) else{return .Err(.CommitUnknown)}
+ if kaspa.persist.encode(actual)!=kaspa.persist.encode(p.after){return .Err(.CommitUnknown)}
+ let .Ok(check)=kaspa.journal.recover(cp,wal) else{return .Err(.CommitUnknown)}
+ if check.incomplete_tail || kaspa.persist.encode(actual)!=kaspa.persist.encode(check.snapshot){return .Err(.CommitUnknown)}
+ .Ok(move actual)
+}

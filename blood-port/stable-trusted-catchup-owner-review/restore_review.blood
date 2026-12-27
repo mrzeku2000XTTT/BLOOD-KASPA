@@ -1,0 +1,93 @@
+// Proposed READ-ONLY integration with the existing durable archive owner.
+// Its full field51 receipt already has body witnesses: this cannot produce
+// an actual body_missing_anticone, trusted task, or state authority.
+namespace kaspa.archive_bundle_durable
+@derive(Copy,Eq)
+pub enum RestoreReviewError{Owner,Generation,Scope,TrustedFrames,Codec}
+pub struct HistoricalRestoreReview{
+ priv prefix:str,priv anchor:Anchor,priv generation:Vec<u8>,priv session:kaspa.trusted_restore.Session
+}
+pub struct HistoricalRestoreReport{
+ pub generation:Vec<u8>,pub codec:kaspa.trusted_restore.Report,
+ pub durable_pending_list_authority:bool,pub actual_trusted_tasks:bool,
+ pub marker_clear_allowed:bool,pub transport_allowed:bool,pub current_allowed:bool
+}
+priv fn restore_owner(prefix:str,a:Anchor,expected_generation:[u8])->Result<View,RestoreReviewError> needs {std.sys.Fs}{
+ if !id_ok(expected_generation){return .Err(.Generation)}
+ let .Ok(v)=reopen(prefix,a) else{return .Err(.Owner)}
+ let r=report(v)
+ if !r.pointer_bound||r.digest!=expected_generation{return .Err(.Generation)}
+ if r.phase!=3||!r.proof_complete||!r.trusted_complete||!r.utxo_complete||!r.archival_only||r.current_admission_allowed||r.active_current_state_write_allowed||r.archived_rows!=198{return .Err(.Scope)}
+ .Ok(move v)
+}
+priv fn observed_headers(v:View)->Result<Vec<Vec<u8>>,RestoreReviewError>{
+ let .Some(t)=verified_complete(v) else{return .Err(.Scope)}
+ let s=kaspa.archive_pruning_bundle.report(t)
+ if s.full_blocks!=7||s.header_only_tail!=43||s.current_admission||s.pmt_complete{return .Err(.Scope)}
+ let raw=kaspa.archive_pruning_bundle.trusted_frames(t)
+ if raw.len()!=56{return .Err(.TrustedFrames)}
+ let headers:Vec<Vec<u8>>=[];let entries:u64=0
+ for frame in raw{
+  let .Some(m)=kaspa.archive_pruning_bundle.decode(frame) else{return .Err(.TrustedFrames)}
+  if m.payload_field==51{
+   if m.request_id!=0||m.response_id!=0{return .Err(.TrustedFrames)}
+   let .Some(e)=kaspa.trustedwire.decode_entry(m.payload) else{return .Err(.TrustedFrames)}
+   if e.full!=(entries<7)||e.daa_indices.len()!=0||e.ghost_indices.len()!=0{return .Err(.TrustedFrames)}
+   if e.full{
+    // Real original captured BlockMessage. Recheck the transaction/Merkle
+    // commitment against the embedded header, not merely the frame shape.
+    let .Some(b)=kaspa.peerblockbody.decode_block(e.block_wire) else{return .Err(.TrustedFrames)}
+    if b.header.hash!=e.header.witness.hash||b.header.canonical!=e.header.witness.canonical{return .Err(.TrustedFrames)}
+    headers.push(e.header.wire.clone())
+   };entries+=1
+  }
+ }
+ if entries!=50||headers.len()!=7{return .Err(.TrustedFrames)}
+ .Ok(move headers)
+}
+pub fn open_historical_restore_review(prefix:str,a:Anchor,generation:[u8],epoch:u64,now:u64)->Result<HistoricalRestoreReview,RestoreReviewError> needs {std.sys.Fs}{
+ let v=restore_owner(prefix,a,generation)?
+ let hs=observed_headers(v)?
+ // Exact currently supported durable owner is original p206/source-tip657.
+ // p602 has a different durable owner and is deliberately not inferred.
+ let .Ok(p)=kaspa.trusted_restore.open_original_observed_headers(206,657,hs) else{return .Err(.Codec)}
+ let .Ok(s)=kaspa.trusted_restore.start(p,epoch,now) else{return .Err(.Codec)}
+ .Ok(HistoricalRestoreReview{prefix:prefix.clone(),anchor:a.clone(),generation:cp(generation),session:move s})
+}
+pub fn historical_restore_report(r:HistoricalRestoreReview)->HistoricalRestoreReport{
+ HistoricalRestoreReport{generation:r.generation.clone(),codec:kaspa.trusted_restore.report(r.session),durable_pending_list_authority:false,actual_trusted_tasks:false,marker_clear_allowed:false,transport_allowed:false,current_allowed:false}
+}
+pub fn historical_restore_list(r:HistoricalRestoreReview)->Vec<u8>{kaspa.trusted_restore.original_list(r.session)}
+// Reopen full prior source/manifest/stage evidence, require same active
+// generation right before each action. This is a read-only snapshot check,
+// not multiwriter lock authority; no caller may treat it as a commit permit.
+priv fn recheck_restore(r:HistoricalRestoreReview)->Result<(),RestoreReviewError> needs {std.sys.Fs}{
+ let _=restore_owner(r.prefix,r.anchor,r.generation)?
+ .Ok(())
+}
+// Request bytes are review-only; caller must not send from this adapter.
+pub fn review_restore_request(mut r:HistoricalRestoreReview,epoch:u64,now:u64)->Result<Vec<u8>,RestoreReviewError> needs {std.sys.Fs}{
+ recheck_restore(r)?
+ let s=r.session.clone();let v=kaspa.trusted_restore.begin_batch(mut s,epoch,now);r.session=move s
+ let .Ok(w)=v else{return .Err(.Codec)};.Ok(move w)
+}
+pub fn review_restore_body(mut r:HistoricalRestoreReview,epoch:u64,raw:[u8],now:u64)->Result<kaspa.trusted_restore.Observation,RestoreReviewError> needs {std.sys.Fs}{
+ recheck_restore(r)?
+ let s=r.session.clone();let v=kaspa.trusted_restore.receive(mut s,epoch,raw,now);r.session=move s
+ let .Ok(z)=v else{return .Err(.Codec)};.Ok(move z)
+}
+pub fn review_restore_close(mut r:HistoricalRestoreReview,epoch:u64,now:u64)->Result<(),RestoreReviewError> needs {std.sys.Fs}{
+ recheck_restore(r)?
+ let s=r.session.clone();let v=kaspa.trusted_restore.close_review_batch(mut s,epoch,now);r.session=move s
+ if v.is_err(){return .Err(.Codec)};.Ok(())
+}
+pub fn review_restore_interruption(mut r:HistoricalRestoreReview,epoch:u64)->Result<(),RestoreReviewError> needs {std.sys.Fs}{
+ recheck_restore(r)?
+ let s=r.session.clone();let v=kaspa.trusted_restore.interrupt(mut s,epoch);r.session=move s
+ if v.is_err(){return .Err(.Codec)};.Ok(())
+}
+pub fn review_restore_retry(mut r:HistoricalRestoreReview,epoch:u64,now:u64)->Result<(),RestoreReviewError> needs {std.sys.Fs}{
+ recheck_restore(r)?
+ let s=r.session.clone();let v=kaspa.trusted_restore.retry(mut s,epoch,now);r.session=move s
+ if v.is_err(){return .Err(.Codec)};.Ok(())
+}

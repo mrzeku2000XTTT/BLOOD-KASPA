@@ -1,0 +1,73 @@
+// Integration into the original archival accepted-state replay. Only the
+// already checked source receipt selects acceptance, never caller ordinals.
+namespace kaspa.archive_ordinary_later
+pub struct QualifiedSequence {
+    pub branch:kaspa.active_sequence.Branch,
+    pub receipt:kaspa.active_sequence.Receipt,
+    pub sources:u64,
+    pub accepted_ordinary:u64,
+    pub declined_ordinary:u64
+}
+priv fn content_bound(s:kaspa.archive_context.SourceBlock,row:u64)->Option<kaspa.header_bound_lane.Bound>{
+    let c=canonical(s,row)?
+    // Correct archival body isolation profile. This is not Testnet-10 or
+    // current mainnet and does not add any consensus authority.
+    let limits=kaspa.covenant_lane_body.default_limits()
+    limits.tx_limits.ghostdag_k=20
+    limits.compute=500000
+    limits.transient=1000000
+    limits.storage=500000
+    limits.lanes_per_block=50
+    limits.gas_per_lane=1000000000
+    let .Ok(b)=kaspa.header_bound_lane.bind(c.header,s.id,c.body,limits) else{return .None}
+    .Some(move b)
+}
+priv fn same_projection(a:kaspa.active_sequence.Source,b:kaspa.active_sequence.Source)->bool{
+    if a.id!=b.id||a.blue_work_be!=b.blue_work_be||a.miner_payload!=b.miner_payload||a.accepted.len()!=b.accepted.len(){return false}
+    for i in 0..a.accepted.len(){
+        let x=a.accepted[i];let y=b.accepted[i]
+        if x.ordinal!=y.ordinal||x.id!=y.id||x.version!=y.version||x.lane_id!=y.lane_id{return false}
+    }
+    true
+}
+priv fn qualified_sequence(engine:kaspa.active_sequence.Engine,branches:Vec<kaspa.active_sequence.Branch>,
+    c:kaspa.archive_context.ContextRow,ctx:Vec<kaspa.archive_context.ContextRow>,
+    p:kaspa.historical_later.ChildProof,source:Vec<kaspa.archive_context.SourceBlock>)->Option<QualifiedSequence>{
+    // Retain exact original receipt-to-body matching (both IDs and full hashes,
+    // accepted and declined) and reject any unsupported source-roster class.
+    let settled=kaspa.historical_later.child_bound(p)
+    if kaspa.historical_later.at(settled)!=c.row||kaspa.historical_later.block_id(settled)!=c.id||
+       kaspa.historical_later.root(settled)!=c.declared_utxo_root{return .None}
+    let checked=checked_sources(c,ctx,p)?
+    let m=c.window.ordered_mergeset
+    if checked.len()!=m.len()||m.len()==0||c.row==0||c.row>source.len(){return .None}
+    let sp=c.window.selected
+    if m[0]!=sp||sp>=branches.len()||c.shortcut_row>=branches.len(){return .None}
+    let plans:Vec<kaspa.header_bound_lane.SourcePlan>=[]
+    for i in 0..m.len(){
+        let row=m[i]
+        if row==0||row>=c.row{return .None}
+        let b=content_bound(source[row-1],row)?
+        let ord:Vec<u64>=[]
+        // No API receives independent ordinal flags: use only the sealed
+        // ChildProof's receipt already bound by checked_sources.
+        for a in checked[i].accepted{ord.push(a.ordinal)}
+        let .Ok(projection)=kaspa.header_bound_lane.project_source(b,ord,i==0) else{return .None}
+        if !same_projection(checked[i],projection.source)||!projection.content_verified||projection.accepted_past_authenticated||projection.current_authority{return .None}
+        plans.push(kaspa.header_bound_lane.SourcePlan{bound:move b,ordinals:move ord})
+    }
+    if source[c.row-1].id!=c.id{return .None}
+    let child=content_bound(source[c.row-1],c.row)?
+    let .Ok(joined)=kaspa.header_bound_lane.preview_sequence(engine,branches[sp],child,plans) else{return .None}
+    if !joined.commitment_matches||joined.accepted_past_authenticated||joined.current_authority{return .None}
+    let r=joined.receipt
+    let shortcut=kaspa.active_sequence.tip(branches[c.shortcut_row])
+    // Keep every prior additional context and inactivity-shortcut comparison,
+    // not just the newly calculated declared child commitment check.
+    if r.sequence!=c.declared_sequence_root||r.parent_sequence!=c.parent_sequence||r.context!=c.context_hash||
+       r.shortcut.id!=shortcut.id||r.shortcut.blue!=shortcut.blue||r.shortcut.sequence!=c.shortcut_header_sequence{return .None}
+    let ac=kaspa.historical_later.accepted_count(p)
+    if r.accepted_count!=ac+1||r.payloads.len()!=m.len(){return .None}
+    .Some(QualifiedSequence{branch:kaspa.header_bound_lane.candidate_branch(joined),receipt:r.clone(),
+      sources:m.len(),accepted_ordinary:ac,declined_ordinary:kaspa.historical_later.declined_count(p)})
+}

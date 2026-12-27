@@ -1,0 +1,118 @@
+// Original CachedDbAccess::delete_all physical range, only the known
+// UtxoDiffs column in the existing isolated KBDIFDB1 snapshot/journal.
+// No production DB, current consensus, RocksDB tombstone or cache writes.
+namespace kaspa.diff_journal
+pub const COLUMN_PAGE_LIMIT:u64=16
+pub struct ColumnReport{pub lower:Vec<u8>,pub upper:Vec<u8>,pub before:Vec<u8>,pub after:Vec<u8>,pub pin:Vec<u8>,pub from_revision:u64,pub to_revision:u64,pub removed:u64,pub preserved:u64}
+pub struct ColumnPlan{priv report:ColumnReport,priv batch:kaspa.persist.Batch,priv after_image:kaspa.persist.Snapshot}
+pub struct ColumnAuditRow{pub key:Vec<u8>,pub value_sha:Vec<u8>,pub length:u64}
+pub struct ColumnPage{pub generation:Vec<u8>,pub revision:u64,pub count:u64,pub offset:u64,pub next:Option<u64>,pub rows:Vec<ColumnAuditRow>}
+priv fn c_sha(x:[u8])->Vec<u8>{let b:Vec<u8>=[];b.push_bytes(std.crypto.sha256(x));move b}
+priv fn c_le(mut a:Vec<u8>,v:u64){for i in 0..8{a.push(((v>>(8*i))&255).to_u8())}}
+priv fn c_less(a:[u8],b:[u8])->bool{
+ let n=if a.len()<b.len(){a.len()}else{b.len()};for i in 0..n{if a[i]!=b[i]{return a[i]<b[i]}}
+ a.len()<b.len()
+}
+priv fn column_bounds()->Result<kaspa.versioned_keys.Bounds,Error>{
+ // Use actual existing version-layout key constructor, including its
+ // exact prefix length (suffix isn't part of the column prefix).
+ let .Ok(k)=kaspa.versioned_keys.write_key(kaspa.versioned_keys.utxo_diffs_layout(),Vec.filled(32,0u8)) else{return .Err(.Shape)}
+ let raw=kaspa.versioned_keys.bytes(k);let n=kaspa.versioned_keys.prefix_len(k)
+ if n!=1||raw[0..n]!=[25u8]{return .Err(.Binding)}
+ let .Some(p)=kaspa.versioned_keys.prefix_only(raw[0..n]) else{return .Err(.Shape)}
+ let .Some(b)=kaspa.versioned_keys.prefix_bounds(kaspa.versioned_keys.bytes(p)) else{return .Err(.Shape)}
+ if b.lower!=[25u8]||b.upper!=.Some([26u8]){return .Err(.Binding)}
+ .Ok(move b)
+}
+priv fn inside(k:[u8],lo:[u8],hi:[u8])->bool{!c_less(k,lo)&&c_less(k,hi)}
+pub fn column_prepare(s:kaspa.persist.Snapshot,expected:[u8])->Result<ColumnPlan,Error>{
+ let before=physical(s)?
+ let before_pin=kaspa.diff_versioned_batch.generation_pin(before)
+ if before_pin!=expected{return .Err(.Binding)}
+ let b=column_bounds()?;let .Some(hi)=b.upper else{return .Err(.Shape)}
+ let rm:Vec<kaspa.persist.Row>=[];let keep:Vec<kaspa.diff_versioned_batch.Physical>=[]
+ for row in kaspa.persist.diff_physical_rows(s){
+  if inside(row.key,b.lower,hi){rm.push(row.clone())}
+  else{keep.push(kaspa.diff_versioned_batch.Physical{key:row.key.clone(),raw:row.value.clone()})}
+ }
+ if kaspa.persist.revision(s)==std.u64.MAX{return .Err(.Shape)}
+ let next_rev=kaspa.persist.revision(s)+1
+ let .Ok(next)=kaspa.diff_versioned_batch.image(next_rev,keep) else{return .Err(.Shape)}
+ let batch=kaspa.persist.Batch{remove:rm.clone(),add:[]}
+ let .Ok(after)=kaspa.persist.stage(s,kaspa.persist.revision(s),batch) else{return .Err(.Shape)}
+ let target=kaspa.diff_versioned_batch.generation_pin(next)
+ if kaspa.diff_versioned_batch.generation_pin(physical(after)?)!=target{return .Err(.Binding)}
+ let receipt:Vec<u8>=[];receipt.push_bytes(b"KBRNGPL1");receipt.push_bytes(before_pin);receipt.push_bytes(target);receipt.push_bytes(b.lower);receipt.push_bytes(hi);c_le(mut receipt,rm.len());c_le(mut receipt,keep.len())
+ let report=ColumnReport{lower:b.lower.clone(),upper:hi.clone(),before:move before_pin,after:move target,pin:c_sha(receipt),from_revision:kaspa.persist.revision(s),to_revision:next_rev,removed:rm.len(),preserved:keep.len()}
+ .Ok(ColumnPlan{report:move report,batch:move batch,after_image:move after})
+}
+pub fn column_report(p:ColumnPlan)->ColumnReport{p.report.clone()}
+@derive(Copy)priv struct FileId{dev:u64,inode:u64}
+priv struct ColumnFiles{dir:str,checkpoint:str,wal:str,root_id:FileId,cp_id:FileId,wal_id:FileId}
+priv fn c_file_id(p:str,dir:bool)->Result<FileId,Error> needs {std.sys.Fs}{
+ let .Ok(st)=try std.sys.Fs.lstat(p) else{return .Err(.Witness)}
+ if dir{if !(st.kind is .Dir){return .Err(.Witness)}}
+ else if !(st.kind is .File)||st.nlink!=1{return .Err(.Witness)}
+ .Ok(FileId{dev:st.dev,inode:st.inode})
+}
+priv fn same_id(a:FileId,b:FileId)->bool{a.dev==b.dev&&a.inode==b.inode}
+priv fn column_files(dir:str)->Result<ColumnFiles,Error> needs {std.sys.Fs}{
+ if dir.len()<20||dir.len()>1700||dir.byte(0)!=47{return .Err(.Witness)}
+ let p=std.path.OsPath.from_str(dir);if p.has_nul(){return .Err(.Witness)}
+ let .Some(leaf)=p.file_name() else{return .Err(.Witness)}
+ let .Ok(n)=try std.path.OsPath.from_bytes(leaf).to_str() else{return .Err(.Witness)}
+ let prefix="diff-column-lab-"
+ if n.len()<=prefix.len(){return .Err(.Witness)}
+ for i in 0..prefix.len(){if n.byte(i)!=prefix.byte(i){return .Err(.Witness)}}
+ let .Ok(actual)=try std.sys.Fs.resolve(dir) else{return .Err(.Witness)}
+ if actual!=dir{return .Err(.Witness)}
+ let root=c_file_id(dir,true)?;let cp="${dir}/versioned-diff.cp";let wal="${dir}/versioned-diff.wal"
+ let a=c_file_id(cp,false)?;let b=c_file_id(wal,false)?
+ if same_id(a,b){return .Err(.Witness)}
+ .Ok(ColumnFiles{dir:dir.clone(),checkpoint:cp,wal,root_id:move root,cp_id:move a,wal_id:move b})
+}
+priv fn c_guard(f:ColumnFiles)->Result<(),Error> needs {std.sys.Fs}{
+ let x=column_files(f.dir)?
+ if !same_id(x.root_id,f.root_id)||!same_id(x.cp_id,f.cp_id)||!same_id(x.wal_id,f.wal_id){return .Err(.Witness)}
+ .Ok(())
+}
+priv fn c_reopen(f:ColumnFiles,expected:[u8])->Result<kaspa.persist.Snapshot,Error> needs {std.sys.Fs}{
+ c_guard(f)?
+ let .Ok(x)=kaspa.journal.recover(f.checkpoint,f.wal) else{return .Err(.Corrupt)}
+ if x.incomplete_tail{return .Err(.Incomplete)}
+ if kaspa.diff_versioned_batch.generation_pin(physical(x.snapshot)?)!=expected{return .Err(.Binding)}
+ c_guard(f)?;.Ok(move x.snapshot)
+}
+pub fn column_plan_disk(dir:str,before:[u8])->Result<ColumnReport,Error> needs {std.sys.Fs}{
+ let f=column_files(dir)?;let s=c_reopen(f,before)?;let p=column_prepare(s,before)?
+ let again=c_reopen(f,before)?;if kaspa.persist.encode(again)!=kaspa.persist.encode(s){return .Err(.Binding)}
+ .Ok(column_report(p))
+}
+pub fn column_clear_disk(dir:str,before:[u8],after:[u8],plan_pin:[u8])->Result<ColumnReport,Error> needs {std.sys.Fs}{
+ let f=column_files(dir)?;let s=c_reopen(f,before)?;let p=column_prepare(s,before)?
+ if p.report.after!=after||p.report.pin!=plan_pin{return .Err(.Binding)}
+ let again=c_reopen(f,before)?;if kaspa.persist.encode(again)!=kaspa.persist.encode(s){return .Err(.Binding)}
+ let .Ok(result)=kaspa.journal.append_commit(f.checkpoint,f.wal,kaspa.persist.revision(s),p.batch) else{return .Err(.CommitUnknown)}
+ if kaspa.persist.encode(result)!=kaspa.persist.encode(p.after_image){return .Err(.CommitUnknown)}
+ let .Ok(cold)=c_reopen(f,after) else{return .Err(.CommitUnknown)}
+ if kaspa.persist.encode(cold)!=kaspa.persist.encode(result){return .Err(.CommitUnknown)}
+ .Ok(column_report(p))
+}
+priv fn audit(s:kaspa.persist.Snapshot,pin:[u8],offset:u64,limit:u64)->Result<ColumnPage,Error>{
+ if limit==0||limit>COLUMN_PAGE_LIMIT{return .Err(.Shape)}
+ if kaspa.diff_versioned_batch.generation_pin(physical(s)?)!=pin{return .Err(.Binding)}
+ let over=column_bounds()?;let .Some(hi)=over.upper else{return .Err(.Shape)}
+ let selected:Vec<kaspa.persist.Row>=[]
+ for r in kaspa.persist.diff_physical_rows(s){if inside(r.key,over.lower,hi){selected.push(r.clone())}}
+ if offset>selected.len(){return .Err(.Shape)}
+ let stop=offset+(if limit<selected.len()-offset{limit}else{selected.len()-offset})
+ let out:Vec<ColumnAuditRow>=[]
+ for i in offset..stop{let row=selected[i];out.push(ColumnAuditRow{key:row.key.clone(),value_sha:c_sha(row.value),length:row.value.len()})}
+ .Ok(ColumnPage{generation:physical_pin_copy(pin),revision:kaspa.persist.revision(s),count:selected.len(),offset,next:if stop==selected.len(){.None}else{.Some(stop)},rows:move out})
+}
+priv fn physical_pin_copy(x:[u8])->Vec<u8>{let out:Vec<u8>=[];out.push_bytes(x);move out}
+pub fn column_page_disk(dir:str,expected:[u8],offset:u64,limit:u64)->Result<ColumnPage,Error> needs {std.sys.Fs}{
+ let f=column_files(dir)?;let s=c_reopen(f,expected)?;let result=audit(s,expected,offset,limit)?
+ let again=c_reopen(f,expected)?;if kaspa.persist.encode(again)!=kaspa.persist.encode(s){return .Err(.Binding)}
+ .Ok(move result)
+}

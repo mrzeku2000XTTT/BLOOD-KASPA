@@ -1,0 +1,55 @@
+// Stable v10/v11 selected-chain locator evidence. A known archived header is
+// not a body, current accepted status, proof, or state admission.
+namespace kaspa.archive_locator_resume
+@derive(Copy,Eq)
+pub enum Error{LocalSource,Malformed,Route,Anchor,Session,Closed}
+pub struct LocalSource{priv ids:Vec<Vec<u8>>,priv pin:Vec<u8>,priv point:Vec<u8>}
+pub struct Journey{priv local:LocalSource,priv session:kaspa.ibd.Session,priv stopped:bool}
+pub struct Start{pub journey:Journey,pub request:Vec<u8>}
+pub struct Observation{pub request:Option<Vec<u8>>,pub negotiated:bool,pub sink:Vec<u8>,pub common:Vec<u8>,pub pruning_point:Vec<u8>,pub source_pin:Vec<u8>,pub restarts:u64,pub zooms:u64,pub current_authority:bool,pub transmit_headers_allowed:bool}
+pub fn open_source(input:Vec<kaspa.archive_authority.HeaderInput>)->Result<LocalSource,Error>{
+ let n=input.len()
+ // This isolated witness accepts only two independently pinned prefixes of
+ // the public Custom450 archive. Never use caller-supplied status assertions.
+ if n!=25&&n!=212{return .Err(.LocalSource)}
+ let expected=if n==25{small_pin()}else{large_pin()}
+ let .Ok(a)=kaspa.archive_authority.open_archive(.CustomPruning,input,expected) else{return .Err(.LocalSource)}
+ let ids:Vec<Vec<u8>>=[]
+ for i in 0..kaspa.archive_authority.row_count(a){
+  let .Some(c)=kaspa.archive_authority.context_at(a,i) else{return .Err(.LocalSource)}
+  ids.push(c.record.id.clone())
+ }
+ let point=ids[if n==25{0u64}else{206u64}].clone()
+ .Ok(LocalSource{ids:move ids,pin:kaspa.archive_authority.committed_pin(a),point:move point})
+}
+pub fn start(local:LocalSource,proto:u32,now:u64)->Result<Start,Error>{
+ let .Some(s)=kaspa.ibd.start(proto,77,now) else{return .Err(.Session)}
+ let .Some(request)=wire(s.request) else{return .Err(.Session)}
+ .Ok(Start{journey:Journey{local:local.clone(),session:move s.session,stopped:false},request:move request})
+}
+priv fn wire(m:kaspa.ibd.Message)->Option<Vec<u8>>{kaspa.peerstream.encode_envelope(kaspa.peerstream.Envelope{payload_field:m.field,request_id:m.request_id,response_id:m.response_id,payload:m.payload.clone()},4096)}
+priv fn reject(mut j:Journey,e:Error)->Result<Observation,Error>{j.stopped=true;.Err(e)}
+pub fn accept(mut j:Journey,raw:[u8],now:u64)->Result<Observation,Error>{
+ if j.stopped{return .Err(.Closed)}
+ let .Some(m)=kaspa.peerstream.decode_envelope(raw,4096) else{return reject(mut j,.Malformed)}
+ if m.payload_field!=54||m.request_id!=0||m.response_id!=0{return reject(mut j,.Route)}
+ let .Some(canonical)=kaspa.peerstream.encode_envelope(m,4096) else{return reject(mut j,.Malformed)}
+ if canonical!=raw{return reject(mut j,.Malformed)}
+ let .Some(hashes)=kaspa.ibd.decode_locator(m.payload) else{return reject(mut j,.Malformed)}
+ // A reset is only safe within this independently pinned local pruning
+ // anchor. If the peer's full locator changes anchor, stop instead of
+ // pretending that another archive has already been authenticated.
+ if j.session.phase==.LocatorFull&&(hashes.len()==0||hashes[hashes.len()-1]!=j.local.point){return reject(mut j,.Anchor)}
+ let status:Vec<u8>=[]
+ for h in hashes{status.push(if j.local.ids.contains(h){1u8}else{0u8})}
+ let msg=kaspa.ibd.Message{field:54,request_id:0,response_id:0,payload:m.payload.clone()}
+ let .Some(r)=kaspa.ibd.receive_locator(mut j.session,msg,status,now) else{return reject(mut j,.Session)}
+ let next:Option<Vec<u8>>=if r.next is .Some(q){wire(q)}else{.None}
+ if r.next.is_some()&&next.is_none(){return reject(mut j,.Session)}
+ let final=j.session.phase==.Negotiated
+ if final||j.session.phase==.NoShared{j.stopped=true}
+ if final&&!j.local.ids.contains(j.session.known){return reject(mut j,.LocalSource)}
+ // Sink is only an advertised remote identity; even a successful locator
+ // intersection never grants authority to request/accept ordinary headers.
+ .Ok(Observation{request:next,negotiated:final,sink:j.session.sink.clone(),common:j.session.known.clone(),pruning_point:j.session.prune.clone(),source_pin:j.local.pin.clone(),restarts:j.session.restarts,zooms:j.session.zooms,current_authority:false,transmit_headers_allowed:false})
+}

@@ -1,0 +1,139 @@
+// Finite watch-only notification projection from two sealed archival snapshots.
+// Never accepts a caller's event list as current UTXO/account state.
+namespace kaspa.wallet_cli
+
+priv struct WatchRow{address:str,record:kaspa.utxostate.Record,maturity:kaspa.wallet_readonly.Maturity}
+@derive(Copy,Eq)
+priv enum Change{Removed,Added,Updated,Maturity}
+priv struct Event{kind:Change,before:Option<WatchRow>,after:Option<WatchRow>}
+priv struct EventSnapshot{
+    root:VerifiedArchive,snapshot:kaspa.wallet_readonly.Snapshot
+}
+priv fn event_key(r:kaspa.utxostate.Record)->Result<Vec<u8>,Error>{
+    if r.tx_id.len()!=32{return .Err(.Binding)}
+    let k=r.tx_id.clone();k.push_u32_le(r.index);.Ok(move k)
+}
+priv fn event_rows(rows:[kaspa.utxostate.Record],addresses:[str],daa:u64)->Result<std.BTreeMap<Vec<u8>,WatchRow>,Error>{
+    let scripts:std.BTreeMap<Vec<u8>,str>=std.BTreeMap.new()
+    // Canonical validated watch identifiers for safe JSON and exact script match.
+    for address in addresses{
+        let .Ok(w)=kaspa.wallet_readonly.script_for_address(.Devnet,address) else{return .Err(.Watch)}
+        let .Ok(canonical)=kaspa.wallet_readonly.address_for_script(.Devnet,w.version,w.script) else{return .Err(.Watch)}
+        if canonical!=address||scripts.contains(w.script){return .Err(.Watch)}
+        scripts.insert(w.script.clone(),address.clone())
+    }
+    if addresses.len()==0||addresses.len()>16||rows.len()>50000{return .Err(.Usage)}
+    let out:std.BTreeMap<Vec<u8>,WatchRow>=std.BTreeMap.new()
+    let params=kaspa.wallet_readonly.parameters(.Devnet)
+    for r in rows{
+        if r.script_version!=0{continue}
+        if scripts.get_cloned(r.script) is .Some(a){
+            if r.daa_score>daa{return .Err(.Binding)}
+            let .Ok(m)=kaspa.wallet_readonly.maturity(params,daa,r.daa_score,r.coinbase) else{return .Err(.Binding)}
+            let k=event_key(r)?
+            if out.contains(k){return .Err(.Binding)}
+            out.insert(move k,WatchRow{address:move a,record:r.clone(),maturity:m})
+        }
+    };.Ok(move out)
+}
+priv fn stable(a:WatchRow,b:WatchRow)->bool{
+    a.address==b.address&&a.record.tx_id==b.record.tx_id&&a.record.index==b.record.index&&
+    a.record.amount==b.record.amount&&a.record.script_version==b.record.script_version&&
+    a.record.script==b.record.script&&a.record.coinbase==b.record.coinbase&&a.record.covenant_id==b.record.covenant_id
+}
+priv fn changes(old:std.BTreeMap<Vec<u8>,WatchRow>,now:std.BTreeMap<Vec<u8>,WatchRow>)->Result<Vec<Event>,Error>{
+    let out:Vec<Event>=[]
+    // Upstream processor separates same-address/outpoint remove+add into
+    // metadata updates; ordinary removals are processed before additions.
+    for item in old.entries_cloned(){
+        if !now.contains(item.0){out.push(Event{kind:.Removed,before:.Some(item.1.clone()),after:.None})}
+        if out.len()>1024{return .Err(.Usage)}
+    }
+    for item in now.entries_cloned(){
+        if !old.contains(item.0){out.push(Event{kind:.Added,before:.None,after:.Some(item.1.clone())})}
+        if out.len()>1024{return .Err(.Usage)}
+    }
+    for item in now.entries_cloned(){
+        if old.get_cloned(item.0) is .Some(a){
+            let b=item.1
+            if !stable(a,b){return .Err(.Binding)}
+            if a.record.daa_score!=b.record.daa_score{
+                out.push(Event{kind:.Updated,before:.Some(move a),after:.Some(b.clone())})
+            }else if a.maturity!=b.maturity{
+                out.push(Event{kind:.Maturity,before:.Some(move a),after:.Some(b.clone())})
+            }
+        }
+        if out.len()>1024{return .Err(.Usage)}
+    }
+    .Ok(move out)
+}
+priv fn amount_change(x:u64,n:u64,add:bool)->Result<u64,Error>{
+    if add{if n>std.u64.MAX-x{return .Err(.Binding)};return .Ok(x+n)}
+    if n>x{return .Err(.Binding)};.Ok(x-n)
+}
+priv fn adjust(mut b:kaspa.wallet_readonly.Balance,w:WatchRow,add:bool)->Result<(),Error>{
+    match w.maturity{
+        .Confirmed=>{b.mature=amount_change(b.mature,w.record.amount,add)?;b.mature_utxo_count=amount_change(b.mature_utxo_count,1,add)?},
+        .Pending=>{b.pending=amount_change(b.pending,w.record.amount,add)?;b.pending_utxo_count=amount_change(b.pending_utxo_count,1,add)?},
+        .Stasis=>{b.stasis_amount_diagnostic=amount_change(b.stasis_amount_diagnostic,w.record.amount,add)?;b.stasis_utxo_count=amount_change(b.stasis_utxo_count,1,add)?}
+    };.Ok(())
+}
+priv fn reconcile(before:kaspa.wallet_readonly.Balance,after:kaspa.wallet_readonly.Balance,events:[Event])->Result<(),Error>{
+    let b=before
+    // Subtract all recorded prior classifications before adding target
+    // classifications, to avoid transient overflow in a batch replacement.
+    for e in events{if e.before is .Some(w){adjust(mut b,w,false)?}}
+    for e in events{if e.after is .Some(w){adjust(mut b,w,true)?}}
+    if b!=after{return .Err(.Binding)};.Ok(())
+}
+priv fn stage_name(m:kaspa.wallet_readonly.Maturity)->str{
+    match m{.Stasis=>"Stasis",.Pending=>"Pending",.Confirmed=>"Confirmed"}
+}
+priv fn kind_name(m:Change)->str{
+    match m{.Removed=>"Removed",.Added=>"Added",.Updated=>"Updated",.Maturity=>"Maturity"}
+}
+priv fn entry_json(w:Option<WatchRow>)->str{
+    if w is .Some(r){"{\"acceptingDaa\":${r.record.daa_score},\"maturity\":\"${stage_name(r.maturity)}\"}"}else{"null"}
+}
+priv fn event_json(e:Event)->str{
+    let row=if e.before is .Some(w){w.clone()}else if e.after is .Some(w){w.clone()}else{return "null"}
+    let r=row.record
+    "{\"kind\":\"${kind_name(e.kind)}\",\"address\":\"${row.address}\",\"txid\":${jhex(r.tx_id)},\"index\":${r.index},\"amountSompi\":\"${r.amount}\",\"coinbase\":${jb(r.coinbase)},\"before\":${entry_json(e.before)},\"after\":${entry_json(e.after)}}"
+}
+priv fn event_snapshot(prefix:str,row:u64,addresses:[str])->Result<EventSnapshot,Error> needs {std.sys.Fs}{
+    if prefix.len()==0||prefix.len()>2048||addresses.len()==0||addresses.len()>16{return .Err(.Usage)}
+    let a=archive_fixture(row)?
+    let .Ok(w)=kaspa.archive_indexed_disk.bind(a.bound,a.block.header) else{return .Err(.Binding)}
+    let .Ok(active)=kaspa.archive_indexed_disk.reopen(prefix,w) else{return .Err(.UnavailableArchive)}
+    let v=verify_archive(a.bound,a.block,active)?
+    let .Ok(s)=kaspa.wallet_readonly.archive_snapshot(v.bound,v.state,addresses,.Devnet,kaspa.wallet_readonly.parameters(.Devnet)) else{return .Err(.Watch)}
+    if kaspa.wallet_readonly.live_balance_allowed(s){return .Err(.Binding)}
+    .Ok(EventSnapshot{root:move v,snapshot:move s})
+}
+priv fn projection(old:EventSnapshot,now:EventSnapshot,addresses:[str])->Result<str,Error>{
+    let a=old.snapshot;let b=now.snapshot
+    let ad=kaspa.wallet_readonly.snapshot_daa(a);let bd=kaspa.wallet_readonly.snapshot_daa(b)
+    let x=event_rows(kaspa.utxo_availability.full_rows(old.root.state),addresses,ad)?
+    let y=event_rows(kaspa.utxo_availability.full_rows(now.root.state),addresses,bd)?
+    let events=changes(x,y)?
+    let before=kaspa.wallet_readonly.balance_total(a);let after=kaspa.wallet_readonly.balance_total(b)
+    reconcile(before,after,events)?
+    let wa=kaspa.wallet_readonly.per_address(a);let wb=kaspa.wallet_readonly.per_address(b)
+    if wa.len()!=addresses.len()||wb.len()!=addresses.len(){return .Err(.Binding)}
+    for j in 0..addresses.len(){
+        if wa[j].address!=wb[j].address||wa[j].address!=addresses[j]{return .Err(.Binding)}
+        let relevant:Vec<Event>=[]
+        for e in events{
+            let addr=if e.before is .Some(w){w.address.clone()}else if e.after is .Some(w){w.address.clone()}else{return .Err(.Binding)}
+            if addr==addresses[j]{relevant.push(e.clone())}
+        }
+        reconcile(wa[j].balance,wb[j].balance,relevant)?
+    }
+    let es="["
+    let removed:u64=0;let added:u64=0;let updated:u64=0;let maturity:u64=0
+    for e in events{
+        if es!="["{es="${es},"};es="${es}${event_json(e)}"
+        match e.kind{.Removed=>{removed+=1},.Added=>{added+=1},.Updated=>{updated+=1},.Maturity=>{maturity+=1}}
+    };es="${es}]"
+    .Ok("{\"mode\":\"historical-watch-notification-projection\",\"beforeRow\":${kaspa.wallet_readonly.snapshot_row(a)},\"beforeRoot\":${jhex(kaspa.wallet_readonly.snapshot_root(a))},\"beforeDaa\":${ad},\"afterRow\":${kaspa.wallet_readonly.snapshot_row(b)},\"afterRoot\":${jhex(kaspa.wallet_readonly.snapshot_root(b))},\"afterDaa\":${bd},\"removed\":${removed},\"added\":${added},\"updated\":${updated},\"maturityChanged\":${maturity},\"beforeBalance\":${balance_json(before)},\"afterBalance\":${balance_json(after)},\"events\":${es},\"historicalOnly\":true,\"currentAuthority\":false,\"ownershipVerified\":false,\"liveSubscription\":false}")
+}

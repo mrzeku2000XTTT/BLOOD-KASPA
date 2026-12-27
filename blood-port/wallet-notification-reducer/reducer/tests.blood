@@ -1,0 +1,104 @@
+namespace kaspa.wallet_notify
+priv fn id(x:u64)->Vec<u8>{
+    let k:Vec<u8>=[0u8;32].to_vec()
+    for i in 0..8{k[i]=((x>>(i*8))&255).to_u8()};move k
+}
+priv fn row(x:u64,index:u32,daa:u64,coinbase:bool,value:u64,w:Option<u64>)->Notice{
+    Notice{watch:w,record:kaspa.utxostate.Record{tx_id:id(x),index:index,amount:value,script_version:0,
+        script:[32,172],daa_score:daa,coinbase:coinbase,covenant_id:.None}}
+}
+test "processor separates remove add and common metadata update without moving mature bucket" {
+    let .Ok(s)=start(.Devnet,150,[1]) else{assert false;return}
+    let .Ok(seed)=apply(s,[],[row(1,0,1,false,10,.Some(1)),row(2,0,30,false,20,.Some(1)),row(3,0,101,true,30,.Some(1))]) else{assert false;return}
+    let .Ok(batch)=apply(seed.state,[row(1,0,1,false,10,.Some(1)),row(2,0,30,false,20,.Some(1))],
+        [row(4,1,150,true,40,.Some(1)),row(2,0,149,false,20,.Some(1))]) else{assert false;return}
+    let e=batch.transitions
+    assert e.len()==3&&e[0].kind==.Removed&&e[1].kind==.Added&&e[2].kind==.Updated
+    let .Some(t)=lookup(batch.state,id(2),0) else{assert false;return}
+    assert t.record.daa_score==149&&t.bucket==.Confirmed&&lookup(batch.state,id(1),0).is_none()
+    assert summary(batch.state)==.Ok(Summary{daa:150,mature:20,pending:0,stasis_diagnostic:70,mature_count:1,pending_count:0,stasis_count:2,classifier_disagrees:1,current_authority:false})
+    // Existing source state remains unchanged, including original metadata.
+    let .Some(old)=lookup(seed.state,id(2),0) else{assert false;return}
+    assert old.record.daa_score==30&&old.bucket==.Confirmed
+}
+test "duplicate inserts unknown addresses and missing common updates are not new credits" {
+    let .Ok(s)=start(.Devnet,100,[1,2]) else{assert false;return}
+    let .Ok(a)=apply(s,[],[row(1,0,90,false,5,.Some(1)),row(1,1,90,false,7,.Some(1))]) else{assert false;return}
+    let .Ok(b)=apply(a.state,[row(9,0,20,false,99,.Some(1)),row(8,0,20,false,6,.Some(1))],
+        [row(9,0,40,false,99,.Some(1)),row(1,0,95,false,5,.Some(1)),row(1,0,95,false,5,.Some(1)),row(6,0,20,false,100,.None),row(7,0,20,false,100,.Some(9))]) else{assert false;return}
+    assert b.ignored==6&&b.transitions.len()==0&&lookup(b.state,id(9),0).is_none()
+    let .Some(r)=lookup(b.state,id(1),0) else{assert false;return}
+    assert r.record.daa_score==90&&r.bucket==.Confirmed
+    // Removal by exact outpoint; the other output from the same txid survives.
+    let .Ok(c)=apply(b.state,[row(1,1,12,false,7,.Some(1))],[]) else{assert false;return}
+    assert c.transitions.len()==1&&c.transitions[0].kind==.Removed&&lookup(c.state,id(1),1).is_none()
+    assert lookup(c.state,id(1),0).is_some()
+}
+test "DAA promotes pending before reviving stasis and lower score never demotes buckets" {
+    let .Ok(s)=start(.Devnet,149,[1]) else{assert false;return}
+    let .Ok(a)=apply(s,[],[row(2,0,100,true,80,.Some(1)),row(3,0,140,false,10,.Some(1))]) else{assert false;return}
+    let .Ok(b)=daa_changed(a.state,150) else{assert false;return}
+    assert b.transitions.len()==2&&b.transitions[0].kind==.Promoted&&b.transitions[1].kind==.Revived
+    assert summary(b.state)==.Ok(Summary{daa:150,mature:10,pending:80,stasis_diagnostic:0,mature_count:1,pending_count:1,stasis_count:0,classifier_disagrees:0,current_authority:false})
+    let .Ok(c)=daa_changed(b.state,149) else{assert false;return}
+    assert c.transitions.len()==0&&summary(c.state)==.Ok(Summary{daa:149,mature:10,pending:80,stasis_diagnostic:0,mature_count:1,pending_count:1,stasis_count:0,classifier_disagrees:2,current_authority:false})
+    let .Ok(d)=daa_changed(c.state,200) else{assert false;return}
+    assert d.transitions.len()==1&&d.transitions[0].kind==.Promoted
+    assert summary(d.state)==.Ok(Summary{daa:200,mature:90,pending:0,stasis_diagnostic:0,mature_count:2,pending_count:0,stasis_count:0,classifier_disagrees:0,current_authority:false})
+}
+test "direct stasis to confirmed leap explicitly refuses and preserves prior state" {
+    let .Ok(s)=start(.Devnet,100,[1]) else{assert false;return}
+    let .Ok(a)=apply(s,[],[row(1,0,95,false,11,.Some(1)),row(2,0,100,true,80,.Some(1))]) else{assert false;return}
+    // The pending row would already promote, but the later stasis row jumps
+    // over pending. Refusal must not retain even the earlier promotion.
+    assert daa_changed(a.state,200) is .Err(.NeedsResnapshot)
+    assert summary(a.state)==.Ok(Summary{daa:100,mature:0,pending:11,stasis_diagnostic:80,mature_count:0,pending_count:1,stasis_count:1,classifier_disagrees:0,current_authority:false})
+    let .Ok(b)=daa_changed(a.state,150) else{assert false;return}
+    assert b.transitions.len()==2
+    let .Ok(c)=daa_changed(b.state,200) else{assert false;return}
+    assert c.transitions.len()==1&&c.transitions[0].kind==.Promoted
+}
+test "strict conflict refusal is atomic even after earlier valid removal" {
+    let .Ok(s)=start(.Devnet,100,[1,2]) else{assert false;return}
+    let .Ok(a)=apply(s,[],[row(1,0,10,false,8,.Some(1)),row(2,0,20,false,9,.Some(1))]) else{assert false;return}
+    assert apply(a.state,[row(1,0,10,false,8,.Some(1)),row(2,0,20,false,9,.Some(1))],[row(2,0,30,false,10,.Some(1))]) is .Err(.Conflict)
+    assert apply(a.state,[row(2,0,20,false,9,.Some(1))],[row(2,0,30,false,9,.Some(2))]) is .Err(.Conflict)
+    assert apply(a.state,[],[row(2,0,20,false,9,.Some(1)),row(2,0,20,false,10,.Some(1))]) is .Err(.Conflict)
+    let n=row(3,0,20,false,2,.Some(1));n.record.tx_id=[1]
+    assert apply(a.state,[],[n.clone()]) is .Err(.Malformed)
+    n.watch=.None
+    let .Ok(b)=apply(a.state,[],[n]) else{assert false;return}
+    assert b.ignored==1&&b.transitions.len()==0
+    assert summary(a.state)==summary(b.state)
+    assert lookup(a.state,id(1),0).is_some()&&lookup(a.state,id(2),0).is_some()
+}
+test "bounded input and exact unsigned arithmetic refuse before returning next state" {
+    let .Ok(s)=start(.Devnet,200,[1]) else{assert false;return}
+    assert start(.Devnet,200,[1,1]) is .Err(.Conflict)
+    let all:Vec<Notice>=[]
+    for i in 0..129{all.push(row(i,0,1,false,1,.Some(1)))}
+    assert apply(s,[],all) is .Err(.Bounds)
+    let .Ok(a)=apply(s,[],[row(1,0,1,false,std.u64.MAX,.Some(1))]) else{assert false;return}
+    assert apply(a.state,[],[row(2,0,1,false,1,.Some(1))]) is .Err(.Overflow)
+    assert summary(a.state)==.Ok(Summary{daa:200,mature:std.u64.MAX,pending:0,stasis_diagnostic:0,mature_count:1,pending_count:0,stasis_count:0,classifier_disagrees:0,current_authority:false})
+}
+test "shared maturity rules apply exact network-specific thresholds" {
+    let .Ok(s)=start(.Testnet10,500,[7]) else{assert false;return}
+    let .Ok(b)=apply(s,[],[row(1,0,0,true,11,.Some(7)),row(2,0,400,false,6,.Some(7)),row(3,0,401,false,7,.Some(7))]) else{assert false;return}
+    assert summary(b.state)==.Ok(Summary{daa:500,mature:6,pending:18,stasis_diagnostic:0,mature_count:1,pending_count:2,stasis_count:0,classifier_disagrees:0,current_authority:false})
+}
+test "256 entry capacity permits remove then add and rejects overflow atomically" {
+    let .Ok(s)=start(.Devnet,20,[1]) else{assert false;return}
+    let a:Vec<Notice>=[];let b:Vec<Notice>=[]
+    for j in 0..128{a.push(row(j,0,1,false,1,.Some(1)));b.push(row(j+128,0,1,false,1,.Some(1)))}
+    let .Ok(x)=apply(s,[],a) else{assert false;return}
+    let .Ok(y)=apply(x.state,[],b) else{assert false;return}
+    let .Ok(full)=summary(y.state) else{assert false;return}
+    assert full.mature_count==256&&full.mature==256
+    assert apply(y.state,[],[row(256,0,1,false,1,.Some(1))]) is .Err(.Bounds)
+    assert lookup(y.state,id(256),0).is_none()&&lookup(y.state,id(0),0).is_some()
+    let .Ok(z)=apply(y.state,[row(0,0,1,false,1,.Some(1))],[row(256,0,1,false,1,.Some(1))]) else{assert false;return}
+    assert z.transitions.len()==2&&z.transitions[0].kind==.Removed&&z.transitions[1].kind==.Added
+    assert lookup(z.state,id(0),0).is_none()&&lookup(z.state,id(256),0).is_some()
+    assert summary(z.state)==.Ok(full)
+}

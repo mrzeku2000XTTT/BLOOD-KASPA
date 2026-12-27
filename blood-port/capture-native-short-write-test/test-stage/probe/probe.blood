@@ -1,0 +1,204 @@
+// SOURCE-ONLY, UNBUILT native Linux isolated loopback test. No main, public API,
+// user destination, raw send, external network, proof/status/authority or DB.
+// Test-only Libc access: setsockopt/getsockopt for owned fixture FDs only.
+namespace kaspa.capturebackpressuretest
+priv const LIMIT:u64=67108864
+priv const FIXTURE_MAX:u64=8388608
+priv const CHUNK:u64=16384
+priv const WAIT_NS:u64=2000000000
+priv const MAX_CALLS:u64=4096
+priv const MAX_DRAINS:u64=4096
+// Linux UAPI TCP_MAXSEG=2, pinned netinet/tcp.h and linux/tcp.h.
+priv const TCP_MAXSEG:i32=2
+priv const REQUEST_BUF:i32=4096
+priv const REQUEST_MSS:i32=1024
+priv const NOTSENT_LOWAT:i32=1024
+priv enum Observed { Positive(u64), WouldBlock, UnknownError }
+priv struct Meter {
+    in_seed:u64,
+    sent:u64=0,
+    calls:u64=0,
+    shorts:u64=0,
+    blocked:u64=0,
+    stopped:bool=false,
+    uncertain:bool=false,
+}
+priv fn left(m:Meter)->Option<u64>{
+    if m.in_seed>LIMIT || m.sent>LIMIT-m.in_seed{return .None}
+    .Some(LIMIT-m.in_seed-m.sent)
+}
+priv fn possible(mut m:Meter,n:u64)->bool{
+    if m.stopped{return false}
+    let .Some(rem)=left(m) else{m.stopped=true;return false}
+    if n==0 || n>CHUNK || n>rem || m.calls>=MAX_CALLS{m.stopped=true;return false}
+    true
+}
+// Accounting always before deadline/cancel checks; only WouldBlock is known zero.
+priv fn settle(mut m:Meter,grant:u64,ob:Observed)->Option<u64>{
+    let .Some(rem)=left(m) else{m.stopped=true;m.uncertain=true;return .None}
+    if m.stopped || grant==0 || grant>rem || grant>CHUNK{m.stopped=true;m.uncertain=true;return .None}
+    match ob{
+        .Positive(n)=>{
+            if n==0 || n>grant{m.stopped=true;m.uncertain=true;return .None}
+            m.sent+=n
+            if n<grant{m.shorts+=1}
+            .Some(n)
+        },
+        .WouldBlock=>{m.blocked+=1;.Some(0)},
+        .UnknownError=>{m.stopped=true;m.uncertain=true;.None}
+    }
+}
+priv fn local(port:u16)->std.sys.SocketAddr{std.sys.SocketAddr.localhost(port)}
+priv fn opt_set(fd:std.os.Fd,level:i32,name:i32,value:i32) needs {std.os.Libc} fails {std.os.Errno}{
+    let _=std.os.Libc.setsockopt(fd.borrow().raw_fd(),level,name,std.os.SockOpt{value:value},4)?
+}
+priv fn opt_get(fd:std.os.Fd,level:i32,name:i32)->u32 needs {std.os.Libc} fails {std.os.Errno}{
+    let raw=std.os.SockValue{bytes:[0u8;128]}
+    let len=std.os.SockLen{len:4}
+    let _=std.os.Libc.getsockopt(fd.borrow().raw_fd(),level,name,mut raw,mut len)?
+    if len.len!=4{return 0}
+    raw.load_u32_le(0)
+}
+priv fn expiry(start:u64,now:u64)->bool{now<start || now-start>=WAIT_NS}
+priv fn wait(fd:std.os.Fd,interest:std.sys.Interest,start:u64)->bool
+    needs {std.sys.Poll,std.sys.Clock} fails {std.sys.IoError}{
+    let now=std.sys.Clock.now()
+    if expiry(start,now){return false}
+    let p=std.sys.Poll.open()?
+    let result:Result<u64,std.sys.IoError>=try{
+        std.sys.Poll.register_fd(mut p,fd.borrow(),std.sys.Token{raw:1},interest)?
+        let events:Vec<std.sys.PollEvent>=[]
+        std.sys.Poll.wait(mut p,mut events,.Some(WAIT_NS-(now-start)))?
+    }
+    std.sys.Poll.close(mut p)?
+    match result{.Ok(n)=>n>0 && !expiry(start,std.sys.Clock.now()),.Err(e)=>fail e}
+}
+// Offset-sensitive bytes; receiver advances its own independent offset.
+priv fn byte_at(at:u64)->u8{
+    (((at ^ (at>>11) ^ (at>>19))*73 + (at/251)*97)%251).to_u8()
+}
+priv fn payload(at:u64,n:u64)->std.bytes.Bytes{
+    let b=std.bytes.Bytes.with_capacity(n)
+    for i in 0..n{b.push_byte(byte_at(at+i))}
+    move b
+}
+priv fn native_send(fd:std.os.Fd,bytes:std.bytes.Bytes,from:u64)->Observed needs {std.sys.Net}{
+    try{.Positive(std.sys.Net.send_from(fd,bytes,from)?)}catch{e=>
+        if e.kind is .WouldBlock{.WouldBlock}else{.UnknownError}
+    }
+}
+// Read only recorded actual positive sent bytes, on separate test fixture peer.
+// Each read waits for readiness under one deadline. No busy polling.
+priv fn drain_to(peer:std.os.Fd,mut received:u64,target:u64,start:u64,mut drains:u64)->bool
+    needs {std.sys.Net,std.sys.Poll,std.sys.Clock} fails {std.sys.IoError}{
+    let buf=std.bytes.Bytes.with_capacity(CHUNK)
+    while received<target{
+        if drains>=MAX_DRAINS || !wait(peer,std.sys.Interest.of(.Readable),start)?{return false}
+        buf.clear()
+        let rem=target-received
+        let want=if rem<CHUNK{rem}else{CHUNK}
+        let n=std.sys.Net.recv_upto(peer,mut buf,want)?
+        drains+=1
+        if n==0 || n>want || buf.len()!=n{return false}
+        for i in 0..n{if buf.byte(i)!=byte_at(received+i){return false}}
+        received+=n
+    }
+    received==target
+}
+priv fn backpressure()->bool needs {std.os.Libc,std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Stdio}
+    fails {std.os.Errno,std.sys.IoError}{
+    if !std.os.linux(){return false}
+    let l=std.sys.Net.listen(local(0),std.sys.ListenOptions{backlog:1,reuse_addr:false})?
+    defer std.sys.Net.close_quiet(move l)
+    // Small receive buffer/MSS before connect, verify actual Linux readback.
+    opt_set(l,std.os.SOL_SOCKET,std.os.SO_RCVBUF,REQUEST_BUF)?
+    opt_set(l,std.os.IPPROTO_TCP,TCP_MAXSEG,REQUEST_MSS)?
+    let listening_buf=opt_get(l,std.os.SOL_SOCKET,std.os.SO_RCVBUF)?
+    if listening_buf<4096 || listening_buf>16384{return false}
+    let port=std.sys.Net.local_port(l)?;if port==0{return false}
+    let a=std.sys.Net.connect(local(port),.Some(std.os.Timespec{sec:2,nsec:0}))?
+    defer std.sys.Net.close_quiet(move a)
+    let p=std.sys.Net.accept_nonblocking(l)?
+    defer std.sys.Net.close_quiet(move p)
+    opt_set(a,std.os.SOL_SOCKET,std.os.SO_SNDBUF,REQUEST_BUF)?
+    opt_set(a,std.os.IPPROTO_TCP,std.os.TCP_NODELAY,1)?
+    opt_set(a,std.os.IPPROTO_TCP,std.os.TCP_NOTSENT_LOWAT,NOTSENT_LOWAT)?
+    let snd=opt_get(a,std.os.SOL_SOCKET,std.os.SO_SNDBUF)?
+    let rcv=opt_get(p,std.os.SOL_SOCKET,std.os.SO_RCVBUF)?
+    let mss=opt_get(a,std.os.IPPROTO_TCP,TCP_MAXSEG)?
+    let lowat=opt_get(a,std.os.IPPROTO_TCP,std.os.TCP_NOTSENT_LOWAT)?
+    if snd<4096 || snd>16384 || rcv<4096 || rcv>16384 || mss<512 || mss>1024 || lowat!=1024{return false}
+    std.sys.Net.set_nonblocking(a,true)?
+    std.sys.Net.set_nonblocking(p,true)?
+    if std.sys.Net.readable(p)?!=0{return false}
+    let m=Meter{in_seed:LIMIT-FIXTURE_MAX}
+    let received:u64=0;let drains:u64=0
+    let saw_first_block=false
+    let resumed_same_suffix=false
+    let resumed_after_block=false
+    let short_before_first_block=false
+    let first_short_grant:u64=0;let first_short_actual:u64=0;let first_block_sent:u64=0
+    let start=std.sys.Clock.now()
+    // Initial receiver completely idle. Progress loops only after a positive count.
+    // On real WouldBlock drain receiver and poll writable before same suffix.
+    while !saw_first_block && !expiry(start,std.sys.Clock.now()){
+        let .Some(room)=left(m) else{return false}
+        let grant=if room<CHUNK{room}else{CHUNK}
+        if !possible(mut m,grant){return false}
+        let stage=payload(m.sent,grant)
+        let from:u64=0
+        let blocked_in_this_grant=false
+        while from<grant{
+            if expiry(start,std.sys.Clock.now()) || !possible(mut m,grant-from){return false}
+            let suffix=grant-from
+            let was_partial=from>0
+            m.calls+=1
+            let result=native_send(a,stage,from)
+            let .Some(n)=settle(mut m,suffix,result) else{return false}
+            if expiry(start,std.sys.Clock.now()){m.stopped=true;return false}
+            if n==0{
+                if !saw_first_block{
+                    saw_first_block=true;first_block_sent=m.sent
+                    short_before_first_block=m.shorts>0
+                    // EAGAIN alone cannot substitute for actual positive short.
+                    if !short_before_first_block || received!=0{return false}
+                }
+                blocked_in_this_grant=true
+                if !drain_to(p,mut received,m.sent,start,mut drains)?{return false}
+                if !wait(a,std.sys.Interest.of(.Writable),start)?{return false}
+            }else{
+                if n<suffix && first_short_actual==0{first_short_grant=suffix;first_short_actual=n}
+                if was_partial{resumed_same_suffix=true}
+                if blocked_in_this_grant{resumed_after_block=true}
+                from+=n
+            }
+        }
+    }
+    if !saw_first_block || !short_before_first_block || !resumed_same_suffix || !resumed_after_block{return false}
+    if first_short_actual==0 || first_short_actual>=first_short_grant || m.sent>FIXTURE_MAX || m.stopped || m.uncertain || m.blocked==0 || m.shorts==0{return false}
+    // No new payload. Independent exact peer oracle verifies accepted bytes and EOF.
+    std.sys.Net.shutdown_write(a)?
+    if !drain_to(p,mut received,m.sent,start,mut drains)?{return false}
+    if received!=m.sent || !wait(p,std.sys.Interest.of(.Readable),start)?{return false}
+    let eof=std.bytes.Bytes.with_capacity(1)
+    if std.sys.Net.recv_upto(p,mut eof,1)?!=0 || eof.len()!=0{return false}
+    std.sys.Stdio.write_out("ACTUAL_SHORT_WRITE sndbuf=${snd} rcvbuf=${rcv} mss=${mss} lowat=${lowat} first_grant=${first_short_grant} first_actual=${first_short_actual} first_block_sent=${first_block_sent} positive_sent=${m.sent} oracle_read=${received} syscall_calls=${m.calls} shorts=${m.shorts} wouldblock=${m.blocked} drain_calls=${drains} uncertain=false\n")?
+    true
+}
+test "native local TCP short positive kernel write with bounded buffers actual backpressure exact same suffix and EOF"{
+    provide{std.os.Libc,std.sys.Net.Live,std.sys.Poll.Live,std.sys.Clock.Live,std.sys.SystemStdio}{
+        assert backpressure()?
+    }
+}
+test "unknown write error and impossible actual returned count poison budget with no authority"{
+    let a=Meter{in_seed:LIMIT-16}
+    assert possible(mut a,16)
+    assert settle(mut a,16,.Positive(7))==.Some(7) && a.sent==7 && a.shorts==1
+    assert settle(mut a,9,.UnknownError).is_none() && a.sent==7 && a.uncertain && a.stopped
+    assert !possible(mut a,1)
+    let b=Meter{in_seed:LIMIT-1}
+    assert possible(mut b,1)
+    assert settle(mut b,1,.Positive(2)).is_none() && b.sent==0 && b.stopped && b.uncertain && !possible(mut b,1)
+    let c=Meter{in_seed:LIMIT-1}
+    assert settle(mut c,1,.WouldBlock)==.Some(0) && c.sent==0 && !c.uncertain && c.blocked==1
+}

@@ -1,0 +1,72 @@
+// Only the exact independently pinned source-derived record fixtures
+// can enter this local synthetic singleton owner. NOT a production
+// VirtualState migration or consensus authorization.
+namespace kaspa.singleton_history
+@derive(Copy,Eq)pub enum FixtureError{Path,Corrupt,Incomplete,Stale,Missing,Decode,Bounds,Binding,Unknown,OutsideFixture}
+pub struct FixtureReview{pub before:Vec<u8>,pub after:Vec<u8>,pub pin:Vec<u8>,pub from_revision:u64,pub to_revision:u64,pub origin:kaspa.singleton_item.Origin,pub raw_sha:Vec<u8>,pub projected_sha:Vec<u8>,pub physical_ops:u64}
+priv struct FixturePlan{priv report:FixtureReview,priv batch:kaspa.persist.Batch,priv after_image:kaspa.persist.Snapshot}
+priv fn fixture_error(e:Error)->FixtureError{match e{.Path=>.Path,.Corrupt=>.Corrupt,.Incomplete=>.Incomplete,.Stale=>.Stale,.MissingGeneration=>.Stale,.Missing=>.Missing,.Decode=>.Decode,.Bounds=>.Bounds,.Binding=>.Binding,.Unknown=>.Unknown}}
+priv fn fixture_root(dir:str)->Result<(),FixtureError> needs {std.sys.Fs}{
+ let x=root(dir);if x is .Err(e){return .Err(fixture_error(e))}
+ let p=std.path.OsPath.from_str(dir);let .Some(leaf)=p.file_name() else{return .Err(.Path)}
+ let .Ok(n)=try std.path.OsPath.from_bytes(leaf).to_str() else{return .Err(.Path)}
+ let tag="singleton-history-lab-virtual-fixture-"
+ if n.len()<=tag.len(){return .Err(.Path)}
+ for i in 0..tag.len(){if n.byte(i)!=tag.byte(i){return .Err(.Path)}}
+ .Ok(())
+}
+priv fn fixture_prepare(s:kaspa.persist.Snapshot,before:[u8])->Result<FixturePlan,FixtureError>{
+ if generation(s)!=before{return .Err(.Stale)}
+ let .Ok(p)=kaspa.singleton_item.read_plan(kaspa.singleton_item.virtual_state_layout(),typed_snapshot(s)) else{return .Err(.Binding)}
+ let q=kaspa.singleton_item.report(p)
+ if q.failure==.Some(.Missing){return .Err(.Missing)}
+ if q.failure.is_some(){return .Err(.Decode)}
+ let k=if q.origin==.Legacy{legacy_key()}else if q.origin==.Live{live_key()}else{return .Err(.Binding)}
+ let .Some(raw)=kaspa.persist.get(s,k) else{return .Err(.Corrupt)}
+ let .Some(projected)=q.value else{return .Err(.Decode)}
+ let raw_sha=sha(raw);let new_sha=sha(projected)
+ if !fixture_pair(q.origin,raw_sha,new_sha){return .Err(.OutsideFixture)}
+ // Check exact existing versioned singleton eager-read ordering and
+ // use the actual projected bytes, not any fixture lookup data.
+ let remove:Vec<kaspa.persist.Row>=[];let add:Vec<kaspa.persist.Row>=[]
+ let legacy=q.origin==.Legacy
+ if legacy{
+  if q.reads!=[live_key(),legacy_key()]||q.steps.len()!=3{return .Err(.Binding)}
+  if q.steps[0].kind!=0||q.steps[0].key!=live_key()||q.steps[0].value!=.Some(projected.clone()){return .Err(.Binding)}
+  if q.steps[1].kind!=1||q.steps[1].key!=legacy_key()||q.steps[1].value.is_some(){return .Err(.Binding)}
+  if q.steps[2].kind!=2||q.steps[2].key.len()!=0||q.steps[2].value!=.Some(projected.clone()){return .Err(.Binding)}
+  remove.push(kaspa.persist.Row{key:legacy_key(),value:raw.clone()})
+  add.push(kaspa.persist.Row{key:live_key(),value:projected.clone()})
+ }else{
+  if q.reads!=[live_key()]||q.steps.len()!=1||q.steps[0].kind!=2||q.steps[0].key.len()!=0||q.steps[0].value!=.Some(projected.clone()){return .Err(.Binding)}
+ }
+ let batch=kaspa.persist.Batch{remove:move remove,add:move add}
+ let target=if legacy{let .Ok(t)=kaspa.persist.stage(s,kaspa.persist.revision(s),batch) else{return .Err(.Bounds)};t.clone()}else{s.clone()}
+ let after=generation(target);let b=cp(b"KBSGLVF1");b.push(if legacy{0u8}else{1u8});b.push_bytes(before);b.push_bytes(after);b.push_bytes(raw_sha);b.push_bytes(new_sha)
+ .Ok(FixturePlan{report:FixtureReview{before:cp(before),after:move after,pin:sha(b),from_revision:kaspa.persist.revision(s),to_revision:kaspa.persist.revision(target),origin:q.origin,raw_sha:move raw_sha,projected_sha:move new_sha,physical_ops:if legacy{2}else{0}},batch:move batch,after_image:move target})
+}
+pub fn fixture_plan_disk(dir:str,before:[u8])->Result<FixtureReview,FixtureError> needs {std.sys.Fs}{
+ fixture_root(dir)?
+ let ff=files(dir);if ff is .Err(e){return .Err(fixture_error(e))};let .Ok(f)=ff else{return .Err(.Path)}
+ let rr=bound(f,before,0);if rr is .Err(e){return .Err(fixture_error(e))};let .Ok(r)=rr else{return .Err(.Corrupt)}
+ let p=fixture_prepare(r.current.snapshot,before)?
+ let aa=bound(f,before,0);if aa is .Err(e){return .Err(fixture_error(e))};let .Ok(again)=aa else{return .Err(.Corrupt)};if again.wal!=r.wal{return .Err(.Stale)}
+ if p.report.physical_ops>0&&r.current.frames>=kaspa.journal.MAX_FRAMES{return .Err(.Bounds)}
+ .Ok(p.report.clone())
+}
+pub fn fixture_apply(dir:str,before:[u8],after:[u8],plan:[u8],fixture_only:bool)->Result<FixtureReview,FixtureError> needs {std.sys.Fs}{
+ if !fixture_only{return .Err(.Binding)}
+ fixture_root(dir)?
+ let ff=files(dir);if ff is .Err(e){return .Err(fixture_error(e))};let .Ok(f)=ff else{return .Err(.Path)}
+ let rr=bound(f,before,0);if rr is .Err(e){return .Err(fixture_error(e))};let .Ok(r)=rr else{return .Err(.Corrupt)}
+ let p=fixture_prepare(r.current.snapshot,before)?;let q=p.report.clone()
+ if q.after!=after||q.pin!=plan{return .Err(.Binding)}
+ let aa=bound(f,before,0);if aa is .Err(e){return .Err(fixture_error(e))};let .Ok(again)=aa else{return .Err(.Corrupt)};if again.wal!=r.wal{return .Err(.Stale)}
+ if q.physical_ops==0{return .Ok(move q)}
+ if r.current.frames>=kaspa.journal.MAX_FRAMES{return .Err(.Bounds)}
+ let .Ok(real)=kaspa.journal.append_commit(f.checkpoint,f.wal,q.from_revision,p.batch) else{return .Err(.Unknown)}
+ if kaspa.persist.encode(real)!=kaspa.persist.encode(p.after_image){return .Err(.Unknown)}
+ let .Ok(reopened)=bound(f,after,q.to_revision) else{return .Err(.Unknown)}
+ if kaspa.persist.encode(reopened.current.snapshot)!=kaspa.persist.encode(real){return .Err(.Unknown)}
+ .Ok(move q)
+}

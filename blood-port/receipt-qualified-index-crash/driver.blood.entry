@@ -1,0 +1,95 @@
+// Fresh process re-verifies the same original fixture. No process-supplied
+// root or selected-path authority. All storage names belong to private cwd.
+namespace kaspa.archiveindex
+fn out(msg:str)->u8 needs {std.sys.Stdio}{
+    try {std.sys.Stdio.write_out(std.bytes.of_str(msg))?;0} catch {std.sys.IoError{..}=>4}
+}
+fn exact(v:View,g:u64,clean:bool)->bool{
+    if v.revision!=g||v.clean!=clean{return false}
+    if g==0{return v.row==220&&v.count==217&&v.root==root220()&&v.hash==id220()&&v.selected_path_digest==path0()}
+    if g==1{return v.row==222&&v.count==224&&v.root==root222()&&v.sequence==seq222()&&v.hash==id222()&&v.selected_path_digest==path1()}
+    if g==2{return v.row==221&&v.count==224&&v.root==root222()&&v.sequence==seq222()&&v.hash==id221()&&v.selected_path_digest==path2()}
+    false
+}
+fn same_files(cat:[u8],cp:[u8],wal:[u8])->bool needs {std.sys.Fs}{
+    let .Ok(a)=try std.sys.Fs.read("qualified.idx") else{return false}
+    let .Ok(b)=try std.sys.Fs.read("active.cp") else{return false}
+    let .Ok(c)=try std.sys.Fs.read("active.wal") else{return false}
+    a.view_of()==cat&&b.view_of()==cp&&c.view_of()==wal
+}
+fn run_crash()->u8 needs {std.sys.Fs,std.sys.Env,std.sys.Stdio}{
+    let .Some(mode)=std.sys.Env.arg(0) else{return 2}
+    if std.sys.Env.arg(1).is_some(){return 2}
+    if mode!="start"&&mode!="resume"&&mode!="sibling"&&mode!="roll"&&mode!="finish"&&mode!="verify"{return 2}
+    let .Some(seed)=kaspa.genesis_bootstrap.bootstrap(.Devnet) else{return 3}
+    let .Ok(v)=verify(seed,fixture()) else{return 3}
+    let i=index(v);if index_digest(i)!=cat_digest(){return 3}
+    let .Ok(first)=plan(v,220,222,0) else{return 3}
+    let .Ok(second)=plan(v,222,221,1) else{return 3}
+    if digest(before_image(first))!=image0()||digest(after_image(first))!=image1()||digest(before_image(second))!=image1()||digest(after_image(second))!=image2(){return 3}
+    let cat="qualified.idx";let cp_path="active.cp";let wal="active.wal"
+    if mode=="start"{
+        let .Ok(_)=publish_index(cat,v) else{return 5}
+        let .Ok(a)=initialize(cat,cp_path,wal,v,220) else{return 5}
+        if !exact(a,0,true){return 5}
+        // An armed private fault barrier kills after the second stable
+        // sector of this actual append; successful return would fail lab.
+        let _=commit(cat,cp_path,wal,v,first)
+        return 90
+    }
+    let .Ok(a)=try std.sys.Fs.read(cat) else{return 5}
+    let .Ok(b)=try std.sys.Fs.read(cp_path) else{return 5}
+    let .Ok(c)=try std.sys.Fs.read(wal) else{return 5}
+    if mode=="resume"{
+        let .Ok(old)=reopen(cat,cp_path,wal,v) else{return 6}
+        if !exact(old,0,false)||!(reopen_active(cat,cp_path,wal,v) is .Err(.IncompleteTail)){return 6}
+        if !(commit(cat,cp_path,wal,v,first) is .Err(.IncompleteTail)){return 6}
+        if !(discard_candidate_tail(cat,cp_path,wal,v,second) is .Err(_))||!same_files(a.view_of(),b.view_of(),c.view_of()){return 6}
+        // The caller has explicitly requested recovery of this exact
+        // original intent; driver checks physical tail against its
+        // independently reconstructed full plan BEFORE allowing discard.
+        let frame=planned_frame(first)
+        if c.len()<=kaspa.journal.HEADER_BYTES||c.len()>=kaspa.journal.HEADER_BYTES+frame.len(){return 6}
+        if c.view_of()[kaspa.journal.HEADER_BYTES..c.len()]!=frame[0..c.len()-kaspa.journal.HEADER_BYTES]{
+            if !(discard_candidate_tail(cat,cp_path,wal,v,first) is .Err(.IncompleteTail))||
+               !same_files(a.view_of(),b.view_of(),c.view_of()){return 10}
+            return 6
+        }
+        let .Ok(d)=discard_candidate_tail(cat,cp_path,wal,v,first) else{return 6}
+        if !exact(d,0,true){return 6}
+        let .Ok(done)=commit(cat,cp_path,wal,v,first) else{return 6}
+        if !exact(done,1,true){return 6}
+        let .Ok(w)=try std.sys.Fs.read(wal) else{return 6}
+        if w.len()!=kaspa.journal.HEADER_BYTES+frame.len()||w.view_of()[kaspa.journal.HEADER_BYTES..w.len()]!=frame{return 6}
+        let .Ok(retry)=commit(cat,cp_path,wal,v,first) else{return 6}
+        if !exact(retry,1,true)||!same_files(a.view_of(),b.view_of(),w.view_of()){return 6}
+        if !(discard_candidate_tail(cat,cp_path,wal,v,first) is .Err(.IncompleteTail))||!same_files(a.view_of(),b.view_of(),w.view_of()){return 6}
+        return out("RESUMED_220_TO_222_EXACT\n")
+    }
+    if mode=="sibling"{
+        let .Ok(prior)=reopen_active(cat,cp_path,wal,v) else{return 7}
+        if !exact(prior,1,true){return 7}
+        let _=commit(cat,cp_path,wal,v,second)
+        return 91
+    }
+    if mode=="roll"||mode=="finish"||mode=="verify"{
+        let .Ok(after)=reopen_active(cat,cp_path,wal,v) else{return 8}
+        if !exact(after,2,true){return 8}
+        let .Ok(retry)=commit(cat,cp_path,wal,v,second) else{return 8}
+        if !exact(retry,2,true)||!(commit(cat,cp_path,wal,v,first) is .Err(.Stale))||
+           !(discard_candidate_tail(cat,cp_path,wal,v,second) is .Err(.IncompleteTail))||!same_files(a.view_of(),b.view_of(),c.view_of()){return 8}
+        if mode=="verify"{
+            if digest(b.view_of())!=image2()||c.len()!=kaspa.journal.HEADER_BYTES{return 8}
+            return out("FRESH_221_CHECKPOINT_EXACT\n")
+        }
+        let .Ok(done)=checkpoint(cat,cp_path,wal,v,second) else{return 8}
+        if mode=="roll"{return 92}
+        if !exact(done,2,true){return 8}
+        let .Ok(img)=try std.sys.Fs.read(cp_path) else{return 8}
+        let .Ok(w)=try std.sys.Fs.read(wal) else{return 8}
+        if digest(img.view_of())!=image2()||w.len()!=kaspa.journal.HEADER_BYTES{return 8}
+        return out("FINISHED_221_ROLLOVER_EXACT\n")
+    }
+    2
+}
+pub fn main()->u8{provide {std.sys.Host}{run_crash()}}

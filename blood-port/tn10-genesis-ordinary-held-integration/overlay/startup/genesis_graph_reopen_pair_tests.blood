@@ -1,0 +1,92 @@
+namespace kaspa.tn10_node_startup
+// UNRUN source-only tests. Existing exact startup fixtures and loopback
+// genesis capture, no ordinary headers/authority or network.
+test "native graph Running pair reopens its same actual path and full raw epoch"{
+ provide {std.sys.Host}{
+  let d=std.test.TempDir.new()?
+  defer std.test.TempDir.close_quiet(move d)
+  let .Some(p)=paths_for_prefix(d.join("graph-pair-a")?) else{assert false;return}
+  let .Some(q)=paths_for_prefix(d.join("graph-pair-b")?) else{assert false;return}
+  let .Some(c)=config() else{assert false;return}
+  let .Some(ss)=sources() else{assert false;return}
+  let .Ok(h)=initialize_genesis_graph_lab(p,c,ss) else{assert false;return}
+  let .Ok(other)=initialize_genesis_graph_lab(q,c,ss) else{assert false;return}
+  let raw=graph_test_read(p.lifecycle,GRAPH_MARKER_MAX);let otherraw=graph_test_read(q.lifecycle,GRAPH_MARKER_MAX)
+  let local=graph_test_read(p.genesis,32768);let otherlocal=graph_test_read(q.genesis,32768)
+  // Exactly identical wrapper/content bytes are deliberately present at
+  // a DIFFERENT legitimate owner/path. A caller cannot substitute q for p.
+  assert raw==otherraw&&local==otherlocal
+  let .Ok(pair)=reopen_graph_running_pair(h,ss) else{assert false;return}
+  let (l,r)=graph_reopen_pair_views(pair)
+  let .Ok(lr)=readiness(l) else{assert false;return}
+  let .Ok(rr)=readiness(r) else{assert false;return}
+  assert pair.epoch==1&&pair.wrapper_digest==sha(raw)&&pair.wrapper_digest==expected_graph_lifecycle_pins()[0]
+  assert lr.epoch==rr.epoch&&lr.epoch==1&&lr.origin==.Fresh&&rr.origin==.ReadOnly&&!lr.clean_shutdown&&!rr.clean_shutdown
+  assert startup_digest(l)==startup_digest(r)&&startup_digest(l)==expected_markers()[0]&&startup_digest(l)!=pair.wrapper_digest
+  assert !lr.synced&&!rr.synced&&!lr.current_admission_allowed&&!rr.current_admission_allowed
+  assert graph_local_status(pair.live,pair.live.image.genesis)==.KnownConfiguredGenesisBodyOnly&&graph_local_status(pair.disk,pair.disk.image.genesis)==.KnownConfiguredGenesisBodyOnly
+  assert graph_local_status(pair.live,pair.live.image.origin)==.Missing&&graph_local_status(pair.disk,pair.disk.image.origin)==.Missing
+  assert graph_test_read(p.lifecycle,GRAPH_MARKER_MAX)==raw&&graph_test_read(q.lifecycle,GRAPH_MARKER_MAX)==otherraw
+  // Mutate only A's canonical graph bytes, retaining identical embedded V1
+  // marker digest and a valid recomputed outer checksum. All six source51
+  // tamper controls must be rejected against the actual owned full wrapper,
+  // before a second View is returned; B's valid copy cannot save A.
+  for off in graph_tamper_offsets(){
+   let edited=raw.clone();edited[12+MARKER_LEN+off]^=1;let changed=graph_test_rechecksum(edited)
+   let .Some(dec)=graph_unwrap(changed) else{assert false;return}
+   assert sha(bytes(dec.base))==startup_digest(l)
+   std.sys.Fs.write(p.lifecycle,changed)?
+   assert reopen_graph_running_pair(h,ss) is .Err(.Stale)&&reopen_graph_running_pair(other,ss) is .Ok(_)
+   assert graph_test_read(p.lifecycle,GRAPH_MARKER_MAX)==changed&&graph_test_read(q.lifecycle,GRAPH_MARKER_MAX)==otherraw&&graph_test_read(p.genesis,32768)==local
+   std.sys.Fs.write(p.lifecycle,raw)?
+  }
+  // Replacing A's wrapper with the exact valid nested legacy V1 marker
+  // may not route it through the V1 decoder or project a view pair.
+  let v1=cp(raw[12..12+MARKER_LEN]);assert parse(v1).is_some()
+  std.sys.Fs.write(p.lifecycle,v1)?
+  assert reopen_graph_running_pair(h,ss) is .Err(.Stale)&&reopen_graph_running_pair(other,ss) is .Ok(_)
+  assert graph_test_read(p.lifecycle,GRAPH_MARKER_MAX)==v1
+  std.sys.Fs.write(p.lifecycle,raw)?
+  // Same exact wrapper but actual checkpoint edited: owner-specific
+  // reopen must reject, not accept old live View or detached status.
+  let bad=local.clone();bad[8]^=1;std.sys.Fs.write(p.genesis,bad)?
+  assert reopen_graph_running_pair(h,ss) is .Err(.Genesis)&&reopen_graph_running_pair(other,ss) is .Ok(_)
+  assert graph_test_read(p.lifecycle,GRAPH_MARKER_MAX)==raw&&graph_test_read(p.genesis,32768)==bad
+  std.sys.Fs.write(p.genesis,local)?
+  assert reopen_graph_running_pair(h,ss) is .Ok(_)
+  // Deliberately simulate prior process stopped, not a real crash or lock.
+  assert startup_genesis_graph_lab(p,c,ss,false) is .Err(.RecoveryRequired)
+  let .Ok(h2)=startup_genesis_graph_lab(p,c,ss,true) else{assert false;return}
+  let .Ok(pair2)=reopen_graph_running_pair(h2,ss) else{assert false;return}
+  let (a,b)=graph_reopen_pair_views(pair2)
+  let .Ok(v)=readiness(a) else{assert false;return}
+  let .Ok(w)=readiness(b) else{assert false;return}
+  assert pair2.epoch==2&&v.epoch==2&&w.epoch==2&&v.origin==.UncleanRestart&&w.origin==.ReadOnly&&pair2.wrapper_digest==expected_graph_lifecycle_pins()[2]
+  assert reopen_graph_running_pair(h,ss) is .Err(.Stale)
+  let .Ok(cl)=shutdown_genesis_graph_lab(h2,ss) else{assert false;return}
+  assert genesis_graph_report(cl).clean&&reopen_graph_running_pair(h2,ss) is .Err(.Stale)
+  assert graph_test_read(q.lifecycle,GRAPH_MARKER_MAX)==otherraw&&graph_test_read(q.genesis,32768)==otherlocal
+  let .Ok(_)=shutdown_genesis_graph_lab(other,ss) else{assert false;return}
+ }
+}
+test "native graph Running pair refuses candidate owner without modifying either generation"{
+ provide {std.sys.Host}{
+  let d=std.test.TempDir.new()?
+  defer std.test.TempDir.close_quiet(move d)
+  let .Some(p)=paths_for_prefix(d.join("graph-pair-candidate")?) else{assert false;return}
+  let .Some(c)=config() else{assert false;return}
+  let .Some(ss)=sources() else{assert false;return}
+  let .Ok(h)=initialize_genesis_graph_lab(p,c,ss) else{assert false;return}
+  let raw=graph_test_read(p.lifecycle,GRAPH_MARKER_MAX);let genesis=graph_test_read(p.genesis,32768)
+  assert reopen_graph_running_pair(h,ss) is .Ok(_)
+  let .Some(plan)=initial(ss[0]) else{assert false;return}
+  let .Ok(active)=kaspa.tn10_sync_progress.initialize(p.sync,p.catalog,plan) else{assert false;return}
+  let id=kaspa.tn10_sync_progress.generation_digest(active);let catalog=kaspa.tn10_sync_progress.catalog_digest(active)
+  // Actual owned wrapper has not changed: refusal must come from fresh
+  // owner observe/graph_load instead of trusting its old live snapshot.
+  assert graph_test_read(p.lifecycle,GRAPH_MARKER_MAX)==raw&&reopen_graph_running_pair(h,ss) is .Err(.Binding)
+  let .Ok(still)=kaspa.tn10_sync_progress.reopen(p.sync,p.catalog,ss) else{assert false;return}
+  assert kaspa.tn10_sync_progress.generation_digest(still)==id&&kaspa.tn10_sync_progress.catalog_digest(still)==catalog
+  assert graph_test_read(p.lifecycle,GRAPH_MARKER_MAX)==raw&&graph_test_read(p.genesis,32768)==genesis
+ }
+}

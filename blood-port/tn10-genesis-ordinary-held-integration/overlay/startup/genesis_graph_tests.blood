@@ -1,0 +1,119 @@
+namespace kaspa.tn10_node_startup
+// New groups all UNRUN. Use existing exact fixture functions from the
+// original startup test stage. No synthetic current header or status.
+fn graph_test_read(path:str,limit:u64)->Vec<u8> needs {std.sys.Fs}{
+ let .Ok(data)=read(path,limit) else{assert false;return []};move data
+}
+fn graph_test_rechecksum(a:[u8])->Vec<u8>{
+ let b=cp(a[0..a.len()-32]);let h=sha(b);put(mut b,h);move b
+}
+test "vm genesis graph source-derived maximal first insertion and canonical wrapper"{
+ let .Some(c)=config() else{assert false;return}
+ let .Some(g)=kaspa.checkpoint.bootstrap(actual_capture()) else{assert false;return}
+ let .Ok(i)=graph_image(c,g) else{assert false;return}
+ assert i.raw.len()==expected_graph_payload_bytes()&&sha(i.raw)==expected_graph_pin()
+ assert i.origin==Vec.filled(32,254u8)&&i.origin_end==std.u64.MAX-1&&i.genesis_end==(1u64<<63)
+ assert i.header_pin==expected_graph_header_pin()&&i.body_pin==expected_graph_body_pin()&&i.checkpoint==image_pin()
+ let .Some(m)=marker(c,1,false,.None) else{assert false;return}
+ let legacy=bytes(m);assert legacy.len()==MARKER_LEN&&sha(legacy)==expected_markers()[0]&&graph_unwrap(legacy).is_none()
+ let .Some(raw)=graph_wrap(m,i) else{assert false;return}
+ assert raw.len()==expected_graph_wrapper_bytes()&&sha(raw)==expected_graph_lifecycle_pins()[0]&&parse(raw).is_none()
+ let .Some(d)=graph_unwrap(raw) else{assert false;return}
+ assert bytes(d.base)==legacy&&d.payload==i.raw
+ let bad=raw.clone();bad[12+MARKER_LEN]^=1
+ assert graph_unwrap(bad).is_none()
+ // Checksum alone cannot attest a graph. This structurally decodes but
+ // is not the canonical actual configured-genesis image required by load.
+ let rehashed=graph_test_rechecksum(bad)
+ let .Some(w)=graph_unwrap(rehashed) else{assert false;return}
+ assert w.payload!=i.raw
+ let trailing=raw.clone();trailing.push(0u8);assert graph_unwrap(trailing).is_none()
+}
+test "native same lifecycle configured genesis graph read restart and refusal"{
+ provide {std.sys.Host}{
+  let d=std.test.TempDir.new()?
+  defer std.test.TempDir.close_quiet(move d)
+  let .Some(p)=paths_for_prefix(d.join("graph-lab")?) else{assert false;return}
+  let .Some(c)=config() else{assert false;return}
+  let .Some(ss)=sources() else{assert false;return}
+  assert read_genesis_graph_lab(p,c,ss) is .Err(.Missing)
+  let .Ok(h)=initialize_genesis_graph_lab(p,c,ss) else{assert false;return}
+  let first=graph_running_snapshot(h);let r=genesis_graph_report(first)
+  assert r.epoch==1&&!r.clean&&r.graph_lifecycle_digest==expected_graph_lifecycle_pins()[0]&&r.legacy_marker_digest==expected_markers()[0]
+  assert r.graph_digest==expected_graph_pin()&&r.graph_payload_bytes==expected_graph_payload_bytes()&&r.checkpoint_pin==image_pin()
+  assert r.graph_rows==2&&r.known_local_status_rows==1&&!r.origin_status_present&&r.genesis_body_known&&r.local_graph_lab_only
+  assert !r.original_physical_parity&&!r.current_admission_allowed&&!r.current_authority&&r.selected_tip==r.genesis&&r.selected_work==Vec.filled(24,0u8)
+  let raw=graph_test_read(p.lifecycle,GRAPH_MARKER_MAX);let rawg=graph_test_read(p.genesis,32768)
+  assert raw.len()==expected_graph_wrapper_bytes()&&sha(raw)==r.graph_lifecycle_digest&&sha(rawg)==r.checkpoint_pin
+  let .Ok(audit)=read_genesis_graph_lab(p,c,ss) else{assert false;return}
+  assert genesis_graph_report(audit).graph_lifecycle_digest==r.graph_lifecycle_digest&&graph_test_read(p.lifecycle,GRAPH_MARKER_MAX) ==raw
+  assert graph_local_status(audit,r.genesis)==.KnownConfiguredGenesisBodyOnly&&graph_local_status(audit,r.origin)==.Missing&&graph_local_status(audit,zero())==.Missing&&graph_local_status(audit,[0u8;31])==.Missing
+  // Legacy path cannot silently consume this new wrapper or clobber it;
+  // explicit fresh init and graph-to-V1 downgrade both refuse.
+  assert read_only(p,c,ss) is .Err(_)&&startup(p,c,ss) is .Err(_)&&initialize(p,c,ss) is .Err(.Existing)
+  assert initialize_genesis_graph_lab(p,c,ss) is .Err(.Existing)
+  assert graph_test_read(p.lifecycle,GRAPH_MARKER_MAX) ==raw
+  let .Ok(cl)=shutdown_genesis_graph_lab(h,ss) else{assert false;return}
+  let c1=genesis_graph_report(cl);assert c1.epoch==1&&c1.clean&&c1.graph_lifecycle_digest==expected_graph_lifecycle_pins()[1]&&c1.graph_digest==expected_graph_pin()
+  assert shutdown_genesis_graph_lab(h,ss) is .Err(.Stale)
+  let .Ok(h2)=startup_genesis_graph_lab(p,c,ss,false) else{assert false;return}
+  let s2=graph_running_snapshot(h2);let .Ok(v2)=readiness(graph_startup_view(s2)) else{assert false;return}
+  assert v2.origin==.CleanRestart&&v2.epoch==2&&!v2.clean_shutdown&&v2.phase==.GenesisOnly&&!v2.synced&&!v2.current_active_utxo&&!v2.current_admission_allowed
+  assert genesis_graph_report(s2).graph_lifecycle_digest==expected_graph_lifecycle_pins()[2]
+  // Deliberate prior-open marker simulation (no actual SIGKILL claimed).
+  // Existing serialized single-writer contract: prior simulated stopped.
+  let prior_open=graph_test_read(p.lifecycle,GRAPH_MARKER_MAX)
+  assert startup_genesis_graph_lab(p,c,ss,false) is .Err(.RecoveryRequired)&&graph_test_read(p.lifecycle,GRAPH_MARKER_MAX)==prior_open
+  let .Ok(h3)=startup_genesis_graph_lab(p,c,ss,true) else{assert false;return}
+  let s3=graph_running_snapshot(h3);let .Ok(v3)=readiness(graph_startup_view(s3)) else{assert false;return}
+  assert v3.origin==.UncleanRestart&&v3.epoch==3&&!v3.current_admission_allowed
+  assert genesis_graph_report(s3).graph_lifecycle_digest==expected_graph_lifecycle_pins()[4]
+  assert shutdown_genesis_graph_lab(h2,ss) is .Err(.Stale)
+  let live=graph_test_read(p.lifecycle,GRAPH_MARKER_MAX)
+  // Six distinct self-checksummed modifications: payload magic, checkpoint
+  // binding, unexpected ORIGIN status, missing genesis status, HST hash,
+  // and HST work. Each must refuse through the actual graph reopen.
+  for offset in graph_tamper_offsets(){
+   let corrupt=live.clone();corrupt[12+MARKER_LEN+offset]^=1;let selfhashed=graph_test_rechecksum(corrupt)
+   std.sys.Fs.write(p.lifecycle,selfhashed)?
+   assert read_genesis_graph_lab(p,c,ss) is .Err(.Binding)&&startup_genesis_graph_lab(p,c,ss,false) is .Err(.Binding)
+   assert graph_test_read(p.lifecycle,GRAPH_MARKER_MAX)==selfhashed&&graph_test_read(p.genesis,32768)==rawg
+   std.sys.Fs.write(p.lifecycle,live)?
+  }
+  let wronggen=rawg.clone();wronggen[8]^=1;std.sys.Fs.write(p.genesis,wronggen)?
+  assert read_genesis_graph_lab(p,c,ss) is .Err(.Genesis)&&startup_genesis_graph_lab(p,c,ss,false) is .Err(.Genesis)
+  assert graph_test_read(p.lifecycle,GRAPH_MARKER_MAX) ==live&&graph_test_read(p.genesis,32768) ==wronggen
+  std.sys.Fs.write(p.genesis,rawg)?
+  let .Ok(cl3)=shutdown_genesis_graph_lab(h3,ss) else{assert false;return}
+  assert genesis_graph_report(cl3).graph_lifecycle_digest==expected_graph_lifecycle_pins()[5]
+  assert graph_test_read(p.genesis,32768)==rawg
+ }
+}
+test "native genesis graph rejects legacy incomplete and candidate generations"{
+ provide {std.sys.Host}{
+  let d=std.test.TempDir.new()?
+  defer std.test.TempDir.close_quiet(move d)
+  let .Some(c)=config() else{assert false;return}
+  let .Some(ss)=sources() else{assert false;return}
+  let .Some(legacy)=paths_for_prefix(d.join("legacy")?) else{assert false;return}
+  let .Ok(h)=initialize(legacy,c,ss) else{assert false;return}
+  let .Ok(_)=shutdown(h,ss) else{assert false;return}
+  let old=graph_test_read(legacy.lifecycle,MARKER_LEN)
+  assert read_genesis_graph_lab(legacy,c,ss) is .Err(.Corrupt)&&startup_genesis_graph_lab(legacy,c,ss,false) is .Err(.Corrupt)&&initialize_genesis_graph_lab(legacy,c,ss) is .Err(.Existing)
+  assert graph_test_read(legacy.lifecycle,MARKER_LEN) ==old
+  let .Some(partial)=paths_for_prefix(d.join("partial")?) else{assert false;return}
+  let .Ok(_)=kaspa.checkpoint.create(partial.genesis,c.capture) else{assert false;return}
+  let base=graph_test_read(partial.genesis,32768)
+  assert initialize_genesis_graph_lab(partial,c,ss) is .Err(.Existing)&&read_genesis_graph_lab(partial,c,ss) is .Err(.Missing)
+  assert graph_test_read(partial.genesis,32768) ==base&&(exists(partial.lifecycle) is .Ok(false))
+  let .Some(withcandidate)=paths_for_prefix(d.join("candidate")?) else{assert false;return}
+  let .Ok(th)=initialize_genesis_graph_lab(withcandidate,c,ss) else{assert false;return}
+  let before=graph_test_read(withcandidate.lifecycle,GRAPH_MARKER_MAX)
+  let .Some(plan)=initial(ss[0]) else{assert false;return}
+  let .Ok(active)=kaspa.tn10_sync_progress.initialize(withcandidate.sync,withcandidate.catalog,plan) else{assert false;return}
+  let digest=kaspa.tn10_sync_progress.generation_digest(active)
+  assert read_genesis_graph_lab(withcandidate,c,ss) is .Err(.Binding)&&startup_genesis_graph_lab(withcandidate,c,ss,true) is .Err(.Binding)&&shutdown_genesis_graph_lab(th,ss) is .Err(.Binding)
+  let .Ok(still)=kaspa.tn10_sync_progress.reopen(withcandidate.sync,withcandidate.catalog,ss) else{assert false;return}
+  assert kaspa.tn10_sync_progress.generation_digest(still)==digest&&graph_test_read(withcandidate.lifecycle,GRAPH_MARKER_MAX) ==before
+ }
+}

@@ -20,7 +20,7 @@ fn filled(n: u64, byte: u8) -> Vec<u8> {
     return out
 }
 
-fn one_input(commit: u64) -> TypedInput {
+fn one_input(commit: ComputeCommit) -> TypedInput {
     let script: Vec<u8> = []
     script.push(0xabu8)
     return TypedInput { id: filled(32, 0x11u8), index: 1, script: move script, sequence: 2, commit: commit }
@@ -40,15 +40,26 @@ fn bare(version: u16, move inputs: Vec<TypedInput>, move outputs: Vec<TypedOutpu
     }
 }
 
+fn one_output(value: u64, move covenant: Option<BoundCovenant>) -> TypedOutput {
+    return TypedOutput { value: value, version: 0, script: zeros(0), covenant: move covenant }
+}
+
 test "gates stay closed" {
     assert current_adoption_allowed() == false
     assert live_sync_enabled() == false
+    assert MAX_INPUTS == 1000
+    assert MAX_OUTPUTS == 1000
+    assert MAX_INPUT_SCRIPT == 250000
+    assert MAX_OUTPUT_SCRIPT == 10000
+    assert MAX_PAYLOAD == 250000
+    assert MAX_VARIABLE_BYTES == 250000
 }
 
 test "empty typed counts roundtrip" {
     let inputs: Vec<TypedInput> = []
     let outputs: Vec<TypedOutput> = []
-    let .Some(encoded) = typed_transaction_bytes(bare(0, move inputs, move outputs)) else { assert false; return }
+    let tx = bare(0, move inputs, move outputs)
+    let .Some(encoded) = typed_transaction_bytes(tx) else { assert false; return }
     assert encoded.len() == 90
     assert encoded[0] == 0 && encoded[1] == 0
     assert encoded[2] == 0 && encoded[3] == 0 && encoded[4] == 0 && encoded[5] == 0
@@ -61,6 +72,7 @@ test "empty typed counts roundtrip" {
     assert back.lock_time == 8
     assert back.subnetwork.len() == 20
     assert back.cached_id.len() == 32
+    assert canonical_transaction(back) is .Ok(_)
     let again_inputs: Vec<TypedInput> = []
     let again_outputs: Vec<TypedOutput> = []
     let .Some(again) = typed_transaction_bytes(bare(0, move again_inputs, move again_outputs)) else { assert false; return }
@@ -69,8 +81,8 @@ test "empty typed counts roundtrip" {
 
 test "typed input count and version zero commit" {
     let inputs: Vec<TypedInput> = []
-    inputs.push(one_input(3))
-    inputs.push(one_input(4))
+    inputs.push(one_input(.Count(3)))
+    inputs.push(one_input(.Count(4)))
     let outputs: Vec<TypedOutput> = []
     let .Some(encoded) = typed_transaction_bytes(bare(0, move inputs, move outputs)) else { assert false; return }
     assert encoded[2] == 2 && encoded[3] == 0 && encoded[4] == 0 && encoded[5] == 0
@@ -81,16 +93,17 @@ test "typed input count and version zero commit" {
     assert back.inputs[0].script.len() == 1
     assert back.inputs[0].script[0] == 0xab
     assert back.inputs[0].sequence == 2
-    assert back.inputs[0].commit == 3
-    assert back.inputs[1].commit == 4
+    assert back.inputs[0].commit is .Count(3)
+    assert back.inputs[1].commit is .Count(4)
     assert back.inputs[0].id.len() == 32
+    assert canonical_transaction(back) is .Ok(_)
     let .Some(again) = typed_transaction_bytes(bare(0, move back.inputs, move back.outputs)) else { assert false; return }
     assert again == encoded
 }
 
 test "version one budget commit roundtrip" {
     let inputs: Vec<TypedInput> = []
-    inputs.push(one_input(256))
+    inputs.push(one_input(.Budget(256)))
     let outputs: Vec<TypedOutput> = []
     let .Some(encoded) = typed_transaction_bytes(bare(1, move inputs, move outputs)) else { assert false; return }
     assert encoded[0] == 1 && encoded[1] == 0
@@ -99,33 +112,85 @@ test "version one budget commit roundtrip" {
     let .Some(back) = typed_transaction_from_bytes(encoded) else { assert false; return }
     assert back.version == 1
     assert back.inputs.len() == 1
-    assert back.inputs[0].commit == 256
+    assert back.inputs[0].commit is .Budget(256)
+    assert canonical_transaction(back) is .Ok(_)
 }
 
-test "covenant output roundtrip" {
+test "rust version zero budget bytes" {
     let inputs: Vec<TypedInput> = []
-    let script: Vec<u8> = []
+    inputs.push(one_input(.Budget(256)))
     let outputs: Vec<TypedOutput> = []
-    outputs.push(TypedOutput {
-        value: 6,
-        version: 0,
-        script: move script,
-        has_covenant: true,
-        covenant_index: 4,
-        covenant_id: filled(32, 0x22u8)
-    })
+    let pinned = rust_v0_budget_bytes()
     let .Some(encoded) = typed_transaction_bytes(bare(0, move inputs, move outputs)) else { assert false; return }
+    assert encoded == pinned
+    assert encoded[0] == 0 && encoded[55] == 1 && encoded[56] == 0 && encoded[57] == 1
+    let .Some(back) = typed_transaction_from_bytes(pinned) else { assert false; return }
+    assert back.version == 0
+    assert back.inputs[0].commit is .Budget(256)
+    assert canonical_transaction(back) is .Err(.BudgetOnEarlyVersion(0, 256))
+    let .Some(again) = typed_transaction_bytes(back) else { assert false; return }
+    assert again == pinned
+}
+
+test "rust version one count bytes" {
+    let inputs: Vec<TypedInput> = []
+    inputs.push(one_input(.Count(3)))
+    let outputs: Vec<TypedOutput> = []
+    let pinned = rust_v1_count_bytes()
+    let .Some(encoded) = typed_transaction_bytes(bare(1, move inputs, move outputs)) else { assert false; return }
+    assert encoded == pinned
+    assert encoded[0] == 1 && encoded[55] == 0 && encoded[56] == 3
+    let .Some(back) = typed_transaction_from_bytes(pinned) else { assert false; return }
+    assert back.version == 1
+    assert back.inputs[0].commit is .Count(3)
+    assert canonical_transaction(back) is .Err(.CountOnLaterVersion(0, 3))
+    let .Some(again) = typed_transaction_bytes(back) else { assert false; return }
+    assert again == pinned
+}
+
+test "covenant branches" {
+    let inputs: Vec<TypedInput> = []
+    let outputs: Vec<TypedOutput> = []
+    outputs.push(one_output(6, move .Some(BoundCovenant { index: 4, id: filled(32, 0x22u8) })))
+    let pinned = rust_covenant_some_v0_bytes()
+    let .Some(encoded) = typed_transaction_bytes(bare(0, move inputs, move outputs)) else { assert false; return }
+    assert encoded == pinned
     assert encoded[6] == 1
     assert encoded[24] == 1
     assert encoded[25] == 4 && encoded[26] == 0
     assert encoded[27] == 0x22
-    let .Some(back) = typed_transaction_from_bytes(encoded) else { assert false; return }
+    let .Some(back) = typed_transaction_from_bytes(pinned) else { assert false; return }
     assert back.outputs.len() == 1
     assert back.outputs[0].value == 6
-    assert back.outputs[0].has_covenant == true
-    assert back.outputs[0].covenant_index == 4
-    assert back.outputs[0].covenant_id.len() == 32
-    assert back.outputs[0].covenant_id[0] == 0x22
+    assert back.outputs[0].covenant is .Some(_)
+    assert canonical_transaction(back) is .Err(.CovenantOnEarlyVersion(0))
+    let absent_inputs: Vec<TypedInput> = []
+    let absent_outputs: Vec<TypedOutput> = []
+    absent_outputs.push(one_output(6, move .None))
+    let absent_pin = rust_covenant_none_v1_bytes()
+    let .Some(absent) = typed_transaction_bytes(bare(1, move absent_inputs, move absent_outputs)) else { assert false; return }
+    assert absent == absent_pin
+    assert absent[0] == 1 && absent[24] == 0
+    let .Some(plain) = typed_transaction_from_bytes(absent_pin) else { assert false; return }
+    assert plain.outputs[0].covenant is .None
+    assert canonical_transaction(plain) is .Ok(_)
+}
+
+test "unknown version and covenant width" {
+    let inputs: Vec<TypedInput> = []
+    inputs.push(one_input(.Budget(1)))
+    let outputs: Vec<TypedOutput> = []
+    let tx = bare(2, move inputs, move outputs)
+    let .Some(encoded) = typed_transaction_bytes(tx) else { assert false; return }
+    assert encoded[0] == 2 && encoded[55] == 1
+    let .Some(back) = typed_transaction_from_bytes(encoded) else { assert false; return }
+    assert canonical_transaction(back) is .Err(.UnknownVersion(2))
+    let bad_inputs: Vec<TypedInput> = []
+    let bad_outputs: Vec<TypedOutput> = []
+    bad_outputs.push(one_output(6, move .Some(BoundCovenant { index: 1, id: filled(31, 0x22u8) })))
+    let bad = bare(1, move bad_inputs, move bad_outputs)
+    assert typed_transaction_bytes(bad).is_none()
+    assert canonical_transaction(bad) is .Err(.CovenantWidth(0))
 }
 
 test "malformed counts and truncated bytes" {
@@ -137,16 +202,16 @@ test "malformed counts and truncated bytes" {
     }
     assert typed_transaction_from_bytes(tiny).is_none()
     let inputs: Vec<TypedInput> = []
-    inputs.push(one_input(1))
+    inputs.push(one_input(.Count(1)))
     let outputs: Vec<TypedOutput> = []
     let .Some(encoded) = typed_transaction_bytes(bare(0, move inputs, move outputs)) else { assert false; return }
     encoded[2] = 2
     assert typed_transaction_from_bytes(encoded).is_none()
     let inputs2: Vec<TypedInput> = []
-    inputs2.push(one_input(1))
+    inputs2.push(one_input(.Count(1)))
     let outputs2: Vec<TypedOutput> = []
     let .Some(once) = typed_transaction_bytes(bare(0, move inputs2, move outputs2)) else { assert false; return }
-    once[55] = 1
+    once[55] = 2
     assert typed_transaction_from_bytes(once).is_none()
     let inputs3: Vec<TypedInput> = []
     let outputs3: Vec<TypedOutput> = []
@@ -165,20 +230,77 @@ test "malformed counts and truncated bytes" {
     assert typed_transaction_from_bytes(extra).is_none()
 }
 
-test "rejected commit and width" {
-    let inputs: Vec<TypedInput> = []
-    inputs.push(one_input(256))
-    let outputs: Vec<TypedOutput> = []
-    assert typed_transaction_bytes(bare(0, move inputs, move outputs)).is_none()
-    let wide: Vec<TypedInput> = []
-    wide.push(one_input(65536))
-    let wide_outputs: Vec<TypedOutput> = []
-    assert typed_transaction_bytes(bare(1, move wide, move wide_outputs)).is_none()
+test "rejected width" {
     let none_inputs: Vec<TypedInput> = []
     let none_outputs: Vec<TypedOutput> = []
     let tx = bare(0, move none_inputs, move none_outputs)
     tx.subnetwork = zeros(19)
     assert typed_transaction_bytes(tx).is_none()
+    let wide_inputs: Vec<TypedInput> = []
+    wide_inputs.push(TypedInput { id: filled(31, 0x11u8), index: 1, script: zeros(0), sequence: 2, commit: .Count(1) })
+    let wide_outputs: Vec<TypedOutput> = []
+    assert typed_transaction_bytes(bare(0, move wide_inputs, move wide_outputs)).is_none()
+}
+
+test "application caps before copy" {
+    let huge_inputs: Vec<u8> = []
+    let i: u64 = 0
+    while i < 6 {
+        huge_inputs.push(0u8)
+        i = i + 1
+    }
+    huge_inputs[2] = 233
+    huge_inputs[3] = 3
+    assert typed_transaction_from_bytes(huge_inputs).is_none()
+    let max_inputs: Vec<u8> = []
+    let j: u64 = 0
+    while j < 6 {
+        max_inputs.push(0u8)
+        j = j + 1
+    }
+    max_inputs[2] = 255
+    max_inputs[3] = 255
+    max_inputs[4] = 255
+    max_inputs[5] = 255
+    assert typed_transaction_from_bytes(max_inputs).is_none()
+    let wide_script: Vec<u8> = []
+    let k: u64 = 0
+    while k < 46 {
+        wide_script.push(0u8)
+        k = k + 1
+    }
+    wide_script[2] = 1
+    wide_script[42] = 145
+    wide_script[43] = 208
+    wide_script[44] = 3
+    assert typed_transaction_from_bytes(wide_script).is_none()
+    let wide_payload: Vec<u8> = []
+    let p: u64 = 0
+    while p < 50 {
+        wide_payload.push(0u8)
+        p = p + 1
+    }
+    wide_payload[10] = 8
+    wide_payload[46] = 145
+    wide_payload[47] = 208
+    wide_payload[48] = 3
+    assert typed_transaction_from_bytes(wide_payload).is_none()
+    let many: Vec<TypedInput> = []
+    let n: u64 = 0
+    while n < 1001 {
+        many.push(one_input(.Count(1)))
+        n = n + 1
+    }
+    let many_outputs: Vec<TypedOutput> = []
+    let crowded = bare(0, move many, move many_outputs)
+    assert typed_transaction_bytes(crowded).is_none()
+    assert canonical_transaction(crowded) is .Err(.TooManyInputs(1001))
+    let fat_inputs: Vec<TypedInput> = []
+    let fat_outputs: Vec<TypedOutput> = []
+    fat_outputs.push(TypedOutput { value: 1, version: 0, script: zeros(10001), covenant: .None })
+    let fat = bare(1, move fat_inputs, move fat_outputs)
+    assert typed_transaction_bytes(fat).is_none()
+    assert canonical_transaction(fat) is .Err(.OutputScriptTooLarge(0, 10001))
 }
 
 test "upstream v0 reference bytes" {
@@ -190,19 +312,19 @@ test "upstream v0 reference bytes" {
     assert back.outputs.len() == 2
     assert back.inputs[0].index == 4294967290
     assert back.inputs[0].sequence == 2
-    assert back.inputs[0].commit == 3
+    assert back.inputs[0].commit is .Count(3)
     assert back.inputs[0].script.len() == 32
     assert back.inputs[0].script[0] == 0
     assert back.inputs[0].script[31] == 31
     assert back.inputs[1].index == 4294967291
     assert back.inputs[1].sequence == 4
-    assert back.inputs[1].commit == 5
+    assert back.inputs[1].commit is .Count(5)
     assert back.inputs[1].script[0] == 32
     assert back.outputs[0].value == 6
     assert back.outputs[0].version == 0
     assert back.outputs[0].script.len() == 36
     assert back.outputs[0].script[0] == 118
-    assert back.outputs[0].has_covenant == false
+    assert back.outputs[0].covenant is .None
     assert back.outputs[1].value == 7
     assert back.lock_time == 8
     assert back.gas == 9
@@ -214,43 +336,7 @@ test "upstream v0 reference bytes" {
     assert back.subnetwork[0] == 0
     assert back.cached_id.len() == 32
     assert back.cached_id[0] == 50
+    assert canonical_transaction(back) is .Ok(_)
     let .Some(again) = typed_transaction_bytes(back) else { assert false; return }
     assert again == pinned
-}
-
-test "huge count and length overflow" {
-    let huge_inputs: Vec<u8> = []
-    let i: u64 = 0
-    while i < 6 {
-        huge_inputs.push(0u8)
-        i = i + 1
-    }
-    huge_inputs[2] = 255
-    huge_inputs[3] = 255
-    huge_inputs[4] = 255
-    huge_inputs[5] = 255
-    assert typed_transaction_from_bytes(huge_inputs).is_none()
-    let huge_outputs: Vec<u8> = []
-    let j: u64 = 0
-    while j < 10 {
-        huge_outputs.push(0u8)
-        j = j + 1
-    }
-    huge_outputs[6] = 255
-    huge_outputs[7] = 255
-    huge_outputs[8] = 255
-    huge_outputs[9] = 255
-    assert typed_transaction_from_bytes(huge_outputs).is_none()
-    let wide_script: Vec<u8> = []
-    let k: u64 = 0
-    while k < 46 {
-        wide_script.push(0u8)
-        k = k + 1
-    }
-    wide_script[2] = 1
-    wide_script[42] = 255
-    wide_script[43] = 255
-    wide_script[44] = 255
-    wide_script[45] = 255
-    assert typed_transaction_from_bytes(wide_script).is_none()
 }

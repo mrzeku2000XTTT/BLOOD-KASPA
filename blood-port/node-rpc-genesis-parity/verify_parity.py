@@ -98,7 +98,8 @@ def stage(root,l,dv,cp,base):
  deps:[Dep {name:"kaspa_peer_block_delivery_driver"},Dep {name:"kaspa_peer_sync_checkpoint"},
        Dep {name:"kaspa_peer_message_stream"},Dep {name:"kaspa_peer_block_body_transport"},
        Dep {name:"kaspa_block_admission_queue"},Dep {name:"kaspa_genesis_bootstrap"},
-       Dep {name:"kaspa_header_parser"},Dep {name:"blood_kaspa_tx_hash_lab"}]
+       Dep {name:"kaspa_header_parser"},Dep {name:"blood_kaspa_tx_hash_lab"},
+       Dep {name:"kaspa_coinbase_reward"}]
 }
 ''')
     assert (previous/"protocol.blood").read_bytes()==(LAB/"app/protocol.blood").read_bytes()

@@ -1,0 +1,163 @@
+--- a/on-demand-wire/wire.blood
++++ b/on-demand-wire/wire.blood
+@@ -10,10 +10,25 @@
+ priv fn network()->Vec<u8>{cp(b"kaspa-devnet-bound-archive-reader-lab")}
+ priv fn agent(server:bool)->Vec<u8>{if server{cp(b"/BloodBoundArchiveReader:0.0.22/")}else{cp(b"/BloodIndependentArchiveRequester:0.0.22/")}}
+ priv fn id(server:bool)->Vec<u8>{Vec.filled(16,if server{232u8}else{17u8})}
+-pub fn version_for(server:bool,wall:i64,p:u32)->Option<Vec<u8>>{if p!=10&&p!=11{return .None};kaspa.peerhandshake.encode_version(kaspa.peerhandshake.VersionInfo{protocol_version:p,services:0,timestamp_bits:std.i64.cast_unsigned(wall),address:.None,peer_id:id(server),user_agent:agent(server),disable_relay_tx:true,subnetwork_id:.None,network:network()})}
++priv fn reader_identity(x:[u8])->bool{x==Vec.filled(16,17u8)||x==Vec.filled(16,18u8)}
++priv fn version_with_id(server:bool,wall:i64,p:u32,identity:Vec<u8>)->Option<Vec<u8>>{if p!=10&&p!=11{return .None};if server{if identity!=id(true){return .None}}else{if !reader_identity(identity){return .None}};kaspa.peerhandshake.encode_version(kaspa.peerhandshake.VersionInfo{protocol_version:p,services:0,timestamp_bits:std.i64.cast_unsigned(wall),address:.None,peer_id:identity.clone(),user_agent:agent(server),disable_relay_tx:true,subnetwork_id:.None,network:network()})}
++pub fn version_for(server:bool,wall:i64,p:u32)->Option<Vec<u8>>{version_with_id(server,wall,p,id(server))}
++// Only the second finite synthetic lab reader may be configured here.
++pub fn version_for_reader(wall:i64,p:u32,reader:u8)->Option<Vec<u8>>{if reader!=17&&reader!=18{return .None};version_with_id(false,wall,p,Vec.filled(16,reader))}
+ pub fn version(server:bool,wall:i64)->Option<Vec<u8>>{version_for(server,wall,11)}
+-pub fn gate_for(v:kaspa.peerhandshake.VersionInfo,server:bool,p:u32)->bool{(p==10||p==11)&&v.protocol_version==p&&v.services==0&&v.address.is_none()&&v.subnetwork_id.is_none()&&v.disable_relay_tx&&v.peer_id==id(server)&&v.user_agent==agent(server)&&v.network==network()}
++pub fn gate_for(v:kaspa.peerhandshake.VersionInfo,server:bool,p:u32)->bool{
++ if (p!=10&&p!=11)||v.protocol_version!=p||v.services!=0||v.address.is_some()||v.subnetwork_id.is_some()||!v.disable_relay_tx||v.user_agent!=agent(server)||v.network!=network(){return false}
++ if server{v.peer_id==id(true)}else{reader_identity(v.peer_id)}
++}
+ pub fn gate(v:kaspa.peerhandshake.VersionInfo,server:bool)->bool{gate_for(v,server,11)}
++// Pure receipt gate: select from a single actual received Version; never from
++// a connection index. The caller owns one independent value per stream.
++pub fn received_reader_protocol(prior:Option<u32>,v:kaspa.peerhandshake.VersionInfo)->Option<u32>{
++ if prior.is_some(){return .None}
++ let p=v.protocol_version
++ if !gate_for(v,false,p){return .None}
++ .Some(p)
++}
+ pub fn ping(pong:bool,n:u64)->Vec<u8>{kaspa.p2pcodec.encode_keepalive(kaspa.p2pcodec.Keepalive{pong:pong,nonce:n})}
+ pub fn encode(f:u32,request:u32,response:u32,payload:[u8])->Option<Vec<u8>>{kaspa.peerstream.encode_envelope(kaspa.peerstream.Envelope{payload_field:f,request_id:request,response_id:response,payload:cp(payload)},LIMIT)}
+ pub fn decode(raw:[u8])->Option<kaspa.peerstream.Envelope>{kaspa.peerstream.decode_envelope(raw,LIMIT)}
+--- a/smt-live-client/peer_service.blood
++++ b/smt-live-client/peer_service.blood
+@@ -1,10 +1,11 @@
+ namespace kaspa.archive_live_smt_client
+-priv const ONDEMAND_CONNECTIONS:u64=6
+-priv struct OnDemandHandler{view:kaspa.archive_complete.ArchivePeerView,session:kaspa.archive_complete.ArchiveReadSession,wall:i64,protocol:u32,mode:u64=0,tampered:bool=false,started:bool=false,version_seen:bool=false,ack_seen:bool=false,ready_sent:bool=false,ready:bool=false,pong:bool=false,rejected:bool=false,requests:Vec<Vec<u8>>=[],responses:Vec<Vec<u8>>=[]}
++priv const ONDEMAND_CONNECTIONS:u64=13
++priv const ONDEMAND_ACTIVE:u64=2
++priv struct OnDemandHandler{view:kaspa.archive_complete.ArchivePeerView,session:kaspa.archive_complete.ArchiveReadSession,wall:i64,protocol:Option<u32>=.None,reader:Option<u8>=.None,started:bool=false,ack_seen:bool=false,ready_sent:bool=false,ready:bool=false,pong:bool=false,rejected:bool=false,requests:Vec<Vec<u8>>=[],responses:Vec<Vec<u8>>=[]}
+ impl grpc.ServerHandler for OnDemandHandler{
+  fn start(mut h:Self,mut call:grpc.ServerCall) fails {grpc.Status}{
+   if h.started||!call.path_eq(kaspa.archive_on_demand.PATH){fail grpc.Status.unimplemented("bound archival read peer only")}
+-  call.negotiate_response_encoding(.IdentityOnly);let .Some(v)=kaspa.archive_on_demand.version_for(true,h.wall,h.protocol) else{fail grpc.Status.internal("archive read peer version")};call.send_message(v)?;h.started=true
++  call.negotiate_response_encoding(.IdentityOnly);h.started=true
+  }
+  fn message(mut h:Self,mut call:grpc.ServerCall,raw:Vec<u8>) fails {grpc.Status}{try{on_demand_handle(mut h,mut call,raw)?}catch{e=>{h.rejected=true;fail e}}}
+  fn half_close(mut h:Self,mut call:grpc.ServerCall) fails {grpc.Status}{
+@@ -16,9 +17,13 @@
+ priv fn on_demand_handle(mut h:OnDemandHandler,mut call:grpc.ServerCall,raw:Vec<u8>) fails {grpc.Status}{
+  if !h.ready_sent{
+   let .Some(m)=kaspa.peerhandshake.decode_message(raw) else{fail grpc.Status.invalid_argument("expected dedicated read-only archive identity")}
+-  if m is .Version(v){if h.version_seen||!kaspa.archive_on_demand.gate_for(v,false,h.protocol){fail grpc.Status.invalid_argument("dedicated archive reader identity required")};h.version_seen=true;call.send_message(kaspa.peerhandshake.encode_verack())?}
+-  else if m is .Verack{if h.ack_seen{fail grpc.Status.invalid_argument("duplicate Verack")};h.ack_seen=true}else{fail grpc.Status.invalid_argument("early Ready")}
+-  if h.version_seen&&h.ack_seen{h.ready_sent=true;call.send_message(kaspa.peerhandshake.encode_ready())?};return
++  if m is .Version(v){
++   let .Some(p)=kaspa.archive_on_demand.received_reader_protocol(h.protocol,v) else{fail grpc.Status.invalid_argument("dedicated archive reader identity required")}
++   let .Some(own)=kaspa.archive_on_demand.version_for(true,h.wall,p) else{fail grpc.Status.internal("archive reader reply version")}
++   h.protocol=.Some(p);h.reader=.Some(v.peer_id[0]);call.send_message(own)?;call.send_message(kaspa.peerhandshake.encode_verack())?
++  }
++  else if m is .Verack{if h.protocol.is_none()||h.ack_seen{fail grpc.Status.invalid_argument("early or duplicate Verack")};h.ack_seen=true}else{fail grpc.Status.invalid_argument("early Ready")}
++  if h.protocol.is_some()&&h.ack_seen{h.ready_sent=true;call.send_message(kaspa.peerhandshake.encode_ready())?};return
+  }
+  if !h.ready{if !(kaspa.peerhandshake.decode_message(raw) is .Some(.Ready)){fail grpc.Status.invalid_argument("expected Ready")};h.ready=true;call.send_message(kaspa.archive_on_demand.ping(false,kaspa.archive_on_demand.CHALLENGE))?;return}
+  if !h.pong{if raw!=kaspa.archive_on_demand.ping(true,kaspa.archive_on_demand.CHALLENGE){fail grpc.Status.failed_precondition("expected Pong")};h.pong=true;return}
+@@ -26,36 +31,72 @@
+  let t=h.session.clone();let r=kaspa.archive_complete.serve_archive_request(h.view,mut t,raw);h.session=move t
+  let result=match r{.Ok(a)=>a.clone(),.Err(.Unsupported)=>{fail grpc.Status.unimplemented("no archive peer discovery/current state/relay submission")},.Err(.Bounds)=>{fail grpc.Status.resource_exhausted("archival request bound")},.Err(_)=>{fail grpc.Status.invalid_argument("unknown or invalid archive-only request")}}
+  if result.len()==0||result.len()>kaspa.archive_on_demand.MAX_BLOCKS{fail grpc.Status.internal("archive reply bound")}
+- for p in result{
+-  let out=p.clone();let .Some(e)=kaspa.archive_on_demand.decode(p) else{fail grpc.Status.internal("archive reply decode")}
+-  if !h.tampered&&((h.mode==1&&e.payload_field==54)||(h.mode==2&&e.payload_field==54)||(h.mode==3&&e.payload_field==41)||(h.mode==4&&e.payload_field==2)){
+-   let payload=if h.mode==2{let .Some(b)=kaspa.archive_on_demand.encode_locator([Vec.filled(32,255u8),Vec.filled(32,254u8)]) else{fail grpc.Status.internal("negative fixture")};b}else{e.payload.clone()}
+-   let route=if h.mode==2{0u32}else if h.mode==4{e.response_id+1}else{901u32}
+-   let .Some(b)=kaspa.archive_on_demand.encode(e.payload_field,0,route,payload) else{fail grpc.Status.internal("negative fixture encode")};out=move b;h.tampered=true
+-   call.send_message(out.clone())?;h.responses.push(out.clone());break
+-  }
+-  call.send_message(out.clone())?;h.responses.push(out.clone())
+- }
++ for p in result{call.send_message(p.clone())?;h.responses.push(p.clone())}
+ }
+-priv fn wait_peer(l:std.os.Fd)->bool needs {std.sys.Poll} fails {std.sys.IoError}{let p=std.sys.Poll.open()?;let r=try{std.sys.Poll.register_fd(mut p,l.borrow(),std.sys.Token{raw:1},std.sys.Interest.of(.Readable))?;let ev:Vec<std.sys.PollEvent>=[];let n=std.sys.Poll.wait(mut p,mut ev,.Some(90000000000))?;n>0&&ev.len()>0&&ev[0].readable};std.sys.Poll.close(mut p)?;match r{.Ok(x)=>x,.Err(e)=>fail e}}
+-priv struct OnDemandStatus{pong:bool,rejected:bool,idle:bool,requests:Vec<Vec<u8>>,responses:Vec<Vec<u8>>}
++// The existing one listener is polled non-blocking while another session
++// is active; all accepted readers retain independent H2/gRPC and archive
++// sessions. This is a finite read-only lab provider, not peer discovery.
++priv fn wait_peer(l:std.os.Fd,delay_ns:u64)->bool needs {std.sys.Poll} fails {std.sys.IoError}{let p=std.sys.Poll.open()?;let r=try{std.sys.Poll.register_fd(mut p,l.borrow(),std.sys.Token{raw:1},std.sys.Interest.of(.Readable))?;let ev:Vec<std.sys.PollEvent>=[];let n=std.sys.Poll.wait(mut p,mut ev,.Some(delay_ns))?;n>0&&ev.len()>0&&ev[0].readable};std.sys.Poll.close(mut p)?;match r{.Ok(x)=>x,.Err(e)=>fail e}}
++priv struct OnDemandStatus{protocol:Option<u32>,reader:Option<u8>,pong:bool,rejected:bool,idle:bool,requests:Vec<Vec<u8>>,responses:Vec<Vec<u8>>}
++@derive(Copy)
++priv struct OnDemandProgress{protocol:Option<u32>,reader:Option<u8>,pong:bool}
++priv struct ActiveReader{index:u64,start:u64,conn:grpc.ServerConnection<OnDemandHandler>,announced:bool=false}
++priv fn close_readers(move slots:Vec<ActiveReader>) needs {std.sys.Net,std.sys.Poll,std.sys.Clock}{
++ for s in move slots{let ActiveReader{conn,..}=move s;grpc.ServerConnection.close(move conn)}
++}
+ priv fn serve_on_demand(service:kaspa.archive_complete.ArchivePeerService)->u8 needs {std.sys.Fs,std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Stdio,std.sys.Process} fails {std.sys.IoError}{
+  if kaspa.archive_complete.peer_service_still_active(service).is_err(){return 2};let view=kaspa.archive_complete.peer_service_view(service);let r=kaspa.archive_complete.peer_view_report(view)
+- let l=std.sys.Net.listen(std.sys.SocketAddr.localhost(0),std.sys.ListenOptions{backlog:1,reuse_addr:false})?;defer std.sys.Net.close_quiet(move l)
+- let port=std.sys.Net.local_port(l)?;let pid=std.sys.Process.pid();if port<1024{return 2}
++ let l=std.sys.Net.listen(std.sys.SocketAddr.localhost(0),std.sys.ListenOptions{backlog:2,reuse_addr:false})?;defer std.sys.Net.close_quiet(move l)
++ std.sys.Net.set_nonblocking(l,true)?;let port=std.sys.Net.local_port(l)?;let pid=std.sys.Process.pid();if port<1024{return 2}
+  mark("ARCHIVE PEER READER READY 127.0.0.1 ${port} PID ${pid} rows=${r.rows} root=${hex(r.root)} proof=${hex(r.proof_generation)} state=${hex(r.state_generation)} depth=${hex(r.depth)} archivalOnly=true currentAdmission=false\n")?
+- for k in 0..ONDEMAND_CONNECTIONS{
+-  if !wait_peer(l)?{std.sys.Stdio.eprintln("archive reader timeout");return 2};let fd=std.sys.Net.accept_nonblocking(l)?
+-  if kaspa.archive_complete.peer_service_still_active(service).is_err(){std.sys.Net.close_quiet(move fd);return 2}
+-  let cfg=http.H2Config{mode:.Streaming,max_streams:1,max_body:4194304,max_send_body:4194304,max_buffered:4194304,max_send_buffered:4194304}
+-  let sock:http.H2Socket=try{http.H2Socket.accept(move fd,cfg)?}catch{_=>{std.sys.Stdio.eprintln("archive peer reader h2 refused");return 2}}
+-  let conn=grpc.ServerConnection.new_with_limits(move sock,OnDemandHandler{view:view.clone(),session:kaspa.archive_complete.peer_read_session(),wall:std.sys.Clock.wall().ns/1000000,protocol:if k==0{10u32}else{11u32},mode:if k<2{0u64}else{k-1}},grpc.EnvelopeLimits{max_recv_message_bytes:kaspa.archive_on_demand.LIMIT,max_send_message_bytes:kaspa.archive_on_demand.LIMIT})
+-  let start=std.sys.Clock.now();while !conn.is_closed()&&std.sys.Clock.now()-start<90000000000{conn.poll(std.sys.Clock.now()+2000000)}
+-  let closed=conn.is_closed();let r=conn.dual_read<OnDemandHandler,OnDemandStatus>(|h:OnDemandHandler|{OnDemandStatus{pong:h.pong,rejected:h.rejected,idle:kaspa.archive_complete.peer_read_idle(h.session),requests:h.requests.clone(),responses:h.responses.clone()}});conn.close()
+-  if !closed||!r.pong||kaspa.archive_complete.peer_service_still_active(service).is_err(){return 2}
+-  for i in 0..r.requests.len(){mark("READ REQUEST ${k} ${i} ${hex(r.requests[i])}\n")?}
+-  for i in 0..r.responses.len(){mark("READ RESPONSE ${k} ${i} ${hex(r.responses[i])}\n")?}
+-  mark("ARCHIVE PEER PROTOCOL ${k} ${if k==0{10u32}else{11u32}} accepted=true\n")?;mark("ARCHIVE PEER READER CONNECTION ${k} CLOSED PID ${pid} pong=true rejected=${r.rejected} idle=${r.idle} requests=${r.requests.len()} responses=${r.responses.len()}\n")?
++ let slots:Vec<ActiveReader>=Vec.new_linear<ActiveReader>();defer close_readers(move slots);let accepted:u64=0;let completed:u64=0;let run_started=std.sys.Clock.now()
++ while completed<ONDEMAND_CONNECTIONS{
++  if std.sys.Clock.now()-run_started>1170000000000u64{return 2}
++  if accepted<ONDEMAND_CONNECTIONS&&slots.len_linear()<ONDEMAND_ACTIVE{
++   let delay=if slots.len_linear()==0{90000000000u64}else{0u64}
++   if wait_peer(l,delay)?{
++    let next:Option<std.os.Fd>=try{.Some(std.sys.Net.accept_nonblocking(l)?)}catch{err=>{if http.errno_of(err)==std.os.EAGAIN||http.errno_of(err)==std.os.EINTR{.None}else{fail err}}}
++    match move next{.Some(fd)=>{
++    if kaspa.archive_complete.peer_service_still_active(service).is_err(){std.sys.Net.close_quiet(move fd);return 2}
++    let cfg=http.H2Config{mode:.Streaming,max_streams:1,max_body:4194304,max_send_body:4194304,max_buffered:4194304,max_send_buffered:4194304}
++    let sock:http.H2Socket=try{http.H2Socket.accept(move fd,cfg)?}catch{_=>{std.sys.Stdio.eprintln("archive peer reader h2 refused");return 2}}
++    let conn=grpc.ServerConnection.new_with_limits(move sock,OnDemandHandler{view:view.clone(),session:kaspa.archive_complete.peer_read_session(),wall:std.sys.Clock.wall().ns/1000000},grpc.EnvelopeLimits{max_recv_message_bytes:kaspa.archive_on_demand.LIMIT,max_send_message_bytes:kaspa.archive_on_demand.LIMIT})
++    slots.push_linear(ActiveReader{index:accepted,start:std.sys.Clock.now(),conn:move conn})
++    mark("ARCHIVE PEER TRANSPORT ACCEPT ${accepted} active=${slots.len_linear()}\n")?;accepted+=1
++    },.None=>()}
++   }else if slots.len_linear()==0{std.sys.Stdio.eprintln("archive reader timeout");return 2}
++  }
++  let i:u64=0
++  while i<slots.len_linear(){
++   if std.sys.Clock.now()-slots[i].start>=90000000000{return 2}
++   slots[i].conn.poll(std.sys.Clock.now()+2000000)
++   let k=slots[i].index
++   if !slots[i].announced{
++    let progress=slots[i].conn.dual_read<OnDemandHandler,OnDemandProgress>(|h:OnDemandHandler|{OnDemandProgress{protocol:h.protocol,reader:h.reader,pong:h.pong}})
++    if progress.pong{
++     let .Some(p)=progress.protocol else{return 2};let .Some(reader)=progress.reader else{return 2}
++     mark("ARCHIVE PEER SESSION READY ${k} reader=${reader} protocol=${p}\n")?;slots[i].announced=true
++    }
++   }
++   if !slots[i].conn.is_closed(){i+=1;continue}
++   let .Ok(s)=try slots.swap_remove(i) else{return 2}
++   let ActiveReader{conn,..}=move s
++   let status=conn.dual_read<OnDemandHandler,OnDemandStatus>(|h:OnDemandHandler|{OnDemandStatus{protocol:h.protocol,reader:h.reader,pong:h.pong,rejected:h.rejected,idle:kaspa.archive_complete.peer_read_idle(h.session),requests:h.requests.clone(),responses:h.responses.clone()}})
++   grpc.ServerConnection.close(move conn)
++   if kaspa.archive_complete.peer_service_still_active(service).is_err(){return 2}
++   completed+=1
++   if !status.pong{
++    if !status.rejected||!status.idle||status.requests.len()!=0||status.responses.len()!=0{return 2}
++    mark("ARCHIVE PEER READER REFUSED ${k} archivalFrames=0\n")?;continue
++   }
++   if status.rejected||!status.idle||status.requests.len()==0||status.responses.len()==0{return 2}
++   let .Some(p)=status.protocol else{return 2}
++   let .Some(reader)=status.reader else{return 2}
++   for j in 0..status.requests.len(){mark("READ REQUEST ${k} ${j} ${hex(status.requests[j])}\n")?}
++   for j in 0..status.responses.len(){mark("READ RESPONSE ${k} ${j} ${hex(status.responses[j])}\n")?}
++   mark("ARCHIVE PEER PROTOCOL ${k} ${p} accepted=true\n")?;mark("ARCHIVE PEER READER CONNECTION ${k} CLOSED PID ${pid} pong=true rejected=${status.rejected} idle=${status.idle} requests=${status.requests.len()} responses=${status.responses.len()} reader=${reader}\n")?
++  }
+  }
++ if slots.len_linear()!=0||accepted!=ONDEMAND_CONNECTIONS{return 2}
+  mark("ARCHIVE PEER READER CLOSED PID ${pid} archivalOnly=true currentAdmission=false\n")?;0
+ }

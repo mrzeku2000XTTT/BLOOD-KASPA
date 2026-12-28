@@ -84,6 +84,7 @@ with tempfile.TemporaryDirectory(prefix="blood-custom450-", dir=os.environ.get("
     else:
         run("check", "custom450")
         run("lint", "custom450")
+        run("test", "custom450", "--engine", "native", "--timeout", "1200")
         run("check", "joint")
         run("lint", "joint")
         run("lint", "archive-full-disk")

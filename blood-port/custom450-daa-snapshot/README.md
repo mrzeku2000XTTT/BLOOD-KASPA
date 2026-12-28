@@ -19,8 +19,10 @@ stores three bindings taken from the same owner and proof:
 * snapshot: `kaspa.archive_full.source` after it matches the published
   32-byte archive pin and `chain_report.marker.source`
 * point: the tip context pruning-point id, present on the selected path
-* epoch: `marker.path_hash`, stored only after every live `chain_hash`
-  equals that path id and the proof context id
+* epoch: `marker.path_hash`, the immutable selected-path snapshot
+  identity. It is not the live physical page revision or generation.
+  It is stored only after every live `chain_hash` equals that path id
+  and the proof context id.
 
 `custom450_estimate_sealed` and `custom450_foreign_sink` accept a seal,
 not a history.
@@ -42,7 +44,15 @@ owner.
 
 Custom450 skip-PoW Devnet only. The estimate target is the original
 1000ms interval and is not a caller argument, so TN10's 100ms target
-cannot be supplied. No current admission and no live adoption. The
+cannot be supplied. No current admission and no live adoption.
+Samples include every validated pruning point from genesis through the
+tip point, then the selected-chain step after that latest point. The
+proof `advance_at` history is that point list when the point row is past
+320. The first epoch, where `advance_at` refuses a point at or below row
+320, is genesis plus that single point. A later tip with no validated
+history is `LaterEpoch`, not a genesis-to-latest interpolation. Row 2054
+keeps points 0, 206, 402, 602, 802, 1003, 1202, 1403, and 1601, so DAA
+203 returns row 206 timestamp 1231006701221. The
 original row 802 path used by the sealed test has 268 selected rows,
 pruning point row 206 at index 67, tip index 267, step 66, sample
 indexes 133/199/265/267, and transition row 658 at index 221 rather

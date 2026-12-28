@@ -11,7 +11,7 @@ pub fn custom450_source_pin()->Vec<u8>{[124,44,254,17,176,240,55,211,245,227,105
 pub enum Custom450Refusal {
  NotArchive,WrongSource,MissingContext,PathMismatch,MissingPruningPoint,
  UnorderedSamples,IndexStepUnrepresentable,SiblingSink,ScoreUncovered(u64),
- StaleOwner,SnapshotMismatch
+ StaleOwner,SnapshotMismatch,LaterEpoch
 }
 @derive(Copy, Eq)
 pub struct Custom450Sample {pub index:u64,pub row:u64,pub daa_score:u64,pub timestamp:u64}
@@ -78,6 +78,24 @@ pub fn custom450_describe_foreign(h:Custom450History,row:u64)->Result<(),Custom4
  if row!=h.tip_row{return .Err(.SiblingSink)}
  .Ok(())
 }
+priv fn path_row_index(path:[kaspa.archive_indexed_disk.ChainRef],row:u64)->Option<u64>{
+ let i:u64=0
+ while i<path.len(){if path[i].row==row{return .Some(i)};i=i+1}
+ .None
+}
+// Full same-tip pruning-point rows. advance_at is the proof's validated
+// history. It refuses the first epoch (point row <= 320); that epoch is
+// genesis plus the one point. A later tip without that history is refused.
+priv fn pruning_point_rows(p:kaspa.archive_full.Proof,tip_row:u64,point_row:u64)->Result<Vec<u64>,Custom450Refusal>{
+ let .Some(adv)=kaspa.archive_full.advance_at(p,tip_row) else{
+  if point_row>320{return .Err(.LaterEpoch)}
+  let rows:Vec<u64>=[0u64]
+  if point_row!=0{rows.push(point_row)}
+  return .Ok(rows)
+ }
+ if adv.row!=tip_row||adv.point!=point_row||adv.history.len()==0||adv.history[0]!=0||adv.history[adv.history.len()-1]!=point_row{return .Err(.SnapshotMismatch)}
+ .Ok(adv.history)
+}
 priv fn context_sample(p:kaspa.archive_full.Proof,path:[kaspa.archive_indexed_disk.ChainRef],index:u64)->Result<Custom450Sample,Custom450Refusal>{
  if index>=path.len(){return .Err(.PathMismatch)}
  let row=path[index].row
@@ -124,11 +142,33 @@ pub fn custom450_bind(p:kaspa.archive_full.Proof,a:kaspa.archive_indexed_disk.Ch
   i=i+1
  }
  if !found{return .Err(.MissingPruningPoint)}
- let samples:Vec<Custom450Sample>=[Custom450Sample{index:0,row:0,daa_score:meta.genesis_daa_score,timestamp:meta.genesis_timestamp}]
- if pruning_index!=0{samples.push(context_sample(p,path,pruning_index)?)}
+ let point_rows=pruning_point_rows(p,path[live].row,path[pruning_index].row)?
+ let samples:Vec<Custom450Sample>=[]
+ let used:Vec<u64>=[]
+ let prev_id=meta.genesis_hash.clone()
+ for row in point_rows{
+  if row==0{
+   if path[0].row!=0||path[0].id!=meta.genesis_hash{return .Err(.SnapshotMismatch)}
+   samples.push(Custom450Sample{index:0,row:0,daa_score:meta.genesis_daa_score,timestamp:meta.genesis_timestamp})
+   used.push(0)
+   prev_id=meta.genesis_hash.clone()
+   continue
+  }
+  let .Some(index)=path_row_index(path,row) else{return .Err(.MissingPruningPoint)}
+  let .Some(c)=kaspa.archive_full.context_at(p,row) else{return .Err(.MissingContext)}
+  // The point block header names the point that was current when it was
+  // built. That is older than this point, so it is not compared here.
+  if c.row!=row||c.id!=path[index].id||c.pow_meets_target{return .Err(.SnapshotMismatch)}
+  samples.push(context_sample(p,path,index)?)
+  used.push(index)
+  prev_id=c.id.clone()
+ }
+ if prev_id!=pp{return .Err(.SnapshotMismatch)}
  let indexes=custom450_chain_sample_indexes(pruning_index,live)?
  for index in indexes{
-  if index==0||index==pruning_index{continue}
+  let skip=false
+  for u in used{if u==index{skip=true}}
+  if skip{continue}
   let .Some(stored)=kaspa.archive_indexed_disk.chain_hash(a,index) else{return .Err(.StaleOwner)}
   if stored!=path[index].id{return .Err(.StaleOwner)}
   samples.push(context_sample(p,path,index)?)
@@ -138,6 +178,8 @@ pub fn custom450_bind(p:kaspa.archive_full.Proof,a:kaspa.archive_indexed_disk.Ch
   tip_row:path[live].row,tip_index:live,pruning_row:path[pruning_index].row,pruning_index:pruning_index,
   transition_row:path[transition_index].row,transition_index:transition_index,target_ms:CUSTOM450_TARGET_MS,samples:move samples
  }
+ // path_hash identifies this immutable selected-path snapshot.
+ // It is not the live physical page revision.
  .Ok(Custom450Seal{snapshot:move source,point:move pp,epoch:report.marker.path_hash.clone(),history:move history})
 }
 pub fn custom450_snapshot(s:Custom450Seal)->Vec<u8>{s.snapshot.clone()}

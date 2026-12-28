@@ -1,0 +1,140 @@
+--- a/dual/entry.blood
++++ b/dual/entry.blood
+@@ -5,6 +5,7 @@
+ const RPC_PATH:str="/protowire.RPC/MessageStream"
+ const MAX_PEER:u64=512
+ const MAX_RPC:u64=4096
++const CONFIGURED_START_NS:u64=6000000000
+ priv fn limits(n:u64)->grpc.EnvelopeLimits {grpc.EnvelopeLimits {max_recv_message_bytes:n,max_send_message_bytes:n}}
+ priv fn local_id()->Vec<u8>{Vec.filled(16,222u8)}
+ priv fn version(p:u32,wall:i64)->Option<Vec<u8>> {
+@@ -148,7 +149,9 @@
+ // No synthetic peer state; even if a peer is queued later, none has been accepted yet.
+ @derive(Copy,Eq)
+ priv enum FirstLocal {NoListener,Peer,Rpc}
+-priv fn first_configured(lp:std.os.Fd,lr:std.os.Fd,base:u64)->FirstLocal needs {std.sys.Poll,std.sys.Clock} fails {std.sys.IoError} {
++@derive(Copy,Eq)
++priv struct ConfiguredReady{peer:bool,rpc_ready:bool}
++priv fn poll_configured_ready(lp:std.os.Fd,lr:std.os.Fd,base:u64)->ConfiguredReady needs {std.sys.Poll,std.sys.Clock} fails {std.sys.IoError} {
+     let poll=std.sys.Poll.open()?
+     let outcome=try {
+         std.sys.Poll.register_fd(mut poll,lp.borrow(),std.sys.Token {raw:1},std.sys.Interest.of(.Readable))?
+@@ -161,25 +164,35 @@
+             if ev[i].readable && ev[i].token.raw==1{peer=true}
+             if ev[i].readable && ev[i].token.raw==2{rpc_ready=true}
+         }}
+-        if peer{FirstLocal.Peer}else if rpc_ready{FirstLocal.Rpc}else{FirstLocal.NoListener}
++        ConfiguredReady{peer:peer,rpc_ready:rpc_ready}
+     }
+     std.sys.Poll.close(mut poll)?
+     match outcome {.Ok(x)=>x,.Err(e)=>fail e}
+ }
++priv fn choose_configured_ready(ready:ConfiguredReady)->FirstLocal {
++    if ready.peer{FirstLocal.Peer}else if ready.rpc_ready{FirstLocal.Rpc}else{FirstLocal.NoListener}
++}
++priv fn first_configured(lp:std.os.Fd,lr:std.os.Fd,base:u64)->FirstLocal needs {std.sys.Poll,std.sys.Clock} fails {std.sys.IoError} {
++    choose_configured_ready(poll_configured_ready(lp,lr,base)?)
++}
++priv fn startup_remaining_at(base:u64,now:u64)->u64 {
++    if base>std.u64.MAX-CONFIGURED_START_NS || now<base{return 0}
++    let elapsed=now-base
++    if elapsed>=CONFIGURED_START_NS{0}else{CONFIGURED_START_NS-elapsed}
++}
+ priv fn startup_remaining(base:u64)->u64 needs {std.sys.Clock} {
+-    let now=std.sys.Clock.now()
+-    if now<base{return 0}
+-    let elapsed=now-base
+-    if elapsed>=6000000000{0}else{6000000000-elapsed}
++    startup_remaining_at(base,std.sys.Clock.now())
+ }
+ priv fn serve_idle_probe(lr:std.os.Fd,a:Anchor,r:Roster,base:u64)->bool needs {std.sys.Clock,std.sys.Net,std.sys.Poll,std.sys.Stdio} fails {std.sys.IoError} {
+     if startup_remaining(base)==0{return false}
+     let fd=std.sys.Net.accept_nonblocking(lr)?
++    // Cooperative post-accept sample before creating a handler or H2 output.
++    if startup_remaining(base)==0{std.sys.Net.close_quiet(move fd);return false}
+     let sock:http.H2Socket=try {http.H2Socket.accept(move fd,config())?}catch{_=>{std.sys.Stdio.eprintln("RPC h2 accept failed");return false}}
+     let c=grpc.ServerConnection.new_with_limits(move sock,RpcHandler {anchor:a.clone(),roster:r.clone(),idle_probe:true},limits(MAX_RPC))
+     while !c.is_closed() && startup_remaining(base)>0 {
+         let now=std.sys.Clock.now()
+-        let stop=base+6000000000
++        let stop=base+CONFIGURED_START_NS
+         if now>=stop{break}
+         let slice=if stop-now<2000000{stop}else{now+2000000}
+         c.poll(slice)
+@@ -207,10 +220,10 @@
+     if pp==rp || pp<1024 || rp<1024 || (p2p_port!=0&&pp!=p2p_port) || (rpc_port!=0&&rp!=rpc_port){return 1}
+     marker("READY P2P ${pp} RPC ${rp} PID ${pid} synced=false\n")?
+     let used_idle=false
++    let base=if configured_probe{std.sys.Clock.now()}else{0u64}
+     if configured_probe {
+-        let base=std.sys.Clock.now()
+         // Prevent wrapping the absolute startup deadline.
+-        if base>18446744067709551615u64{return 2}
++        if startup_remaining_at(base,base)==0{return 2}
+         let first=first_configured(lp,lr,base)?
+         if startup_remaining(base)==0{return 2}
+         match first {
+@@ -225,7 +238,13 @@
+         }
+     }else if !port_wait(lp,6000000000)?{return 2}
+     let fd=std.sys.Net.accept_nonblocking(lp)?
+-    tick(mut r,std.sys.Clock.now(),wall_ms())
++    let accepted_at=std.sys.Clock.now()
++    // A scheduler delay between the poll/postcheck and accept must not
++    // advance the roster or start peer protocol past our sampled budget.
++    if configured_probe && startup_remaining_at(base,accepted_at)==0{
++        std.sys.Net.close_quiet(move fd);return 2
++    }
++    tick(mut r,accepted_at,wall_ms())
+     if !accept(mut r,[]){std.sys.Net.close_quiet(move fd);return 1}
+     let sock:http.H2Socket=try {http.H2Socket.accept(move fd,config())?}catch{_=>{std.sys.Stdio.eprintln("P2P h2 accept failed");return 1}}
+     let c=grpc.ServerConnection.new_with_limits(move sock,PeerHandler {anchor:a.clone(),roster:move r,local_version:p},limits(MAX_PEER))
+--- a/dual/state.blood
++++ b/dual/state.blood
+@@ -129,6 +129,7 @@
+             if n.value>wire.len()-n.next{return .Malformed};data_len=n.value;p=n.next+n.value
+         }
+     }
++    if field==0{return .Malformed}
+     // A probe is deliberately smaller than the established peer-phase read-only dispatch.
+     if idle_probe {
+         if !(r.phase is .Idle){return .Unsupported}
+--- a/dual/state_tests.blood
++++ b/dual/state_tests.blood
+@@ -54,3 +54,36 @@
+     assert accept(mut r,[])
+     assert rpc_phase(a,r,peer_request(),true) is .Unsupported
+ }
++
++test "configured startup sample rejects expiration rollback and deadline overflow" {
++    let base:u64=100
++    assert startup_remaining_at(base,base)==CONFIGURED_START_NS
++    assert startup_remaining_at(base,base-1)==0
++    assert startup_remaining_at(base,base+CONFIGURED_START_NS-1)==1
++    assert startup_remaining_at(base,base+CONFIGURED_START_NS)==0
++    assert startup_remaining_at(base,base+CONFIGURED_START_NS+1)==0
++    let last=std.u64.MAX-CONFIGURED_START_NS
++    assert startup_remaining_at(last,last)==CONFIGURED_START_NS
++    assert startup_remaining_at(last,std.u64.MAX-1)==1
++    assert startup_remaining_at(last,std.u64.MAX)==0
++    assert startup_remaining_at(last+1,last+1)==0
++}
++
++test "pre-peer RPC validates missing method before its narrower allowlist" {
++    let .Some(a)=initialize() else{assert false;return}
++    let r=roster()
++    // The protobuf outer id is a valid scalar but is not an RPC method.
++    // Existing parity and lab request parsers both require a payload field.
++    assert rpc_phase(a,r,[168u8,6,1],true) is .Malformed
++    assert rpc_phase(a,r,[168u8,6,1],false) is .Malformed
++    assert rpc_phase(a,r,[168u8,6,0],true) is .Malformed
++    assert rpc_phase(a,r,[168u8,6,0],false) is .Malformed
++    assert rpc_phase(a,r,[168u8,6],true) is .Malformed
++    assert rpc_phase(a,r,[168u8,6,1,168,6,2],true) is .Malformed
++    // Do not confuse absent method with omitted optional id or unsupported known service.
++    let .Message(sync)=rpc_phase(a,r,[178u8,68,0],true) else{assert false;return}
++    assert sync==[186u8,68,0]
++    let .Message(peers)=rpc_phase(a,r,[194u8,63,0],true) else{assert false;return}
++    assert peers==[202u8,63,0]
++    assert rpc_phase(a,r,rpc_denied(),true) is .Unsupported
++}

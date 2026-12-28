@@ -1,0 +1,77 @@
+namespace kaspa.trusted_restore
+priv fn fixture_headers(point:u64)->Vec<Vec<u8>>{let out:Vec<Vec<u8>>=[];let .Some(p)=expected(point,if point==206{657}else{1052})else{return out};for r in p.rows{out.push(original_header(r.row))};move out}
+priv fn refused(s:Session)->bool{let r=report(s);!r.actual_trusted_tasks&&!r.actual_runtime_status&&!r.marker_clear_allowed&&!r.current_admission&&!r.transmit_allowed&&request_current(s).is_err()}
+test "route zero codec exact 99 independent envelope and strict ordinary refusal"{
+ let ids:Vec<Vec<u8>>=[];for i in 0..99{let b=Vec.filled(32,i.to_u8());ids.push(b)}
+ let .Some(w)=encode_request(ids)else{assert false;return};assert decode_request(w)==.Some(ids.clone())
+ let .Some(m)=kaspa.peerstream.decode_envelope(w,MAX_WIRE)else{assert false;return};assert m.payload_field==58&&m.request_id==0&&m.response_id==0&&m.payload.len()==99*36
+ let .Some(r)=kaspa.peerstream.encode_envelope(kaspa.peerstream.Envelope{payload_field:58,request_id:77,response_id:0,payload:m.payload.clone()},MAX_WIRE)else{assert false;return}
+ assert decode_request(r).is_none()&&encode_request([]).is_none()&&encode_request([ids[0].clone(),ids[0].clone()]).is_none()&&encode_request([[1u8]]).is_none()
+ ids.push(Vec.filled(32,99u8));assert encode_request(ids).is_none()
+ let bad=w.clone();bad.push_bytes([176u8,6u8,0u8]);assert decode_request(bad).is_none()
+ assert response_payload(r).is_none()&&response_payload([202u8,3u8,0u8]).is_none()
+}
+test "original point602 exact body route zero one block batch review only"{
+ let headers=fixture_headers(602);let .Ok(p)=open_original(602,1052,headers)else{assert false;return}
+ let stored=list_image(p);let pin=list_pin(p);assert hash(stored)==pin&&reopen_original(602,1052,headers,stored).is_ok()
+ let damaged=stored.clone();damaged.push(0);assert reopen_original(602,1052,headers,damaged).is_err()
+ let .Ok(s)=start(p,9,0)else{assert false;return};let .Ok(req)=begin_batch(mut s,9,1)else{assert false;return}
+ let .Some(pr)=expected(602,1052)else{assert false;return};assert hash(req)==pr.request_pin
+ let wire=original_body(602,false);let .Some(pay)=response_payload(wire)else{assert false;return};assert encode_response(pay)==.Some(wire.clone())
+ assert receive(mut s,8,wire,2) is .Err(.Stale);assert report(s).phase==.Receiving
+ let .Ok(o)=receive(mut s,9,wire,2)else{assert false;return};assert o.row==602&&!o.repeated_review&&!o.actual_trusted_task&&!o.current_admission
+ assert close_review_batch(mut s,9,3).is_ok()&&report(s).review_complete&&original_list(s)==stored&&refused(s)
+}
+test "original point206 full ordered body review refuses actual task clear and replayed list preserved"{
+ let headers=fixture_headers(206);let .Ok(p)=open_original(206,657,headers)else{assert false;return}
+ let stored=list_image(p);let .Ok(s)=start(p,1,0)else{assert false;return};let .Ok(req)=begin_batch(mut s,1,1)else{assert false;return}
+ let .Some(pr)=expected(206,657)else{assert false;return};assert hash(req)==pr.request_pin
+ let roster=[209u64,210,208,207,205,204,206]
+ for i in 0..roster.len(){let .Ok(o)=receive(mut s,1,original_body(roster[i],false),i+2)else{assert false;return};assert o.row==roster[i]&&!o.repeated_review&&!o.actual_trusted_task}
+ assert report(s).phase==.BatchReviewed&&!report(s).review_complete
+ assert close_review_batch(mut s,1,20).is_ok()&&report(s).review_complete&&report(s).unique_reviews==7&&report(s).repeated_reviews==0&&refused(s)&&original_list(s)==stored
+ assert receive(mut s,1,original_body(206,false),21) is .Err(.Phase)&&!report(s).review_complete&&original_list(s)==stored
+}
+test "point206 interrupted attempt retries entire immutable list old epoch and wrong ordinary route refuse"{
+ let headers=fixture_headers(206);let .Ok(p)=open_original(206,657,headers)else{assert false;return};let stored=list_image(p)
+ let .Ok(s)=start(p,4,100)else{assert false;return};let .Ok(first)=begin_batch(mut s,4,101)else{assert false;return}
+ let .Ok(got)=receive(mut s,4,original_body(209,false),102)else{assert false;return};assert got.row==209&&!got.repeated_review
+ assert interrupt(mut s,4).is_ok()&&report(s).unique_reviews==1&&original_list(s)==stored
+ assert retry(mut s,4,103) is .Err(.Stale);assert retry(mut s,5,103).is_ok()
+ assert report(s).attempt_cursor==0&&report(s).unique_reviews==1&&report(s).attempts==2
+ let .Ok(again)=begin_batch(mut s,5,104)else{assert false;return};assert first==again&&original_list(s)==stored
+ assert receive(mut s,4,original_body(209,false),105) is .Err(.Stale);assert report(s).phase==.Receiving
+ let .Ok(replay)=receive(mut s,5,original_body(209,false),105)else{assert false;return};assert replay.repeated_review&&report(s).unique_reviews==1&&report(s).repeated_reviews==1
+ assert receive(mut s,5,original_body(210,true),106) is .Err(.Route)&&report(s).phase==.Failed&&original_list(s)==stored&&refused(s)
+}
+test "point602 wrong phase timeout clock and cold list refusal"{
+ let headers=fixture_headers(602);assert open_original(602,657,headers).is_err()&&open_original(602,1052,[]).is_err()
+ let .Ok(p)=open_original(602,1052,headers)else{assert false;return};let stored=list_image(p)
+ let .Ok(s)=start(p,1,1)else{assert false;return};assert begin_batch(mut s,1,2).is_ok()
+ assert timeout(mut s,1,120001).is_ok();assert timeout(mut s,1,120002) is .Err(.Timeout)
+ assert retry(mut s,2,120001) is .Err(.Clock);assert retry(mut s,2,120003).is_ok()
+ assert begin_batch(mut s,2,120004).is_ok();assert close_review_batch(mut s,2,120005) is .Err(.Phase)
+ assert original_list(s)==stored&&refused(s)&&!report(s).review_complete
+}
+test "original equal body bytes are positional not a block identity and distinct order refuses"{
+ let headers=fixture_headers(206);let .Ok(p)=open_original(206,657,headers)else{assert false;return}
+ let same=original_body(210,false);assert same==original_body(209,false)&&original_body(208,false)==original_body(207,false)&&original_body(205,false)==original_body(206,false)
+ let .Ok(s)=start(p,1,0)else{assert false;return};assert begin_batch(mut s,1,1).is_ok()
+ // Exact identical body bytes are not a claim of identity, source or replay
+ // resistance across different slots. Each response binds the expected header.
+ let .Ok(first)=receive(mut s,1,same,2)else{assert false;return}
+ let .Ok(second)=receive(mut s,1,same,3)else{assert false;return}
+ assert first.row==209&&second.row==210&&first.block_id!=second.block_id&&first.body_wire_pin==second.body_wire_pin&&!first.repeated_review&&!second.repeated_review
+ assert report(s).unique_reviews==2
+ // The next distinct body expected is row208; row204 has a different
+ // canonical Merkle root and must fail without changing the list.
+ let stored=original_list(s);assert receive(mut s,1,original_body(204,false),4) is .Err(.BodyRoot)
+ assert report(s).phase==.Failed&&report(s).unique_reviews==2&&report(s).attempt_cursor==2&&original_list(s)==stored&&refused(s)
+}
+test "deterministic retry cap and immutable list survive repeated interruption"{
+ let headers=fixture_headers(602);let .Ok(p)=open_original(602,1052,headers)else{assert false;return}
+ let stored=list_image(p);let .Ok(s)=start(p,1,0)else{assert false;return}
+ for i in 1..33{assert interrupt(mut s,i).is_ok();assert retry(mut s,i+1,i).is_ok();assert original_list(s)==stored}
+ assert report(s).attempts==33&&report(s).epoch==33&&report(s).unique_reviews==0
+ assert interrupt(mut s,33).is_ok()&&retry(mut s,34,34) is .Err(.Bounds)&&refused(s)&&original_list(s)==stored
+}

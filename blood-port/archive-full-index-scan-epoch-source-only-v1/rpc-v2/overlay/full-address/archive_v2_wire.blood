@@ -1,0 +1,156 @@
+// Source-only bounded local archive adapter for original V2 message *shape*.
+// Not installed in any daemon/HTTP/gRPC dispatch. Successful original-format
+// replies carry their actual opened immutable epoch; callers must preserve
+// this association. The descriptive reply is not itself a proof or permit.
+// The current index refusal path remains untouched.
+namespace kaspa.archive_address_index
+const MAX_ARCHIVE_REQUEST:u64=4096
+const MAX_ARCHIVE_V2_REPLY:u64=65536
+@derive(Copy,Eq)
+pub enum ArchiveV2WireError{Closed,WrongEpoch,Malformed,Unsupported,Bounds,InvalidAddress,DuplicateAddress,Cursor,Archive,TooLarge}
+@derive(Copy,Eq)
+priv enum ArchiveV2Phase{Fresh,Continuing,Closed}
+// Opaque direct-call session, only constructible from an actual FullIndex.
+// Snapshot-local continuation, not a remotely transferable cursor lease,
+// a global one-time token, physical pointer freshness or revocation.
+pub struct ArchiveV2WireSession{
+    priv index:FullIndex,priv epoch:ScanEpochIdentity,priv phase:ArchiveV2Phase,
+    priv continuation:Option<ScanEpochContinuation>,priv next:Option<ScanEpochRpcCursor>
+}
+pub struct ArchiveV2WireReply{
+    pub epoch:ScanEpochIdentity,pub message:Vec<u8>,
+    pub historical_only:bool,pub current_authority:bool,pub planner_authority:bool
+}
+priv struct ArchiveV2Request{
+    id:u64,addresses:Vec<str>,from:u64,to:u64,limit:u64,cursor:Option<ScanEpochRpcCursor>
+}
+pub fn archive_v2_wire_identity(i:FullIndex)->ScanEpochIdentity{scan_epoch_of(i)}
+pub fn open_archive_v2_wire(i:FullIndex,expected:ScanEpochIdentity)->Result<ArchiveV2WireSession,ArchiveV2WireError>{
+    let actual=scan_epoch_of(i);let s=full_summary(i)
+    if actual!=expected||!scan_epoch_valid(i.index,actual)||!s.archive_only||s.current_authority||s.live_adoption_allowed||
+       !s.index.historical_only||s.index.live_state{return .Err(.WrongEpoch)}
+    .Ok(ArchiveV2WireSession{index:i.clone(),epoch:move actual,phase:.Fresh,continuation:.None,next:.None})
+}
+priv fn archive_v2_cursor(a:[u8])->Result<ScanEpochRpcCursor,ArchiveV2WireError>{
+    let .Ok(f)=fields(a) else{return .Err(.Malformed)}
+    if shape(f,[r(1,2,false),r(2,0,false),r(3,2,false)]) is .Err(_){return .Err(.Malformed)}
+    // Requiring the full returned address and outpoint is a deliberate
+    // restriction relative to upstream arbitrary/partial cursor requests.
+    let .Some(addr)=field(f,1) else{return .Err(.Cursor)}
+    let .Ok(address)=str_value(addr.data) else{return .Err(.Malformed)}
+    if script_for(address) is .Err(_){return .Err(.InvalidAddress)}
+    let .Some(out)=field(f,3) else{return .Err(.Cursor)}
+    let .Ok(o)=fields(out.data) else{return .Err(.Malformed)}
+    if shape(o,[r(1,2,false),r(2,0,false)]) is .Err(_){return .Err(.Malformed)}
+    let .Some(tx)=field(o,1) else{return .Err(.Cursor)}
+    let .Ok(txid)=str_value(tx.data) else{return .Err(.Malformed)}
+    let .Some(b)=unhex(txid,32) else{return .Err(.Cursor)}
+    let .Some(id)=as32(b) else{return .Err(.Cursor)}
+    let n=uint_or(o,2,0);if n>4294967295{return .Err(.Cursor)}
+    .Ok(ScanEpochRpcCursor{start_address:.Some(move address),start_daa_score:uint_or(f,2,0),
+        start_outpoint:.Some(ScanEpochRpcOutpoint{transaction_id:id,index:n.to_u32()})})
+}
+priv fn archive_v2_decode(data:[u8])->Result<ArchiveV2Request,ArchiveV2WireError>{
+    let .Ok(f)=fields(data) else{return .Err(.Malformed)}
+    let ids:u64=0;let id:u64=0;let method:Option<Field>=.None
+    for a in f{
+        if a.number==101{
+            if a.wire!=0||ids!=0{return .Err(.Malformed)}
+            ids+=1;id=a.value
+        }else{
+            if a.wire!=2||method.is_some(){return .Err(.Malformed)}
+            method=.Some(a.clone())
+        }
+    }
+    let .Some(m)=method else{return .Err(.Malformed)}
+    if m.number!=1120{return .Err(.Unsupported)}
+    let .Ok(n)=fields(m.data) else{return .Err(.Malformed)}
+    if shape(n,[r(1,2,true),r(2,0,false),r(3,0,false),r(4,2,false),r(8,0,false)]) is .Err(_){return .Err(.Malformed)}
+    // Upstream's omitted limit means 1000, outside this local 128-row cap.
+    // Reject rather than silently reducing an otherwise valid request.
+    let .Some(limit)=scalar(n,8) else{return .Err(.Bounds)}
+    let from=uint_or(n,2,0);let to=uint_or(n,3,std.u64.MAX)
+    if limit==0||limit>MAX_SCAN_PAGE||from>to{return .Err(.Bounds)}
+    let addresses:Vec<str>=[];let seen:std.BTreeMap<Vec<u8>,bool>=std.BTreeMap.new()
+    for a in n{
+        if a.number==1{
+            if addresses.len()>=MAX_SCAN_WATCHES{return .Err(.Bounds)}
+            let .Ok(x)=str_value(a.data) else{return .Err(.Malformed)}
+            let .Ok(k)=script_for(x) else{return .Err(.InvalidAddress)}
+            if seen.contains(k){return .Err(.DuplicateAddress)}
+            seen.insert(k,true);addresses.push(move x)
+        }
+    }
+    if addresses.len()==0{return .Err(.Bounds)}
+    let cursor:Option<ScanEpochRpcCursor>=.None
+    if field(n,4) is .Some(c){cursor=.Some(archive_v2_cursor(c.data)?)}
+    .Ok(ArchiveV2Request{id:id,addresses:move addresses,from:from,to:to,limit:limit,cursor:move cursor})
+}
+priv fn archive_v2_num(mut o:Vec<u8>,n:u64,x:u64){if x!=0{put(mut o,n*8);put(mut o,x)}}
+priv fn archive_v2_text(mut o:Vec<u8>,n:u64,x:str){if x.len()>0{message(mut o,n,std.bytes.of_str(x))}}
+priv fn archive_v2_point(x:ScanEpochRpcOutpoint)->Vec<u8>{
+    let o:Vec<u8>=[];archive_v2_text(mut o,1,hex(x.transaction_id));archive_v2_num(mut o,2,x.index.to_u64());move o
+}
+priv fn archive_v2_row(x:ScanEpochRpcRow)->Result<Vec<u8>,ArchiveV2WireError>{
+    if x.utxo_entry.script_public_key.script.len()>8192{return .Err(.TooLarge)}
+    let o:Vec<u8>=[];let u:Vec<u8>=[];let script:Vec<u8>=[]
+    if x.address is .Some(a){if script_for(a) is .Err(_){return .Err(.Archive)};archive_v2_text(mut o,1,a)}
+    message(mut o,2,archive_v2_point(x.outpoint))
+    archive_v2_num(mut u,1,x.utxo_entry.amount)
+    archive_v2_num(mut script,1,x.utxo_entry.script_public_key.version.to_u64())
+    archive_v2_text(mut script,2,hex(x.utxo_entry.script_public_key.script))
+    message(mut u,2,script)
+    archive_v2_num(mut u,3,x.utxo_entry.block_daa_score)
+    archive_v2_num(mut u,4,if x.utxo_entry.is_coinbase{1}else{0})
+    // Original typed conversion leaves verboseData unset.
+    if x.utxo_entry.covenant_id is .Some(c){if c.len()!=32{return .Err(.Archive)};archive_v2_text(mut u,6,hex(c))}
+    message(mut o,3,u);.Ok(move o)
+}
+priv fn archive_v2_cursor_message(x:ScanEpochRpcCursor)->Result<Vec<u8>,ArchiveV2WireError>{
+    let o:Vec<u8>=[]
+    let .Some(a)=x.start_address else{return .Err(.Archive)}
+    if script_for(a) is .Err(_){return .Err(.Archive)}
+    archive_v2_text(mut o,1,a);archive_v2_num(mut o,2,x.start_daa_score)
+    let .Some(p)=x.start_outpoint else{return .Err(.Archive)}
+    message(mut o,3,archive_v2_point(p));.Ok(move o)
+}
+// Every enclosing byte is charged before append. No successful prefix.
+priv fn archive_v2_append(mut o:Vec<u8>,n:u64,a:[u8])->Result<(),ArchiveV2WireError>{
+    let head:Vec<u8>=[];put(mut head,n*8+2);put(mut head,a.len())
+    if o.len()>MAX_ARCHIVE_V2_REPLY||head.len()>MAX_ARCHIVE_V2_REPLY-o.len(){return .Err(.TooLarge)}
+    if a.len()>MAX_ARCHIVE_V2_REPLY-o.len()-head.len(){return .Err(.TooLarge)}
+    o.push_bytes(head);o.push_bytes(a);.Ok(())
+}
+priv fn archive_v2_encode(id:u64,rows:[ScanEpochRpcRow],next:Option<ScanEpochRpcCursor>)->Result<Vec<u8>,ArchiveV2WireError>{
+    if rows.len()>MAX_SCAN_PAGE{return .Err(.TooLarge)}
+    let b:Vec<u8>=[]
+    for row in rows{let item=archive_v2_row(row)?;archive_v2_append(mut b,1,item)?}
+    if next is .Some(c){let item=archive_v2_cursor_message(c)?;archive_v2_append(mut b,2,item)?}
+    let o:Vec<u8>=[];archive_v2_num(mut o,101,id);archive_v2_append(mut o,1121,b)?;.Ok(move o)
+}
+priv fn archive_v2_map_error(e:Error)->ArchiveV2WireError{
+    match e{.Bounds=>.Bounds,.InvalidAddress=>.InvalidAddress,.DuplicateAddress=>.DuplicateAddress,
+      .Cursor=>.Cursor,.WrongAnchor=>.WrongEpoch,_=>.Archive}
+}
+pub fn close_archive_v2_wire(mut s:ArchiveV2WireSession){s.phase=.Closed;s.continuation=.None;s.next=.None}
+pub fn query_archive_v2_wire(mut s:ArchiveV2WireSession,expected:ScanEpochIdentity,data:[u8])->Result<ArchiveV2WireReply,ArchiveV2WireError>{
+    let phase=s.phase;let prior=s.continuation.clone();let next=s.next.clone()
+    // Any refusal is terminal; even failed encode must not advance cursor.
+    close_archive_v2_wire(mut s)
+    if phase==ArchiveV2Phase.Closed{return .Err(.Closed)}
+    if expected!=s.epoch||scan_epoch_of(s.index)!=s.epoch{return .Err(.WrongEpoch)}
+    let q=archive_v2_decode(data)?
+    if phase==ArchiveV2Phase.Fresh{
+        if q.cursor.is_some()||prior.is_some()||next.is_some(){return .Err(.Cursor)}
+    }else if prior.is_none()||next.is_none()||q.cursor!=next{return .Err(.Cursor)}
+    let p=match full_scan_epoch_page(s.index,q.addresses,q.from,q.to,q.limit,prior){
+        .Ok(page)=>page,.Err(e)=>{return .Err(archive_v2_map_error(e))}
+    }
+    if p.epoch!=expected||!p.historical_only||p.current_authority||p.planner_authority||
+       p.planner_gate!=ScanPlannerGate.DistinctRootedOwnerRequired||
+       p.entries.len()>q.limit||p.next_rpc_cursor.is_some()!=p.continuation.is_some()||
+       (p.next_rpc_cursor.is_some()&&p.entries.len()==0){return .Err(.Archive)}
+    let bytes=archive_v2_encode(q.id,p.entries,p.next_rpc_cursor)?
+    if p.continuation.is_some(){s.continuation=p.continuation.clone();s.next=p.next_rpc_cursor.clone();s.phase=.Continuing}
+    .Ok(ArchiveV2WireReply{epoch:expected.clone(),message:move bytes,historical_only:true,current_authority:false,planner_authority:false})
+}

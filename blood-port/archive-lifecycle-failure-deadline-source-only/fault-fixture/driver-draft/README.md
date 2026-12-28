@@ -1,0 +1,34 @@
+# BK005 source-only H2 setup fixture driver draft
+
+**No build or socket execution has been performed.** This separately versioned source-only draft is pinned to BLOOD-KASPA main d6e6547431d3c49d009d0f05ce8fae71d0d38229 and corrected dependency PR #143 head 15b0559d9adaf61dab7cd998f84fc6442b7655fa. It follows architect comments 8140757968 and 8140772513. It neither resolves nor relaxes the earlier independent parent producer binary mismatch.
+
+## Contents and boundaries
+
+- verify_h2_setup_cases_draft.py: deterministic 13-accept case-matrix driver design and exact assertion code. This exact version cannot execute through its supported run_cases entry, and its private case-matrix entry also independently refuses. No CLI; no launches or imports of runtime modules at review. Only a separately authorized and independently reviewed future version may enable execution.
+- h2_local_probes.py: exact prior independently reviewed bounded helper. Main matrix binds the helper file hash and imports only its exact typed-setup probe. The optional ordinary HTTP/1.1 HEAD preface-mismatch helper remains uncalled and is **not** a result or an alternative way to claim H2 setup failure.
+- DRIVER-EXPECTED-CONTRACT.json: exact V2 fixture provider patch/source/ledger, original dependency source ledgers for future producer, held requester, reconnect requester, and negative entry; expected counts, stderr wording, and distinct future execution limits. Current actual build receipt and native results are explicitly null, actual compiler and socket counts zero.
+
+The setup test will exercise the **real accepted local socket and actual provider's setup-result retirement/catch** for a synthetic typed error from the test-only wrapper. It will not execute H2Socket.accept or its internal OS prepare-failure branch for that error, and does not claim a natural resource failure. The injected fixture consumes its own accepted descriptor once; the independent zero-byte client must observe provider-initiated EOF/reset, not a timeout or mere marker. No arbitrary target, payload, FD, timer override, resource stress, external peer, or public network. Active=2 at setup fault index 1 is one constructed healthy H2 session plus an accepted reservation for the failed setup, **not** two constructed H2 sessions.
+
+## Exact planned matrix
+
+| Index | Planned mode | Required result |
+|---:|---|---|
+| 0 | Authorized native reader 17/v11, held after real Pong | Provider ready before index 1 accept; still held and no archive frames through actual setup failure. After release, exact 146 original application events, normal CLOSED. |
+| 1 | Fixed zero-byte own local setup probe, test-only injected error | Real accepted descriptor; actual own remote close, typed setup interruption, no READY, no archive request/queued response or full success. Exact two provider stderr lines from V2, no suppression. |
+| 2 | Fresh source-qualified native original full requester, 18/v10 | Exact 146 original application events; same archival corpus, normal CLOSED after index 0. |
+| 3–12 | Ten prior p0 pre-Pong refusals | Lifecycle accounting fillers only, not newly proven capabilities. Each isolated child completes typed refusal, zero archive output. |
+
+Expected physical accepts 13, terminal order 1 then 0 then 2–12, maximum active/reserved 2, two complete archive acquisitions with 292 application events (52 requests and 240 replies), one setup failure with zero archive traffic, ten refusal fillers, 43 existing proof/state files unchanged on 15 exact disk rechecks. Original upstream preflight must still independently verify all 459 historical producer events. These are **expected assertions, not actual observations**.
+
+## Future authorized source integration only
+
+After separate architect authorization, use the **original pinned isolated archive producer/durable-state/on-demand harness**, with its actual observed_event callback and /proc/net/tcp listening/isolation checks. The driver expects context from the original globals/locals point after the exact 459-event upstream, persisted proof/state, and provider-ready preflight. The outer caller supplies exact original owned producer/provider processes s and c, own-provider stdout/stderr cl and ce, local port, listening, check, iso, stop, observed_event, exact_disk, events, prior, j, pro, pp, proof, ph, sp, state, sh, and original parsed options o. Do not substitute arbitrary callbacks or fake provider receipts.
+
+The future outer launcher must supply the reviewed actual source-root, canonical exact executables role paths, and a **fresh source-bound actual build receipt** for all five declared contract roles. The driver's preflight verifies every executable's actual recorded hash/size, exact source ledger, entry, build return status, unchanged postbuild source and actual toolchain/link-trace provenance. No previous expected ELF hash is accepted as a substitute for a failed independent reproduction. All eleven original immutable fixture inputs and the exact reviewed VTK 3.13 protobuf verifier hash are checked before cases. If the actual authorized reviewer environment differs, stop and reconcile pins rather than silently substituting binaries.
+
+Preserve original pinned prelude source and initial empty producer/provider stderr assertion, all 459 upstream raw-vs-oracle comparisons, independent protobuf checking, namespace checks, historical state/proof gate and disk maps. The only future post-prelude case hook is this separately reviewed fixture driver. The old final empty-provider-stderr condition must be changed *only* for this test-only injected-setup run to demand the exact two V2 diagnostics. The driver independently asserts these twice, then normal final provider exit, exact accept/terminal order, healthy original data in both requester and provider logs, and all 43 unchanged files. Do not suppress stderr, weaken existing archive guards, set a timer/clock override, run the optional preface experiment, or repeat previous full BK003/BK004 tests as new evidence.
+
+Every newly launched native requester/negative process is an owned child with a separate process group and private working directory. The final cleanup passes only its own subprocess handles to the pinned original cleanup helper; producer and provider cleanup remain the original outer harness's responsibility. The zero-byte helper closes only its own local socket. Timeout and missing evidence are failures.
+
+The eventual returned proof is digest-only: no raw wire bytes, raw fixture, PIDs, port, private paths, or full local log text. Actual local raw comparison logs may be examined by the independent QA reviewer in disposable isolated storage, but must not be published. Global elapsed deadline crossing belongs to a distinct worker/lane and is not claimed here. No score, sync, or production claim.

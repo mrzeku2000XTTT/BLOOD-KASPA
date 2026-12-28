@@ -1,0 +1,179 @@
+// SOURCE ONLY. Bounded checked read of existing receipt-qualified Custom450
+// archive journal families. No physical original-genesis owner, unsupported
+// family absence, writer, live/current authority or notification action.
+// Reuse the exact colocated source57 private physical notice observer;
+// this adds typed family query and captured path/lineage, not a second replay.
+namespace kaspa.archiveindex
+
+@derive(Copy,Eq)pub enum ArchiveFamilyReadError{
+ UnsupportedFamily,KeyShape,MissingRecord,Paths,Binding,Stale,Corrupt
+}
+pub struct ArchiveStoredTipPair{pub index:u64,pub id:Vec<u8>}
+pub enum ArchiveStoredFamilyValue{
+ TipForward(ArchiveStoredTipPair),
+ TipReverse(ArchiveStoredTipPair),
+ HighestTip(u64),
+ Utxo(kaspa.utxostate.Record),
+ // The 1c01 bytes in this archive are KBAMRK02, NOT original VirtualState.
+ LocalArchiveMarker
+}
+pub struct ArchiveStoredFamilyRead{pub identity:ReadIdentity,pub value:ArchiveStoredFamilyValue}
+priv enum ArchiveFamilySelector{
+ Forward(u64),Reverse(Vec<u8>),Highest,Output(Vec<u8>,u32),Marker
+}
+// Exact stored families of the existing qualified archive snapshot only.
+// No original 07/0a/17/02/other uninstalled family read or physical absence.
+priv fn family_selector(key:[u8])->Result<ArchiveFamilySelector,ArchiveFamilyReadError>{
+ if key.len()==0{return .Err(.KeyShape)}
+ if key[0]==20{
+  if key.len()!=9{return .Err(.KeyShape)}
+  return .Ok(.Forward(get(key,1,8)))
+ }
+ if key[0]==21{
+  if key.len()!=33{return .Err(.KeyShape)}
+  return .Ok(.Reverse(cp(key[1..33])))
+ }
+ if key[0]==22{
+  if key.len()!=1{return .Err(.KeyShape)}
+  return .Ok(.Highest)
+ }
+ if key[0]==27{
+  if key.len()<34||key.len()>37{return .Err(.KeyShape)}
+  let .Some(k)=kaspa.utxokey.decode_key(key[1..key.len()]) else{return .Err(.KeyShape)}
+  if kaspa.utxokey.encode_key(k.tx_id,k.index)!=.Some(cp(key[1..key.len()])){return .Err(.KeyShape)}
+  return .Ok(.Output(k.tx_id.clone(),k.index))
+ }
+ if key[0]==28{
+  if key.len()!=2||key[1]!=1{return .Err(.KeyShape)}
+  return .Ok(.Marker)
+ }
+ .Err(.UnsupportedFamily)
+}
+priv struct ArchiveLeaseFileStamp{
+ priv id:std.sys.FileId,priv length:u64,priv changed:i64,priv modified:i64,priv mode:u16
+}
+priv struct ArchiveLeaseStamps{
+ priv cat:ArchiveLeaseFileStamp,priv checkpoint:ArchiveLeaseFileStamp,priv wal:ArchiveLeaseFileStamp
+}
+priv struct ArchiveLeasePaths{priv cat:str,priv checkpoint:str,priv wal:str}
+// Archive revision is this pre-existing logical generation counter; no
+// invented process epoch. Physical binding also pins exact raw files, ID,
+// sizes and timestamps. No concurrent lock/hostile filesystem ABA claim.
+pub struct ArchiveFamilyReadLease{
+ priv paths:ArchiveLeasePaths,priv reader:ReadSession,
+ priv physical:NoticePhysical,priv stamps:ArchiveLeaseStamps
+}
+priv fn family_stamp(path:str,limit:u64)->Result<ArchiveLeaseFileStamp,ArchiveFamilyReadError> needs {std.sys.Fs}{
+ // Narrow Linux native absolute path scope; no implicit alias resolution.
+ if !notice_path_ok(path)||path.byte(0)!=47{return .Err(.Paths)}
+ let .Ok(resolved)=try std.sys.Fs.resolve(path) else{return .Err(.Paths)}
+ if resolved!=path{return .Err(.Paths)}
+ let .Ok(st)=try std.sys.Fs.lstat(path) else{return .Err(.Paths)}
+ if !(st.kind is .File)||st.nlink!=1||st.len==0||st.len>limit||st.modified.ns==0||st.changed.ns==0{return .Err(.Paths)}
+ let .Some(id)=st.file_id() else{return .Err(.Paths)}
+ .Ok(ArchiveLeaseFileStamp{id:move id,length:st.len,changed:st.changed.ns,modified:st.modified.ns,mode:st.mode})
+}
+priv fn family_stamps(p:ArchiveLeasePaths)->Result<ArchiveLeaseStamps,ArchiveFamilyReadError> needs {std.sys.Fs}{
+ if !distinct(p.cat,p.checkpoint,p.wal){return .Err(.Paths)}
+ let a=family_stamp(p.cat,MAX_BYTES)?;let b=family_stamp(p.checkpoint,kaspa.persist.MAX_IMAGE_BYTES)?
+ let c=family_stamp(p.wal,kaspa.journal.MAX_WAL)?
+ if a.id==b.id||a.id==c.id||b.id==c.id{return .Err(.Paths)}
+ .Ok(ArchiveLeaseStamps{cat:move a,checkpoint:move b,wal:move c})
+}
+priv fn family_same_stamp(a:ArchiveLeaseFileStamp,b:ArchiveLeaseFileStamp)->bool{
+ a.id==b.id&&a.length==b.length&&a.changed==b.changed&&a.modified==b.modified&&a.mode==b.mode
+}
+priv fn family_same_stamps(a:ArchiveLeaseStamps,b:ArchiveLeaseStamps)->bool{
+ family_same_stamp(a.cat,b.cat)&&family_same_stamp(a.checkpoint,b.checkpoint)&&family_same_stamp(a.wal,b.wal)
+}
+priv fn family_physical_ids(st:ArchiveLeaseStamps,p:NoticePhysical)->bool{
+ st.cat.id==p.files.catalogue&&st.checkpoint.id==p.files.checkpoint&&st.wal.id==p.files.wal
+}
+// New opt-in scoped read lease, not generic archive status or chain owner.
+// Existing source-bound Verified + expected informational pin used exactly.
+// No supplied raw map/expected physical generation/path-hash substitute;
+// actual file paths are validated at OPEN and retained privately thereafter.
+pub fn open_archive_family_lease(cat:str,cp_path:str,wal:str,v:Verified,expected:[u8])->Result<ArchiveFamilyReadLease,ArchiveFamilyReadError> needs {std.sys.Fs}{
+ if expected.len()!=32{return .Err(.Binding)}
+ let paths=ArchiveLeasePaths{cat:cat.clone(),checkpoint:cp_path.clone(),wal:wal.clone()}
+ let first=family_stamps(paths)?
+ let opened=open_read(cat,cp_path,wal,v,expected)
+ if opened is .Err(e){if e==.Stale{return .Err(.Stale)};return .Err(.Binding)}
+ let .Ok(reader)=opened else{return .Err(.Binding)}
+ let .Ok(physical)=notice_observe(cat,cp_path,wal,reader) else{return .Err(.Stale)}
+ let .Ok(last)=family_stamps(paths) else{return .Err(.Stale)}
+ if !family_same_stamps(first,last)||!family_physical_ids(last,physical)||kaspa.persist.revision(reader.physical)!=reader.identity.revision{return .Err(.Stale)}
+ .Ok(ArchiveFamilyReadLease{paths:move paths,reader:move reader,physical:move physical,stamps:move last})
+}
+priv fn family_guard(l:ArchiveFamilyReadLease)->Result<(),ArchiveFamilyReadError> needs {std.sys.Fs}{
+ let p=l.paths
+ let .Ok(first)=family_stamps(p) else{return .Err(.Stale)}
+ if !family_same_stamps(first,l.stamps){return .Err(.Stale)}
+ let .Ok(physical)=notice_observe(p.cat,p.checkpoint,p.wal,l.reader) else{return .Err(.Stale)}
+ if !notice_physical_same(l.physical,physical)||!family_physical_ids(first,physical){return .Err(.Stale)}
+ let .Ok(last)=family_stamps(p) else{return .Err(.Stale)}
+ if !family_same_stamps(last,first)||kaspa.persist.revision(l.reader.physical)!=l.reader.identity.revision{return .Err(.Stale)}
+ .Ok(())
+}
+priv fn family_lookup(s:ReadSession,k:ArchiveFamilySelector,key:[u8])->Result<ArchiveStoredFamilyValue,ArchiveFamilyReadError>{
+ // Only tip forward/reverse are physically materialized by metadata().
+ // Do not manufacture missing historical ancestors from immutable catalogue.
+ let .Some(path)=selected_chain(s.verified.index,s.identity.row) else{return .Err(.Binding)}
+ if path.len()==0||path[path.len()-1]!=s.identity.row{return .Err(.Binding)}
+ let height=path.len()-1
+ let physical=kaspa.persist.get(s.physical,key)
+ match k{
+  .Forward(n)=>{
+   if n!=height{if physical.is_some(){return .Err(.Corrupt)};return .Err(.MissingRecord)}
+   let .Some(value)=physical else{return .Err(.Corrupt)}
+   if value!=s.identity.hash{return .Err(.Corrupt)}
+   .Ok(.TipForward(ArchiveStoredTipPair{index:n,id:value.clone()}))
+  },
+  .Reverse(id)=>{
+   if id!=s.identity.hash{if physical.is_some(){return .Err(.Corrupt)};return .Err(.MissingRecord)}
+   let .Some(value)=physical else{return .Err(.Corrupt)}
+   if value.len()!=8||get(value,0,8)!=height{return .Err(.Corrupt)}
+   .Ok(.TipReverse(ArchiveStoredTipPair{id:id.clone(),index:height}))
+  },
+  .Highest=>{
+   let .Some(value)=physical else{return .Err(.Corrupt)}
+   if value.len()!=8||get(value,0,8)!=height{return .Err(.Corrupt)}
+   .Ok(.HighestTip(height))
+  },
+  .Output(tx,index)=>{
+   let candidate=lookup(s.verified.index,s.identity.row,tx,index)
+   let .Ok(witness)=candidate else{return .Err(.Binding)}
+   if physical.is_none(){
+    if witness.is_some(){return .Err(.Corrupt)}
+    return .Err(.MissingRecord)
+   }
+   let .Some(value)=physical else{return .Err(.Corrupt)}
+   let .Some(w)=witness else{return .Err(.Corrupt)}
+   // Reuse strict actual UTXO value decoder and exact original archived
+   // index witness. No caller record or output derived from status.
+   let .Some(decoded)=kaspa.utxovalue.decode_entry(value,false) else{return .Err(.Corrupt)}
+   let e=decoded.entry.clone()
+   if decoded.legacy||row_value(w)!=.Some(value.clone())||kaspa.utxovalue.encode_entry(e,false)!=.Some(value.clone()){return .Err(.Corrupt)}
+   .Ok(.Utxo(kaspa.utxostate.Record{tx_id:tx.clone(),index:index,amount:e.amount,script_version:e.version,script:e.script.clone(),daa_score:e.block_daa_score,coinbase:e.is_coinbase,covenant_id:e.covenant_id.clone()}))
+  },
+  .Marker=>{
+   let .Some(value)=physical else{return .Err(.Corrupt)}
+   if mark(s.verified.index,s.identity.row)!=.Some(value.clone()){return .Err(.Corrupt)}
+   .Ok(.LocalArchiveMarker)
+  }
+ }
+}
+// Unsupported/malformed selectors refuse before any physical lookup and
+// make no observation. Well-formed supported success OR MissingRecord must
+// pass both guards; stale fails even absent key. No caller-supplied path.
+pub fn read_archive_family(l:ArchiveFamilyReadLease,key:[u8])->Result<ArchiveStoredFamilyRead,ArchiveFamilyReadError> needs {std.sys.Fs}{
+ let k=family_selector(key)?
+ family_guard(l)?
+ let actual=family_lookup(l.reader,k,key)
+ family_guard(l)?
+ let .Ok(value)=actual else{
+  if actual is .Err(e){return .Err(e)}
+  return .Err(.Corrupt)
+ }
+ .Ok(ArchiveStoredFamilyRead{identity:l.reader.identity.clone(),value:move value})
+}

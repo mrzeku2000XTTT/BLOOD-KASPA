@@ -1,0 +1,273 @@
+// SOURCE ONLY: in the existing sealed receipt-qualified archive index owner.
+// New explicit single-writer private archival transition witness, not a new
+// journal or notifier. Never invoked from current/archive read dispatch.
+// Existing fresh-only mode of the shared durable commit is the sole write path; no inferred event from
+// caller-supplied endpoint hashes, a read, an idempotent retry or a restart.
+namespace kaspa.archiveindex
+
+// This is opaque to RPC code. No public constructor or writable fields.
+// The post ReadSession carries the actual reopened physical image.
+pub struct ArchiveVirtualTransition {
+    priv before:ReadIdentity,priv before_bytes:Vec<u8>,priv post:ReadSession,priv path:ChainPath,
+    priv before_physical:NoticePhysical,priv after_physical:NoticePhysical
+}
+// Informational reduced projection ONLY. This struct is not a receipt or
+// an input to any writer or admission gate. It cannot construct a witness.
+pub struct ArchiveVirtualDelta {
+    pub before:ReadIdentity,pub after:ReadIdentity,
+    pub removed:Vec<Vec<u8>>,pub added:Vec<Vec<u8>>
+}
+// Strict lexical path normalization, not a replacement for existing nofollow
+// reads or the trusted one-writer/private-directory contract. Relative and
+// absolute normalized paths are valid; they remain distinct cursor scopes.
+priv fn notice_segment_ok(s:str,start:u64,end:u64)->bool{
+    if start>=end{return false}
+    if end-start==1&&s.byte(start)==46{return false}
+    if end-start==2&&s.byte(start)==46&&s.byte(start+1)==46{return false}
+    true
+}
+priv fn notice_path_ok(s:str)->bool{
+    if s.len()==0||s.len()>2048{return false}
+    let start=if s.byte(0)==47{1u64}else{0u64}
+    if start==s.len(){return false}
+    for i in start..s.len(){
+        let b=s.byte(i)
+        if b==0||b==92{return false}
+        if b==47{if !notice_segment_ok(s,start,i){return false};start=i+1}
+    }
+    notice_segment_ok(s,start,s.len())
+}
+// Use actual released Fs stat file identities (already used by existing HTTP
+// static file owner); fail closed if the native platform cannot supply one.
+// No new filesystem service/effect and no descriptor-based lock claim.
+priv struct NoticeFileSet {
+    priv catalogue:std.sys.FileId,priv checkpoint:std.sys.FileId,priv wal:std.sys.FileId
+}
+priv fn notice_file_id(path:str)->Option<std.sys.FileId> needs {std.sys.Fs}{
+    let .Ok(st)=try std.sys.Fs.lstat(path) else{return .None}
+    if !(st.kind is .File)||st.nlink!=1{return .None}
+    st.file_id()
+}
+priv fn notice_files(cat:str,cp_path:str,wal:str)->Option<NoticeFileSet> needs {std.sys.Fs}{
+    let .Some(a)=notice_file_id(cat) else{return .None}
+    let .Some(b)=notice_file_id(cp_path) else{return .None}
+    let .Some(c)=notice_file_id(wal) else{return .None}
+    if a==b||a==c||b==c{return .None}
+    .Some(NoticeFileSet{catalogue:move a,checkpoint:move b,wal:move c})
+}
+priv fn notice_same_files(a:NoticeFileSet,b:NoticeFileSet)->bool{
+    a.catalogue==b.catalogue&&a.checkpoint==b.checkpoint&&a.wal==b.wal
+}
+priv fn notice_paths(cat:str,cp_path:str,wal:str)->Option<Vec<u8>>{
+    if !distinct(cat,cp_path,wal){return .None}
+    let raw=cp(b"KBANOTPATH1")
+    for p in [cat.clone(),cp_path.clone(),wal.clone()]{
+        if !notice_path_ok(p){return .None}
+        let b=std.bytes.of_str(p)
+        le(mut raw,b.len(),8);put(mut raw,b)
+    }
+    // Bind exact normalized lexical paths as well as separately sampled
+    // actual native file identities. No hostile ancestor or locking claim.
+    .Some(digest(raw))
+}
+// A registration cursor is sealed to actual physical files and raw bytes,
+// not merely a logical snapshot or pathname. It never issues write authority.
+priv struct NoticePhysical{
+ priv binding:Vec<u8>,priv files:NoticeFileSet,priv catalogue:Vec<u8>,priv checkpoint:Vec<u8>,priv wal:Vec<u8>
+}
+pub struct ArchiveNotifyCursor{
+ priv reader:ReadSession,priv physical:NoticePhysical
+}
+pub struct ArchiveNoticeProjection{
+ pub next:ArchiveNotifyCursor,pub removed:Vec<Vec<u8>>,pub added:Vec<Vec<u8>>
+}
+priv fn notice_identity_same(a:ReadIdentity,b:ReadIdentity)->bool{
+ a.pin==b.pin&&a.catalogue==b.catalogue&&a.source==b.source&&a.snapshot==b.snapshot&&
+ a.revision==b.revision&&a.row==b.row&&a.hash==b.hash&&a.root==b.root&&a.sequence==b.sequence&&
+ a.path==b.path&&a.count==b.count
+}
+priv fn notice_physical_same(a:NoticePhysical,b:NoticePhysical)->bool{
+ a.binding==b.binding&&notice_same_files(a.files,b.files)&&a.catalogue==b.catalogue&&a.checkpoint==b.checkpoint&&a.wal==b.wal
+}
+// Same literal bounded CP/WAL pair is replayed against the existing sealed
+// logical reader. Check exact immutable catalogue bytes, fresh logical
+// owner, final raw-pair equality and native regular single-link file IDs.
+// The inherited private single-writer/stable-directory contract remains;
+// no atomic snapshot lock or hostile ABA/concurrent-mutator guarantee.
+priv fn notice_observe(cat:str,cp_path:str,wal:str,s:ReadSession)->Result<NoticePhysical,Error> needs {std.sys.Fs}{
+ let .Some(binding)=notice_paths(cat,cp_path,wal) else{return .Err(.Paths)}
+ let .Some(files)=notice_files(cat,cp_path,wal) else{return .Err(.Paths)}
+ let .Ok(cat_raw)=try std.sys.Fs.read_regular_bounded_nofollow(cat,MAX_BYTES) else{return .Err(.Stale)}
+ if cat_raw.view_of()!=s.verified.index.bytes{return .Err(.Stale)}
+ let .Ok(raw_cp)=try std.sys.Fs.read_regular_bounded_nofollow(cp_path,kaspa.persist.MAX_IMAGE_BYTES) else{return .Err(.Stale)}
+ let .Ok(raw_wal)=try std.sys.Fs.read_regular_bounded_nofollow(wal,kaspa.journal.MAX_WAL) else{return .Err(.Stale)}
+ let .Ok(base)=kaspa.persist.decode(raw_cp.view_of()) else{return .Err(.Stale)}
+ let .Ok(actual)=kaspa.journal.replay(base,raw_wal.view_of()) else{return .Err(.Stale)}
+ if actual.incomplete_tail||actual.valid_bytes!=raw_wal.len()||kaspa.persist.encode(actual.snapshot)!=kaspa.persist.encode(s.physical){return .Err(.Stale)}
+ let .Ok(current)=read_still_active(cat,cp_path,wal,s) else{return .Err(.Stale)}
+ if !notice_identity_same(current,s.identity){return .Err(.Stale)}
+ let .Ok(cat_again)=try std.sys.Fs.read_regular_bounded_nofollow(cat,MAX_BYTES) else{return .Err(.Stale)}
+ let .Ok(cp_again)=try std.sys.Fs.read_regular_bounded_nofollow(cp_path,kaspa.persist.MAX_IMAGE_BYTES) else{return .Err(.Stale)}
+ let .Ok(wal_again)=try std.sys.Fs.read_regular_bounded_nofollow(wal,kaspa.journal.MAX_WAL) else{return .Err(.Stale)}
+ if cat_again.view_of()!=cat_raw.view_of()||cp_again.view_of()!=raw_cp.view_of()||wal_again.view_of()!=raw_wal.view_of(){return .Err(.Stale)}
+ let .Some(last)=notice_files(cat,cp_path,wal) else{return .Err(.Stale)}
+ if !notice_same_files(files,last){return .Err(.Stale)}
+ .Ok(NoticePhysical{binding:move binding,files:move files,catalogue:digest(cat_raw.view_of()),checkpoint:digest(raw_cp.view_of()),wal:digest(raw_wal.view_of())})
+}
+pub fn open_archive_notify_cursor(cat:str,cp_path:str,wal:str,move s:ReadSession)->Result<ArchiveNotifyCursor,Error> needs {std.sys.Fs}{
+ let .Ok(physical)=notice_observe(cat,cp_path,wal,s) else{return .Err(.Stale)}
+ .Ok(ArchiveNotifyCursor{reader:move s,physical:move physical})
+}
+pub fn archive_notify_cursor_active(cat:str,cp_path:str,wal:str,c:ArchiveNotifyCursor)->Result<ReadIdentity,Error> needs {std.sys.Fs}{
+ let .Ok(observed)=notice_observe(cat,cp_path,wal,c.reader) else{return .Err(.Stale)}
+ if !notice_physical_same(c.physical,observed){return .Err(.Stale)}
+ .Ok(c.reader.identity.clone())
+}
+priv fn notice_same_path(a:ChainPath,b:ChainPath)->bool{
+    a.common==b.common&&a.removed==b.removed&&a.added==b.added
+}
+priv fn notice_count_ok(removed:u64,added:u64)->bool{
+    // Same exact 4096-byte bound of the checked reduced canonical encoder.
+    // Bound each count before addition; an actual nontrivial selected
+    // transition must carry at least one removed or added row.
+    if removed>62||added>62{return false}
+    removed+added<=62&&(removed!=0||added!=0)
+}
+priv fn notice_path_ids(i:Index,path:ChainPath,bounded:bool)->Result<(Vec<Vec<u8>>,Vec<Vec<u8>>),Error>{
+    if path.removed.len()+path.added.len()==0||(bounded&&!notice_count_ok(path.removed.len(),path.added.len())){return .Err(.Bounds)}
+    let removed:Vec<Vec<u8>>=[];let added:Vec<Vec<u8>>=[]
+    // reorg() determines high-to-low removal and low-to-high addition;
+    // resolve each authentic original ID through the existing index.
+    for row in path.removed{
+        let .Some(b)=block(i,row) else{return .Err(.Identity)}
+        if b.id.len()!=32||row_for_hash(i,b.id)!=.Some(row){return .Err(.Identity)}
+        removed.push(b.id.clone())
+    }
+    for row in path.added{
+        let .Some(b)=block(i,row) else{return .Err(.Identity)}
+        if b.id.len()!=32||row_for_hash(i,b.id)!=.Some(row){return .Err(.Identity)}
+        added.push(b.id.clone())
+    }
+    .Ok((move removed,move added))
+}
+priv fn notice_same_view(a:View,b:ReadIdentity)->bool{
+    a.clean&&a.revision==b.revision&&a.row==b.row&&a.hash==b.hash&&a.root==b.root&&
+    a.sequence==b.sequence&&a.selected_path_digest==b.path&&a.count==b.count
+}
+priv fn notice_paired(before:ReadIdentity,post:ReadIdentity)->bool{
+    if before.revision==std.u64.MAX{return false}
+    before.catalogue==post.catalogue&&before.source==post.source&&before.revision+1==post.revision&&
+        before.row!=post.row&&before.pin!=post.pin&&before.snapshot!=post.snapshot
+}
+// Explicit private single-writer scope only. Exact old sealed read session
+// and opaque existing Plan are required. No new caller proof or permission.
+// Any failure before commit is nonmutating. After commit has been attempted,
+// existing .CommitUnknown / postcheck failures must not be treated as proof
+// of rollback or an emitted notification. Caller must reconcile via owner.
+// Does not install a hook on all writes or perform subscription mutation.
+pub fn commit_archive_virtual_transition(cat:str,cp_path:str,wal:str,before:ReadSession,p:Plan)->Result<ArchiveVirtualTransition,Error> needs {std.sys.Fs}{
+    let bound=notice_observe(cat,cp_path,wal,before)
+    if bound is .Err(e){return .Err(e)}
+    let .Ok(before_physical)=bound else{return .Err(.Stale)}
+    let a=before.identity
+    if a.pin.len()!=32||p.digest!=before.verified.index.digest||p.digest!=a.catalogue||
+        a.source!=before.verified.index.source_digest{return .Err(.Digest)}
+    if a.revision!=p.revision||a.row!=p.old||a.root!=p.root0||p.revision==std.u64.MAX||p.old==p.new{return .Err(.Stale)}
+    let old_bytes=kaspa.persist.encode(before.physical)
+    if old_bytes!=before_image(p)||a.snapshot!=digest(old_bytes){return .Err(.Stale)}
+    let .Some(path)=reorg(before.verified.index,p.old,p.new) else{return .Err(.Identity)}
+    if !notice_same_path(path,plan_path(p)){return .Err(.Identity)}
+    // This is an actual storage transition, not a notification-sized write.
+    // Do not veto a valid commit merely because a reduced event is too big.
+    if path.removed.len()+path.added.len()==0{return .Err(.Identity)}
+    // Fail before any write on stale pins, incomplete tails, wrong source or
+    // already completed idempotent Plan. No event on a bare recovered image.
+    if read_still_active(cat,cp_path,wal,before).is_err(){return .Err(.Stale)}
+    let .Ok(ready)=kaspa.journalstate.inspect(cp_path,wal,p.journal) else{return .Err(.Journal)}
+    if !(ready.status is .BeforeClean)||kaspa.persist.encode(ready.snapshot)!=old_bytes{return .Err(.Stale)}
+    // Independently bind the literal checked physical checkpoint+WAL
+    // and planned frame before calling the existing durable owner. The
+    // same actual replay must prove clean before state, not a stale view.
+    let .Ok(raw_cp)=try std.sys.Fs.read_regular_bounded_nofollow(cp_path,kaspa.persist.MAX_IMAGE_BYTES) else{return .Err(.Journal)}
+    let .Ok(raw_wal)=try std.sys.Fs.read_regular_bounded_nofollow(wal,kaspa.journal.MAX_WAL) else{return .Err(.Journal)}
+    let .Ok(base)=kaspa.persist.decode(raw_cp.view_of()) else{return .Err(.Journal)}
+    let .Ok(rec)=kaspa.journal.replay(base,raw_wal.view_of()) else{return .Err(.Journal)}
+    if rec.incomplete_tail||rec.valid_bytes!=raw_wal.len()||kaspa.persist.encode(rec.snapshot)!=old_bytes||
+       digest(raw_cp.view_of())!=before_physical.checkpoint||digest(raw_wal.view_of())!=before_physical.wal{return .Err(.Stale)}
+    let frame=planned_frame(p)
+    if raw_wal.len()>kaspa.journal.MAX_WAL||frame.len()==0||frame.len()>kaspa.journal.MAX_WAL-raw_wal.len(){return .Err(.Bounds)}
+    let wanted=after_image(p)
+    // Recheck the actual file triplet after all pre-read checks and before
+    // delegating to the sole existing write owner. Reject alias/replacement,
+    // but do not claim to lock a malicious concurrently modified ancestor.
+    let .Ok(pre)=notice_observe(cat,cp_path,wal,before) else{return .Err(.Stale)}
+    if !notice_physical_same(before_physical,pre){return .Err(.Stale)}
+    // Only the existing exact owner writes. No extra WAL, no direct Fs
+    // write, no second commit call. The existing writer assumes one private
+    // writer; no cross-process exactly-once or delivery claim here.
+    let written=commit_mode(cat,cp_path,wal,before.verified,p,true)
+    if written is .Err(e){return .Err(e)}
+    let .Ok(done)=written else{return .Err(.CommitUnknown)}
+    // Reopen actual clean owner state, not a caller-supplied expected View.
+    let .Ok(post)=open_clean(cat,cp_path,wal,before.verified) else{return .Err(.CommitUnknown)}
+    if !notice_same_view(done,post.identity)||!notice_paired(a,post.identity)||post.identity.row!=p.new||
+        post.identity.root!=p.root1||kaspa.persist.encode(post.physical)!=wanted||post.identity.snapshot!=digest(wanted){return .Err(.CommitUnknown)}
+    // Prove the actual append is exactly old WAL + planned frame, with
+    // byte-identical checkpoint. Do not treat a silently re-anchored WAL,
+    // second commit or copied endpoint as a noticed transition. A failed
+    // postcheck after commit means unknown projection, not rollback.
+    let .Ok(cp_after)=try std.sys.Fs.read_regular_bounded_nofollow(cp_path,kaspa.persist.MAX_IMAGE_BYTES) else{return .Err(.CommitUnknown)}
+    let .Ok(wal_after)=try std.sys.Fs.read_regular_bounded_nofollow(wal,kaspa.journal.MAX_WAL) else{return .Err(.CommitUnknown)}
+    if cp_after.view_of()!=raw_cp.view_of()||wal_after.len()!=raw_wal.len()+frame.len(){return .Err(.CommitUnknown)}
+    if wal_after.view_of()[0..raw_wal.len()]!=raw_wal.view_of()||wal_after.view_of()[raw_wal.len()..wal_after.len()]!=frame{return .Err(.CommitUnknown)}
+    let .Some(again)=reorg(post.verified.index,a.row,post.identity.row) else{return .Err(.CommitUnknown)}
+    if !notice_same_path(path,again)||read_still_active(cat,cp_path,wal,post).is_err(){return .Err(.CommitUnknown)}
+    let .Ok(after_physical)=notice_observe(cat,cp_path,wal,post) else{return .Err(.CommitUnknown)}
+    if !notice_same_files(before_physical.files,after_physical.files)||before_physical.binding!=after_physical.binding||
+       before_physical.catalogue!=after_physical.catalogue||before_physical.checkpoint!=after_physical.checkpoint||
+       digest(cp_after.view_of())!=after_physical.checkpoint||digest(wal_after.view_of())!=after_physical.wal{return .Err(.CommitUnknown)}
+    .Ok(ArchiveVirtualTransition{before:a.clone(),before_bytes:move old_bytes,post:move post,path:move path,
+        before_physical:move before_physical,after_physical:move after_physical})
+}
+// Explicit caller cursor pin pair must match opaque witnessed before/after
+// identities; current active physical after image is independently reopened.
+// No replay range expansion, no revision jumps, no automatic repin.
+pub fn archive_virtual_transition_active(cat:str,cp_path:str,wal:str,n:ArchiveVirtualTransition,before_pin:[u8],after_pin:[u8])->Result<ReadIdentity,Error> needs {std.sys.Fs}{
+    if before_pin.len()!=32||after_pin.len()!=32||n.before.pin!=before_pin||n.post.identity.pin!=after_pin{return .Err(.Stale)}
+    if notice_paths(cat,cp_path,wal)!=.Some(n.after_physical.binding.clone()){return .Err(.Paths)}
+    if !notice_paired(n.before,n.post.identity){return .Err(.Identity)}
+    if n.post.identity.catalogue!=n.post.verified.index.digest||n.post.identity.source!=n.post.verified.index.source_digest{return .Err(.Digest)}
+    let .Ok(actual)=notice_observe(cat,cp_path,wal,n.post) else{return .Err(.Stale)}
+    if !notice_physical_same(n.after_physical,actual){return .Err(.Stale)}
+    .Ok(n.post.identity.clone())
+}
+pub fn archive_virtual_delta(cat:str,cp_path:str,wal:str,n:ArchiveVirtualTransition,before_pin:[u8],after_pin:[u8])->Result<ArchiveVirtualDelta,Error> needs {std.sys.Fs}{
+    let live=archive_virtual_transition_active(cat,cp_path,wal,n,before_pin,after_pin)
+    if live is .Err(e){return .Err(e)}
+    let .Ok(after)=live else{return .Err(.Identity)}
+    let .Some(actual)=reorg(n.post.verified.index,n.before.row,after.row) else{return .Err(.Identity)}
+    if !notice_same_path(n.path,actual){return .Err(.Identity)}
+    let ids=notice_path_ids(n.post.verified.index,actual,true)
+    if ids is .Err(e){return .Err(e)}
+    let .Ok((removed,added))=ids else{return .Err(.Identity)}
+    .Ok(ArchiveVirtualDelta{before:n.before.clone(),after:move after,removed:move removed,added:move added})
+}
+
+
+// Read-only typed cursor advancement. Bind both actual observations (not
+// raw caller bytes or just the same logical pin), and keep the AFTER
+// physical witness in the new subscriber cursor until its output settles.
+pub fn advance_archive_notice(cat:str,cp_path:str,wal:str,c:ArchiveNotifyCursor,move n:ArchiveVirtualTransition)->Result<ArchiveNoticeProjection,Error> needs {std.sys.Fs}{
+ let a=c.reader.identity;let b=n.post.identity
+ if !notice_identity_same(a,n.before)||kaspa.persist.encode(c.reader.physical)!=n.before_bytes||
+    !notice_physical_same(c.physical,n.before_physical)||!notice_paired(a,b){return .Err(.Stale)}
+ let .Ok(current)=archive_virtual_transition_active(cat,cp_path,wal,n,a.pin,b.pin) else{return .Err(.Stale)}
+ if !notice_identity_same(current,b){return .Err(.Stale)}
+ let .Some(path)=reorg(c.reader.verified.index,a.row,b.row) else{return .Err(.Identity)}
+ if !notice_same_path(path,n.path){return .Err(.Identity)}
+ // The sealed index bounds total rows. Notification-specific 62 limit is
+ // enforced by the output owner, not by commit or unsubscribed advance.
+ let .Ok((removed,added))=notice_path_ids(c.reader.verified.index,path,false) else{return .Err(.Identity)}
+ let next=ArchiveNotifyCursor{reader:move n.post,physical:move n.after_physical}
+ .Ok(ArchiveNoticeProjection{next:move next,removed:move removed,added:move added})
+}

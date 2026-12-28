@@ -1,0 +1,154 @@
+// SOURCE ONLY, all native host fixtures UNRUN.
+namespace kaspa.archiveindex
+test "native archive read lease returns only actual stored tip utxo and local marker families"{
+ provide{std.sys.Host}{
+  let dir=std.test.TempDir.new()?
+  defer std.test.TempDir.close_quiet(move dir)
+  let cat=dir.join("qualified.idx")?;let cp=dir.join("active.cp")?;let wal=dir.join("active.wal")?
+  let .Some(seed)=kaspa.genesis_bootstrap.bootstrap(.Devnet) else{assert false;return}
+  let .Ok(v)=verify(seed,fixture()) else{assert false;return}
+  let .Ok(_)=publish_index(cat,v) else{assert false;return}
+  let .Ok(_)=initialize(cat,cp,wal,v,220) else{assert false;return}
+  let .Ok(anchor)=read_status(cat,cp,wal,v) else{assert false;return}
+  assert open_archive_family_lease(cat,cp,cat,v,anchor.pin) is .Err(.Paths)
+  assert open_archive_family_lease("${cat}/../qualified.idx",cp,wal,v,anchor.pin) is .Err(.Paths)
+  assert anchor.row==220&&anchor.revision==0&&anchor.hash==id220()&&anchor.root==root220()&&anchor.count==217&&anchor.path==path0()&&anchor.snapshot==image0()&&anchor.catalogue==cat_digest()
+  let .Ok(lease)=open_archive_family_lease(cat,cp,wal,v,anchor.pin) else{assert false;return}
+  let .Some(chain)=selected_chain(v.index,anchor.row) else{assert false;return}
+  let height=chain.len()-1
+  let saved_cat=std.sys.Fs.read(cat)?;let saved_cp=std.sys.Fs.read(cp)?;let saved_wal=std.sys.Fs.read(wal)?
+  let .Ok(f)=read_archive_family(lease,pref(20,idx(height))) else{assert false;return}
+  let .TipForward(forward)=f.value else{assert false;return}
+  assert forward.index==height&&forward.id==anchor.hash&&notice_identity_same(f.identity,anchor)
+  let .Ok(r)=read_archive_family(lease,pref(21,anchor.hash)) else{assert false;return}
+  let .TipReverse(reverse)=r.value else{assert false;return}
+  assert reverse.id==anchor.hash&&reverse.index==height
+  let .Ok(h)=read_archive_family(lease,[22]) else{assert false;return}
+  let .HighestTip(actual_height)=h.value else{assert false;return}
+  assert actual_height==height
+  let .Ok(m)=read_archive_family(lease,[28,1]) else{assert false;return}
+  assert m.value is .LocalArchiveMarker
+  assert height>0
+  // Full selected path includes index0, but physical archive stores tip
+  // only. MissingRecord does NOT mean chain ancestor is absent.
+  assert read_archive_family(lease,pref(20,idx(0))) is .Err(.MissingRecord)
+  assert read_archive_family(lease,pref(21,v.index.genesis)) is .Err(.MissingRecord)
+  let .Some(rows)=state_rows(v,anchor.row) else{assert false;return}
+  assert rows.len()>0
+  let expected=rows[0].clone()
+  let .Some(key)=kaspa.utxokey.encode_key(expected.tx_id,expected.index) else{assert false;return}
+  let .Ok(out)=read_archive_family(lease,pref(27,key)) else{assert false;return}
+  let .Utxo(got)=out.value else{assert false;return}
+  assert got.tx_id==expected.tx_id&&got.index==expected.index&&row_value(got)==row_value(expected)
+  let unknown=Vec.filled(32,0u8)
+  assert lookup(v.index,anchor.row,unknown,0) is .Ok(.None)
+  let .Some(absent_key)=kaspa.utxokey.encode_key(unknown,0) else{assert false;return}
+  assert read_archive_family(lease,pref(27,absent_key)) is .Err(.MissingRecord)
+  assert read_archive_family(lease,pref(23,anchor.hash)) is .Err(.UnsupportedFamily)
+  assert read_archive_family(lease,[7]) is .Err(.UnsupportedFamily)
+  assert read_archive_family(lease,[28,0]) is .Err(.KeyShape)
+  assert std.sys.Fs.read(cat)?==saved_cat&&std.sys.Fs.read(cp)?==saved_cp&&std.sys.Fs.read(wal)?==saved_wal
+ }
+}
+test "native archive read lease rejects same spelling identical catalogue replacement with matching logical pin"{
+ provide{std.sys.Host}{
+  let dir=std.test.TempDir.new()?
+  defer std.test.TempDir.close_quiet(move dir)
+  let cat=dir.join("qualified.idx")?;let cp=dir.join("active.cp")?;let wal=dir.join("active.wal")?;let replacement=dir.join("copy.idx")?
+  let .Some(seed)=kaspa.genesis_bootstrap.bootstrap(.Devnet) else{assert false;return}
+  let .Ok(v)=verify(seed,fixture()) else{assert false;return}
+  let .Ok(_)=publish_index(cat,v) else{assert false;return}
+  let .Ok(_)=initialize(cat,cp,wal,v,220) else{assert false;return}
+  let .Ok(anchor)=read_status(cat,cp,wal,v) else{assert false;return}
+  let .Ok(lease)=open_archive_family_lease(cat,cp,wal,v,anchor.pin) else{assert false;return}
+  let saved_cat=std.sys.Fs.read(cat)?;let saved_cp=std.sys.Fs.read(cp)?;let saved_wal=std.sys.Fs.read(wal)?
+  // Fresh test-only copy created while original inode exists; old logical
+  // read still matches, but already opened physical lease cannot repin.
+  std.sys.Fs.write(replacement,saved_cat.clone())?
+  let one=std.sys.Fs.lstat(cat)?;let two=std.sys.Fs.lstat(replacement)?
+  assert one.file_id().is_some()&&two.file_id().is_some()&&one.file_id()!=two.file_id()
+  std.sys.Fs.rename(replacement,cat)?
+  assert std.sys.Fs.read(cat)?==saved_cat
+  assert read_still_active(cat,cp,wal,lease.reader) is .Ok(_)
+  assert read_archive_family(lease,[22]) is .Err(.Stale)
+  assert read_archive_family(lease,pref(20,idx(0))) is .Err(.Stale)
+  assert std.sys.Fs.read(cat)?==saved_cat&&std.sys.Fs.read(cp)?==saved_cp&&std.sys.Fs.read(wal)?==saved_wal
+ }
+}
+test "native archive read lease rejects checkpoint rotation even if logical snapshot pin is unchanged"{
+ provide{std.sys.Host}{
+  let dir=std.test.TempDir.new()?
+  defer std.test.TempDir.close_quiet(move dir)
+  let cat=dir.join("qualified.idx")?;let cp=dir.join("active.cp")?;let wal=dir.join("active.wal")?
+  let .Some(seed)=kaspa.genesis_bootstrap.bootstrap(.Devnet) else{assert false;return}
+  let .Ok(v)=verify(seed,fixture()) else{assert false;return}
+  let .Ok(_)=publish_index(cat,v) else{assert false;return}
+  let .Ok(_)=initialize(cat,cp,wal,v,220) else{assert false;return}
+  let .Ok(p)=plan(v,220,222,0) else{assert false;return}
+  let .Ok(_)=commit(cat,cp,wal,v,p) else{assert false;return}
+  let .Ok(anchor)=read_status(cat,cp,wal,v) else{assert false;return}
+  let .Ok(lease)=open_archive_family_lease(cat,cp,wal,v,anchor.pin) else{assert false;return}
+  let raw=std.sys.Fs.read(wal)?
+  // Existing actual explicit checkpoint operation, only this test owner.
+  let .Ok(_)=checkpoint(cat,cp,wal,v,p) else{assert false;return}
+  let .Ok(after)=read_status(cat,cp,wal,v) else{assert false;return}
+  assert notice_identity_same(anchor,after)&&std.sys.Fs.read(wal)?!=raw
+  let saved_cat=std.sys.Fs.read(cat)?;let saved_cp=std.sys.Fs.read(cp)?;let saved_wal=std.sys.Fs.read(wal)?
+  assert read_archive_family(lease,[28,1]) is .Err(.Stale)
+  assert read_archive_family(lease,pref(20,idx(0))) is .Err(.Stale)
+  let .Ok(next)=open_archive_family_lease(cat,cp,wal,v,after.pin) else{assert false;return}
+  assert read_archive_family(next,[22]) is .Ok(_)
+  assert std.sys.Fs.read(cat)?==saved_cat&&std.sys.Fs.read(cp)?==saved_cp&&std.sys.Fs.read(wal)?==saved_wal
+ }
+}
+test "native archive read lease distinguishes equal-root sibling and return at newer revision"{
+ provide{std.sys.Host}{
+  let dir=std.test.TempDir.new()?
+  defer std.test.TempDir.close_quiet(move dir)
+  let cat=dir.join("qualified.idx")?;let cp=dir.join("active.cp")?;let wal=dir.join("active.wal")?
+  let .Some(seed)=kaspa.genesis_bootstrap.bootstrap(.Devnet) else{assert false;return}
+  let .Ok(v)=verify(seed,fixture()) else{assert false;return}
+  let .Ok(_)=publish_index(cat,v) else{assert false;return}
+  let .Ok(_)=initialize(cat,cp,wal,v,220) else{assert false;return}
+  let .Ok(a)=plan(v,220,222,0) else{assert false;return}
+  let .Ok(_)=commit(cat,cp,wal,v,a) else{assert false;return}
+  let .Ok(old)=read_status(cat,cp,wal,v) else{assert false;return}
+  let .Ok(lease)=open_archive_family_lease(cat,cp,wal,v,old.pin) else{assert false;return}
+  let .Ok(b)=plan(v,222,221,1) else{assert false;return}
+  let .Ok(_)=commit(cat,cp,wal,v,b) else{assert false;return}
+  let .Ok(sibling)=read_status(cat,cp,wal,v) else{assert false;return}
+  assert sibling.root==old.root&&sibling.sequence==old.sequence&&sibling.pin!=old.pin&&sibling.revision==2&&sibling.hash==id221()&&sibling.path==path2()&&sibling.snapshot==image2()
+  assert read_archive_family(lease,[22]) is .Err(.Stale)
+  let .Ok(c)=plan(v,221,222,2) else{assert false;return}
+  let .Ok(_)=commit(cat,cp,wal,v,c) else{assert false;return}
+  let .Ok(back)=read_status(cat,cp,wal,v) else{assert false;return}
+  assert back.row==old.row&&back.hash==old.hash&&back.root==old.root&&back.path==old.path&&back.revision==3&&back.pin!=old.pin&&back.snapshot==image3()
+  let saved_cat=std.sys.Fs.read(cat)?;let saved_cp=std.sys.Fs.read(cp)?;let saved_wal=std.sys.Fs.read(wal)?
+  assert read_archive_family(lease,[28,1]) is .Err(.Stale)
+  let .Ok(next)=open_archive_family_lease(cat,cp,wal,v,back.pin) else{assert false;return}
+  assert read_archive_family(next,[22]) is .Ok(_)
+  assert std.sys.Fs.read(cat)?==saved_cat&&std.sys.Fs.read(cp)?==saved_cp&&std.sys.Fs.read(wal)?==saved_wal
+ }
+}
+
+test "native archive read lease refuses changed file metadata even with identical bytes and file identity"{
+ provide{std.sys.Host}{
+  let dir=std.test.TempDir.new()?
+  defer std.test.TempDir.close_quiet(move dir)
+  let cat=dir.join("qualified.idx")?;let cp=dir.join("active.cp")?;let wal=dir.join("active.wal")?
+  let .Some(seed)=kaspa.genesis_bootstrap.bootstrap(.Devnet) else{assert false;return}
+  let .Ok(v)=verify(seed,fixture()) else{assert false;return}
+  let .Ok(_)=publish_index(cat,v) else{assert false;return}
+  let .Ok(_)=initialize(cat,cp,wal,v,220) else{assert false;return}
+  let .Ok(anchor)=read_status(cat,cp,wal,v) else{assert false;return}
+  let .Ok(lease)=open_archive_family_lease(cat,cp,wal,v,anchor.pin) else{assert false;return}
+  let raw=std.sys.Fs.read(cat)?;let old=std.sys.Fs.lstat(cat)?
+  // Explicit fixed earlier file time on this fresh test-only file.
+  std.sys.Fs.set_times_nofollow(cat,.Omit,.At{value:std.time.Timestamp{ns:1000000000}})?
+  let changed=std.sys.Fs.lstat(cat)?
+  assert old.file_id()==changed.file_id()&&old.modified.ns!=changed.modified.ns&&std.sys.Fs.read(cat)?==raw
+  let .Ok(physical)=notice_observe(cat,cp,wal,lease.reader) else{assert false;return}
+  assert notice_physical_same(lease.physical,physical)
+  assert read_archive_family(lease,[22]) is .Err(.Stale)
+ }
+}

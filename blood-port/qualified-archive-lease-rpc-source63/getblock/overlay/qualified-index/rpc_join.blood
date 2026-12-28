@@ -1,0 +1,100 @@
+// Existing cold qualified index owner -> previously implemented official
+// RPC serializer. No network listener and no current archive promotion.
+namespace kaspa.archiveindex
+priv fn archive_block(s:ReadSession,r:QReq,op:QOp)->Result<Vec<u8>,Error>{
+ let found=get_block(s,op.hash)
+ if found is .Err(.Missing)||found is .Err(.Unsupported){return .Ok(qfailure(r,"block not found in bounded archive"))}
+ let .Ok(b)=found else{return .Err(.Identity)}
+ if b.identity.pin!=s.identity.pin{return .Err(.Identity)}
+ archive_block_payload(b,r,op)
+}
+// Single original block serializer shared with the checked archive lease.
+// Externally supplied BlockRead is not an admission authority; only our
+// existing private original read or checked lease adapter calls this.
+priv fn archive_block_payload(b:BlockRead,r:QReq,op:QOp)->Result<Vec<u8>,Error>{
+ let .Some(header)=qheader(b.exact_header,b.indexed.id,b.indexed.root,b.indexed.sequence) else{return .Err(.Identity)}
+ let block:Vec<u8>=[];qbytes(mut block,1,header)
+ if op.large{
+    // get_block already re-decoded original exact body, rebound header
+    // and Merkle root, and verified proof identity. Reuse existing typed
+    // RpcTransaction emitter, not a raw caller-supplied projection.
+    for t in b.body.transactions{
+       let .Ok(tx)=qtransaction(t) else{return .Err(.Identity)}
+       if tx.len()+10>QUERY_LIMIT-block.len(){return .Err(.Bounds)}
+       qbytes(mut block,2,tx)
+    }
+ }
+ let body:Vec<u8>=[];qbytes(mut body,3,block);.Ok(qwrap(r,body))
+}
+priv fn archive_chain(s:ReadSession,r:QReq,op:QOp)->Result<Vec<u8>,Error>{
+ if op.large||op.confirmation{return .Ok(qfailure(r,"archive chain hashes only; acceptance IDs and confirmations unavailable"))}
+ let .Some(start)=row_for_hash(s.verified.index,op.hash) else{return .Ok(qfailure(r,"block not found in bounded archive"))}
+ let .Ok(active)=get_chain_state(s) else{return .Err(.Identity)}
+ if active.identity.pin!=s.identity.pin{return .Err(.Identity)}
+ // The existing verified owner determines common ancestor and ordered
+ // removed/added rows. No new selected-chain ordering implementation.
+ let .Some(path)=reorg(s.verified.index,start,active.identity.row) else{return .Err(.Identity)}
+ let body:Vec<u8>=[]
+ for row in path.removed{
+    let .Some(b)=block(s.verified.index,row) else{return .Err(.Identity)}
+    if row_for_hash(s.verified.index,b.id)!=.Some(row){return .Err(.Identity)}
+    qtext(mut body,1,hex(b.id))
+ }
+ for row in path.added{
+    let .Some(b)=block(s.verified.index,row) else{return .Err(.Identity)}
+    if row_for_hash(s.verified.index,b.id)!=.Some(row){return .Err(.Identity)}
+    qtext(mut body,3,hex(b.id))
+ }
+ .Ok(qwrap(r,body))
+}
+priv fn archive_message(s:ReadSession,raw:[u8])->Result<Vec<u8>,Error>{
+ let .Some(r)=qparse(raw) else{return .Err(.Identity)}
+ if r.field==1114{return archive_chain_v2(s,r)}
+ if r.field==1110{
+    let out=archive_color_rpc(s,r)?
+    if out.len()>QUERY_LIMIT{return .Err(.Bounds)}
+    return .Ok(move out)
+ }
+ if r.field==1116{
+    let out=archive_reward_rpc(s,r)?
+    if out.len()>QUERY_LIMIT{return .Err(.Bounds)}
+    return .Ok(move out)
+ }
+ if r.field!=1025&&r.field!=1029{return .Err(.Unsupported)}
+ let .Some(op)=qop(r) else{return .Err(.Identity)}
+ let out=if r.field==1025{archive_block(s,r,op)?}else{archive_chain(s,r,op)?}
+ if out.len()>QUERY_LIMIT{return .Err(.Bounds)}
+ .Ok(move out)
+}
+priv fn current_message(s:ReadSession,raw:[u8])->Result<Vec<u8>,Error>{
+ let .Some(r)=qparse(raw) else{return .Err(.Identity)}
+ // Current read requests can receive a typed refusal only. No archived
+ // response is returned through this route, and write methods are absent.
+ if r.field==1025{
+    let .Some(op)=qop(r) else{return .Err(.Identity)}
+    if row_for_hash(s.verified.index,op.hash).is_some(){return .Ok(qfailure(r,UNADMITTED_REFUSAL))}
+    return .Ok(qfailure(r,UNKNOWN_BLOCK_REFUSAL))
+ }
+ if r.field==1029{
+    if qop(r).is_none(){return .Err(.Identity)}
+    return .Ok(qfailure(r,"current virtual chain unavailable; authenticated current history missing"))
+ }
+ if r.field==1033||r.field==1035{
+    if r.payload.len()!=0{return .Err(.Identity)}
+    if r.field==1033{return .Ok(qfailure(r,COUNT_REFUSAL))}
+    return .Ok(qfailure(r,DAG_REFUSAL))
+ }
+ .Err(.Unsupported)
+}
+// Both consumers only return complete bytes AFTER re-opening the exact
+// original active proof identity, never an unpinned or stale session.
+pub fn project_archive_rpc(cat:str,cp_path:str,wal:str,s:ReadSession,raw:[u8])->Result<Vec<u8>,Error> needs {std.sys.Fs}{
+ let out=archive_message(s,raw)?
+ if read_still_active(cat,cp_path,wal,s).is_err(){return .Err(.Stale)}
+ .Ok(move out)
+}
+pub fn refuse_current_rpc(cat:str,cp_path:str,wal:str,s:ReadSession,raw:[u8])->Result<Vec<u8>,Error> needs {std.sys.Fs}{
+ let out=current_message(s,raw)?
+ if read_still_active(cat,cp_path,wal,s).is_err(){return .Err(.Stale)}
+ .Ok(move out)
+}

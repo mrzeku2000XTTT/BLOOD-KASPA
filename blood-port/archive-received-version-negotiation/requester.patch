@@ -1,0 +1,71 @@
+--- a/on-demand-wire/wire.blood
++++ b/on-demand-wire/wire.blood
+@@ -10,10 +10,25 @@
+ priv fn network()->Vec<u8>{cp(b"kaspa-devnet-bound-archive-reader-lab")}
+ priv fn agent(server:bool)->Vec<u8>{if server{cp(b"/BloodBoundArchiveReader:0.0.22/")}else{cp(b"/BloodIndependentArchiveRequester:0.0.22/")}}
+ priv fn id(server:bool)->Vec<u8>{Vec.filled(16,if server{232u8}else{17u8})}
+-pub fn version_for(server:bool,wall:i64,p:u32)->Option<Vec<u8>>{if p!=10&&p!=11{return .None};kaspa.peerhandshake.encode_version(kaspa.peerhandshake.VersionInfo{protocol_version:p,services:0,timestamp_bits:std.i64.cast_unsigned(wall),address:.None,peer_id:id(server),user_agent:agent(server),disable_relay_tx:true,subnetwork_id:.None,network:network()})}
++priv fn reader_identity(x:[u8])->bool{x==Vec.filled(16,17u8)||x==Vec.filled(16,18u8)}
++priv fn version_with_id(server:bool,wall:i64,p:u32,identity:Vec<u8>)->Option<Vec<u8>>{if p!=10&&p!=11{return .None};if server{if identity!=id(true){return .None}}else{if !reader_identity(identity){return .None}};kaspa.peerhandshake.encode_version(kaspa.peerhandshake.VersionInfo{protocol_version:p,services:0,timestamp_bits:std.i64.cast_unsigned(wall),address:.None,peer_id:identity.clone(),user_agent:agent(server),disable_relay_tx:true,subnetwork_id:.None,network:network()})}
++pub fn version_for(server:bool,wall:i64,p:u32)->Option<Vec<u8>>{version_with_id(server,wall,p,id(server))}
++// Only the second finite synthetic lab reader may be configured here.
++pub fn version_for_reader(wall:i64,p:u32,reader:u8)->Option<Vec<u8>>{if reader!=17&&reader!=18{return .None};version_with_id(false,wall,p,Vec.filled(16,reader))}
+ pub fn version(server:bool,wall:i64)->Option<Vec<u8>>{version_for(server,wall,11)}
+-pub fn gate_for(v:kaspa.peerhandshake.VersionInfo,server:bool,p:u32)->bool{(p==10||p==11)&&v.protocol_version==p&&v.services==0&&v.address.is_none()&&v.subnetwork_id.is_none()&&v.disable_relay_tx&&v.peer_id==id(server)&&v.user_agent==agent(server)&&v.network==network()}
++pub fn gate_for(v:kaspa.peerhandshake.VersionInfo,server:bool,p:u32)->bool{
++ if (p!=10&&p!=11)||v.protocol_version!=p||v.services!=0||v.address.is_some()||v.subnetwork_id.is_some()||!v.disable_relay_tx||v.user_agent!=agent(server)||v.network!=network(){return false}
++ if server{v.peer_id==id(true)}else{reader_identity(v.peer_id)}
++}
+ pub fn gate(v:kaspa.peerhandshake.VersionInfo,server:bool)->bool{gate_for(v,server,11)}
++// Pure receipt gate: select from a single actual received Version; never from
++// a connection index. The caller owns one independent value per stream.
++pub fn received_reader_protocol(prior:Option<u32>,v:kaspa.peerhandshake.VersionInfo)->Option<u32>{
++ if prior.is_some(){return .None}
++ let p=v.protocol_version
++ if !gate_for(v,false,p){return .None}
++ .Some(p)
++}
+ pub fn ping(pong:bool,n:u64)->Vec<u8>{kaspa.p2pcodec.encode_keepalive(kaspa.p2pcodec.Keepalive{pong:pong,nonce:n})}
+ pub fn encode(f:u32,request:u32,response:u32,payload:[u8])->Option<Vec<u8>>{kaspa.peerstream.encode_envelope(kaspa.peerstream.Envelope{payload_field:f,request_id:request,response_id:response,payload:cp(payload)},LIMIT)}
+ pub fn decode(raw:[u8])->Option<kaspa.peerstream.Envelope>{kaspa.peerstream.decode_envelope(raw,LIMIT)}
+--- a/dynamic-receiver/entry.blood
++++ b/dynamic-receiver/entry.blood
+@@ -2,8 +2,8 @@
+ priv fn hex(a:[u8])->str{let b=std.text.Builder.new();for x in a{b.push_hex(x.to_u64(),2,.Lower)};b.finish()}
+ priv fn mark(s:str) needs {std.sys.Stdio} fails {std.sys.IoError}{std.sys.Stdio.write_out(s)?}
+ priv fn recv(mut ch:grpc.Channel,rx:grpc.CallReceiver)->Vec<u8> needs {std.sys.Net,std.sys.Poll,std.sys.Clock} fails {grpc.Status}{let .Some(r)=grpc.Channel.recv(mut ch,rx)? else{fail grpc.Status.internal("unexpected archive reader end")};move r}
+-priv fn handshake(mut ch:grpc.Channel,tx:grpc.CallSender,rx:grpc.CallReceiver,protocol:u32)->bool needs {std.sys.Net,std.sys.Poll,std.sys.Clock} fails {grpc.Status}{
+- let .Some(v)=kaspa.archive_on_demand.version_for(false,std.sys.Clock.wall().ns/1000000,protocol) else{return false};grpc.Channel.send(mut ch,tx,v)?;let vv=false;let aa=false
++priv fn handshake(mut ch:grpc.Channel,tx:grpc.CallSender,rx:grpc.CallReceiver,protocol:u32,reader:u8)->bool needs {std.sys.Net,std.sys.Poll,std.sys.Clock} fails {grpc.Status}{
++ let .Some(v)=kaspa.archive_on_demand.version_for_reader(std.sys.Clock.wall().ns/1000000,protocol,reader) else{return false};grpc.Channel.send(mut ch,tx,v)?;let vv=false;let aa=false
+  for i in 0..2{let .Some(m)=kaspa.peerhandshake.decode_message(recv(mut ch,rx)?) else{return false};if m is .Version(r){if vv||!kaspa.archive_on_demand.gate_for(r,true,protocol){return false};vv=true;grpc.Channel.send(mut ch,tx,kaspa.peerhandshake.encode_verack())?}else if m is .Verack{if aa{return false};aa=true}else{return false}}
+  if !vv||!aa||!(kaspa.peerhandshake.decode_message(recv(mut ch,rx)?) is .Some(.Ready)){return false};grpc.Channel.send(mut ch,tx,kaspa.peerhandshake.encode_ready())?
+  if recv(mut ch,rx)?!=kaspa.archive_on_demand.ping(false,kaspa.archive_on_demand.CHALLENGE){return false};grpc.Channel.send(mut ch,tx,kaspa.archive_on_demand.ping(true,kaspa.archive_on_demand.CHALLENGE))?;true
+@@ -79,21 +79,21 @@
+  }
+  .Ok(Acquired{graph:move g,point:n.point.clone(),score_anchor:score.anchor.clone(),zoom:n.zooms,score_hashes:score.count,bodies:pos,transactions:transactions,batches:batches,body_pin:sha(commitment),blocks:move blocks})
+ }
+-priv fn exchange(mut ch:grpc.Channel,l:Local,source:kaspa.archive_locator_resume.LocalSource,protocol:u32)->Result<Acquired,Error> needs {std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Stdio,std.sys.Process} fails {grpc.Status,std.sys.IoError}{
++priv fn exchange(mut ch:grpc.Channel,l:Local,source:kaspa.archive_locator_resume.LocalSource,protocol:u32,reader:u8)->Result<Acquired,Error> needs {std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Stdio,std.sys.Process} fails {grpc.Status,std.sys.IoError}{
+  let pair=grpc.Channel.bidi_stream(mut ch,kaspa.archive_on_demand.PATH,grpc.CallOptions.default().with_timeout_ms(60000))?;let tx=pair.0;let rx=pair.1
+- if !handshake(mut ch,tx,rx,protocol)?{return .Err(.Terminal)};mark("DYNAMIC HANDSHAKE ${protocol} matched_pong=true PID ${std.sys.Process.pid()}\n")?
+- mark("DYNAMIC HANDSHAKE protocol=${protocol} localArchiveOnly=true\n")?;let a=acquire(mut ch,tx,rx,l,source,protocol)?
++ if !handshake(mut ch,tx,rx,protocol,reader)?{return .Err(.Terminal)};mark("DYNAMIC HANDSHAKE ${protocol} matched_pong=true PID ${std.sys.Process.pid()}\n")?
++ mark("DYNAMIC HANDSHAKE protocol=${protocol} localArchiveOnly=true reader=${reader}\n")?;let a=acquire(mut ch,tx,rx,l,source,protocol)?
+  if a.is_err(){grpc.Channel.release(mut ch,rx);return a}
+  grpc.Channel.half_close(mut ch,tx)?;let done=grpc.Channel.recv(mut ch,rx)?;grpc.Channel.release(mut ch,rx);if done.is_some(){return .Err(.Terminal)};a
+ }
+ priv fn port(s:str)->Option<u16>{if s.len()==0||s.len()>5{return .None};let n:u64=0;for i in 0..s.len(){let c=s.byte(i);if c<48||c>57{return .None};n=n*10+(c-48).to_u64()};if n<1024||n>65535{return .None};.Some(n.to_u16())}
+-priv fn run(p:u16,path:str,mode:str,protocol:u32)->u8 needs {std.sys.Fs,std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Random,http.HostLookup,std.sys.Stdio,std.sys.Process} fails {std.sys.IoError}{
++priv fn run(p:u16,path:str,mode:str,protocol:u32,reader:u8)->u8 needs {std.sys.Fs,std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Random,http.HostLookup,std.sys.Stdio,std.sys.Process} fails {std.sys.IoError}{
+  let .Ok(raw)=try std.sys.Fs.read_regular_bounded_nofollow(path,MAX_SOURCE) else{return 2};let .Ok(l)=open_local(raw.view_of()) else{std.sys.Stdio.eprintln("local original archive proof refused");return 2};let .Ok(ls)=locator_source(l)else{std.sys.Stdio.eprintln("independent original locator source refused");return 2};let z=local_report(l)
+  mark("LOCAL PREFIX count=${z.count} point=${hex(z.point)} tip=${hex(z.tip)} root=${hex(z.root)} sequence=${hex(z.sequence)} source=${hex(z.source)} archivalOnly=true currentAdmission=false\n")?
+  let ch:grpc.Channel=try{let cfg=grpc.ChannelConfig.cleartext("127.0.0.1",p)?.with_private_ips().with_connect_timeout_ms(3000).with_default_timeout_ms(60000).with_envelope_limits(grpc.EnvelopeLimits{max_send_message_bytes:kaspa.archive_on_demand.LIMIT,max_recv_message_bytes:kaspa.archive_on_demand.LIMIT}).with_queue_limits(128,4194304);grpc.Channel.open(move cfg)?}catch{e=>{std.sys.Stdio.eprintln("dynamic archive channel: $e");return 2}}
+- let result=try{exchange(mut ch,l,ls,protocol)?}catch{grpc.Status{message,..}=>{std.sys.Stdio.eprintln("dynamic archive grpc: ${message}");.Err(.Terminal)},_=>{std.sys.Stdio.eprintln("dynamic archive I/O failure");.Err(.Terminal)}};grpc.Channel.close(move ch)
++ let result=try{exchange(mut ch,l,ls,protocol,reader)?}catch{grpc.Status{message,..}=>{std.sys.Stdio.eprintln("dynamic archive grpc: ${message}");.Err(.Terminal)},_=>{std.sys.Stdio.eprintln("dynamic archive I/O failure");.Err(.Terminal)}};grpc.Channel.close(move ch)
+  if result is .Err(e){let ok=(mode=="locator-route"&&e==.LocatorRoute)||(mode=="unknown-intersection"&&e==.UnknownIntersection)||(mode=="header-route"&&e==.HeaderRoute)||(mode=="body-route"&&e==.BodyRoute);if !ok{return 1};mark("DYNAMIC REFUSED mode=${mode} candidate=false currentAdmission=false PID ${std.sys.Process.pid()}\n")?;return 0}
+  let .Ok(a)=result else{return 1};if mode!="full"{return 1};let r=report(a)
+  mark("DYNAMIC ACQUIRED point=${hex(r.point)} known=${hex(r.known)} high=${hex(r.high)} scoreAnchor=${hex(r.score_anchor)} zoom=${r.zoom} scoreHashes=${r.score_hashes} headers=${r.headers} localEcho=${r.local_echo} missing=${r.missing} bodies=${r.bodies} transactions=${r.transactions} batches=${r.batches} graph=${hex(r.graph_pin)} body=${hex(r.body_pin)} currentAdmission=false archiveStateApplied=false PID ${std.sys.Process.pid()}\n")?;0
+ }
+-pub fn main()->u8 needs {std.sys.Env}{let .Some(p)=std.sys.Env.arg(0) else{return 3};let .Some(path)=std.sys.Env.arg(1) else{return 3};let .Some(mode)=std.sys.Env.arg(2) else{return 3};if std.sys.Env.arg(4).is_some()||(mode!="full"&&mode!="locator-route"&&mode!="unknown-intersection"&&mode!="header-route"&&mode!="body-route"){return 3};let protocol:u32=11;if std.sys.Env.arg(3) is .Some(v){if v=="10"{protocol=10}else if v!="11"{return 3}};let .Some(n)=port(p) else{return 3};provide{http.LiteralLookup,std.sys.Host}{try{run(n,path,mode,protocol)?}catch{e=>{std.sys.Stdio.eprintln("dynamic archive: $e");1}}}}
++pub fn main()->u8 needs {std.sys.Env}{let .Some(p)=std.sys.Env.arg(0) else{return 3};let .Some(path)=std.sys.Env.arg(1) else{return 3};let .Some(mode)=std.sys.Env.arg(2) else{return 3};if std.sys.Env.arg(5).is_some()||(mode!="full"&&mode!="locator-route"&&mode!="unknown-intersection"&&mode!="header-route"&&mode!="body-route"){return 3};let protocol:u32=11;if std.sys.Env.arg(3) is .Some(v){if v=="10"{protocol=10}else if v!="11"{return 3}};let reader:u8=17;if std.sys.Env.arg(4) is .Some(v){if v=="18"{reader=18}else if v!="17"{return 3}};let .Some(n)=port(p) else{return 3};provide{http.LiteralLookup,std.sys.Host}{try{run(n,path,mode,protocol,reader)?}catch{e=>{std.sys.Stdio.eprintln("dynamic archive: $e");1}}}}

@@ -1,0 +1,211 @@
+// Proposed local callback fixtures only. The ServerCall is constructed in
+// memory. No listener, fd, real stream/poll, peer, archive write, or task.
+namespace kaspa.dual_node
+
+priv fn fixture_normal_peer(p:u32)->Option<PeerHandler> {
+    let .Some(a)=initialize() else{return .None}
+    let r=roster()
+    tick(mut r,1000000,100)
+    if !accept(mut r,[]){return .None}
+    let s=normal_accept_slot()
+    let .Some(n)=normal_claim_once(mut s,r) else{return .None}
+    .Some(PeerHandler{anchor:move a,roster:move r,local_version:p,incarnation:move n})
+}
+priv fn fixture_normal_call(sid:u32,path:str)->grpc.ServerCall {
+    grpc.ServerCall.new(sid,path.clone(),grpc.Metadata.new(),.Identity,.None,limits(MAX_PEER),.Open)
+}
+priv fn fixture_remote_version(p:u32)->Option<Vec<u8>> {
+    kaspa.peerhandshake.encode_version(kaspa.peerhandshake.VersionInfo {
+        protocol_version:p,services:0,timestamp_bits:100,address:.None,
+        peer_id:Vec.filled(16,11u8),user_agent:bytes("/unit/"),disable_relay_tx:true,
+        subnetwork_id:.None,network:kaspa.peerhandshake.tn10_name()})
+}
+priv fn fixture_normal_start(mut h:PeerHandler,mut c:grpc.ServerCall)->grpc.Status {
+    try {h.start(mut c)?;grpc.Status.ok()}catch{e=>e}
+}
+priv fn fixture_normal_message(mut h:PeerHandler,mut c:grpc.ServerCall,w:Vec<u8>)->grpc.Status {
+    try {h.message(mut c,w)?;grpc.Status.ok()}catch{e=>e}
+}
+priv fn fixture_normal_end(mut h:PeerHandler,mut c:grpc.ServerCall)->grpc.Status {
+    try {h.half_close(mut c)?;grpc.Status.ok()}catch{e=>e}
+}
+priv fn fixture_normal_ready(mut h:PeerHandler,mut c:grpc.ServerCall,p:u32,ack_first:bool)->bool {
+    let .Some(v)=fixture_remote_version(p) else{return false}
+    if !fixture_normal_start(mut h,mut c).is_ok(){return false}
+    if ack_first {
+        if !fixture_normal_message(mut h,mut c,kaspa.peerhandshake.encode_verack()).is_ok(){return false}
+        if !fixture_normal_message(mut h,mut c,v).is_ok(){return false}
+    }else{
+        if !fixture_normal_message(mut h,mut c,v).is_ok(){return false}
+        if !fixture_normal_message(mut h,mut c,kaspa.peerhandshake.encode_verack()).is_ok(){return false}
+    }
+    fixture_normal_message(mut h,mut c,kaspa.peerhandshake.encode_ready()).is_ok()
+}
+priv fn fixture_normal_active(p:u32)->Option<NormalCallbackFixture> {
+    let .Some(h)=fixture_normal_peer(p) else{return .None}
+    let c=fixture_normal_call(1,PEER_PATH)
+    if !fixture_normal_ready(mut h,mut c,p,false) ||
+        !fixture_normal_message(mut h,mut c,ping(true,150)).is_ok(){return .None}
+    .Some(NormalCallbackFixture{handler:move h,call:move c})
+}
+priv struct NormalCallbackFixture {priv handler:PeerHandler,priv call:grpc.ServerCall}
+priv fn fixture_normal_envelope(field:u32,req:u32,resp:u32)->Option<Vec<u8>> {
+    kaspa.peerstream.encode_envelope(kaspa.peerstream.Envelope{
+        payload_field:field,request_id:req,response_id:resp,payload:[]},MAX_PEER)
+}
+
+test "normal peer owner one accept slot and one genuine call binding never reissues" {
+    let s=normal_accept_slot();let r=roster()
+    assert normal_claim_once(mut s,r).is_none() && !s.issued
+    tick(mut r,1000000,100);assert accept(mut r,[])
+    let .Some(n)=normal_claim_once(mut s,r) else{assert false;return}
+    assert s.issued && n.accept_ordinal==1 && n.accepted_tick==r.accepted_at
+    assert normal_claim_once(mut s,r).is_none()
+    for sid in [0u32,2,2147483648,4294967295]{
+        assert !normal_bind_stream(mut n,r,sid) && n.stream.is_none()
+    }
+    assert normal_bind_stream(mut n,r,3) && normal_continuous(n,r,3)
+    assert !normal_bind_stream(mut n,r,3) && !normal_bind_stream(mut n,r,5)
+    assert normal_continuous(n,r,3) && !normal_stream_matches(n,5)
+    n.retired=true
+    assert !normal_bind_stream(mut n,r,7) && !normal_stream_matches(n,3)
+    assert normal_claim_once(mut s,r).is_none()
+}
+test "normal peer callbacks reject foreign stream and never retire owned call" {
+    let .Some(h)=fixture_normal_peer(11) else{assert false;return}
+    let wrong=fixture_normal_call(1,RPC_PATH)
+    assert fixture_normal_start(mut h,mut wrong)==grpc.Status.unimplemented("one local P2P stream")
+    assert !h.started && h.incarnation.stream.is_none() && !h.incarnation.retired
+    let c=fixture_normal_call(3,PEER_PATH)
+    assert fixture_normal_start(mut h,mut c).is_ok()
+    assert ordinary_ibd_hold(h,3)==.HandshakeIncomplete
+    let foreign=fixture_normal_call(5,PEER_PATH)
+    assert fixture_normal_start(mut h,mut foreign)==grpc.Status.unimplemented("one local P2P stream")
+    assert fixture_normal_message(mut h,mut foreign,ping(true,150))==grpc.Status.failed_precondition("peer owner stream")
+    assert fixture_normal_end(mut h,mut foreign)==grpc.Status.failed_precondition("peer owner stream")
+    h.cancel(mut foreign,.Reset{code:8})
+    let wrong_path=fixture_normal_call(3,RPC_PATH)
+    assert fixture_normal_message(mut h,mut wrong_path,ping(true,150))==grpc.Status.failed_precondition("peer owner stream")
+    assert fixture_normal_end(mut h,mut wrong_path)==grpc.Status.failed_precondition("peer owner stream")
+    h.cancel(mut wrong_path,.ProtocolError)
+    assert !h.incarnation.retired && h.roster.closures==0 && ordinary_ibd_hold(h,3)==.HandshakeIncomplete
+    assert ordinary_ibd_hold(h,5)==.WrongStream
+    let .Some(v)=fixture_remote_version(11) else{assert false;return}
+    assert fixture_normal_message(mut h,mut c,v).is_ok()
+    assert h.incarnation.peer_identity==Vec.filled(16,11u8) && h.incarnation.protocol==11
+}
+test "normal peer hold requires actual Version Verack Ready Pong on both negotiated versions" {
+    let choices:Vec<Vec<u32>>=[[10,11],[11,10],[11,11]]
+    for versions in choices{
+        let local=versions[0];let remote=versions[1]
+        let negotiated=if local<remote{local}else{remote}
+        let .Some(h)=fixture_normal_peer(local) else{assert false;return}
+        let c=fixture_normal_call(1,PEER_PATH)
+        assert fixture_normal_ready(mut h,mut c,remote,local==10)
+        assert h.incarnation.protocol==negotiated && h.incarnation.peer_identity==h.roster.identity
+        assert ordinary_ibd_hold(h,1)==.HandshakeIncomplete
+        let rows=p2p_pairs()
+        assert fixture_normal_message(mut h,mut c,rows[6].request.clone()).is_ok()
+        assert fixture_normal_message(mut h,mut c,rows[8].request.clone()).is_ok()
+        assert h.calls==2 && ordinary_ibd_hold(h,1)==.HandshakeIncomplete
+        assert fixture_normal_message(mut h,mut c,ping(true,150)).is_ok()
+        assert stats(h.roster).active && ordinary_ibd_hold(h,1)==.MissingCommonPhysicalTaskOwner
+        assert h.calls==2 && ordinary_ibd_hold(h,3)==.WrongStream
+        // Existing genesis serving still works, even immediately in the
+        // callback sequence before the outer loop prints PEER ACTIVE.
+        assert ordinary_ingress_status(h,1,rows[0].request).is_none()
+        assert fixture_normal_message(mut h,mut c,rows[0].request.clone()).is_ok()
+        assert ordinary_ibd_hold(h,1)==.MissingCommonPhysicalTaskOwner
+    }
+}
+test "normal peer hold preserves old ordinary input response and malformed IDs" {
+    let .Some(f)=fixture_normal_active(11) else{assert false;return}
+    let fields=[25u32,27,34,37,41,43,47,49,51,52,54,57,60,61,64,65,66,67,14]
+    for field in fields{
+        assert ordinary_ibd_input(field)
+        for req in [0u32,83]{
+            let .Some(w)=fixture_normal_envelope(field,req,0) else{assert false;return}
+            assert p2p(f.handler.anchor,w) is .Unsupported
+            assert ordinary_ingress_status(f.handler,1,w)==.Some(grpc.Status.unimplemented("read-only peer service"))
+            let .Some(m)=fixture_normal_envelope(field,req,83) else{assert false;return}
+            assert p2p(f.handler.anchor,m) is .Malformed
+            assert ordinary_ingress_status(f.handler,1,m)==.Some(grpc.Status.invalid_argument("malformed P2P request"))
+        }
+    }
+    // Exact old serving request fields (including field58) stay separate;
+    // direct relay Block/IBD full block and transactions remain old refusals.
+    for field in [1u32,2,3,5,6,10,12,13,15,16,17,19,20,21,22,26,33,40,42,44,45,46,48,50,53,55,56,58,59,63]{
+        assert !ordinary_ibd_input(field)
+        let .Some(w)=fixture_normal_envelope(field,0,0) else{assert false;return}
+        assert ordinary_ingress_status(f.handler,1,w).is_none()
+    }
+    assert ordinary_ingress_status(f.handler,1,[255u8]).is_none()
+}
+test "normal peer ordinary full body callback refuses and permanently retires before any later input" {
+    let .Some(f)=fixture_normal_active(11) else{assert false;return}
+    let NormalCallbackFixture{handler:h,call:c}=move f
+    let .Some(w)=fixture_normal_envelope(57,0,0) else{assert false;return}
+    assert fixture_normal_message(mut h,mut c,w)==grpc.Status.unimplemented("read-only peer service")
+    assert h.calls==1 && h.incarnation.retired && h.roster.closures==1
+    assert ordinary_ibd_hold(h,1)==.Retired && !stats(h.roster).active
+    assert fixture_normal_message(mut h,mut c,p2p_pairs()[0].request.clone())==grpc.Status.failed_precondition("peer owner stream")
+    assert h.calls==1 && h.roster.closures==1
+}
+test "normal peer wrong Pong and early ordinary body are terminal without permission" {
+    for wrong_pong in [true,false]{
+        let .Some(h)=fixture_normal_peer(10) else{assert false;return}
+        let c=fixture_normal_call(1,PEER_PATH)
+        assert fixture_normal_ready(mut h,mut c,10,false)
+        let .Some(w)=fixture_normal_envelope(57,0,0) else{assert false;return}
+        let refusal=if wrong_pong{fixture_normal_message(mut h,mut c,ping(true,149))}
+            else{fixture_normal_message(mut h,mut c,w)}
+        if wrong_pong{assert refusal==grpc.Status.invalid_argument("Pong mismatch")}
+        else{assert refusal==grpc.Status.failed_precondition("matching Pong required before data")}
+        assert h.incarnation.retired && h.roster.pongs==0 && h.roster.closures==1 && h.calls==0
+        assert ordinary_ibd_hold(h,1)==.Retired
+    }
+}
+test "normal peer terminal cancellation and half-close preserve exactly one roster close" {
+    let causes:Vec<grpc.CancelCause>=[.Reset{code:8},.DeadlineExceeded,.ConnectionClosed,.ProtocolError]
+    for cause in causes{
+        let .Some(f)=fixture_normal_active(11) else{assert false;return}
+        let NormalCallbackFixture{handler:h,call:c}=move f
+        h.cancel(mut c,cause);h.cancel(mut c,cause)
+        assert ordinary_ibd_hold(h,1)==.Retired && h.roster.closures==1
+        let new_call=fixture_normal_call(3,PEER_PATH)
+        assert !fixture_normal_start(mut h,mut new_call).is_ok()
+    }
+    let .Some(f)=fixture_normal_active(11) else{assert false;return}
+    let NormalCallbackFixture{handler:h,call:c}=move f
+    assert fixture_normal_end(mut h,mut c).is_ok()
+    assert ordinary_ibd_hold(h,1)==.Retired && h.roster.closures==1
+    let .Some(incomplete)=fixture_normal_peer(10) else{assert false;return}
+    let incomplete_call=fixture_normal_call(1,PEER_PATH)
+    assert fixture_normal_start(mut incomplete,mut incomplete_call).is_ok()
+    assert fixture_normal_end(mut incomplete,mut incomplete_call)==grpc.Status.failed_precondition("incomplete handshake/keepalive")
+    assert ordinary_ibd_hold(incomplete,1)==.Retired && incomplete.roster.closures==1
+}
+test "normal peer exact bound identity mismatch closes only the bound owner" {
+    let .Some(f)=fixture_normal_active(11) else{assert false;return}
+    let NormalCallbackFixture{handler:h,call:c}=move f
+    h.roster.identity[0]=12
+    assert ordinary_ibd_hold(h,1)==.OwnerMismatch
+    assert fixture_normal_message(mut h,mut c,p2p_pairs()[0].request.clone())==grpc.Status.failed_precondition("peer owner binding")
+    assert ordinary_ibd_hold(h,1)==.Retired && h.roster.closures==1 && h.calls==0
+    let .Some(other)=fixture_normal_active(11) else{assert false;return}
+    let NormalCallbackFixture{handler:h2,call:c2}=move other
+    h2.roster.negotiated=10
+    assert fixture_normal_end(mut h2,mut c2)==grpc.Status.failed_precondition("peer owner binding")
+    assert ordinary_ibd_hold(h2,1)==.Retired && h2.roster.closures==1
+}
+test "normal peer sixteen legacy requests still cap before held ordinary frame" {
+    let .Some(f)=fixture_normal_active(10) else{assert false;return}
+    let NormalCallbackFixture{handler:h,call:c}=move f
+    for i in 0..16{
+        assert fixture_normal_message(mut h,mut c,p2p_pairs()[0].request.clone()).is_ok()
+        assert h.calls==i+1 && ordinary_ibd_hold(h,1)==.MissingCommonPhysicalTaskOwner
+    }
+    let .Some(w)=fixture_normal_envelope(14,0,0) else{assert false;return}
+    assert fixture_normal_message(mut h,mut c,w)==grpc.Status.resource_exhausted("peer request cap")
+    assert h.calls==16 && ordinary_ibd_hold(h,1)==.Retired && h.roster.closures==1
+}

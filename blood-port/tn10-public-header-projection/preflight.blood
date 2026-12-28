@@ -1,0 +1,310 @@
+// Bounded public header projection preflight.
+// The document is supplied bytes. This module never adds parent levels.
+// Hashing is kaspa.header / kaspa.hash from kaspa_header_parser.
+// A matching digest is not proof, SMT, selected-tip, or current adoption.
+namespace kaspa.public_header_projection
+
+@derive(Copy)
+pub enum Kind {
+    Match,
+    Mismatch,
+    InvalidHex,
+    InvalidLevelShape,
+    DuplicateParent,
+    Truncated,
+    Malformed,
+    Bounds,
+    RejectedByHeaderCore
+}
+
+pub struct Report {
+    pub kind: Kind,
+    pub supplied_levels: u64,
+    pub direct_parents: u64,
+    pub recomputed: Vec<u8>,
+    pub parents_inferred: bool,
+    pub higher_levels_added: u64
+}
+
+pub fn current_adoption_allowed() -> bool { false }
+
+fn stop(move kind: Kind) -> Report {
+    Report {
+        kind: kind,
+        supplied_levels: 0,
+        direct_parents: 0,
+        recomputed: [],
+        parents_inferred: false,
+        higher_levels_added: 0
+    }
+}
+
+fn finish(move kind: Kind, levels: u64, direct: u64, move hash: Vec<u8>) -> Report {
+    Report {
+        kind: kind,
+        supplied_levels: levels,
+        direct_parents: direct,
+        recomputed: move hash,
+        parents_inferred: false,
+        higher_levels_added: 0
+    }
+}
+
+fn eq_range(doc: str, start: u64, end: u64, lit: str) -> bool {
+    if end < start || end - start != lit.len() { return false }
+    for i in 0..lit.len() {
+        if doc.byte(start + i) != lit.byte(i) { return false }
+    }
+    true
+}
+
+fn field_starts(doc: str) -> Vec<u64> {
+    let starts: Vec<u64> = [0]
+    let i: u64 = 0
+    while i + 1 < doc.len() {
+        if doc.byte(i) == 124 { starts.push(i + 1) }
+        i += 1
+    }
+    move starts
+}
+
+fn field_end(doc_len: u64, starts: [u64], index: u64) -> u64 {
+    if index + 1 < starts.len() { return starts[index + 1] - 1 }
+    doc_len - 1
+}
+
+fn hex_digit(c: u8) -> Option<u8> {
+    if c >= 48 && c <= 57 { return .Some(c - 48) }
+    if c >= 97 && c <= 102 { return .Some(c - 87) }
+    .None
+}
+
+fn take_hex(doc: str, start: u64, end: u64, nbytes: u64) -> Result<Vec<u8>, Kind> {
+    if end < start || end - start != nbytes * 2 { return .Err(.InvalidHex) }
+    let out: Vec<u8> = []
+    for i in 0..nbytes {
+        let .Some(hi) = hex_digit(doc.byte(start + 2 * i)) else { return .Err(.InvalidHex) }
+        let .Some(lo) = hex_digit(doc.byte(start + 2 * i + 1)) else { return .Err(.InvalidHex) }
+        out.push(hi * 16 + lo)
+    }
+    .Ok(move out)
+}
+
+fn take_work(doc: str, start: u64, end: u64) -> Result<Vec<u8>, Kind> {
+    if end < start { return .Err(.Malformed) }
+    let n = end - start
+    if n > 48 || (n % 2) != 0 { return .Err(.InvalidHex) }
+    if n == 0 { return .Ok([]) }
+    let .Ok(raw) = take_hex(doc, start, end, n / 2) else { return .Err(.InvalidHex) }
+    if raw.len() == 0 || raw[0] == 0 { return .Err(.Malformed) }
+    .Ok(move raw)
+}
+
+fn take_u64(doc: str, start: u64, end: u64) -> Result<u64, Kind> {
+    if end <= start || end - start > 20 { return .Err(.Malformed) }
+    if end - start > 1 && doc.byte(start) == 48 { return .Err(.Malformed) }
+    let n: u64 = 0
+    for i in start..end {
+        let c = doc.byte(i)
+        if c < 48 || c > 57 { return .Err(.Malformed) }
+        let d = (c - 48).to_u64()
+        if n > 1844674407370955161 { return .Err(.Malformed) }
+        if n == 1844674407370955161 && d > 5 { return .Err(.Malformed) }
+        n = n * 10 + d
+    }
+    .Ok(n)
+}
+
+fn value_at(doc: str, start: u64, end: u64, key: str) -> Result<u64, Kind> {
+    let eq: u64 = start
+    let found = false
+    while eq < end {
+        if doc.byte(eq) == 61 { found = true; break }
+        eq += 1
+    }
+    if !found || eq + 1 > end { return .Err(.Malformed) }
+    if !eq_range(doc, start, eq, key) { return .Err(.Malformed) }
+    .Ok(eq + 1)
+}
+
+fn same32(have: [u8], at: u64, raw: [u8]) -> bool {
+    for b in 0..32 {
+        if have[at + b] != raw[b] { return false }
+    }
+    true
+}
+
+fn parse_level(doc: str, start: u64, end: u64) -> Result<Vec<u8>, Kind> {
+    let .Ok(vstart) = value_at(doc, start, end, "L") else { return .Err(.Malformed) }
+    let colon: u64 = vstart
+    let found = false
+    while colon < end {
+        if doc.byte(colon) == 58 { found = true; break }
+        colon += 1
+    }
+    if !found { return .Err(.InvalidLevelShape) }
+    let count_r = take_u64(doc, vstart, colon)
+    if count_r is .Err(_) { return .Err(.InvalidLevelShape) }
+    let .Ok(count) = count_r else { return .Err(.InvalidLevelShape) }
+    if count > 512 { return .Err(.Bounds) }
+    let hashes: Vec<u8> = []
+    if count == 0 {
+        if colon + 1 != end { return .Err(.InvalidLevelShape) }
+        return .Ok(move hashes)
+    }
+    let p: u64 = colon + 1
+    let seen: u64 = 0
+    while p < end {
+        let q: u64 = p
+        while q < end && doc.byte(q) != 44 { q += 1 }
+        let hexed = take_hex(doc, p, q, 32)
+        if hexed is .Err(_) { return .Err(.InvalidHex) }
+        let .Ok(raw) = hexed else { return .Err(.InvalidHex) }
+        let off: u64 = 0
+        while off < hashes.len() {
+            if same32(hashes, off, raw) { return .Err(.DuplicateParent) }
+            off += 32
+        }
+        for byte in raw { hashes.push(byte) }
+        seen += 1
+        if q >= end { break }
+        if q + 1 >= end { return .Err(.InvalidLevelShape) }
+        p = q + 1
+    }
+    if seen != count { return .Err(.InvalidLevelShape) }
+    .Ok(move hashes)
+}
+
+fn pad_work(work: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let pad = 24 - work.len()
+    for _ in 0..pad { out.push(0) }
+    for byte in work { out.push(byte) }
+    move out
+}
+
+pub fn preflight(doc: str) -> Report {
+    if doc.len() == 0 { return stop(.Malformed) }
+    if doc.len() > 524288 { return stop(.Bounds) }
+    if doc.byte(doc.len() - 1) != 124 { return stop(.Truncated) }
+    let starts = field_starts(doc)
+    if starts.len() == 0 { return stop(.Malformed) }
+    let end0 = field_end(doc.len(), starts, 0)
+    if !eq_range(doc, starts[0], end0, "KHPV1") { return stop(.Malformed) }
+    if starts.len() < 4 { return stop(.Truncated) }
+
+    let end1 = field_end(doc.len(), starts, 1)
+    let claimed_at = value_at(doc, starts[1], end1, "claimed")
+    if claimed_at is .Err(k) { return stop(move k) }
+    let .Ok(claimed_start) = claimed_at else { return stop(.Malformed) }
+    let claimed_r = take_hex(doc, claimed_start, end1, 32)
+    if claimed_r is .Err(k) { return stop(move k) }
+    let .Ok(claimed) = claimed_r else { return stop(.InvalidHex) }
+
+    let end2 = field_end(doc.len(), starts, 2)
+    let version_at = value_at(doc, starts[2], end2, "version")
+    if version_at is .Err(k) { return stop(move k) }
+    let .Ok(version_start) = version_at else { return stop(.Malformed) }
+    let version_r = take_u64(doc, version_start, end2)
+    if version_r is .Err(k) { return stop(move k) }
+    let .Ok(version) = version_r else { return stop(.Malformed) }
+    if version > 65535 { return stop(.Malformed) }
+
+    let end3 = field_end(doc.len(), starts, 3)
+    let levels_at = value_at(doc, starts[3], end3, "levels")
+    if levels_at is .Err(k) { return stop(move k) }
+    let .Ok(levels_start) = levels_at else { return stop(.Malformed) }
+    let levels_r = take_u64(doc, levels_start, end3)
+    if levels_r is .Err(k) { return stop(move k) }
+    let .Ok(levels) = levels_r else { return stop(.Malformed) }
+    if levels > 255 { return stop(.Bounds) }
+    let expected = 14 + levels
+    if starts.len() < expected { return stop(.Truncated) }
+    if starts.len() > expected { return stop(.Malformed) }
+
+    let counts: Vec<u64> = []
+    let parents: Vec<u8> = []
+    let total: u64 = 0
+    for index in 0..levels {
+        let slot = 4 + index
+        let edge = field_end(doc.len(), starts, slot)
+        let level_r = parse_level(doc, starts[slot], edge)
+        if level_r is .Err(k) { return stop(move k) }
+        let .Ok(raw) = level_r else { return stop(.InvalidLevelShape) }
+        let count = raw.len() / 32
+        if total > 4096 - count { return stop(.Bounds) }
+        total += count
+        counts.push(count)
+        for byte in raw { parents.push(byte) }
+    }
+    let direct: u64 = if levels == 0 { 0 } else { counts[0] }
+
+    let base = 4 + levels
+    let keys: Vec<str> = ["merkle", "accepted", "utxo", "timestamp", "bits", "nonce", "daa", "blue", "work", "pruning"]
+    let values: Vec<u64> = []
+    let ends: Vec<u64> = []
+    for i in 0..10 {
+        let edge = field_end(doc.len(), starts, base + i)
+        let at = value_at(doc, starts[base + i], edge, keys[i])
+        if at is .Err(k) { return stop(move k) }
+        let .Ok(v) = at else { return stop(.Malformed) }
+        values.push(v)
+        ends.push(edge)
+    }
+
+    let merkle_r = take_hex(doc, values[0], ends[0], 32)
+    if merkle_r is .Err(k) { return stop(move k) }
+    let .Ok(merkle) = merkle_r else { return stop(.InvalidHex) }
+    let accepted_r = take_hex(doc, values[1], ends[1], 32)
+    if accepted_r is .Err(k) { return stop(move k) }
+    let .Ok(accepted) = accepted_r else { return stop(.InvalidHex) }
+    let utxo_r = take_hex(doc, values[2], ends[2], 32)
+    if utxo_r is .Err(k) { return stop(move k) }
+    let .Ok(utxo) = utxo_r else { return stop(.InvalidHex) }
+    let timestamp_r = take_u64(doc, values[3], ends[3])
+    if timestamp_r is .Err(k) { return stop(move k) }
+    let .Ok(timestamp) = timestamp_r else { return stop(.Malformed) }
+    let bits_r = take_u64(doc, values[4], ends[4])
+    if bits_r is .Err(k) { return stop(move k) }
+    let .Ok(bits) = bits_r else { return stop(.Malformed) }
+    if bits > 4294967295 { return stop(.Malformed) }
+    let nonce_r = take_u64(doc, values[5], ends[5])
+    if nonce_r is .Err(k) { return stop(move k) }
+    let .Ok(nonce) = nonce_r else { return stop(.Malformed) }
+    let daa_r = take_u64(doc, values[6], ends[6])
+    if daa_r is .Err(k) { return stop(move k) }
+    let .Ok(daa) = daa_r else { return stop(.Malformed) }
+    let blue_r = take_u64(doc, values[7], ends[7])
+    if blue_r is .Err(k) { return stop(move k) }
+    let .Ok(blue) = blue_r else { return stop(.Malformed) }
+    let work_r = take_work(doc, values[8], ends[8])
+    if work_r is .Err(k) { return stop(move k) }
+    let .Ok(work) = work_r else { return stop(.Malformed) }
+    let pruning_r = take_hex(doc, values[9], ends[9], 32)
+    if pruning_r is .Err(k) { return stop(move k) }
+    let .Ok(pruning) = pruning_r else { return stop(.InvalidHex) }
+
+    let header = kaspa.header.Header {
+        version: version.to_u16(),
+        level_counts: move counts,
+        parents: move parents,
+        hash_merkle_root: move merkle,
+        accepted_id_merkle_root: move accepted,
+        utxo_commitment: move utxo,
+        timestamp: timestamp,
+        bits: bits.to_u32(),
+        nonce: nonce,
+        daa_score: daa,
+        blue_score: blue,
+        blue_work_be: pad_work(work),
+        pruning_point: move pruning
+    }
+    let .Some(actual) = kaspa.hash.header_hash(header) else { return stop(.RejectedByHeaderCore) }
+    let matched = true
+    if actual.len() != 32 || claimed.len() != 32 { return stop(.RejectedByHeaderCore) }
+    for i in 0..32 {
+        if actual[i] != claimed[i] { matched = false }
+    }
+    if matched { return finish(.Match, levels, direct, move actual) }
+    finish(.Mismatch, levels, direct, move actual)
+}

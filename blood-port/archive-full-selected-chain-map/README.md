@@ -133,6 +133,22 @@ hardcoded to that route. Actual test route 692→691→695→691→692→802:
   pin, duplicate path ID, wrong WAL removal, corrupted page and
   attempted externally forged capability are explicit refusal tests.
 
+## Custom450 DAA samples
+
+`custom450_daa_history` reads one already sealed `ChainActive` and the
+same `kaspa.archive_full.Proof`. It does not take a caller row list.
+Genesis comes from the Devnet bootstrap. The pruning point is the tip
+header's pruning-point id on that path. Selected-chain samples use the
+pinned step `(tip_index - pruning_index) / 3`, minimum 1, over
+`(low + step)..=tip`, then the sink. The target is the original
+Custom450 1000ms interval. TN10's 100ms target is not accepted here.
+The first selected row whose pruning point equals the tip point is the
+transition. On the original row802 path that is row658 at index221,
+not sibling657. Sinks 691 and 692 share a DAA score and a UTXO root in
+the older map test, but each bound history keeps its own timestamp and
+refuses the other row. This is skip-PoW archive evidence, not current
+TN10 admission.
+
 ## Bounded scope
 
 This is full selected-chain persistence within the exact known archival

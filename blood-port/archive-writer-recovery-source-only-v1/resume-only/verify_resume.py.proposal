@@ -1,0 +1,171 @@
+"""UNRUN proposed local isolated native acceptance. Not runtime authorization.
+
+Exact previously observed archival capture/source/plan are mandatory inputs.
+Only the private fresh output fixture is mutated. No producer or network.
+This file is deliberately a proposal; independently review and qualify
+exact build, resource caps, namespace and read-only input binds before use.
+"""
+import argparse, hashlib, json, os, pathlib, re, runpy, selectors, signal, stat, subprocess, time
+P = pathlib.Path
+LIMIT = 480
+PIN = {
+ "oracle.py":"b96696df518d6c5c99fb74f4020385450ee42411a76acc64f5dc2fbbd1e1e806",
+ "oracle.json":"8c66b4d5f2bab0c0f958fe8b38e83bfcc0f1b6babb76444cccec9a320daa2a03",
+ "PACKAGE-SHA256.txt":"e8a75e76d04b9621c4c7aeeb0ff772187aaef32c16a76900ee036dfa7453b675",
+}
+CAPTURE="67438b50d44892e614fa4be9e4dbf049041e890e49cc915f377f6c1df66aa1a5"
+sha=lambda b:hashlib.sha256(b).hexdigest()
+def exact_path(p):
+    p=p.absolute()
+    assert p.resolve(strict=True)==p and stat.S_ISREG(p.lstat().st_mode),p
+    return p
+def pin_file(p,h):
+    p=exact_path(p);assert sha(p.read_bytes())==h,p;return p
+def snapshot(prefix):
+    rows={}
+    for f in sorted(prefix.parent.glob(prefix.name+'-*')):
+        s=f.lstat();assert stat.S_ISREG(s.st_mode) and s.st_nlink==1,f
+        rows[f.name[len(prefix.name)+1:]]=f.read_bytes()
+    return rows
+def stamps(prefix):
+    rows={}
+    for f in sorted(prefix.parent.glob(prefix.name+'-*')):
+        s=f.lstat();assert stat.S_ISREG(s.st_mode) and s.st_nlink==1
+        rows[f.name[len(prefix.name)+1:]]=(s.st_dev,s.st_ino,s.st_mode,s.st_nlink,s.st_size,s.st_mtime_ns,s.st_ctime_ns)
+    return rows
+
+def verify():
+    assert __debug__, "assertions must remain enabled"
+    ap=argparse.ArgumentParser()
+    for n in ('exe','source','plan','capture','prior-package','out'):ap.add_argument('--'+n,required=True,type=P)
+    ap.add_argument('--expected-exe-sha256',required=True)
+    a=ap.parse_args()
+    assert re.fullmatch(r'[a-f0-9]{64}',a.expected_exe_sha256) and int(a.expected_exe_sha256,16)!=0
+    exe=pin_file(a.exe,a.expected_exe_sha256);source=exact_path(a.source);plan=exact_path(a.plan);capture=pin_file(a.capture,CAPTURE)
+    prior=a.prior_package.absolute();assert prior.resolve(strict=True)==prior and prior.is_dir()
+    for n,h in PIN.items():pin_file(prior/n,h)
+    # Read exact public old manifest to pin all prior package files before
+    # executing the previous independent oracle in the qualified future lane.
+    for line in (prior/'PACKAGE-SHA256.txt').read_text().splitlines():
+        h,n=line.split('  ',1);r=P(n);assert not r.is_absolute() and '..' not in r.parts
+        pin_file(prior/r,h)
+    fixture=pin_file(prior.parent/'archive-pruning-bundle-loopback/FIXTURES.json','4d6edc1d0c68e27dd2a6047501946721b06ed8b6cf4a3e97a1bd5e659cde158d')
+    trusted_capture=pin_file(prior.parent/'archive-trusted-witness-loopback/ACTUAL-TRUSTED.json','fe4ac4bf13830d9a96e83c1158060e356246fa39f302d529fcd7097eb0a252bf')
+    oracle=runpy.run_path(str(prior/'oracle.py'),run_name='exact_old_archive_oracle')
+    d,objects,stages,_=oracle['build'](capture)
+    assert json.loads((prior/'oracle.json').read_text())==d and d['actual_capture_sha256']==CAPTURE
+    sp,pp=d['anchor']['source'],d['anchor']['trustPlan']
+    pin_file(source,sp);pin_file(plan,pp)
+    all_inputs=(exe,source,plan,capture,fixture,trusted_capture,prior/'oracle.py',prior/'oracle.json')
+    original={str(f):sha(f.read_bytes()) for f in all_inputs}
+    g=d['generations'];pointer=oracle['pointer']
+    out=a.out.absolute();assert out.parent.resolve(strict=True)==out.parent and not os.path.lexists(out)
+    for f in all_inputs+(prior,):
+        assert out!=f and f not in out.parents and out not in f.parents
+    out.mkdir(mode=0o700,exist_ok=False)
+    (out/'store').mkdir();prefix=out/'store'/'bundle'
+    for j,b in enumerate(stages,1):(out/f'stage{j}.bin').write_bytes(b)
+    results=[]
+    def args(mode,prefix,arg='-',flag='--archive-skip-pow-only'):
+        return [str(exe),mode,str(prefix),str(source),sp,str(plan),pp,str(arg),flag]
+    def pair(before,after):
+        return g[before]['digest']+':'+g[after]['digest']
+    def expected(rev):
+        x={}
+        for j in range(rev+1):
+            x['manifest-'+g[j]['digest']]=objects['manifest-'+g[j]['digest']]
+            for h in g[j]['stageDigests']:x['stage-'+h]=objects['stage-'+h]
+        x['active']=pointer(g[rev]['digest'])
+        return x
+    def verify_files(p,want):
+        assert snapshot(p)==want
+    def command(name,p,mode,arg='-',want=None,error=None,code=2,readonly=False,flag='--archive-skip-pow-only'):
+        before=snapshot(p) if readonly else None
+        stamp=stamps(p) if readonly else None
+        t=time.monotonic();r=subprocess.run(args(mode,p,arg,flag),capture_output=True,text=True,timeout=LIMIT)
+        if want is not None:assert r.returncode==0 and not r.stderr and json.loads(r.stdout)==want,(name,r.returncode)
+        else:assert r.returncode==code and not r.stdout.strip() and (error is None or r.stderr.strip()==error),(name,r.returncode)
+        if readonly:assert snapshot(p)==before and stamps(p)==stamp
+        results.append({"case":name,"code":r.returncode,"seconds":round(time.monotonic()-t,3),"read_only":readonly})
+    def planned(rev):
+        return {"scope":"archival skip-PoW append plan only","before":g[rev-1]['digest'],"pending":g[rev]['digest'],"archivalOnly":True,"currentAdmissionAllowed":False,"activeCurrentStateWriteAllowed":False}
+    def crash_stage(rev):
+        file=out/f'stage{g[rev]["phase"]}.bin'
+        command(f"preview exact append {rev}",prefix,"plan-append",file,want=planned(rev),readonly=True)
+        old=expected(rev-1);pending=expected(rev);pending['active']=old['active']
+        child=subprocess.Popen(args("stage",prefix,file),stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+        try:
+            # Bounded complete-line read; a partial stdout write must not
+            # turn the stage-barrier wait into unbounded readline().
+            line=b'';deadline=time.monotonic()+LIMIT
+            with selectors.DefaultSelector() as sel:
+                sel.register(child.stdout,selectors.EVENT_READ)
+                while b'\n' not in line:
+                    remain=deadline-time.monotonic()
+                    assert remain>0 and len(line)<65536 and sel.select(remain)
+                    chunk=os.read(child.stdout.fileno(),min(4096,65536-len(line)))
+                    assert chunk;line+=chunk
+            assert line.count(b'\n')==1 and line.endswith(b'\n') and json.loads(line)==g[rev-1] and child.poll() is None
+            verify_files(prefix,pending)
+            child.kill();o,e=child.communicate(timeout=30)
+            assert child.returncode==-signal.SIGKILL and not o and not e
+        finally:
+            if child.poll() is None:child.kill();child.communicate(timeout=30)
+        verify_files(prefix,pending)
+        # Only the disposable externally supplied stage copy is removed;
+        # original actual capture/source/plan remain read-only and pinned.
+        file.unlink();assert not file.exists()
+        results.append({"case":f"actual SIGKILL before pointer {rev}","code":-signal.SIGKILL,"external_stage_copy_absent":True})
+        return pending
+    def clone(name,files):
+        d=out/name;d.mkdir();p=d/'bundle'
+        for n,b in files.items():(d/(p.name+'-'+n)).write_bytes(b)
+        return p
+    def recovery(rev,pending):
+        verify_files(prefix,pending)
+        command(f"pending {rev} not active history",prefix,"history",g[rev]['digest'],error="Missing",readonly=True)
+        command(f"old phase {rev-1} remains active",prefix,"status",want=g[rev-1],readonly=True)
+        before=stamps(prefix)
+        command(f"fresh process resume {rev} without external stage",prefix,"resume-staged-append",pair(rev-1,rev),want=g[rev])
+        verify_files(prefix,expected(rev))
+        after=stamps(prefix)
+        assert before.keys()==after.keys() and all(before[n]==after[n] for n in before if n!='active')
+        command(f"exact already published append {rev} idempotent",prefix,"resume-staged-append",pair(rev-1,rev),want=g[rev],readonly=True)
+    command("seed",prefix,"seed",want=g[0]);verify_files(prefix,expected(0))
+    command("missing planned manifest",prefix,"resume-staged-append",pair(0,1),error="Missing",readonly=True)
+    command("initial exact append",prefix,"append",out/'stage1.bin',want=g[1]);verify_files(prefix,expected(1))
+    pending2=crash_stage(2)
+    command("wrong predecessor before orphan access",prefix,"resume-staged-append",pair(0,2),error="Stale",readonly=True)
+    command("equal pending and predecessor",prefix,"resume-staged-append",pair(1,1),error="Binding",readonly=True)
+    command("zero pending pin",prefix,"resume-staged-append",g[1]['digest']+':'+'00'*32,error="Binding",readonly=True)
+    command("invalid delimiter is argument refusal",prefix,"resume-staged-append",g[1]['digest']+';'+g[2]['digest'],code=3,readonly=True)
+    command("current flag refused",prefix,"resume-staged-append",pair(1,2),flag="--current",code=3,readonly=True)
+    for name,key,missing,error in [
+        ("missing-pending-manifest","manifest-"+g[2]['digest'],True,"Missing"),
+        ("missing-pending-object","stage-"+g[2]['stageDigests'][1],True,"Missing"),
+        ("corrupt-pending-manifest","manifest-"+g[2]['digest'],False,"Corrupt"),
+        ("corrupt-pending-object","stage-"+g[2]['stageDigests'][1],False,"Corrupt"),
+    ]:
+        bad=dict(pending2)
+        if missing:del bad[key]
+        else:bad[key]=bad[key][:-1]+bytes([bad[key][-1]^1])
+        tmp=clone(name,bad)
+        command(name,tmp,"resume-staged-append",pair(1,2),error=error,readonly=True)
+    # Canonical valid-checksum manifest with wrong original point, only
+    # an intentional disposable negative. Never install its pointer.
+    bad=dict(pending2);raw=objects['manifest-'+g[2]['digest']]
+    wrong=raw[:113]+bytes([1])*32+raw[145:421];assert len(wrong)==421
+    wrong+=hashlib.sha256(wrong).digest();wid=sha(wrong)
+    bad['manifest-'+wid]=wrong
+    tmp=clone('wrong-point-pending-manifest',bad)
+    command("self-hashed wrong point manifest refused",tmp,"resume-staged-append",g[1]['digest']+':'+wid,error="Binding",readonly=True)
+    recovery(2,pending2)
+    pending3=crash_stage(3);recovery(3,pending3)
+    command("earlier pending is stale",prefix,"resume-staged-append",pair(1,2),error="Stale",readonly=True)
+    command("old ordinary rollback operation",prefix,"rollback",want=g[4]);verify_files(prefix,expected(4))
+    command("published rollback cannot be mistaken for append",prefix,"resume-staged-append",pair(3,4),error="Binding",readonly=True)
+    command("rolled-back complete generation stays historical",prefix,"history",g[3]['digest'],want=dict(g[3],pointerBound=False),readonly=True)
+    assert original=={str(f):sha(f.read_bytes()) for f in all_inputs}
+    (out/'proposed-resume-receipt.json').write_text(json.dumps({"case_count":len(results),"actual_sigkill_count":2,"results":results,"binary_sha256":original[str(exe)],"archival_only":True,"current_authority":False},indent=2,sort_keys=True)+'\n')
+
+if __name__=='__main__':verify()

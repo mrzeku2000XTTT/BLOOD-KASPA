@@ -1,0 +1,56 @@
+// SOURCE ONLY / UNRUN. Explicit recovery for the verified immutable
+// archival pruning-bundle owner. No auto-discovery, new store, raw inbound
+// producer, stage replacement, current status or current adoption.
+namespace kaspa.archive_bundle_durable
+
+// A caller retained both content IDs before interruption (e.g. from the
+// existing active View and prepared Plan). IDs identify the chosen next
+// append, not authority. Re-derive it from actual active archive and exact
+// existing staged bytes using the existing sealed Anchor/Plan replay.
+// Existing private prefix + serialized single writer contract is required.
+// This is not a lock, hostile same-byte ABA or power-loss guarantee.
+pub fn resume_staged_append(prefix:str,before_id:[u8],pending_id:[u8],a:Anchor)->Result<View,Error> needs {std.sys.Fs}{
+ if !id_ok(before_id)||!id_ok(pending_id)||before_id==pending_id{return .Err(.Binding)}
+ let old=reopen(prefix,a)?
+ let old_id=sha(old.bytes)
+ // Exact already-published APPEND is idempotent, even if caller lost
+ // the reply after durable pointer write. No rollback or arbitrary
+ // historical generation can use this fast path.
+ if old_id==pending_id{
+  if old.marker.previous!=before_id||old.marker.revision==0{return .Err(.Stale)}
+  let prior=frozen(prefix,before_id)?
+  if old.marker.phase!=prior.m.phase+1||!transition(prior.m,before_id,old.marker){return .Err(.Binding)}
+  if active(prefix)?!=.Some(cp(pending_id)){return .Err(.Stale)}
+  return .Ok(move old)
+ }
+ // Old active generation must be the explicitly recorded base. Do not
+ // probe arbitrary orphan paths when a different generation is active.
+ if old_id!=before_id{return .Err(.Stale)}
+ if old.marker.phase>=3||old.marker.revision>=MAX_REV{return .Err(.Bounds)}
+ let next=frozen(prefix,pending_id)?
+ if next.m.previous!=before_id||next.m.revision!=old.marker.revision+1{return .Err(.Stale)}
+ if next.m.phase!=old.marker.phase+1||!transition(old.marker,before_id,next.m){return .Err(.Binding)}
+ // Read only the exact next phase object referenced by the checked
+ // manifest; stage_bytes validates filename-derived digest, inner
+ // checksum, exact encoded length, phase and event count.
+ let raw=stage_bytes(prefix,next.m.refs[old.marker.phase.to_u64()],next.m.phase)?
+ let plan=prepare_append(old,raw)?
+ if sha(plan.bytes)!=pending_id||plan.bytes!=next.bytes{return .Err(.Binding)}
+ // Re-authenticate all predecessor/stage objects using the existing
+ // immutable loader, including longest prior history and no replacement
+ // transcript after rollback. An unpublished load never activates View.
+ let candidate=load(prefix,pending_id,a)?
+ if candidate.active||candidate.bytes!=plan.bytes||candidate.blobs!=plan.blobs{return .Err(.Binding)}
+ // Fresh active base recheck immediately before publication. Repeated
+ // stable writes of immutable staged objects are NOT necessary; no
+ // initialization, missing-object repair or stage_plan is called here.
+ let fresh=reopen(prefix,a)?
+ if sha(fresh.bytes)!=before_id||fresh.bytes!=old.bytes||fresh.blobs!=old.blobs{return .Err(.Stale)}
+ let .Some(f)=path(prefix,"active",[]) else{return .Err(.Path)}
+ // Only actual old stable pointer writer; after any attempted pointer
+ // write uncertainty is CommitUnknown, never a refusal promising no write.
+ stable(f,pointer(pending_id))?
+ let .Ok(done)=reopen(prefix,a) else{return .Err(.CommitUnknown)}
+ if !done.active||done.bytes!=plan.bytes||done.blobs!=plan.blobs{return .Err(.CommitUnknown)}
+ .Ok(move done)
+}

@@ -1,0 +1,178 @@
+--- previous/bundle-durable/disk.blood
++++ proposed/bundle-durable/disk.blood
+@@ -15,15 +15,22 @@
+ priv fn exists(p:str)->Result<bool,Error> needs {std.sys.Fs}{
+  let r=try std.sys.Fs.lstat(p);if r is .Ok{return .Ok(true)};if r is .Err(e){if e.kind is .NotFound{return .Ok(false)}};.Err(.Path)
+ }
+-priv fn stable(p:str,b:[u8])->Result<(),Error> needs {std.sys.Fs}{
++priv fn stable(prefix:str,writer:std.os.Fd,tag:str,id:[u8],b:[u8])->Result<(),Error> needs {std.sys.Fs}{
++ let p=writer_target(prefix,writer,tag,id,false)?
+  if (try std.sys.Fs.write_durable(p,cp(b),std.os.SyncMode.Stable)) is .Err{return .Err(.CommitUnknown)}
+- let .Ok(x)=read(p,b.len()) else{return .Err(.CommitUnknown)};if x!=b{return .Err(.CommitUnknown)};.Ok(())
++ // After any attempted write, changed directory/target or readback
++ // means uncertain effect; never promise that no write occurred.
++ if !(writer_target(prefix,writer,tag,id,true) is .Ok(_)){return .Err(.CommitUnknown)}
++ let .Ok(x)=read(p,b.len()) else{return .Err(.CommitUnknown)};if x!=b{return .Err(.CommitUnknown)}
++ if !writer_dir_matches(prefix,writer){return .Err(.CommitUnknown)}
++ .Ok(())
+ }
+-priv fn immutable(p:str,b:[u8])->Result<(),Error> needs {std.sys.Fs}{
++priv fn immutable(prefix:str,writer:std.os.Fd,tag:str,id:[u8],b:[u8])->Result<(),Error> needs {std.sys.Fs}{
++ let p=writer_target(prefix,writer,tag,id,false)?
+  if exists(p)?{let .Ok(x)=read(p,b.len()) else{return .Err(.Existing)};if x!=b{return .Err(.Existing)}}
+- // Repeat stable write to cover an exact surviving orphan from interrupted
+- // staging. Never replace divergent bytes at a content-addressed name.
+- stable(p,b)
++ // Preserve old interrupted-stage exact-object stable-write behavior;
++ // never replace divergent bytes at a content-addressed name.
++ stable(prefix,writer,tag,id,b)
+ }
+ priv fn pointer(d:[u8])->Vec<u8>{let b=cp(b"KBPABP01");put(mut b,d);let h=sha(b);put(mut b,h);move b}
+ priv fn active(prefix:str)->Result<Option<Vec<u8>>,Error> needs {std.sys.Fs}{
+@@ -88,24 +95,39 @@
+  // Historical report only: cannot append or issue active archive review.
+  load(prefix,id,a)
+ }
+-priv fn stage_plan(prefix:str,p:Plan)->Result<(),Error> needs {std.sys.Fs}{
++priv fn stage_plan(prefix:str,writer:std.os.Fd,p:Plan)->Result<(),Error> needs {std.sys.Fs}{
+  for i in 0..p.marker.refs.len(){
+   let r=p.marker.refs[i];let b=p.blobs[i];let .Some(q)=from_blob((i+1).to_u8(),b) else{return .Err(.Corrupt)}
+   if !same_ref(q,r){return .Err(.Binding)}
+-  let .Some(path)=path(prefix,"stage-",r.digest) else{return .Err(.Path)};immutable(path,b)?
++  immutable(prefix,writer,"stage-",r.digest,b)?
+  }
+- let d=sha(p.bytes);let .Some(f)=path(prefix,"manifest-",d) else{return .Err(.Path)};immutable(f,p.bytes)
++ let d=sha(p.bytes);immutable(prefix,writer,"manifest-",d,p.bytes)
+ }
+-priv fn activate(prefix:str,p:Plan,a:Anchor)->Result<View,Error> needs {std.sys.Fs}{
+- stage_plan(prefix,p)?;let d=sha(p.bytes);let x=load(prefix,d,a)?
++priv fn activate(prefix:str,writer:std.os.Fd,p:Plan,a:Anchor)->Result<View,Error> needs {std.sys.Fs}{
++ stage_plan(prefix,writer,p)?;let d=sha(p.bytes);let x=load(prefix,d,a)?
+  if x.bytes!=p.bytes{return .Err(.Binding)}
+- let .Some(f)=path(prefix,"active",[]) else{return .Err(.Path)};stable(f,pointer(d))?
+- let y=reopen(prefix,a)?;if y.bytes!=p.bytes{return .Err(.CommitUnknown)};.Ok(move y)
++ writer_archive_paths(prefix,writer,x)?
++ // Keep exact predecessor (None only for initial plan) through the
++ // final staged-object validation. No pointer publication if stale.
++ let prior:Option<Vec<u8>>=if p.marker.revision==0{.None}else{.Some(p.marker.previous.clone())}
++ let _=writer_target(prefix,writer,"active",[],prior.is_some())?
++ if active(prefix)?!=prior{return .Err(.Stale)}
++ stable(prefix,writer,"active",[],pointer(d))?
++ let .Ok(y)=reopen(prefix,a) else{return .Err(.CommitUnknown)}
++ if y.bytes!=p.bytes||!(writer_archive_paths(prefix,writer,y)is .Ok(_)){return .Err(.CommitUnknown)}
++ .Ok(move y)
+ }
+ pub fn initialize(prefix:str,a:Anchor)->Result<View,Error> needs {std.sys.Fs}{
++ let writer=writer_acquire(prefix)?
++ defer std.sys.Fs.close_quiet(move writer)
++ let _=writer_target(prefix,writer,"active",[],false)?
+  let p=initial(a)?
+- if active(prefix)? is .Some(d){if d!=sha(p.bytes){return .Err(.Existing)};return reopen(prefix,a)}
+- activate(prefix,p,a)
++ if active(prefix)? is .Some(d){
++  if d!=sha(p.bytes){return .Err(.Existing)}
++  let v=reopen(prefix,a)?;writer_archive_paths(prefix,writer,v)?
++  return .Ok(move v)
++ }
++ activate(prefix,writer,p,a)
+ }
+ priv fn check_next(prefix:str,p:Plan,a:Anchor)->Result<View,Error> needs {std.sys.Fs}{
+  if p.marker.revision==0||!same_binding(p.marker.binding,a.binding){return .Err(.Authority)}
+@@ -116,15 +138,27 @@
+ }
+ pub fn commit(prefix:str,p:Plan,a:Anchor)->Result<View,Error> needs {std.sys.Fs}{
+  if p.marker.revision==0||!same_binding(p.marker.binding,a.binding){return .Err(.Authority)}
++ let writer=writer_acquire(prefix)?
++ defer std.sys.Fs.close_quiet(move writer)
++ let _=writer_target(prefix,writer,"active",[],true)?
+  let .Some(d)=active(prefix)? else{return .Err(.Missing)}
+- if d==sha(p.bytes){return reopen(prefix,a)}
+- let _=check_next(prefix,p,a)?
+- activate(prefix,p,a)
++ if d==sha(p.bytes){
++  let v=reopen(prefix,a)?;writer_archive_paths(prefix,writer,v)?
++  return .Ok(move v)
++ }
++ let old=check_next(prefix,p,a)?;writer_archive_paths(prefix,writer,old)?
++ activate(prefix,writer,p,a)
+ }
+-// Explicit staging without publish; useful for restart testing and a
+-// serialized caller that wants to inspect checkpoint before atomic pointer
+-// publish. Its returned View is the *old* active generation, not the orphan.
++// Explicit staging without publish. Lock held during stage/write/readback,
++// not across the returned immutable old view or caller's future commit.
+ pub fn stage_pending(prefix:str,p:Plan,a:Anchor)->Result<View,Error> needs {std.sys.Fs}{
+- let old=check_next(prefix,p,a)?;stage_plan(prefix,p)?;let _=load(prefix,sha(p.bytes),a)?
+- let after=reopen(prefix,a)?;if after.bytes!=old.bytes{return .Err(.Stale)};.Ok(move after)
++ let writer=writer_acquire(prefix)?
++ defer std.sys.Fs.close_quiet(move writer)
++ let _=writer_target(prefix,writer,"active",[],true)?
++ let old=check_next(prefix,p,a)?;writer_archive_paths(prefix,writer,old)?
++ stage_plan(prefix,writer,p)?;let candidate=load(prefix,sha(p.bytes),a)?
++ writer_archive_paths(prefix,writer,candidate)?
++ let after=reopen(prefix,a)?;if after.bytes!=old.bytes{return .Err(.Stale)}
++ writer_archive_paths(prefix,writer,after)?
++ .Ok(move after)
+ }
+--- previous/bundle-durable/resume_append.blood
++++ proposed/bundle-durable/resume_append.blood
+@@ -11,7 +11,11 @@
+ // This is not a lock, hostile same-byte ABA or power-loss guarantee.
+ pub fn resume_staged_append(prefix:str,before_id:[u8],pending_id:[u8],a:Anchor)->Result<View,Error> needs {std.sys.Fs}{
+  if !id_ok(before_id)||!id_ok(pending_id)||before_id==pending_id{return .Err(.Binding)}
++ let writer=writer_acquire(prefix)?
++ defer std.sys.Fs.close_quiet(move writer)
++ let _=writer_target(prefix,writer,"active",[],true)?
+  let old=reopen(prefix,a)?
++ writer_archive_paths(prefix,writer,old)?
+  let old_id=sha(old.bytes)
+  // Exact already-published APPEND is idempotent, even if caller lost
+  // the reply after durable pointer write. No rollback or arbitrary
+@@ -20,20 +24,23 @@
+   if old.marker.previous!=before_id||old.marker.revision==0{return .Err(.Stale)}
+   let prior=frozen(prefix,before_id)?
+   if old.marker.phase!=prior.m.phase+1||!transition(prior.m,before_id,old.marker){return .Err(.Binding)}
+-  if active(prefix)?!=.Some(cp(pending_id)){return .Err(.Stale)}
++  if active(prefix)?!=.Some(cp(pending_id))||!writer_dir_matches(prefix,writer){return .Err(.Stale)}
+   return .Ok(move old)
+  }
+  // Old active generation must be the explicitly recorded base. Do not
+  // probe arbitrary orphan paths when a different generation is active.
+  if old_id!=before_id{return .Err(.Stale)}
+  if old.marker.phase>=3||old.marker.revision>=MAX_REV{return .Err(.Bounds)}
++ let _=writer_target(prefix,writer,"manifest-",pending_id,true)?
+  let next=frozen(prefix,pending_id)?
+  if next.m.previous!=before_id||next.m.revision!=old.marker.revision+1{return .Err(.Stale)}
+  if next.m.phase!=old.marker.phase+1||!transition(old.marker,before_id,next.m){return .Err(.Binding)}
+  // Read only the exact next phase object referenced by the checked
+  // manifest; stage_bytes validates filename-derived digest, inner
+  // checksum, exact encoded length, phase and event count.
+- let raw=stage_bytes(prefix,next.m.refs[old.marker.phase.to_u64()],next.m.phase)?
++ let next_ref=next.m.refs[old.marker.phase.to_u64()]
++ let _=writer_target(prefix,writer,"stage-",next_ref.digest,true)?
++ let raw=stage_bytes(prefix,next_ref,next.m.phase)?
+  let plan=prepare_append(old,raw)?
+  if sha(plan.bytes)!=pending_id||plan.bytes!=next.bytes{return .Err(.Binding)}
+  // Re-authenticate all predecessor/stage objects using the existing
+@@ -41,16 +48,18 @@
+  // transcript after rollback. An unpublished load never activates View.
+  let candidate=load(prefix,pending_id,a)?
+  if candidate.active||candidate.bytes!=plan.bytes||candidate.blobs!=plan.blobs{return .Err(.Binding)}
++ writer_archive_paths(prefix,writer,candidate)?
+  // Fresh active base recheck immediately before publication. Repeated
+  // stable writes of immutable staged objects are NOT necessary; no
+  // initialization, missing-object repair or stage_plan is called here.
+  let fresh=reopen(prefix,a)?
+  if sha(fresh.bytes)!=before_id||fresh.bytes!=old.bytes||fresh.blobs!=old.blobs{return .Err(.Stale)}
+- let .Some(f)=path(prefix,"active",[]) else{return .Err(.Path)}
++ writer_archive_paths(prefix,writer,fresh)?
++ let _=writer_target(prefix,writer,"active",[],true)?
+  // Only actual old stable pointer writer; after any attempted pointer
+  // write uncertainty is CommitUnknown, never a refusal promising no write.
+- stable(f,pointer(pending_id))?
++ stable(prefix,writer,"active",[],pointer(pending_id))?
+  let .Ok(done)=reopen(prefix,a) else{return .Err(.CommitUnknown)}
+- if !done.active||done.bytes!=plan.bytes||done.blobs!=plan.blobs{return .Err(.CommitUnknown)}
++ if !done.active||done.bytes!=plan.bytes||done.blobs!=plan.blobs||!(writer_archive_paths(prefix,writer,done)is .Ok(_)){return .Err(.CommitUnknown)}
+  .Ok(move done)
+ }

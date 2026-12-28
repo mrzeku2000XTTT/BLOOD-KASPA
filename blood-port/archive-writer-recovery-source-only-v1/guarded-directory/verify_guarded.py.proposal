@@ -1,0 +1,144 @@
+"""UNRUN future Linux-native, separately qualified writer-guard acceptance.
+
+No test here is a runtime authorization. This uses exact prior actual archive
+capture/source/plan and immutable oracle as in source64. A fresh private
+test directory only. Native target and Python holder processes must run in
+separate approved bounded local isolation; no network or production DB.
+"""
+import argparse,fcntl,hashlib,json,os,pathlib,re,runpy,selectors,signal,stat,subprocess,sys,time
+P=pathlib.Path
+sha=lambda b:hashlib.sha256(b).hexdigest()
+LIMIT=480
+OLD={"PACKAGE-SHA256.txt":"e8a75e76d04b9621c4c7aeeb0ff772187aaef32c16a76900ee036dfa7453b675",
+     "oracle.py":"b96696df518d6c5c99fb74f4020385450ee42411a76acc64f5dc2fbbd1e1e806",
+     "oracle.json":"8c66b4d5f2bab0c0f958fe8b38e83bfcc0f1b6babb76444cccec9a320daa2a03"}
+def pin(p,h):
+    p=p.absolute();assert p.resolve(strict=True)==p and stat.S_ISREG(p.lstat().st_mode)
+    assert sha(p.read_bytes())==h,p;return p
+def stamps(p):
+    rows={}
+    for f in sorted(p.parent.glob(p.name+'-*')):
+        s=f.lstat();assert stat.S_ISREG(s.st_mode)
+        rows[f.name]=(sha(f.read_bytes()),s.st_dev,s.st_ino,s.st_mode,s.st_nlink,s.st_size,s.st_mtime_ns,s.st_ctime_ns)
+    return rows
+def snapshot(p):
+    return {f.name[len(p.name)+1:]:f.read_bytes() for f in p.parent.glob(p.name+'-*') if stat.S_ISREG(f.lstat().st_mode)}
+def main():
+    assert __debug__
+    ap=argparse.ArgumentParser()
+    for n in ('exe','source','plan','capture','prior-package','out'):ap.add_argument('--'+n,required=True,type=P)
+    ap.add_argument('--expected-exe-sha256',required=True)
+    a=ap.parse_args()
+    assert re.fullmatch('[a-f0-9]{64}',a.expected_exe_sha256) and int(a.expected_exe_sha256,16)
+    exe=pin(a.exe,a.expected_exe_sha256)
+    capture=pin(a.capture,'67438b50d44892e614fa4be9e4dbf049041e890e49cc915f377f6c1df66aa1a5')
+    prior=a.prior_package.absolute();assert prior.resolve(strict=True)==prior and prior.is_dir()
+    for n,h in OLD.items():pin(prior/n,h)
+    for line in (prior/'PACKAGE-SHA256.txt').read_text().splitlines():
+        h,n=line.split('  ',1);q=P(n);assert not q.is_absolute() and '..' not in q.parts
+        pin(prior/q,h)
+    fix=pin(prior.parent/'archive-pruning-bundle-loopback/FIXTURES.json','4d6edc1d0c68e27dd2a6047501946721b06ed8b6cf4a3e97a1bd5e659cde158d')
+    trusted=pin(prior.parent/'archive-trusted-witness-loopback/ACTUAL-TRUSTED.json','fe4ac4bf13830d9a96e83c1158060e356246fa39f302d529fcd7097eb0a252bf')
+    oracle=runpy.run_path(str(prior/'oracle.py'),run_name='guarded_archive_old_oracle')
+    d,objects,stages,_=oracle['build'](capture);assert d==json.loads((prior/'oracle.json').read_text())
+    sp,pp=d['anchor']['source'],d['anchor']['trustPlan']
+    source=pin(a.source,sp);plan=pin(a.plan,pp)
+    original={str(f):sha(f.read_bytes()) for f in (exe,source,plan,capture,fix,trusted,prior/'oracle.py',prior/'oracle.json')}
+    g=d['generations'];po=oracle['pointer']
+    out=a.out.absolute();assert out.parent.resolve(strict=True)==out.parent and not os.path.lexists(out)
+    for f in list(map(P,original))+[prior]:assert out!=f and f not in out.parents and out not in f.parents
+    out.mkdir(mode=0o700);store=out/'store';store.mkdir(mode=0o700);prefix=store/'bundle'
+    for i,b in enumerate(stages,1):(out/f'stage{i}.bin').write_bytes(b)
+    results=[]
+    def pair(i,j):return g[i]['digest']+':'+g[j]['digest']
+    def expected(rev):
+        z={}
+        for j in range(rev+1):
+            z['manifest-'+g[j]['digest']]=objects['manifest-'+g[j]['digest']]
+            for h in g[j]['stageDigests']:z['stage-'+h]=objects['stage-'+h]
+        z['active']=po(g[rev]['digest']);return z
+    def run(name,mode,arg='-',want=None,error=None,code=2,target=None,no_write=False):
+        before=stamps(prefix) if no_write else None
+        base=str(prefix) if target is None else str(target)
+        r=subprocess.run([str(exe),mode,base,str(source),sp,str(plan),pp,str(arg),'--archive-skip-pow-only'],input='',capture_output=True,text=True,timeout=LIMIT)
+        if want is not None:assert r.returncode==code and not r.stderr and json.loads(r.stdout)==want,(name,r.returncode)
+        else:assert r.returncode==code and not r.stdout.strip() and r.stderr.strip()==(error or ''),(name,r.returncode)
+        if no_write:assert stamps(prefix)==before,name
+        results.append({"case":name,"code":r.returncode,"files_unchanged":no_write})
+    # Actual different process retains directory FD and real native flock
+    # while application CLI tries the same owner. Holder only exists in
+    # this disposable test process tree, never a user/production process.
+    def hold():
+        child=subprocess.Popen([sys.executable,'-I','-B','-c',
+          "import fcntl,os,sys;fd=os.open(sys.argv[1],os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW);fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB);print('LOCKED',flush=True);sys.stdin.buffer.read(1);os.close(fd)",str(store)],
+          stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+        try:
+            end=time.monotonic()+30;line=b''
+            with selectors.DefaultSelector() as q:
+                q.register(child.stdout,selectors.EVENT_READ)
+                while b'\n' not in line:
+                    remain=end-time.monotonic();assert remain>0 and len(line)<64 and q.select(remain)
+                    b=os.read(child.stdout.fileno(),64-len(line));assert b;line+=b
+            assert line==b'LOCKED\n' and child.poll() is None
+            return child
+        except BaseException:
+            if child.poll() is None:child.kill();child.communicate(timeout=30)
+            raise
+    def release(c,kill=False):
+        if kill:
+            c.kill();o,e=c.communicate(timeout=30)
+            assert c.returncode==-signal.SIGKILL and not o and not e
+        else:
+            o,e=c.communicate(input=b'x',timeout=30);assert c.returncode==0 and not o and not e
+    holder=hold()
+    try:run('seed competing lock refuses without files','seed',error='Stale',no_write=True)
+    finally:release(holder)
+    assert not snapshot(prefix)
+    run('seed after holder closes','seed',want=g[0],code=0)
+    assert snapshot(prefix)==expected(0)
+    holder=hold()
+    try:
+        run('read-only status remains safe while writer lock held','status',want=g[0],code=0,no_write=True)
+        run('append refuses competing lock','append',out/'stage1.bin',error='Stale',no_write=True)
+        run('stage pending refuses competing lock','stage',out/'stage1.bin',error='Stale',no_write=True)
+        run('resume refuses competing lock before missing candidate','resume-staged-append',pair(0,1),error='Stale',no_write=True)
+    finally:release(holder)
+    run('exact append after lock released','append',out/'stage1.bin',want=g[1],code=0)
+    assert snapshot(prefix)==expected(1)
+    holder=hold()
+    try:run('rollback refuses competing lock','rollback',error='Stale',no_write=True)
+    finally:release(holder)
+    # Original stage barrier with closed stdin exits77 after legitimate
+    # immutable staging. This does not itself simulate a crash.
+    run('stage trusted immutable candidate','stage',out/'stage2.bin',want=g[1],code=77)
+    pending=expected(2);pending['active']=po(g[1]['digest']);assert snapshot(prefix)==pending
+    (out/'stage2.bin').unlink()
+    holder=hold()
+    try:run('fully persisted resume still refuses competing holder','resume-staged-append',pair(1,2),error='Stale',no_write=True)
+    finally:release(holder,kill=True)
+    results.append({"case":"actual own competing lock holder SIGKILL","code":-signal.SIGKILL,"not_archive_writer_crash":True})
+    before=stamps(prefix)
+    run('fresh guarded resume after holder killed','resume-staged-append',pair(1,2),want=g[2],code=0)
+    assert snapshot(prefix)==expected(2)
+    after=stamps(prefix);assert before.keys()==after.keys() and all(before[k]==after[k]for k in before if not k.endswith('-active'))
+    run('exact guarded idempotence','resume-staged-append',pair(1,2),want=g[2],code=0,no_write=True)
+    # Local disposable alias controls, never alter original source inputs.
+    run('dot prefix spelling refused','resume-staged-append',pair(1,2),error='Path',target=str(store)+'/./bundle',no_write=True)
+    run('dotdot prefix spelling refused','resume-staged-append',pair(1,2),error='Path',target=str(store)+'/../store/bundle',no_write=True)
+    run('double slash prefix refused','resume-staged-append',pair(1,2),error='Path',target=str(store)+'//bundle',no_write=True)
+    alias=out/'parent-link';alias.symlink_to(store,target_is_directory=True)
+    run('symlinked parent path refused','resume-staged-append',pair(1,2),error='Path',target=alias/'bundle',no_write=True)
+    weak=out/'weak-parent';weak.mkdir(mode=0o700);weak.chmod(0o770)
+    run('group writable parent refused without seed','seed',error='Path',target=weak/'bundle',no_write=True)
+    assert not snapshot(weak/'bundle')
+    link=out/'active-hardlink';os.link(store/'bundle-active',link)
+    run('same-byte hardlinked active rejected','resume-staged-append',pair(1,2),error='Path',no_write=True)
+    link.unlink()
+    stage_link=out/'stage-hardlink';os.link(store/('bundle-stage-'+g[2]['stageDigests'][1]),stage_link)
+    run('same-byte hardlinked immutable stage rejected','resume-staged-append',pair(1,2),error='Path',no_write=True)
+    stage_link.unlink()
+    run('restored local fixture still exact','status',want=g[2],code=0,no_write=True)
+    assert snapshot(prefix)==expected(2)
+    assert original=={p:sha(P(p).read_bytes()) for p in original}
+    (out/'guarded-receipt.json').write_text(json.dumps({"cases":results,"count":len(results),"actual_competing_holder_sigkill_count":1,"archive_writer_crash_count":0,"current_authority":False},indent=2,sort_keys=True)+'\n')
+if __name__=='__main__':main()

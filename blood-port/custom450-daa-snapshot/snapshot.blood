@@ -1,0 +1,157 @@
+// Versioned Custom450 archival DAA reader. Canonical selected-chain bytes stay
+// untouched. A caller-built Custom450History is descriptive only.
+// custom450_bind is the only seal constructor.
+namespace kaspa.custom450_daa_snapshot
+pub const CUSTOM450_TARGET_MS:u64=1000
+const DAA_U64_MAX:u64=18446744073709551615
+// Published sealed-archive source bytes. Same value the owner keeps private.
+// Compared through public proof source and the public chain marker.
+pub fn custom450_source_pin()->Vec<u8>{[124,44,254,17,176,240,55,211,245,227,105,144,207,190,241,202,108,129,194,64,122,73,103,71,42,196,60,78,179,111,105,5]}
+@derive(Copy, Eq)
+pub enum Custom450Refusal {
+ NotArchive,WrongSource,MissingContext,PathMismatch,MissingPruningPoint,
+ UnorderedSamples,IndexStepUnrepresentable,SiblingSink,ScoreUncovered(u64),
+ StaleOwner,SnapshotMismatch
+}
+@derive(Copy, Eq)
+pub struct Custom450Sample {pub index:u64,pub row:u64,pub daa_score:u64,pub timestamp:u64}
+pub struct Custom450History {
+ pub tip_row:u64,pub tip_index:u64,pub pruning_row:u64,pub pruning_index:u64,
+ pub transition_row:u64,pub transition_index:u64,pub target_ms:u64,pub samples:Vec<Custom450Sample>
+}
+pub struct Custom450Seal {priv snapshot:Vec<u8>,priv point:Vec<u8>,priv epoch:Vec<u8>,priv history:Custom450History}
+priv fn daa_ceiling_add(a:u64,b:u64)->u64{if a>DAA_U64_MAX-b{return DAA_U64_MAX};a+b}
+priv fn daa_ceiling_mul(a:u64,b:u64)->u64{if a==0||b==0{return 0};if a>DAA_U64_MAX/b{return DAA_U64_MAX};a*b}
+priv fn daa_floor_sub(a:u64,b:u64)->u64{if a<b{return 0};a-b}
+pub fn custom450_chain_step(low_index:u64,high_index:u64)->u64{
+ if high_index<low_index{return 0}
+ let step:u64=(high_index-low_index)/3
+ if step==0{return 1}
+ step
+}
+pub fn custom450_chain_sample_indexes(low_index:u64,high_index:u64)->Result<Vec<u64>,Custom450Refusal>{
+ let out:Vec<u64>=[]
+ if high_index<low_index{return .Ok(out)}
+ let step:u64=custom450_chain_step(low_index,high_index)
+ if low_index>DAA_U64_MAX-step{return .Err(.IndexStepUnrepresentable)}
+ let index:u64=low_index+step
+ while index<=high_index{
+  out.push(index)
+  if step>high_index-index{break}
+  index=index+step
+ }
+ if out.len()==0||out[out.len()-1]!=high_index{out.push(high_index)}
+ .Ok(out)
+}
+pub fn custom450_ordered(rows:[Custom450Sample])->Result<(),Custom450Refusal>{
+ if rows.len()==0{return .Err(.MissingContext)}
+ let i:u64=1
+ while i<rows.len(){
+  if rows[i].daa_score<rows[i-1].daa_score{return .Err(.UnorderedSamples)}
+  i=i+1
+ }
+ .Ok(())
+}
+// Descriptive interpolation. Target is fixed at the Custom450 1000ms interval.
+pub fn custom450_estimate(rows:[Custom450Sample],score:u64)->Result<u64,Custom450Refusal>{
+ if rows.len()==0{return .Err(.MissingContext)}
+ let .Ok(_)=custom450_ordered(rows) else{return .Err(.UnorderedSamples)}
+ let i:u64=rows.len()
+ while i>0{
+  i=i-1
+  if rows[i].daa_score<=score{
+   if i+1==rows.len(){
+    let delta:u64=score-rows[i].daa_score
+    return .Ok(daa_ceiling_add(rows[i].timestamp,daa_ceiling_mul(delta,CUSTOM450_TARGET_MS)))
+   }
+   let time_between:u64=daa_floor_sub(rows[i+1].timestamp,rows[i].timestamp)
+   let score_query:f64=(score-rows[i].daa_score).to_f64()
+   let score_span:f64=(rows[i+1].daa_score-rows[i].daa_score).to_f64()
+   let adjust:u64=(time_between.to_f64()*(score_query/score_span)).to_u64()
+   return .Ok(daa_ceiling_add(rows[i].timestamp,adjust))
+  }
+ }
+ .Err(.ScoreUncovered(score))
+}
+// Descriptive row compare. Ok does not authorize a snapshot.
+pub fn custom450_describe_foreign(h:Custom450History,row:u64)->Result<(),Custom450Refusal>{
+ if row!=h.tip_row{return .Err(.SiblingSink)}
+ .Ok(())
+}
+priv fn context_sample(p:kaspa.archive_full.Proof,path:[kaspa.archive_indexed_disk.ChainRef],index:u64)->Result<Custom450Sample,Custom450Refusal>{
+ if index>=path.len(){return .Err(.PathMismatch)}
+ let row=path[index].row
+ let .Some(c)=kaspa.archive_full.context_at(p,row) else{return .Err(.MissingContext)}
+ if c.row!=row||c.id!=path[index].id||c.pow_meets_target{return .Err(.SnapshotMismatch)}
+ .Ok(Custom450Sample{index:index,row:row,daa_score:c.window.daa_score,timestamp:c.timestamp})
+}
+pub fn custom450_bind(p:kaspa.archive_full.Proof,a:kaspa.archive_indexed_disk.ChainActive)->Result<Custom450Seal,Custom450Refusal>{
+ let report=kaspa.archive_indexed_disk.chain_report(a)
+ if !report.archive_only||report.current_admission_allowed||report.live_adoption_allowed{return .Err(.NotArchive)}
+ let pin=custom450_source_pin()
+ let source=kaspa.archive_full.source(p)
+ if source!=pin||report.marker.source!=pin{return .Err(.WrongSource)}
+ let .Some(seed)=kaspa.genesis_bootstrap.bootstrap(.Devnet) else{return .Err(.WrongSource)}
+ let meta=kaspa.genesis_bootstrap.metadata(seed)
+ if !(meta.network is .Devnet)||meta.genesis_hash.len()!=32{return .Err(.WrongSource)}
+ let path=kaspa.archive_indexed_disk.chain_path(a)
+ let .Some(live)=kaspa.archive_indexed_disk.chain_highest(a) else{return .Err(.StaleOwner)}
+ if path.len()==0||live!=report.marker.highest||live+1!=path.len(){return .Err(.StaleOwner)}
+ if path[live].row!=report.marker.row||report.marker.path_hash.len()!=32{return .Err(.StaleOwner)}
+ let .Some(tip)=kaspa.archive_full.context_at(p,path[live].row) else{return .Err(.MissingContext)}
+ if tip.row!=path[live].row||tip.id!=path[live].id||tip.pow_meets_target||tip.pruning_point.len()!=32{return .Err(.SnapshotMismatch)}
+ let .Some(pruning_index)=kaspa.archive_indexed_disk.chain_index(a,tip.pruning_point) else{return .Err(.MissingPruningPoint)}
+ if pruning_index>live{return .Err(.MissingPruningPoint)}
+ if path[pruning_index].id!=tip.pruning_point{return .Err(.StaleOwner)}
+ let pp=tip.pruning_point.clone()
+ let found=false
+ let transition_index:u64=0
+ let i:u64=0
+ while i<path.len(){
+  let .Some(stored)=kaspa.archive_indexed_disk.chain_hash(a,i) else{return .Err(.StaleOwner)}
+  if stored!=path[i].id{return .Err(.StaleOwner)}
+  if i==0{
+   if path[i].row!=0||path[i].id!=meta.genesis_hash{return .Err(.SnapshotMismatch)}
+  } else {
+   let .Some(c)=kaspa.archive_full.context_at(p,path[i].row) else{return .Err(.MissingContext)}
+   if c.row!=path[i].row||c.id!=stored||c.pow_meets_target{return .Err(.SnapshotMismatch)}
+   if !found&&c.pruning_point==pp{
+    if c.window.selected!=path[i-1].row{return .Err(.SnapshotMismatch)}
+    transition_index=i
+    found=true
+   }
+  }
+  i=i+1
+ }
+ if !found{return .Err(.MissingPruningPoint)}
+ let samples:Vec<Custom450Sample>=[Custom450Sample{index:0,row:0,daa_score:meta.genesis_daa_score,timestamp:meta.genesis_timestamp}]
+ if pruning_index!=0{samples.push(context_sample(p,path,pruning_index)?)}
+ let indexes=custom450_chain_sample_indexes(pruning_index,live)?
+ for index in indexes{
+  if index==0||index==pruning_index{continue}
+  let .Some(stored)=kaspa.archive_indexed_disk.chain_hash(a,index) else{return .Err(.StaleOwner)}
+  if stored!=path[index].id{return .Err(.StaleOwner)}
+  samples.push(context_sample(p,path,index)?)
+ }
+ let .Ok(_)=custom450_ordered(samples) else{return .Err(.UnorderedSamples)}
+ let history=Custom450History{
+  tip_row:path[live].row,tip_index:live,pruning_row:path[pruning_index].row,pruning_index:pruning_index,
+  transition_row:path[transition_index].row,transition_index:transition_index,target_ms:CUSTOM450_TARGET_MS,samples:move samples
+ }
+ .Ok(Custom450Seal{snapshot:move source,point:move pp,epoch:report.marker.path_hash.clone(),history:move history})
+}
+pub fn custom450_snapshot(s:Custom450Seal)->Vec<u8>{s.snapshot.clone()}
+pub fn custom450_point(s:Custom450Seal)->Vec<u8>{s.point.clone()}
+pub fn custom450_epoch(s:Custom450Seal)->Vec<u8>{s.epoch.clone()}
+pub fn custom450_describe(s:Custom450Seal)->Custom450History{
+ Custom450History{
+  tip_row:s.history.tip_row,tip_index:s.history.tip_index,pruning_row:s.history.pruning_row,pruning_index:s.history.pruning_index,
+  transition_row:s.history.transition_row,transition_index:s.history.transition_index,target_ms:s.history.target_ms,
+  samples:s.history.samples.clone()
+ }
+}
+pub fn custom450_estimate_sealed(s:Custom450Seal,score:u64)->Result<u64,Custom450Refusal>{custom450_estimate(s.history.samples,score)}
+pub fn custom450_foreign_sink(s:Custom450Seal,row:u64)->Result<(),Custom450Refusal>{
+ if row!=s.history.tip_row{return .Err(.SiblingSink)}
+ .Ok(())
+}

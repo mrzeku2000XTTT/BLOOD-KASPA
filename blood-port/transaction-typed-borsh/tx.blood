@@ -9,6 +9,8 @@ pub const MAX_INPUT_SCRIPT: u64 = 250000
 pub const MAX_OUTPUT_SCRIPT: u64 = 10000
 pub const MAX_PAYLOAD: u64 = 250000
 pub const MAX_VARIABLE_BYTES: u64 = 250000
+// Application preflight for the serialized input section: 1000 inputs times 51 bytes plus the 250000 variable-byte ceiling.
+pub const MAX_INPUT_BODY: u64 = 301000
 
 @derive(Copy, Eq)
 pub enum ComputeCommit { Count(u8), Budget(u16) }
@@ -57,7 +59,11 @@ pub enum CanonicalRefusal {
     InputScriptTooLarge(u64, u64),
     OutputScriptTooLarge(u64, u64),
     PayloadTooLarge(u64),
-    VariableBytesTooLarge(u64)
+    VariableBytesTooLarge(u64),
+    InputBodyTooLarge(u64),
+    IdWidth(u64),
+    SubnetworkWidth,
+    CachedIdWidth
 }
 
 pub fn current_adoption_allowed() -> bool { false }
@@ -317,6 +323,59 @@ priv fn read_output(encoded: [u8], at: u64, spent: u64) -> Option<OutputAt> {
     })
 }
 
+priv fn measure_inputs(encoded: [u8], at: u64, count: u64) -> Option<u64> {
+    let body: u64 = 0
+    let scripts: u64 = 0
+    let cursor: u64 = at
+    let i: u64 = 0
+    while i < count {
+        if fits(encoded, cursor, 40) == false {
+            return .None
+        }
+        let script_len: u64 = read_le(encoded, cursor + 36, 4)
+        if script_len > MAX_INPUT_BODY {
+            return .None
+        }
+        if body > MAX_INPUT_BODY - 50 {
+            return .None
+        }
+        if script_len > MAX_INPUT_BODY - 50 - body {
+            return .None
+        }
+        if script_len > MAX_INPUT_SCRIPT || room(scripts, script_len) == false {
+            return .None
+        }
+        if fits(encoded, cursor + 40, script_len + 9) == false {
+            return .None
+        }
+        let tag_at: u64 = cursor + 48 + script_len
+        let tag: u8 = encoded[tag_at]
+        let extra: u64 = 0
+        if tag == 0 {
+            if fits(encoded, tag_at, 2) == false {
+                return .None
+            }
+            extra = 2
+        } else if tag == 1 {
+            if fits(encoded, tag_at, 3) == false {
+                return .None
+            }
+            extra = 3
+        } else {
+            return .None
+        }
+        let add: u64 = 48 + script_len + extra
+        if add > MAX_INPUT_BODY - body {
+            return .None
+        }
+        body = body + add
+        scripts = scripts + script_len
+        cursor = tag_at + extra
+        i = i + 1
+    }
+    return .Some(cursor)
+}
+
 pub fn typed_transaction_from_bytes(encoded: [u8]) -> Option<TypedTx> {
     if fits(encoded, 0, 10) == false {
         return .None
@@ -330,6 +389,7 @@ pub fn typed_transaction_from_bytes(encoded: [u8]) -> Option<TypedTx> {
     if input_count > 0 && fits(encoded, at, input_count * 50) == false {
         return .None
     }
+    let .Some(_) = measure_inputs(encoded, at, input_count) else { return .None }
     let inputs: Vec<TypedInput> = []
     let spent: u64 = 0
     let n: u64 = 0
@@ -441,6 +501,32 @@ pub fn canonical_transaction(tx: TypedTx) -> Result<(), CanonicalRefusal> {
     if room(spent, tx.payload.len()) == false {
         return .Err(.VariableBytesTooLarge(spent + tx.payload.len()))
     }
+    if tx.subnetwork.len() != 20 {
+        return .Err(.SubnetworkWidth)
+    }
+    if tx.cached_id.len() != 32 {
+        return .Err(.CachedIdWidth)
+    }
+    let body: u64 = 0
+    let w: u64 = 0
+    while w < tx.inputs.len() {
+        if tx.inputs[w].id.len() != 32 {
+            return .Err(.IdWidth(w))
+        }
+        let extra: u64 = 2
+        if tx.inputs[w].commit is .Budget(_) {
+            extra = 3
+        }
+        let add: u64 = 48 + tx.inputs[w].script.len() + extra
+        if body > MAX_INPUT_BODY || add > MAX_INPUT_BODY - body {
+            return .Err(.InputBodyTooLarge(body + add))
+        }
+        body = body + add
+        w = w + 1
+    }
+    if tx.version > 1 {
+        return .Err(.UnknownVersion(tx.version))
+    }
     let k: u64 = 0
     while k < tx.inputs.len() {
         if tx.version > 0 {
@@ -463,9 +549,6 @@ pub fn canonical_transaction(tx: TypedTx) -> Result<(), CanonicalRefusal> {
             }
         }
         p = p + 1
-    }
-    if tx.version > 1 {
-        return .Err(.UnknownVersion(tx.version))
     }
     return .Ok(())
 }

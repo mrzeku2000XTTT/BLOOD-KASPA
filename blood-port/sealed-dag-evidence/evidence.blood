@@ -1,0 +1,101 @@
+// Read-only evidence over a sealed selected path. This is not GetBlocks,
+// not qblocks, and not a mergeset or antipast walk. The path digest domain
+// matches archive-persistent-chain-index path_digest: ASCII KBAPATH1, a
+// 4-byte little-endian count, then the 32-byte ids in the supplied order.
+// Order is accepted only when that digest matches and the record is verified.
+// Mergeset and antipast rows are not stored on the sealed index, so those
+// queries refuse. No current authority.
+namespace kaspa.sealed_dag_evidence
+
+pub enum DagQuery{SelectedPath,Mergeset,Antipast}
+pub enum DagStatus{SelectedPath,MissingEvidence,Stale,Unverified,Inconsistent}
+pub struct SealedDagEvidence{
+ pub pin:Vec<u8>,pub path_digest:Vec<u8>,pub anchor_id:Vec<u8>,
+ pub selected_ids:Vec<Vec<u8>>,pub verified:bool
+}
+pub struct DagProjection{pub status:DagStatus,pub ids:Vec<Vec<u8>>,pub current_authority:bool}
+
+priv fn cp(data:[u8])->Vec<u8>{let a:Vec<u8>=[];for b in data{a.push(b)};move a}
+priv fn put(mut a:Vec<u8>,data:[u8]){for b in data{a.push(b)}}
+priv fn le(mut a:Vec<u8>,n:u64,w:u64){for i in 0..w{a.push(((n>>(8*i))&255).to_u8())}}
+priv fn same(a:[u8],b:[u8])->bool{
+ if a.len()!=b.len(){return false}
+ for i in 0..a.len(){if a[i]!=b[i]{return false}}
+ true
+}
+priv fn none(status:DagStatus)->DagProjection{
+ let ids:Vec<Vec<u8>>=[]
+ DagProjection{status:status,ids:move ids,current_authority:false}
+}
+
+// Sealed index rows are 0 through 221, so a selected path is at most 222 ids.
+pub fn selected_path_digest(ids:[Vec<u8>])->Option<Vec<u8>>{
+ if ids.len()==0||ids.len()>222{return .None}
+ let raw=cp(b"KBAPATH1");le(mut raw,ids.len(),4)
+ let seen:Vec<Vec<u8>>=[]
+ for id in ids{
+  if id.len()!=32{return .None}
+  for j in 0..seen.len(){if seen[j]==id{return .None}}
+  seen.push(id.clone());put(mut raw,id)
+ }
+ .Some(cp(std.crypto.sha256(raw)))
+}
+
+pub fn read_sealed_dag(bound_pin:[u8],evidence:SealedDagEvidence,query:DagQuery)->DagProjection{
+ if bound_pin.len()!=32||evidence.pin.len()!=32||evidence.path_digest.len()!=32||evidence.anchor_id.len()!=32{
+  return none(.Inconsistent)
+ }
+ let ids:Vec<Vec<u8>>=[]
+ for id in evidence.selected_ids{ids.push(id.clone())}
+ let .Some(got)=selected_path_digest(ids.clone()) else{return none(.Inconsistent)}
+ if !same(got,evidence.path_digest){return none(.Inconsistent)}
+ if !same(ids[ids.len()-1],evidence.anchor_id){return none(.Inconsistent)}
+ if !evidence.verified{return none(.Unverified)}
+ if !same(bound_pin,evidence.pin){return none(.Stale)}
+ if query==.Mergeset||query==.Antipast{return none(.MissingEvidence)}
+ DagProjection{status:.SelectedPath,ids:move ids,current_authority:false}
+}
+
+priv fn id_byte(n:u8)->Vec<u8>{let a:Vec<u8>=[];for i in 0..32{if i<32{a.push(n)}};move a}
+priv fn sample_ids()->Vec<Vec<u8>>{
+ let ids:Vec<Vec<u8>>=[]
+ ids.push(id_byte(9));ids.push(id_byte(2));ids.push(id_byte(1));move ids
+}
+priv fn evidence(verified:bool)->Option<SealedDagEvidence>{
+ let .Some(d)=selected_path_digest(sample_ids()) else{return .None}
+ .Some(SealedDagEvidence{pin:id_byte(4),path_digest:move d,anchor_id:id_byte(1),selected_ids:sample_ids(),verified:verified})
+}
+
+test "selected-only path cannot establish mergeset or antipast"{
+ let .Some(e)=evidence(true) else{assert false;return}
+ let m=read_sealed_dag(id_byte(4),e,.Mergeset)
+ assert m.status==.MissingEvidence&&m.ids.len()==0&&m.current_authority==false
+ let .Some(e2)=evidence(true) else{assert false;return}
+ let a=read_sealed_dag(id_byte(4),e2,.Antipast)
+ assert a.status==.MissingEvidence&&a.ids.len()==0&&a.current_authority==false
+ let .Some(e3)=evidence(true) else{assert false;return}
+ let p=read_sealed_dag(id_byte(4),e3,.SelectedPath)
+ assert p.status==.SelectedPath&&p.ids.len()==3&&p.current_authority==false
+ assert p.ids[0]==id_byte(9)&&p.ids[1]==id_byte(2)&&p.ids[2]==id_byte(1)
+}
+
+test "stale sibling pin refuses the sealed path"{
+ let .Some(e)=evidence(true) else{assert false;return}
+ let p=read_sealed_dag(id_byte(5),e,.SelectedPath)
+ assert p.status==.Stale&&p.ids.len()==0&&p.current_authority==false
+}
+
+test "unverified evidence does not emit selected order"{
+ let .Some(e)=evidence(false) else{assert false;return}
+ let p=read_sealed_dag(id_byte(4),e,.SelectedPath)
+ assert p.status==.Unverified&&p.ids.len()==0&&p.current_authority==false
+}
+
+test "resorted ids do not match the verified path digest"{
+ let ids:Vec<Vec<u8>>=[]
+ ids.push(id_byte(1));ids.push(id_byte(2));ids.push(id_byte(9))
+ let .Some(d)=selected_path_digest(sample_ids()) else{assert false;return}
+ let e=SealedDagEvidence{pin:id_byte(4),path_digest:move d,anchor_id:id_byte(9),selected_ids:move ids,verified:true}
+ let p=read_sealed_dag(id_byte(4),e,.SelectedPath)
+ assert p.status==.Inconsistent&&p.ids.len()==0&&p.current_authority==false
+}

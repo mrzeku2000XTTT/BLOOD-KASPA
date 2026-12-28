@@ -1,0 +1,266 @@
+// SOURCE ONLY, uncompiled. Optional configured-genesis-only graph laboratory.
+// Reuse the actual startup owner, checkpoint and stable lifecycle write. The
+// new wrapper is the single lifecycle file, NOT a second pointer or WAL.
+// Legacy V1 functions never accept this wrapper; graph functions require it.
+// No ordinary header, proof/adoption, original physical-store or current
+// status/body/UTXO authority. No arbitrary graph, header, or status input.
+namespace kaspa.tn10_node_startup
+
+const GRAPH_PAYLOAD_MAX:u64=4096
+const GRAPH_MARKER_FIXED:u64=8+4+MARKER_LEN+32
+const GRAPH_MARKER_MAX:u64=GRAPH_MARKER_FIXED+GRAPH_PAYLOAD_MAX
+
+@derive(Copy,Eq)
+pub enum GraphLabStatus{Missing,KnownConfiguredGenesisBodyOnly}
+pub struct GenesisGraphReport{
+ pub genesis:Vec<u8>,pub origin:Vec<u8>,pub graph_digest:Vec<u8>,pub graph_lifecycle_digest:Vec<u8>,pub legacy_marker_digest:Vec<u8>,pub graph_payload_bytes:u64,pub checkpoint_pin:Vec<u8>,pub empty_root:Vec<u8>,
+ pub header_pin:Vec<u8>,pub body_pin:Vec<u8>,pub selected_tip:Vec<u8>,pub selected_work:Vec<u8>,
+ pub origin_interval_end:u64,pub genesis_interval_end:u64,pub graph_rows:u64,pub known_local_status_rows:u64,
+ pub origin_status_present:bool,pub genesis_body_known:bool,pub local_graph_lab_only:bool,pub original_physical_parity:bool,
+ pub current_authority:bool,pub current_admission_allowed:bool,pub epoch:u64,pub clean:bool
+}
+struct GenesisGraphImage{
+ priv raw:Vec<u8>,priv genesis:Vec<u8>,priv origin:Vec<u8>,priv root:Vec<u8>,priv checkpoint:Vec<u8>,
+ priv header_pin:Vec<u8>,priv body_pin:Vec<u8>,priv origin_end:u64,priv genesis_end:u64,priv origin_status_at:u64,priv genesis_status_at:u64
+}
+pub struct GraphSnapshot{priv legacy:View,priv image:GenesisGraphImage,priv lifecycle_pin:Vec<u8>,priv records:Option<GenesisSourceRecords>}
+pub struct GraphRunning{priv paths:Paths,priv snapshot:GraphSnapshot,priv raw:Vec<u8>}
+struct GraphDecoded{priv base:Marker,priv payload:Vec<u8>}
+struct GraphOpened{priv snapshot:GraphSnapshot,priv raw:Vec<u8>}
+
+// Original Interval::maximal()=[1,u64::MAX-1]. The first child has
+// no older tree child; interval_children_capacity decreases end by 1.
+// For this exact maximal input only Rust f32 conversion rounds size
+// to 2^64; multiply by 0.5 and ceil gives 2^63, hence [1,2^63].
+// Not a general f32/Interval allocator. Existing Blood reachability tree
+// cap 2^24 cannot be stretched or silently substituted here.
+priv fn graph_origin_end()->u64{std.u64.MAX-1}
+priv fn graph_genesis_end()->u64{1u64<<63}
+priv fn graph_blob(mut b:Vec<u8>,v:[u8]){le(mut b,v.len(),4);put(mut b,v)}
+priv fn graph_row(id:[u8],origin:[u8],genesis:[u8],is_genesis:bool)->Vec<u8>{
+ let b=cp(id)
+ // Header and body fixture are recorded in the payload once. Presence
+ // flags for the two local rows and a *lab-only* local status tag.
+ // 0=absent, 1=known configured genesis body from verified checkpoint.
+ // Not a raw original Bincode BlockStatus or ordinary accepted status.
+ let flag:u8=if is_genesis{1}else{0};b.push(flag);b.push(flag);b.push(flag)
+ // Fresh GD: blue score, work, selected parent, then zero merge/anticone counts.
+ le(mut b,0,8);put(mut b,Vec.filled(24,0u8))
+ if is_genesis{put(mut b,origin)}else{put(mut b,zero())}
+ for _ in 0..3{le(mut b,0,8)}
+ // Relations and reachability-relations share the exact initialized
+ // direct roster: origin has none, genesis has only origin.
+ for _ in 0..2{le(mut b,if is_genesis{1}else{0},8);if is_genesis{put(mut b,origin)}}
+ // Actual source-derived reachability TREE parent/range/height.
+ if is_genesis{put(mut b,origin)}else{put(mut b,zero())}
+ le(mut b,1,8);le(mut b,if is_genesis{graph_genesis_end()}else{graph_origin_end()},8)
+ le(mut b,if is_genesis{1}else{0},8)
+ le(mut b,if is_genesis{0}else{1},8);if !is_genesis{put(mut b,genesis)}
+ le(mut b,0,8) // future covering set empty
+ // Origin has no header-depth or non-DAA row. Genesis has both depth
+ // roots equal ORIGIN and an empty non-DAA set. Explicit presence.
+ b.push(flag);if is_genesis{put(mut b,origin);put(mut b,origin)}
+ b.push(flag);if is_genesis{le(mut b,0,8)}
+ move b
+}
+// Only a caller within the actual startup owner can build an image, and
+// only after the actual pristine configured checkpoint is opened/bound.
+// The configured Bootstrap is separately verified from original fixed
+// source and the actual checkpoint decoder ties its body to genesis.
+priv fn graph_image(c:Config,g:kaspa.checkpoint.Session)->Result<GenesisGraphImage,Error>{
+ let local=configured_summary(c);let s=kaspa.checkpoint.summary(g)
+ let .Some(existing)=kaspa.checkpoint.image(g) else{return .Err(.Genesis)}
+ if s.received_pairs!=0||s.generation!=0||s.pending.is_some()||s.trusted_genesis!=local.genesis_id||s.evidence_head!=local.genesis_id||sha(existing)!=local.checkpoint_image_sha256||
+    local.known_status_rows!=1||!local.local_genesis_body_known||!local.genesis_pruning_comparison_verified||local.proof_adoption_allowed||local.current_history_authenticated||
+    kaspa.tn10_local_authority.local_status(c.authority,local.genesis_id)!=.AuthenticatedLocalGenesisBody{return .Err(.Binding)}
+ let .Some(seed)=kaspa.genesis_bootstrap.bootstrap(.Testnet10) else{return .Err(.Genesis)}
+ let m=kaspa.genesis_bootstrap.metadata(seed);let id=m.genesis_hash.clone();let origin=Vec.filled(32,254u8);let work=Vec.filled(24,0u8)
+ if !(m.trust is .VerifiedEmptyGenesis)||!m.header_matches_local_empty||m.local_utxo_count!=0||m.header_utxo_commitment!=local.empty_utxo_root||m.local_empty_commitment!=local.empty_utxo_root||
+    id!=local.genesis_id||id.len()!=32||id==origin||id==zero()||local.capture_pin.len()!=32||local.checkpoint_image_sha256.len()!=32||local.genesis_proof_pin.len()!=32||local.empty_utxo_root.len()!=32||
+    m.genesis_blue_score!=0||m.genesis_daa_score!=0||m.genesis_blue_work!=work||m.genesis_stored_selected_parent!=origin||m.genesis_stored_parents!=[origin.clone()]||
+    m.genesis_header_pruning_point!=zero()||m.genesis_output_count!=0||m.genesis_acceptance_count!=0||m.genesis_utxo_diff_add_count!=0||m.genesis_utxo_diff_remove_count!=0||
+    m.selected_chain_index!=0||m.selected_chain_hash!=id||m.local_pruning_point!=id||local.local_pruning_point!=id||m.local_retention_checkpoint!=id||m.local_retention_period_root!=id||m.local_utxoset_position!=id||
+    m.genesis_tx_id.len()!=32||m.genesis_tx_full_hash.len()!=32{return .Err(.Binding)}
+ let header=kaspa.genesis_bootstrap.header_preimage(seed);let body=kaspa.genesis_bootstrap.body_fixture(seed)
+ if header.len()==0||header.len()>1024||body.len()==0||body.len()>1024{return .Err(.Binding)}
+ let b=cp(b"KBGEN001")
+ // Private native graph image, not original storage prefix or serializer.
+ // Bind the same checkpoint/capture/proof/root fields as existing marker.
+ for v in [id.clone(),origin.clone(),local.empty_utxo_root.clone(),local.capture_pin.clone(),local.checkpoint_image_sha256.clone(),local.genesis_proof_pin.clone()]{put(mut b,v)}
+ graph_blob(mut b,header);graph_blob(mut b,body);put(mut b,m.genesis_tx_id);put(mut b,m.genesis_tx_full_hash)
+ // The actual native file will contain both explicit graph rows, not only
+ // a checksum of a report. Only their exact configured-genesis projection
+ // is accepted back. No generic graph/status mutation API.
+ le(mut b,2,8)
+ let origin_status_at=b.len()+4+34
+ graph_blob(mut b,graph_row(origin,origin,id,false))
+ let genesis_status_at=b.len()+4+34
+ graph_blob(mut b,graph_row(id,origin,id,true))
+ // HST hash+work, global reachability reindex root, forward/reverse
+ // selected chain index0. Local point/retention fields only; no 0x0a
+ // indexed history/foreign status, virtual-state row or current proof.
+ put(mut b,id);put(mut b,work);put(mut b,origin)
+ le(mut b,0,8);put(mut b,id);put(mut b,id);le(mut b,0,8)
+ put(mut b,m.local_pruning_point);put(mut b,m.local_retention_checkpoint);put(mut b,m.local_retention_period_root);put(mut b,m.local_utxoset_position)
+ if b.len()>GRAPH_PAYLOAD_MAX||origin_status_at>=b.len()||genesis_status_at>=b.len()||b[origin_status_at]!=0||b[genesis_status_at]!=1||
+    b[origin_status_at-34..origin_status_at-2]!=origin||b[genesis_status_at-34..genesis_status_at-2]!=id{return .Err(.Binding)}
+ .Ok(GenesisGraphImage{raw:move b,genesis:id.clone(),origin:move origin,root:local.empty_utxo_root.clone(),checkpoint:local.checkpoint_image_sha256.clone(),header_pin:sha(header),body_pin:sha(body),origin_end:graph_origin_end(),genesis_end:graph_genesis_end(),origin_status_at:origin_status_at,genesis_status_at:genesis_status_at})
+}
+// Existing KBNODE01 marker remains exact, nested in a new private graph-lab
+// wrapper; outer checksum covers marker generation and the complete payload.
+// Only the wrapper format is accepted by the dedicated service. The prior
+// legacy read limit (388 bytes) refuses all of these wrapper files.
+priv fn graph_wrap(m:Marker,image:GenesisGraphImage)->Option<Vec<u8>>{
+ if m.sync.is_some()||image.raw.len()==0||image.raw.len()>GRAPH_PAYLOAD_MAX{return .None}
+ let v=bytes(m);if v.len()!=MARKER_LEN{return .None}
+ let b=cp(b"KBNGRP01");le(mut b,image.raw.len(),4);put(mut b,v);put(mut b,image.raw);let q=sha(b);put(mut b,q)
+ .Some(move b)
+}
+priv fn graph_unwrap(a:[u8])->Option<GraphDecoded>{
+ if a.len()<GRAPH_MARKER_FIXED+1||a.len()>GRAPH_MARKER_MAX||a[0..8]!=b"KBNGRP01"{return .None}
+ let n=get(a,8,4)
+ if n==0||n>GRAPH_PAYLOAD_MAX||a.len()!=GRAPH_MARKER_FIXED+n||sha(a[0..a.len()-32])!=a[a.len()-32..a.len()]{return .None}
+ let .Some(m)=parse(a[12..12+MARKER_LEN]) else{return .None}
+ if m.sync.is_some(){return .None}
+ .Some(GraphDecoded{base:move m,payload:cp(a[12+MARKER_LEN..a.len()-32])})
+}
+// The initial lab accepts no candidate sync generation. Do not recover or
+// mutate a candidate journal on behalf of this graph owner.
+priv fn graph_no_candidate(p:Paths,sources:[kaspa.tn10_sync_progress.Source])->Result<(),Error> needs {std.sys.Fs}{
+ let r=observe(p,sources)?
+ if r.is_some(){return .Err(.Binding)}
+ .Ok(())
+}
+priv fn graph_load(p:Paths,c:Config,sources:[kaspa.tn10_sync_progress.Source],origin:Origin)->Result<GraphOpened,Error> needs {std.sys.Fs}{
+ if !paths_valid(p){return .Err(.Paths)}
+ let raw=read(p.lifecycle,GRAPH_OWNER_MAX)?
+ let .Some(decoded)=graph_owner_unwrap(raw) else{return .Err(.Corrupt)}
+ let m=decoded.base
+ if !matches_genesis(m,c){return .Err(.GenesisPin)}
+ let g=genesis_check(p.genesis,c)?
+ graph_no_candidate(p,sources)?
+ let image=graph_image(c,g)?
+ // Re-derive full canonical graph/physical snapshot *from* the exact
+ // validated local checkpoint and bootstrap. A self-hashed edit, graph
+ // report, archive HST, forged status or mixed checkpoint is refused.
+ if image.raw!=decoded.payload{return .Err(.Binding)}
+ let records=sr_admitted_local(c,image,decoded.records)?
+ let .Some(canonical)=graph_owner_wrap(m,image,records) else{return .Err(.Corrupt)}
+ if canonical!=raw{return .Err(.Corrupt)}
+ // Re-read exact wrapper after checkpoint/graph validation: do not
+ // publish a simple stale epoch even under the inherited private owner.
+ if read(p.lifecycle,GRAPH_OWNER_MAX)? !=raw{return .Err(.Stale)}
+ let lifecycle_pin=sha(raw)
+ let v=view(m,g,c,.None,origin,false)?
+ .Ok(GraphOpened{snapshot:GraphSnapshot{legacy:move v,image:move image,lifecycle_pin:move lifecycle_pin,records:move records},raw:move raw})
+}
+priv fn graph_commit(p:Paths,c:Config,sources:[kaspa.tn10_sync_progress.Source],m:Marker,image:GenesisGraphImage,records:Option<GenesisSourceRecords>,origin:Origin)->Result<GraphOpened,Error> needs {std.sys.Fs}{
+ let .Some(raw)=graph_owner_wrap(m,image,records) else{return .Err(.Binding)}
+ stable(p.lifecycle,raw)?
+ let .Ok(open)=graph_load(p,c,sources,origin) else{return .Err(.CommitUnknown)}
+ if open.raw!=raw{return .Err(.CommitUnknown)}
+ .Ok(move open)
+}
+// Explicit fresh private lab. No silent upgrade of legacy V1 files or
+// repair of an incomplete previous initialization: even a lone genesis
+// image without its graph lifecycle file refuses a new init.
+priv fn initialize_genesis_graph_owner(p:Paths,c:Config,sources:[kaspa.tn10_sync_progress.Source],source_records:bool)->Result<GraphRunning,Error> needs {std.sys.Fs}{
+ if !paths_valid(p){return .Err(.Paths)}
+ if exists(p.lifecycle)?||exists(p.genesis)?{return .Err(.Existing)}
+ graph_no_candidate(p,sources)?
+ let .Ok(_)=kaspa.checkpoint.create(p.genesis,c.capture) else{return .Err(.Genesis)}
+ let g=genesis_check(p.genesis,c)?
+ graph_no_candidate(p,sources)?
+ let image=graph_image(c,g)?
+ let .Some(m)=marker(c,1,false,.None) else{return .Err(.Binding)}
+ let records:Option<GenesisSourceRecords>=.None
+ if source_records{
+  let .Some(q)=sr_build(c,image) else{return .Err(.Binding)}
+  records=.Some(move q)
+ }
+ let open=graph_commit(p,c,sources,m,image,records,.Fresh)?
+ .Ok(GraphRunning{paths:p.clone(),snapshot:open.snapshot.clone(),raw:open.raw.clone()})
+}
+// The original local graph initialize writes exactly its legacy wrapper.
+pub fn initialize_genesis_graph_lab(p:Paths,c:Config,sources:[kaspa.tn10_sync_progress.Source])->Result<GraphRunning,Error> needs {std.sys.Fs}{
+ initialize_genesis_graph_owner(p,c,sources,false)
+}
+// Opt-in fresh local source-record storage. No migration, overwrite, second
+// owner path or general row writer. Existing partial/new markers fail closed.
+pub fn initialize_genesis_graph_source_records(p:Paths,c:Config,sources:[kaspa.tn10_sync_progress.Source])->Result<GraphRunning,Error> needs {std.sys.Fs}{
+ initialize_genesis_graph_owner(p,c,sources,true)
+}
+// Inherited original private-directory + serialized single writer. Previous
+// open marker is an unclean restart only when prior process is stopped.
+// Graph bytes must match actual durable checkpoint before any write.
+priv fn startup_genesis_graph_owner(p:Paths,c:Config,sources:[kaspa.tn10_sync_progress.Source],prior_process_stopped:bool,source_records:bool)->Result<GraphRunning,Error> needs {std.sys.Fs}{
+ let old=graph_load(p,c,sources,.ReadOnly)?;let m=old.snapshot.legacy.marker
+ if old.snapshot.records.is_some()!=source_records{return .Err(.Binding)}
+ if !m.clean&&!prior_process_stopped{return .Err(.RecoveryRequired)}
+ if m.epoch==std.u64.MAX{return .Err(.GenesisPin)}
+ let origin:Origin=if m.clean{.CleanRestart}else{.UncleanRestart}
+ let .Some(next)=marker(c,m.epoch+1,false,.None) else{return .Err(.Binding)}
+ if read(p.lifecycle,GRAPH_OWNER_MAX)? !=old.raw{return .Err(.Stale)}
+ let open=graph_commit(p,c,sources,next,old.snapshot.image,old.snapshot.records,origin)?
+ .Ok(GraphRunning{paths:p.clone(),snapshot:open.snapshot.clone(),raw:open.raw.clone()})
+}
+pub fn startup_genesis_graph_lab(p:Paths,c:Config,sources:[kaspa.tn10_sync_progress.Source],prior_process_stopped:bool)->Result<GraphRunning,Error> needs {std.sys.Fs}{
+ startup_genesis_graph_owner(p,c,sources,prior_process_stopped,false)
+}
+pub fn startup_genesis_graph_source_records(p:Paths,c:Config,sources:[kaspa.tn10_sync_progress.Source],prior_process_stopped:bool)->Result<GraphRunning,Error> needs {std.sys.Fs}{
+ startup_genesis_graph_owner(p,c,sources,prior_process_stopped,true)
+}
+priv fn read_genesis_graph_owner(p:Paths,c:Config,sources:[kaspa.tn10_sync_progress.Source],source_records:bool)->Result<GraphSnapshot,Error> needs {std.sys.Fs}{
+ let open=graph_load(p,c,sources,.ReadOnly)?
+ if open.snapshot.records.is_some()!=source_records{return .Err(.Binding)}
+ .Ok(open.snapshot.clone())
+}
+pub fn read_genesis_graph_lab(p:Paths,c:Config,sources:[kaspa.tn10_sync_progress.Source])->Result<GraphSnapshot,Error> needs {std.sys.Fs}{
+ read_genesis_graph_owner(p,c,sources,false)
+}
+pub fn read_genesis_graph_source_records(p:Paths,c:Config,sources:[kaspa.tn10_sync_progress.Source])->Result<GraphSnapshot,Error> needs {std.sys.Fs}{
+ read_genesis_graph_owner(p,c,sources,true)
+}
+priv fn shutdown_genesis_graph_owner(h:GraphRunning,sources:[kaspa.tn10_sync_progress.Source],source_records:bool)->Result<GraphSnapshot,Error> needs {std.sys.Fs}{
+ let p=h.paths;let old=h.snapshot.legacy
+ if h.snapshot.records.is_some()!=source_records{return .Err(.Binding)}
+ if read(p.lifecycle,GRAPH_OWNER_MAX)? !=h.raw||old.marker.clean{return .Err(.Stale)}
+ let open=graph_load(p,old.config,sources,.ReadOnly)?
+ if open.raw!=h.raw{return .Err(.Stale)}
+ let .Some(m)=marker(old.config,old.marker.epoch,true,.None) else{return .Err(.Binding)}
+ let saved=graph_commit(p,old.config,sources,m,open.snapshot.image,open.snapshot.records,old.origin)?
+ .Ok(saved.snapshot.clone())
+}
+pub fn shutdown_genesis_graph_lab(h:GraphRunning,sources:[kaspa.tn10_sync_progress.Source])->Result<GraphSnapshot,Error> needs {std.sys.Fs}{
+ shutdown_genesis_graph_owner(h,sources,false)
+}
+pub fn shutdown_genesis_graph_source_records(h:GraphRunning,sources:[kaspa.tn10_sync_progress.Source])->Result<GraphSnapshot,Error> needs {std.sys.Fs}{
+ shutdown_genesis_graph_owner(h,sources,true)
+}
+pub fn graph_running_snapshot(h:GraphRunning)->GraphSnapshot{h.snapshot.clone()}
+// One native consumer may inspect the existing sealed startup View. It
+// still reports genesis-only and refuses ordinary/current admission.
+pub fn graph_startup_view(g:GraphSnapshot)->View{g.legacy.clone()}
+// Read the exact private canonical row ID/presence/status bytes from this
+// bound native lifecycle payload. This is a lab-local lookup, never the
+// original 0x17 codec or an ordinary/current block validation capability.
+pub fn graph_local_status(g:GraphSnapshot,id:[u8])->GraphLabStatus{
+ if id.len()!=32{return .Missing}
+ let i=g.image
+ for at in [i.origin_status_at,i.genesis_status_at]{
+  if at<34||at>=i.raw.len(){return .Missing}
+  if i.raw[at-34..at-2]==id{
+   if id==i.genesis&&i.raw[at-2]==1&&i.raw[at-1]==1&&i.raw[at]==1{return .KnownConfiguredGenesisBodyOnly}
+   return .Missing
+  }
+ }
+ .Missing
+}
+pub fn genesis_graph_report(g:GraphSnapshot)->GenesisGraphReport{
+ let m=g.legacy.marker;let i=g.image
+ let known=graph_local_status(g,i.genesis)==.KnownConfiguredGenesisBodyOnly
+ let has_origin=graph_local_status(g,i.origin)!=.Missing
+ GenesisGraphReport{genesis:i.genesis.clone(),origin:i.origin.clone(),graph_digest:sha(i.raw),graph_lifecycle_digest:g.lifecycle_pin.clone(),legacy_marker_digest:startup_digest(g.legacy),graph_payload_bytes:i.raw.len(),checkpoint_pin:i.checkpoint.clone(),empty_root:i.root.clone(),header_pin:i.header_pin.clone(),body_pin:i.body_pin.clone(),
+    selected_tip:i.genesis.clone(),selected_work:Vec.filled(24,0u8),origin_interval_end:i.origin_end,genesis_interval_end:i.genesis_end,graph_rows:2,known_local_status_rows:if known{1}else{0},origin_status_present:has_origin,genesis_body_known:known,
+    local_graph_lab_only:true,original_physical_parity:false,current_authority:false,current_admission_allowed:false,epoch:m.epoch,clean:m.clean}
+}

@@ -1,0 +1,595 @@
+// Typed transaction Borsh from Rusty Kaspa v2.3.0 consensus/core/src/tx.rs at 2607c4629fe3eddad4e957247c6955358fc96e04.
+// The commit enum is stored as its own tag. Transaction version does not select that tag.
+// A separate canonical check refuses unknown versions, a count on a later version, a budget on version 0, and a covenant on version 0.
+namespace kaspa.transaction_typed_borsh
+
+pub const MAX_INPUTS: u64 = 1000
+pub const MAX_OUTPUTS: u64 = 1000
+pub const MAX_INPUT_SCRIPT: u64 = 250000
+pub const MAX_OUTPUT_SCRIPT: u64 = 10000
+pub const MAX_PAYLOAD: u64 = 250000
+pub const MAX_VARIABLE_BYTES: u64 = 250000
+// Application preflight for the serialized input section: 1000 inputs times 51 bytes plus the 250000 variable-byte ceiling.
+pub const MAX_INPUT_BODY: u64 = 301000
+// Application preflight for the whole encoding, not a consensus limit.
+// 90 byte fixed frame, 1000 budget inputs of 51 bytes, 1000 covenant outputs of 49 bytes, and the 250000 variable-byte ceiling.
+pub const MAX_ENVELOPE: u64 = 350090
+
+@derive(Copy, Eq)
+pub enum ComputeCommit { Count(u8), Budget(u16) }
+
+pub struct BoundCovenant {
+    index: u16,
+    id: Vec<u8>
+}
+
+pub struct TypedInput {
+    id: Vec<u8>,
+    index: u32,
+    script: Vec<u8>,
+    sequence: u64,
+    commit: ComputeCommit
+}
+
+pub struct TypedOutput {
+    value: u64,
+    version: u16,
+    script: Vec<u8>,
+    covenant: Option<BoundCovenant>
+}
+
+pub struct TypedTx {
+    version: u16,
+    inputs: Vec<TypedInput>,
+    outputs: Vec<TypedOutput>,
+    lock_time: u64,
+    subnetwork: Vec<u8>,
+    gas: u64,
+    payload: Vec<u8>,
+    mass: u64,
+    cached_id: Vec<u8>
+}
+
+@derive(Copy, Eq)
+pub enum CanonicalRefusal {
+    UnknownVersion(u16),
+    CountOnLaterVersion(u64, u8),
+    BudgetOnEarlyVersion(u64, u16),
+    CovenantOnEarlyVersion(u64),
+    CovenantWidth(u64),
+    TooManyInputs(u64),
+    TooManyOutputs(u64),
+    InputScriptTooLarge(u64, u64),
+    OutputScriptTooLarge(u64, u64),
+    PayloadTooLarge(u64),
+    VariableBytesTooLarge(u64),
+    InputBodyTooLarge(u64),
+    IdWidth(u64),
+    SubnetworkWidth,
+    CachedIdWidth
+}
+
+pub fn current_adoption_allowed() -> bool { false }
+
+pub fn live_sync_enabled() -> bool { false }
+
+priv fn push_le(mut out: Vec<u8>, value: u64, width: u64) {
+    let i: u64 = 0
+    while i < width {
+        out.push(((value >> (8 * i)) & 255).to_u8())
+        i = i + 1
+    }
+}
+
+priv fn read_le(encoded: [u8], at: u64, width: u64) -> u64 {
+    let value: u64 = 0
+    let i: u64 = 0
+    while i < width {
+        value = value | (encoded[at + i].to_u64() << (i * 8))
+        i = i + 1
+    }
+    return value
+}
+
+priv fn fits(encoded: [u8], at: u64, width: u64) -> bool {
+    if at > encoded.len() {
+        return false
+    }
+    return encoded.len() - at >= width
+}
+
+priv fn room(spent: u64, add: u64) -> bool {
+    if spent > MAX_VARIABLE_BYTES {
+        return false
+    }
+    return add <= MAX_VARIABLE_BYTES - spent
+}
+
+struct InputAt {
+    next: u64,
+    id: Vec<u8>,
+    index: u32,
+    script: Vec<u8>,
+    sequence: u64,
+    commit: ComputeCommit,
+    spent: u64
+}
+
+struct OutputAt {
+    next: u64,
+    value: u64,
+    version: u16,
+    script: Vec<u8>,
+    covenant: Option<BoundCovenant>,
+    spent: u64
+}
+
+priv fn write_input(mut out: Vec<u8>, id: [u8], index: u32, script: [u8], sequence: u64, commit: ComputeCommit) -> bool {
+    if id.len() != 32 || script.len() > MAX_INPUT_SCRIPT {
+        return false
+    }
+    out.push_bytes(id)
+    push_le(mut out, index.to_u64(), 4)
+    push_le(mut out, script.len(), 4)
+    out.push_bytes(script)
+    push_le(mut out, sequence, 8)
+    if commit is .Count(n) {
+        out.push(0u8)
+        out.push(n)
+        return true
+    }
+    if commit is .Budget(n) {
+        out.push(1u8)
+        push_le(mut out, n.to_u64(), 2)
+        return true
+    }
+    return false
+}
+
+priv fn write_output(mut out: Vec<u8>, value: u64, version: u16, script: [u8], covenant: Option<BoundCovenant>) -> bool {
+    if script.len() > MAX_OUTPUT_SCRIPT {
+        return false
+    }
+    push_le(mut out, value, 8)
+    push_le(mut out, version.to_u64(), 2)
+    push_le(mut out, script.len(), 4)
+    out.push_bytes(script)
+    if covenant is .Some(bound) {
+        if bound.id.len() != 32 {
+            return false
+        }
+        out.push(1u8)
+        push_le(mut out, bound.index.to_u64(), 2)
+        out.push_bytes(bound.id)
+        return true
+    }
+    out.push(0u8)
+    return true
+}
+
+priv fn variable_ok(tx: TypedTx) -> bool {
+    if tx.inputs.len() > MAX_INPUTS || tx.outputs.len() > MAX_OUTPUTS {
+        return false
+    }
+    if tx.payload.len() > MAX_PAYLOAD {
+        return false
+    }
+    let spent: u64 = 0
+    let i: u64 = 0
+    while i < tx.inputs.len() {
+        let n = tx.inputs[i].script.len()
+        if n > MAX_INPUT_SCRIPT || room(spent, n) == false {
+            return false
+        }
+        spent = spent + n
+        i = i + 1
+    }
+    let j: u64 = 0
+    while j < tx.outputs.len() {
+        let n = tx.outputs[j].script.len()
+        if n > MAX_OUTPUT_SCRIPT || room(spent, n) == false {
+            return false
+        }
+        spent = spent + n
+        j = j + 1
+    }
+    return room(spent, tx.payload.len())
+}
+
+priv fn envelope_len(tx: TypedTx) -> Option<u64> {
+    let total: u64 = 90
+    let i: u64 = 0
+    while i < tx.inputs.len() {
+        let extra: u64 = 2
+        if tx.inputs[i].commit is .Budget(_) {
+            extra = 3
+        }
+        let add: u64 = 48 + tx.inputs[i].script.len() + extra
+        if total > MAX_ENVELOPE || add > MAX_ENVELOPE - total {
+            return .None
+        }
+        total = total + add
+        i = i + 1
+    }
+    let j: u64 = 0
+    while j < tx.outputs.len() {
+        let tail: u64 = 1
+        if tx.outputs[j].covenant is .Some(_) {
+            tail = 35
+        }
+        let add: u64 = 14 + tx.outputs[j].script.len() + tail
+        if total > MAX_ENVELOPE || add > MAX_ENVELOPE - total {
+            return .None
+        }
+        total = total + add
+        j = j + 1
+    }
+    if tx.payload.len() > MAX_ENVELOPE - total {
+        return .None
+    }
+    return .Some(total + tx.payload.len())
+}
+
+pub fn typed_transaction_bytes(tx: TypedTx) -> Option<Vec<u8>> {
+    if variable_ok(tx) == false {
+        return .None
+    }
+    if tx.subnetwork.len() != 20 || tx.cached_id.len() != 32 {
+        return .None
+    }
+    let .Some(_) = envelope_len(tx) else { return .None }
+    let out: Vec<u8> = []
+    push_le(mut out, tx.version.to_u64(), 2)
+    push_le(mut out, tx.inputs.len(), 4)
+    let i: u64 = 0
+    while i < tx.inputs.len() {
+        let row = tx.inputs[i]
+        if write_input(mut out, row.id, row.index, row.script, row.sequence, row.commit) == false {
+            return .None
+        }
+        i = i + 1
+    }
+    push_le(mut out, tx.outputs.len(), 4)
+    let j: u64 = 0
+    while j < tx.outputs.len() {
+        let row = tx.outputs[j]
+        if write_output(mut out, row.value, row.version, row.script, row.covenant) == false {
+            return .None
+        }
+        j = j + 1
+    }
+    push_le(mut out, tx.lock_time, 8)
+    out.push_bytes(tx.subnetwork)
+    push_le(mut out, tx.gas, 8)
+    push_le(mut out, tx.payload.len(), 4)
+    out.push_bytes(tx.payload)
+    push_le(mut out, tx.mass, 8)
+    out.push_bytes(tx.cached_id)
+    return .Some(out)
+}
+
+priv fn read_input(encoded: [u8], at: u64, spent: u64) -> Option<InputAt> {
+    if fits(encoded, at, 40) == false {
+        return .None
+    }
+    let script_len: u64 = read_le(encoded, at + 36, 4)
+    if script_len > MAX_INPUT_SCRIPT || room(spent, script_len) == false {
+        return .None
+    }
+    let script_at: u64 = at + 40
+    if fits(encoded, script_at, script_len + 8) == false {
+        return .None
+    }
+    let tag_at: u64 = script_at + script_len + 8
+    if fits(encoded, tag_at, 1) == false {
+        return .None
+    }
+    let tag: u8 = encoded[tag_at]
+    if tag == 0 {
+        if fits(encoded, tag_at, 2) == false {
+            return .None
+        }
+        let id: Vec<u8> = encoded[at..at + 32].to_vec()
+        let script: Vec<u8> = encoded[script_at..script_at + script_len].to_vec()
+        return .Some(InputAt {
+            next: tag_at + 2,
+            id: move id,
+            index: read_le(encoded, at + 32, 4).to_u32(),
+            script: move script,
+            sequence: read_le(encoded, script_at + script_len, 8),
+            commit: .Count(encoded[tag_at + 1]),
+            spent: spent + script_len
+        })
+    }
+    if tag == 1 {
+        if fits(encoded, tag_at, 3) == false {
+            return .None
+        }
+        let id: Vec<u8> = encoded[at..at + 32].to_vec()
+        let script: Vec<u8> = encoded[script_at..script_at + script_len].to_vec()
+        return .Some(InputAt {
+            next: tag_at + 3,
+            id: move id,
+            index: read_le(encoded, at + 32, 4).to_u32(),
+            script: move script,
+            sequence: read_le(encoded, script_at + script_len, 8),
+            commit: .Budget(read_le(encoded, tag_at + 1, 2).to_u16()),
+            spent: spent + script_len
+        })
+    }
+    return .None
+}
+
+priv fn read_output(encoded: [u8], at: u64, spent: u64) -> Option<OutputAt> {
+    if fits(encoded, at, 14) == false {
+        return .None
+    }
+    let script_len: u64 = read_le(encoded, at + 10, 4)
+    if script_len > MAX_OUTPUT_SCRIPT || room(spent, script_len) == false {
+        return .None
+    }
+    let script_at: u64 = at + 14
+    if fits(encoded, script_at, script_len + 1) == false {
+        return .None
+    }
+    let tag_at: u64 = script_at + script_len
+    let tag: u8 = encoded[tag_at]
+    if tag == 0 {
+        let script: Vec<u8> = encoded[script_at..tag_at].to_vec()
+        return .Some(OutputAt {
+            next: tag_at + 1,
+            value: read_le(encoded, at, 8),
+            version: read_le(encoded, at + 8, 2).to_u16(),
+            script: move script,
+            covenant: .None,
+            spent: spent + script_len
+        })
+    }
+    if tag != 1 || fits(encoded, tag_at, 35) == false {
+        return .None
+    }
+    let id_at: u64 = tag_at + 3
+    let script: Vec<u8> = encoded[script_at..tag_at].to_vec()
+    let id: Vec<u8> = encoded[id_at..id_at + 32].to_vec()
+    return .Some(OutputAt {
+        next: tag_at + 35,
+        value: read_le(encoded, at, 8),
+        version: read_le(encoded, at + 8, 2).to_u16(),
+        script: move script,
+        covenant: .Some(BoundCovenant { index: read_le(encoded, tag_at + 1, 2).to_u16(), id: move id }),
+        spent: spent + script_len
+    })
+}
+
+priv fn measure_inputs(encoded: [u8], at: u64, count: u64) -> Option<u64> {
+    let body: u64 = 0
+    let scripts: u64 = 0
+    let cursor: u64 = at
+    let i: u64 = 0
+    while i < count {
+        if fits(encoded, cursor, 40) == false {
+            return .None
+        }
+        let script_len: u64 = read_le(encoded, cursor + 36, 4)
+        if script_len > MAX_INPUT_BODY {
+            return .None
+        }
+        if body > MAX_INPUT_BODY - 50 {
+            return .None
+        }
+        if script_len > MAX_INPUT_BODY - 50 - body {
+            return .None
+        }
+        if script_len > MAX_INPUT_SCRIPT || room(scripts, script_len) == false {
+            return .None
+        }
+        if fits(encoded, cursor + 40, script_len + 9) == false {
+            return .None
+        }
+        let tag_at: u64 = cursor + 48 + script_len
+        let tag: u8 = encoded[tag_at]
+        let extra: u64 = 0
+        if tag == 0 {
+            if fits(encoded, tag_at, 2) == false {
+                return .None
+            }
+            extra = 2
+        } else if tag == 1 {
+            if fits(encoded, tag_at, 3) == false {
+                return .None
+            }
+            extra = 3
+        } else {
+            return .None
+        }
+        let add: u64 = 48 + script_len + extra
+        if add > MAX_INPUT_BODY - body {
+            return .None
+        }
+        body = body + add
+        scripts = scripts + script_len
+        cursor = tag_at + extra
+        i = i + 1
+    }
+    return .Some(cursor)
+}
+
+pub fn typed_transaction_from_bytes(encoded: [u8]) -> Option<TypedTx> {
+    if encoded.len() > MAX_ENVELOPE {
+        return .None
+    }
+    if fits(encoded, 0, 10) == false {
+        return .None
+    }
+    let version: u16 = read_le(encoded, 0, 2).to_u16()
+    let input_count: u64 = read_le(encoded, 2, 4)
+    if input_count > MAX_INPUTS {
+        return .None
+    }
+    let at: u64 = 6
+    if input_count > 0 && fits(encoded, at, input_count * 50) == false {
+        return .None
+    }
+    let .Some(_) = measure_inputs(encoded, at, input_count) else { return .None }
+    let inputs: Vec<TypedInput> = []
+    let spent: u64 = 0
+    let n: u64 = 0
+    while n < input_count {
+        let .Some(row) = read_input(encoded, at, spent) else { return .None }
+        inputs.push(TypedInput {
+            id: move row.id,
+            index: row.index,
+            script: move row.script,
+            sequence: row.sequence,
+            commit: row.commit
+        })
+        at = row.next
+        spent = row.spent
+        n = n + 1
+    }
+    if fits(encoded, at, 4) == false {
+        return .None
+    }
+    let output_count: u64 = read_le(encoded, at, 4)
+    if output_count > MAX_OUTPUTS {
+        return .None
+    }
+    at = at + 4
+    if output_count > 0 && fits(encoded, at, output_count * 15) == false {
+        return .None
+    }
+    let outputs: Vec<TypedOutput> = []
+    let m: u64 = 0
+    while m < output_count {
+        let .Some(row) = read_output(encoded, at, spent) else { return .None }
+        outputs.push(TypedOutput {
+            value: row.value,
+            version: row.version,
+            script: move row.script,
+            covenant: row.covenant
+        })
+        at = row.next
+        spent = row.spent
+        m = m + 1
+    }
+    if fits(encoded, at, 40) == false {
+        return .None
+    }
+    let payload_len: u64 = read_le(encoded, at + 36, 4)
+    if payload_len > MAX_PAYLOAD || room(spent, payload_len) == false {
+        return .None
+    }
+    if fits(encoded, at + 40, payload_len) == false {
+        return .None
+    }
+    if fits(encoded, at + 40 + payload_len, 40) == false {
+        return .None
+    }
+    if encoded.len() != at + 80 + payload_len {
+        return .None
+    }
+    let subnetwork: Vec<u8> = encoded[at + 8..at + 28].to_vec()
+    let payload: Vec<u8> = encoded[at + 40..at + 40 + payload_len].to_vec()
+    let cached_id: Vec<u8> = encoded[at + 48 + payload_len..at + 80 + payload_len].to_vec()
+    return .Some(TypedTx {
+        version: version,
+        inputs: move inputs,
+        outputs: move outputs,
+        lock_time: read_le(encoded, at, 8),
+        subnetwork: move subnetwork,
+        gas: read_le(encoded, at + 28, 8),
+        payload: move payload,
+        mass: read_le(encoded, at + 40 + payload_len, 8),
+        cached_id: move cached_id
+    })
+}
+
+pub fn canonical_transaction(tx: TypedTx) -> Result<(), CanonicalRefusal> {
+    if tx.inputs.len() > MAX_INPUTS {
+        return .Err(.TooManyInputs(tx.inputs.len()))
+    }
+    if tx.outputs.len() > MAX_OUTPUTS {
+        return .Err(.TooManyOutputs(tx.outputs.len()))
+    }
+    if tx.payload.len() > MAX_PAYLOAD {
+        return .Err(.PayloadTooLarge(tx.payload.len()))
+    }
+    let spent: u64 = 0
+    let i: u64 = 0
+    while i < tx.inputs.len() {
+        let n = tx.inputs[i].script.len()
+        if n > MAX_INPUT_SCRIPT {
+            return .Err(.InputScriptTooLarge(i, n))
+        }
+        if room(spent, n) == false {
+            return .Err(.VariableBytesTooLarge(spent + n))
+        }
+        spent = spent + n
+        i = i + 1
+    }
+    let j: u64 = 0
+    while j < tx.outputs.len() {
+        let n = tx.outputs[j].script.len()
+        if n > MAX_OUTPUT_SCRIPT {
+            return .Err(.OutputScriptTooLarge(j, n))
+        }
+        if room(spent, n) == false {
+            return .Err(.VariableBytesTooLarge(spent + n))
+        }
+        spent = spent + n
+        j = j + 1
+    }
+    if room(spent, tx.payload.len()) == false {
+        return .Err(.VariableBytesTooLarge(spent + tx.payload.len()))
+    }
+    if tx.subnetwork.len() != 20 {
+        return .Err(.SubnetworkWidth)
+    }
+    if tx.cached_id.len() != 32 {
+        return .Err(.CachedIdWidth)
+    }
+    let body: u64 = 0
+    let w: u64 = 0
+    while w < tx.inputs.len() {
+        if tx.inputs[w].id.len() != 32 {
+            return .Err(.IdWidth(w))
+        }
+        let extra: u64 = 2
+        if tx.inputs[w].commit is .Budget(_) {
+            extra = 3
+        }
+        let add: u64 = 48 + tx.inputs[w].script.len() + extra
+        if body > MAX_INPUT_BODY || add > MAX_INPUT_BODY - body {
+            return .Err(.InputBodyTooLarge(body + add))
+        }
+        body = body + add
+        w = w + 1
+    }
+    if tx.version > 1 {
+        return .Err(.UnknownVersion(tx.version))
+    }
+    let k: u64 = 0
+    while k < tx.inputs.len() {
+        if tx.version > 0 {
+            if tx.inputs[k].commit is .Count(n) {
+                return .Err(.CountOnLaterVersion(k, n))
+            }
+        } else if tx.inputs[k].commit is .Budget(n) {
+            return .Err(.BudgetOnEarlyVersion(k, n))
+        }
+        k = k + 1
+    }
+    let p: u64 = 0
+    while p < tx.outputs.len() {
+        if tx.outputs[p].covenant is .Some(bound) {
+            if tx.version == 0 {
+                return .Err(.CovenantOnEarlyVersion(p))
+            }
+            if bound.id.len() != 32 {
+                return .Err(.CovenantWidth(p))
+            }
+        }
+        p = p + 1
+    }
+    return .Ok(())
+}

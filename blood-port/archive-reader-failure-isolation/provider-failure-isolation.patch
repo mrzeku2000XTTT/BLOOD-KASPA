@@ -1,0 +1,188 @@
+--- a/smt-live-client/peer_service.blood
++++ b/smt-live-client/peer_service.blood
+@@ -1,25 +1,26 @@
+ namespace kaspa.archive_live_smt_client
+ priv const ONDEMAND_CONNECTIONS:u64=13
+ priv const ONDEMAND_ACTIVE:u64=2
+-priv struct OnDemandHandler{view:kaspa.archive_complete.ArchivePeerView,session:kaspa.archive_complete.ArchiveReadSession,wall:i64,protocol:Option<u32>=.None,reader:Option<u8>=.None,started:bool=false,ack_seen:bool=false,ready_sent:bool=false,ready:bool=false,pong:bool=false,rejected:bool=false,requests:Vec<Vec<u8>>=[],responses:Vec<Vec<u8>>=[]}
++priv struct OnDemandHandler{view:kaspa.archive_complete.ArchivePeerView,session:kaspa.archive_complete.ArchiveReadSession,wall:i64,protocol:Option<u32>=.None,reader:Option<u8>=.None,started:bool=false,ack_seen:bool=false,ready_sent:bool=false,ready:bool=false,pong:bool=false,rejected:bool=false,cancelled:bool=false,finished:bool=false,archive_fault:bool=false,requests:Vec<Vec<u8>>=[],responses:Vec<Vec<u8>>=[]}
+ impl grpc.ServerHandler for OnDemandHandler{
+  fn start(mut h:Self,mut call:grpc.ServerCall) fails {grpc.Status}{
+-  if h.started||!call.path_eq(kaspa.archive_on_demand.PATH){fail grpc.Status.unimplemented("bound archival read peer only")}
++  if h.started||h.rejected||h.cancelled||!call.path_eq(kaspa.archive_on_demand.PATH){h.started=true;h.rejected=true;fail grpc.Status.unimplemented("bound archival read peer only")}
+   call.negotiate_response_encoding(.IdentityOnly);h.started=true
+  }
+  fn message(mut h:Self,mut call:grpc.ServerCall,raw:Vec<u8>) fails {grpc.Status}{try{on_demand_handle(mut h,mut call,raw)?}catch{e=>{h.rejected=true;fail e}}}
+  fn half_close(mut h:Self,mut call:grpc.ServerCall) fails {grpc.Status}{
+-  if !h.pong||!kaspa.archive_complete.peer_read_idle(h.session)||h.requests.len()==0{h.rejected=true;fail grpc.Status.failed_precondition("incomplete archival read request")}
+-  call.finish(grpc.Status.ok())
++  if h.rejected||h.cancelled||!h.pong||!kaspa.archive_complete.peer_read_idle(h.session)||h.requests.len()==0||h.responses.len()==0{h.rejected=true;fail grpc.Status.failed_precondition("incomplete archival read request")}
++  call.finish(grpc.Status.ok());h.finished=true
+  }
+- fn cancel(mut h:Self,mut call:grpc.ServerCall,cause:grpc.CancelCause){h.started=true;if !kaspa.archive_complete.peer_read_idle(h.session){h.rejected=true}}
++ // Cancellation is not success even if the archive request queue happens to be idle.
++ fn cancel(mut h:Self,mut call:grpc.ServerCall,cause:grpc.CancelCause){h.started=true;h.cancelled=true}
+ }
+ priv fn on_demand_handle(mut h:OnDemandHandler,mut call:grpc.ServerCall,raw:Vec<u8>) fails {grpc.Status}{
+  if !h.ready_sent{
+   let .Some(m)=kaspa.peerhandshake.decode_message(raw) else{fail grpc.Status.invalid_argument("expected dedicated read-only archive identity")}
+   if m is .Version(v){
+    let .Some(p)=kaspa.archive_on_demand.received_reader_protocol(h.protocol,v) else{fail grpc.Status.invalid_argument("dedicated archive reader identity required")}
+-   let .Some(own)=kaspa.archive_on_demand.version_for(true,h.wall,p) else{fail grpc.Status.internal("archive reader reply version")}
++   let .Some(own)=kaspa.archive_on_demand.version_for(true,h.wall,p) else{h.archive_fault=true;fail grpc.Status.internal("archive reader reply version")}
+    h.protocol=.Some(p);h.reader=.Some(v.peer_id[0]);call.send_message(own)?;call.send_message(kaspa.peerhandshake.encode_verack())?
+   }
+   else if m is .Verack{if h.protocol.is_none()||h.ack_seen{fail grpc.Status.invalid_argument("early or duplicate Verack")};h.ack_seen=true}else{fail grpc.Status.invalid_argument("early Ready")}
+@@ -29,17 +30,35 @@
+  if !h.pong{if raw!=kaspa.archive_on_demand.ping(true,kaspa.archive_on_demand.CHALLENGE){fail grpc.Status.failed_precondition("expected Pong")};h.pong=true;return}
+  if h.requests.len()>=kaspa.archive_on_demand.MAX_REQUESTS{fail grpc.Status.resource_exhausted("archival request cap")};h.requests.push(raw.clone())
+  let t=h.session.clone();let r=kaspa.archive_complete.serve_archive_request(h.view,mut t,raw);h.session=move t
++ if r is .Err(.Canonical){h.archive_fault=true}
+  let result=match r{.Ok(a)=>a.clone(),.Err(.Unsupported)=>{fail grpc.Status.unimplemented("no archive peer discovery/current state/relay submission")},.Err(.Bounds)=>{fail grpc.Status.resource_exhausted("archival request bound")},.Err(_)=>{fail grpc.Status.invalid_argument("unknown or invalid archive-only request")}}
+- if result.len()==0||result.len()>kaspa.archive_on_demand.MAX_BLOCKS{fail grpc.Status.internal("archive reply bound")}
++ if result.len()==0||result.len()>kaspa.archive_on_demand.MAX_BLOCKS{h.archive_fault=true;fail grpc.Status.internal("archive reply bound")}
+  for p in result{call.send_message(p.clone())?;h.responses.push(p.clone())}
+ }
+ // The existing one listener is polled non-blocking while another session
+ // is active; all accepted readers retain independent H2/gRPC and archive
+ // sessions. This is a finite read-only lab provider, not peer discovery.
+ priv fn wait_peer(l:std.os.Fd,delay_ns:u64)->bool needs {std.sys.Poll} fails {std.sys.IoError}{let p=std.sys.Poll.open()?;let r=try{std.sys.Poll.register_fd(mut p,l.borrow(),std.sys.Token{raw:1},std.sys.Interest.of(.Readable))?;let ev:Vec<std.sys.PollEvent>=[];let n=std.sys.Poll.wait(mut p,mut ev,.Some(delay_ns))?;n>0&&ev.len()>0&&ev[0].readable};std.sys.Poll.close(mut p)?;match r{.Ok(x)=>x,.Err(e)=>fail e}}
+-priv struct OnDemandStatus{protocol:Option<u32>,reader:Option<u8>,pong:bool,rejected:bool,idle:bool,requests:Vec<Vec<u8>>,responses:Vec<Vec<u8>>}
++// Terminal facts are collected from this slot's own handler, never another
++// reader. A queued response count is not a delivered-response assertion.
+ @derive(Copy)
+-priv struct OnDemandProgress{protocol:Option<u32>,reader:Option<u8>,pong:bool}
++priv struct OnDemandExitFacts{
++ pong:bool,rejected:bool,cancelled:bool,finished:bool,archive_fault:bool,idle:bool,requests:u64,responses:u64
++}
++@derive(Copy, Eq)
++priv enum OnDemandExit{Complete,RefusedBeforePong,RefusedAfterPong,Dropped,Timeout,Fatal}
++priv fn on_demand_terminal(x:OnDemandExitFacts,timed_out:bool)->OnDemandExit{
++ if x.archive_fault{return .Fatal}
++ if !x.pong&&(!x.idle||x.finished||x.requests!=0||x.responses!=0){return .Fatal}
++ if timed_out{return .Timeout}
++ if x.rejected{return if x.pong{.RefusedAfterPong}else{.RefusedBeforePong}}
++ if x.cancelled||!x.finished{return .Dropped}
++ if !x.idle||x.requests==0||x.responses==0{return .Fatal}
++ .Complete
++}
++priv struct OnDemandStatus{protocol:Option<u32>,reader:Option<u8>,facts:OnDemandExitFacts,requests:Vec<Vec<u8>>,responses:Vec<Vec<u8>>}
++@derive(Copy)
++priv struct OnDemandProgress{protocol:Option<u32>,reader:Option<u8>,pong:bool,rejected:bool,cancelled:bool,archive_fault:bool}
+ priv struct ActiveReader{index:u64,start:u64,conn:grpc.ServerConnection<OnDemandHandler>,announced:bool=false}
+ priv fn close_readers(move slots:Vec<ActiveReader>) needs {std.sys.Net,std.sys.Poll,std.sys.Clock}{
+  for s in move slots{let ActiveReader{conn,..}=move s;grpc.ServerConnection.close(move conn)}
+@@ -51,50 +70,94 @@
+  mark("ARCHIVE PEER READER READY 127.0.0.1 ${port} PID ${pid} rows=${r.rows} root=${hex(r.root)} proof=${hex(r.proof_generation)} state=${hex(r.state_generation)} depth=${hex(r.depth)} archivalOnly=true currentAdmission=false\n")?
+  let slots:Vec<ActiveReader>=Vec.new_linear<ActiveReader>();defer close_readers(move slots);let accepted:u64=0;let completed:u64=0;let run_started=std.sys.Clock.now()
+  while completed<ONDEMAND_CONNECTIONS{
+-  if std.sys.Clock.now()-run_started>1170000000000u64{return 2}
++  if completed>accepted||accepted>ONDEMAND_CONNECTIONS||slots.len_linear()>ONDEMAND_ACTIVE||slots.len_linear()!=accepted-completed{return 2}
++  let run_age=std.sys.Clock.now()-run_started
++  if run_age>=1170000000000u64{return 2}
+   if accepted<ONDEMAND_CONNECTIONS&&slots.len_linear()<ONDEMAND_ACTIVE{
+-   let delay=if slots.len_linear()==0{90000000000u64}else{0u64}
++   let delay=if slots.len_linear()==0{std.num.min<u64>(90000000000u64,1170000000000u64-run_age)}else{0u64}
+    if wait_peer(l,delay)?{
+     let next:Option<std.os.Fd>=try{.Some(std.sys.Net.accept_nonblocking(l)?)}catch{err=>{if http.errno_of(err)==std.os.EAGAIN||http.errno_of(err)==std.os.EINTR{.None}else{fail err}}}
+     match move next{.Some(fd)=>{
+     if kaspa.archive_complete.peer_service_still_active(service).is_err(){std.sys.Net.close_quiet(move fd);return 2}
+     let cfg=http.H2Config{mode:.Streaming,max_streams:1,max_body:4194304,max_send_body:4194304,max_buffered:4194304,max_send_buffered:4194304}
+-    let sock:http.H2Socket=try{http.H2Socket.accept(move fd,cfg)?}catch{_=>{std.sys.Stdio.eprintln("archive peer reader h2 refused");return 2}}
+-    let conn=grpc.ServerConnection.new_with_limits(move sock,OnDemandHandler{view:view.clone(),session:kaspa.archive_complete.peer_read_session(),wall:std.sys.Clock.wall().ns/1000000},grpc.EnvelopeLimits{max_recv_message_bytes:kaspa.archive_on_demand.LIMIT,max_send_message_bytes:kaspa.archive_on_demand.LIMIT})
+-    slots.push_linear(ActiveReader{index:accepted,start:std.sys.Clock.now(),conn:move conn})
+-    mark("ARCHIVE PEER TRANSPORT ACCEPT ${accepted} active=${slots.len_linear()}\n")?;accepted+=1
++    // Each physical accept owns one finite index, even if preparing H2 fails.
++    let k=accepted;accepted+=1;let started=std.sys.Clock.now()
++    let sock:Option<http.H2Socket>=try{.Some(http.H2Socket.accept(move fd,cfg)?)}catch{_=>{std.sys.Stdio.eprintln("archive peer reader h2 setup refused");.None}}
++    match move sock{.Some(ready_socket)=>{
++     let conn=grpc.ServerConnection.new_with_limits(move ready_socket,OnDemandHandler{view:view.clone(),session:kaspa.archive_complete.peer_read_session(),wall:std.sys.Clock.wall().ns/1000000},grpc.EnvelopeLimits{max_recv_message_bytes:kaspa.archive_on_demand.LIMIT,max_send_message_bytes:kaspa.archive_on_demand.LIMIT})
++     slots.push_linear(ActiveReader{index:k,start:started,conn:move conn})
++     mark("ARCHIVE PEER TRANSPORT ACCEPT ${k} active=${slots.len_linear()}\n")?
++    },.None=>{
++     if kaspa.archive_complete.peer_service_still_active(service).is_err(){return 2}
++     completed+=1
++     mark("ARCHIVE PEER TRANSPORT ACCEPT ${k} active=${slots.len_linear()+1}\n")?
++     mark("ARCHIVE PEER READER INTERRUPTED ${k} reason=h2-setup pong=false idle=true requests=0 queuedResponses=0\n")?
++    }}
+     },.None=>()}
+    }else if slots.len_linear()==0{std.sys.Stdio.eprintln("archive reader timeout");return 2}
+   }
+   let i:u64=0
+   while i<slots.len_linear(){
+-   if std.sys.Clock.now()-slots[i].start>=90000000000{return 2}
+-   slots[i].conn.poll(std.sys.Clock.now()+2000000)
++   let now=std.sys.Clock.now();let age=now-slots[i].start;let run_age=now-run_started
++   if run_age>=1170000000000u64{return 2}
++   if age<90000000000u64{
++    let delay=std.num.min<u64>(2000000u64,std.num.min<u64>(90000000000u64-age,1170000000000u64-run_age))
++    slots[i].conn.poll(now+delay)
++   }
++   let age_after_poll=std.sys.Clock.now()-slots[i].start
++   let timed_out=age_after_poll>=90000000000u64
+    let k=slots[i].index
+-   if !slots[i].announced{
+-    let progress=slots[i].conn.dual_read<OnDemandHandler,OnDemandProgress>(|h:OnDemandHandler|{OnDemandProgress{protocol:h.protocol,reader:h.reader,pong:h.pong}})
+-    if progress.pong{
+-     let .Some(p)=progress.protocol else{return 2};let .Some(reader)=progress.reader else{return 2}
+-     mark("ARCHIVE PEER SESSION READY ${k} reader=${reader} protocol=${p}\n")?;slots[i].announced=true
++   let progress=slots[i].conn.dual_read<OnDemandHandler,OnDemandProgress>(|h:OnDemandHandler|{
++    OnDemandProgress{protocol:h.protocol,reader:h.reader,pong:h.pong,rejected:h.rejected,cancelled:h.cancelled,archive_fault:h.archive_fault}
++   })
++   // Shared canonical archive failure is NOT an ordinary reader interruption.
++   if progress.archive_fault{return 2}
++   if !slots[i].announced&&progress.pong{
++    let .Some(p)=progress.protocol else{return 2};let .Some(reader)=progress.reader else{return 2}
++    mark("ARCHIVE PEER SESSION READY ${k} reader=${reader} protocol=${p}\n")?;slots[i].announced=true
++   }
++   let failed=progress.rejected||progress.cancelled
++   if !timed_out&&!failed&&!slots[i].conn.is_closed(){i+=1;continue}
++   // A handler failure queues gRPC terminal status during poll. Give only
++   // this slot one more bounded flush/read step before explicitly closing.
++   if !timed_out&&failed&&!slots[i].conn.is_closed(){
++    let now=std.sys.Clock.now();let age=now-slots[i].start;let run_age=now-run_started
++    if run_age>=1170000000000u64{return 2}
++    if age<90000000000u64{
++     let delay=std.num.min<u64>(2000000u64,std.num.min<u64>(90000000000u64-age,1170000000000u64-run_age))
++     slots[i].conn.poll(now+delay)
+     }
+    }
+-   if !slots[i].conn.is_closed(){i+=1;continue}
++   let exit_age=std.sys.Clock.now()-slots[i].start
++   let expired=exit_age>=90000000000u64
++   if expired{mark("ARCHIVE PEER SLOT DEADLINE ${k} ageNs=${exit_age}\n")?}
+    let .Ok(s)=try slots.swap_remove(i) else{return 2}
+    let ActiveReader{conn,..}=move s
+-   let status=conn.dual_read<OnDemandHandler,OnDemandStatus>(|h:OnDemandHandler|{OnDemandStatus{protocol:h.protocol,reader:h.reader,pong:h.pong,rejected:h.rejected,idle:kaspa.archive_complete.peer_read_idle(h.session),requests:h.requests.clone(),responses:h.responses.clone()}})
++   let status=conn.dual_read<OnDemandHandler,OnDemandStatus>(|h:OnDemandHandler|{
++    OnDemandStatus{protocol:h.protocol,reader:h.reader,
++      facts:OnDemandExitFacts{pong:h.pong,rejected:h.rejected,cancelled:h.cancelled,finished:h.finished,archive_fault:h.archive_fault,idle:kaspa.archive_complete.peer_read_idle(h.session),requests:h.requests.len(),responses:h.responses.len()},
++      requests:h.requests.clone(),responses:h.responses.clone()}
++   })
+    grpc.ServerConnection.close(move conn)
+    if kaspa.archive_complete.peer_service_still_active(service).is_err(){return 2}
+    completed+=1
+-   if !status.pong{
+-    if !status.rejected||!status.idle||status.requests.len()!=0||status.responses.len()!=0{return 2}
++   let outcome=on_demand_terminal(status.facts,expired)
++   if outcome is .Fatal{return 2}
++   if outcome is .RefusedBeforePong{
+     mark("ARCHIVE PEER READER REFUSED ${k} archivalFrames=0\n")?;continue
+    }
+-   if status.rejected||!status.idle||status.requests.len()==0||status.responses.len()==0{return 2}
++   if !(outcome is .Complete){
++    let reason=match outcome{.RefusedAfterPong=>"post-pong-refused",.Dropped=>"dropped",.Timeout=>"timeout",_=>{return 2}}
++    let f=status.facts
++    mark("ARCHIVE PEER READER INTERRUPTED ${k} reason=${reason} pong=${f.pong} idle=${f.idle} requests=${f.requests} queuedResponses=${f.responses}\n")?
++    // swap_remove moved another reader into i; keep processing that slot.
++    continue
++   }
+    let .Some(p)=status.protocol else{return 2}
+    let .Some(reader)=status.reader else{return 2}
+    for j in 0..status.requests.len(){mark("READ REQUEST ${k} ${j} ${hex(status.requests[j])}\n")?}
+    for j in 0..status.responses.len(){mark("READ RESPONSE ${k} ${j} ${hex(status.responses[j])}\n")?}
+-   mark("ARCHIVE PEER PROTOCOL ${k} ${p} accepted=true\n")?;mark("ARCHIVE PEER READER CONNECTION ${k} CLOSED PID ${pid} pong=true rejected=${status.rejected} idle=${status.idle} requests=${status.requests.len()} responses=${status.responses.len()} reader=${reader}\n")?
++   mark("ARCHIVE PEER PROTOCOL ${k} ${p} accepted=true\n")?;mark("ARCHIVE PEER READER CONNECTION ${k} CLOSED PID ${pid} pong=true rejected=false idle=true requests=${status.requests.len()} responses=${status.responses.len()} reader=${reader}\n")?
+   }
+  }
+  if slots.len_linear()!=0||accepted!=ONDEMAND_CONNECTIONS{return 2}

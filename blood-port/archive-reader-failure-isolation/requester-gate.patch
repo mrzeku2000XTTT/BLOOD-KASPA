@@ -1,0 +1,38 @@
+--- a/dynamic-receiver/entry.blood
++++ b/dynamic-receiver/entry.blood
+@@ -79,10 +79,20 @@
+  }
+  .Ok(Acquired{graph:move g,point:n.point.clone(),score_anchor:score.anchor.clone(),zoom:n.zooms,score_hashes:score.count,bodies:pos,transactions:transactions,batches:batches,body_pin:sha(commitment),blocks:move blocks})
+ }
+-priv fn exchange(mut ch:grpc.Channel,l:Local,source:kaspa.archive_locator_resume.LocalSource,protocol:u32,reader:u8)->Result<Acquired,Error> needs {std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Stdio,std.sys.Process} fails {grpc.Status,std.sys.IoError}{
++// Local verification barrier only. No archive or ledger data is modified.
++priv fn fixture_release()->bool needs {std.sys.Fs,std.sys.Clock}{
++ let start=std.sys.Clock.now()
++ while std.sys.Clock.now()-start<45000000000u64{
++  let got=try std.sys.Fs.read_regular_bounded_nofollow("BK004-RELEASE",1)
++  if got is .Ok(b){let v=b.view_of();if v.len()==1&&v[0]==65u8{return true}}
++  std.sys.Clock.sleep(std.time.nanos(10000000))
++ }
++ false
++}
++priv fn exchange(mut ch:grpc.Channel,l:Local,source:kaspa.archive_locator_resume.LocalSource,protocol:u32,reader:u8,held:bool)->Result<Acquired,Error> needs {std.sys.Fs,std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Stdio,std.sys.Process} fails {grpc.Status,std.sys.IoError}{
+  let pair=grpc.Channel.bidi_stream(mut ch,kaspa.archive_on_demand.PATH,grpc.CallOptions.default().with_timeout_ms(60000))?;let tx=pair.0;let rx=pair.1
+  if !handshake(mut ch,tx,rx,protocol,reader)?{return .Err(.Terminal)};mark("DYNAMIC HANDSHAKE ${protocol} matched_pong=true PID ${std.sys.Process.pid()}\n")?
+- mark("DYNAMIC HANDSHAKE protocol=${protocol} localArchiveOnly=true reader=${reader}\n")?;let a=acquire(mut ch,tx,rx,l,source,protocol)?
++ mark("DYNAMIC HANDSHAKE protocol=${protocol} localArchiveOnly=true reader=${reader}\n")?;if held{mark("BK004 HEALTHY BARRIER reader=${reader} waiting=true\n")?;if !fixture_release(){return .Err(.Terminal)};mark("BK004 HEALTHY RELEASED reader=${reader}\n")?};let a=acquire(mut ch,tx,rx,l,source,protocol)?
+  if a.is_err(){grpc.Channel.release(mut ch,rx);return a}
+  grpc.Channel.half_close(mut ch,tx)?;let done=grpc.Channel.recv(mut ch,rx)?;grpc.Channel.release(mut ch,rx);if done.is_some(){return .Err(.Terminal)};a
+ }
+@@ -91,9 +101,9 @@
+  let .Ok(raw)=try std.sys.Fs.read_regular_bounded_nofollow(path,MAX_SOURCE) else{return 2};let .Ok(l)=open_local(raw.view_of()) else{std.sys.Stdio.eprintln("local original archive proof refused");return 2};let .Ok(ls)=locator_source(l)else{std.sys.Stdio.eprintln("independent original locator source refused");return 2};let z=local_report(l)
+  mark("LOCAL PREFIX count=${z.count} point=${hex(z.point)} tip=${hex(z.tip)} root=${hex(z.root)} sequence=${hex(z.sequence)} source=${hex(z.source)} archivalOnly=true currentAdmission=false\n")?
+  let ch:grpc.Channel=try{let cfg=grpc.ChannelConfig.cleartext("127.0.0.1",p)?.with_private_ips().with_connect_timeout_ms(3000).with_default_timeout_ms(60000).with_envelope_limits(grpc.EnvelopeLimits{max_send_message_bytes:kaspa.archive_on_demand.LIMIT,max_recv_message_bytes:kaspa.archive_on_demand.LIMIT}).with_queue_limits(128,4194304);grpc.Channel.open(move cfg)?}catch{e=>{std.sys.Stdio.eprintln("dynamic archive channel: $e");return 2}}
+- let result=try{exchange(mut ch,l,ls,protocol,reader)?}catch{grpc.Status{message,..}=>{std.sys.Stdio.eprintln("dynamic archive grpc: ${message}");.Err(.Terminal)},_=>{std.sys.Stdio.eprintln("dynamic archive I/O failure");.Err(.Terminal)}};grpc.Channel.close(move ch)
++ let result=try{exchange(mut ch,l,ls,protocol,reader,mode=="full-held")?}catch{grpc.Status{message,..}=>{std.sys.Stdio.eprintln("dynamic archive grpc: ${message}");.Err(.Terminal)},_=>{std.sys.Stdio.eprintln("dynamic archive I/O failure");.Err(.Terminal)}};grpc.Channel.close(move ch)
+  if result is .Err(e){let ok=(mode=="locator-route"&&e==.LocatorRoute)||(mode=="unknown-intersection"&&e==.UnknownIntersection)||(mode=="header-route"&&e==.HeaderRoute)||(mode=="body-route"&&e==.BodyRoute);if !ok{return 1};mark("DYNAMIC REFUSED mode=${mode} candidate=false currentAdmission=false PID ${std.sys.Process.pid()}\n")?;return 0}
+- let .Ok(a)=result else{return 1};if mode!="full"{return 1};let r=report(a)
++ let .Ok(a)=result else{return 1};if mode!="full"&&mode!="full-held"{return 1};let r=report(a)
+  mark("DYNAMIC ACQUIRED point=${hex(r.point)} known=${hex(r.known)} high=${hex(r.high)} scoreAnchor=${hex(r.score_anchor)} zoom=${r.zoom} scoreHashes=${r.score_hashes} headers=${r.headers} localEcho=${r.local_echo} missing=${r.missing} bodies=${r.bodies} transactions=${r.transactions} batches=${r.batches} graph=${hex(r.graph_pin)} body=${hex(r.body_pin)} currentAdmission=false archiveStateApplied=false PID ${std.sys.Process.pid()}\n")?;0
+ }
+-pub fn main()->u8 needs {std.sys.Env}{let .Some(p)=std.sys.Env.arg(0) else{return 3};let .Some(path)=std.sys.Env.arg(1) else{return 3};let .Some(mode)=std.sys.Env.arg(2) else{return 3};if std.sys.Env.arg(5).is_some()||(mode!="full"&&mode!="locator-route"&&mode!="unknown-intersection"&&mode!="header-route"&&mode!="body-route"){return 3};let protocol:u32=11;if std.sys.Env.arg(3) is .Some(v){if v=="10"{protocol=10}else if v!="11"{return 3}};let reader:u8=17;if std.sys.Env.arg(4) is .Some(v){if v=="18"{reader=18}else if v!="17"{return 3}};let .Some(n)=port(p) else{return 3};provide{http.LiteralLookup,std.sys.Host}{try{run(n,path,mode,protocol,reader)?}catch{e=>{std.sys.Stdio.eprintln("dynamic archive: $e");1}}}}
++pub fn main()->u8 needs {std.sys.Env}{let .Some(p)=std.sys.Env.arg(0) else{return 3};let .Some(path)=std.sys.Env.arg(1) else{return 3};let .Some(mode)=std.sys.Env.arg(2) else{return 3};if std.sys.Env.arg(5).is_some()||(mode!="full"&&mode!="full-held"&&mode!="locator-route"&&mode!="unknown-intersection"&&mode!="header-route"&&mode!="body-route"){return 3};let protocol:u32=11;if std.sys.Env.arg(3) is .Some(v){if v=="10"{protocol=10}else if v!="11"{return 3}};let reader:u8=17;if std.sys.Env.arg(4) is .Some(v){if v=="18"{reader=18}else if v!="17"{return 3}};let .Some(n)=port(p) else{return 3};provide{http.LiteralLookup,std.sys.Host}{try{run(n,path,mode,protocol,reader)?}catch{e=>{std.sys.Stdio.eprintln("dynamic archive: $e");1}}}}

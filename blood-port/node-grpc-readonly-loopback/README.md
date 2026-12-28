@@ -27,7 +27,7 @@ archived candidate returns a typed RPCError for missing authenticated
 context rather than a fake admitted block.
 
 The server has fixed identity-only encoding, one stream per process,
-bounded request count, and an exact allowlist of ten methods:
+bounded request count, and an exact allowlist of nine methods:
 
 | Request | Response | Verified local semantics |
 |---|---|---|
@@ -39,8 +39,7 @@ bounded request count, and an exact allowlist of ten methods:
 | GetBlockCount 1033 | 1034 | 1 authenticated local block + 1 header; never includes observed archive candidates |
 | GetSink 1012 | 1013 | Local configured genesis identity, not live tip |
 | GetSinkBlueScore 1054 | 1055 | Actual configured genesis score zero |
-| GetBlock 1025 | 1026 | Verified genesis canonical RPC header and optional actual coinbase; missing/blocked candidates return typed RPCError field 1000. High-parent and 61-level projections stay refused. The 4096-byte cap is not raised |
-| GetDaaScoreTimestampEstimate 1096 | 1097 | TN10 authenticated genesis DAA 0 at 1633687894966. Each later score adds the verified TN10 `target_time_per_block` (100 ms). The mainnet 16-point table is not used. More than 32 scores is a typed RPC error. A product or sum past the u64 maximum becomes that maximum. Field tag 0, a field above 2^29-1, and field 1 on a wire other than 0 or 2 are malformed |
+| GetBlock 1025 | 1026 | Verified genesis canonical RPC header and optional actual coinbase; missing/blocked candidates return typed RPCError field 1000 |
 
 GetBlock response omits optional verbose data rather than invent
 difficulty, transaction compute mass, children, selected-parent history
@@ -151,10 +150,3 @@ are retained in this source-only package.
   and 6 local snapshots verified in sequence. `FIXTURES.json` holds full
   independently encoded protocol vectors; `TEST-VERIFICATION.json`
   records unit counts, `VERIFICATION.json` process and isolation evidence.
-
-GetDaaScoreTimestampEstimate was added after that recorded curl run.
-A later local loopback client, mode `daa`, compared the genesis score,
-score 50, the packed score pair, the empty list, the u64-max score, and
-a truncated payload on 127.0.0.1. Mode `valid` still replayed the prior
-pinned pairs on a separate process. The Linux unshare curl harness was
-not re-run. Historical receipts outside this correction were not relabeled.

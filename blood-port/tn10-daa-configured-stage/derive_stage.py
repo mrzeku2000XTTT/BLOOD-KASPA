@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Opt-in configured DAA stage ledger.
 
-Composes the verified PR140 475-file idle stage with the current loopback
-protocol and one added coinbase dependency. Historical receipts are read only.
+Composes the verified PR140 475-file idle stage with the versioned successor
+protocol and one added coinbase dependency. Canonical lab pins stay untouched.
 """
 import hashlib
 import sys
@@ -11,7 +11,8 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 PORT = HERE.parent
 BASE = PORT / "tn10-configured-native-idle-rpc" / "FINAL-STAGE-SHA256.txt"
-PROTOCOL = PORT / "node-grpc-readonly-loopback" / "app" / "protocol.blood"
+PROTOCOL = PORT / "tn10-daa-rpc-successor" / "app" / "protocol.blood"
+CANONICAL = PORT / "node-grpc-readonly-loopback" / "app" / "protocol.blood"
 IDLE = PORT / "tn10-configured-native-idle-rpc" / "overlay" / "dual" / "state.blood"
 HISTORICAL = PORT / "tn10-native-loopback-node" / "verify_integration.py"
 HISTORICAL_STAGE = PORT / "tn10-native-loopback-node" / "STAGED-SHA256.txt"
@@ -65,7 +66,9 @@ def compose():
         raise SystemExit("idle stage ledger moved")
     protocol = PROTOCOL.read_bytes()
     if sha(protocol) != PROTOCOL_SHA:
-        raise SystemExit("protocol bytes moved")
+        raise SystemExit("successor protocol bytes moved")
+    if sha(CANONICAL.read_bytes()) != OLD_PROTOCOL:
+        raise SystemExit("canonical protocol pin moved")
     package = package_bytes()
     if sha(package) != PACKAGE_SHA:
         raise SystemExit("generated package moved")

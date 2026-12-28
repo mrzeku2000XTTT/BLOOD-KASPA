@@ -1,0 +1,21 @@
+# Verified pure HeadersSelectedTip 07 supplied-layout codec
+
+One fresh isolated verification of the exact frozen proposal and independent static cross-review succeeded. This adds only two Blood source files to the existing `blood-port/selected-parent-order` pure package; all four existing sources and its cap[] package manifest remain byte-identical. It is a caller-supplied layout diagnostic, not a database lookup or local selected-tip owner. No physical HST record, current selected tip, status, proof authority, admission, or new network behavior is established.
+
+- Blood 0.0.22 compiler SHA256 00ef5d447d5caaf6ee633e00cf645aeb4904c7fd9f0e381145721d99067bfc88.
+- Exact six-source ledger cb058f7878e05860cc44f569041a5973c20717d9f3d062786b0526d9d69cf78c (55,964 bytes, four unchanged plus two additive); six Blood source/scope and fifteen original Rust source pins, including supplemental ORIGIN, and five actual pinned Bincode archive members checked.
+- Actual compiler check passed, lint zero, 54/54 VM and 54/54 native release groups passed (old 51 + new 3 in each). The new groups exercised ten synthetic layout values, all 100 ordered pairs for separate rank/hash-only/exact-field equality (300 comparisons), all 56 truncated value lengths, two trailing-length and eight key-shape refusals. Native release completed in 2.432 seconds, maximum scratch use 89,473,024 bytes.
+- One private 200 MiB hard-capped tmpfs, 185 MiB resource monitor; four independent user/mount/net/PID namespaces, shared original inputs and parent `/tmp` read-only; isolated loopback device was not brought up; no actual sockets. No retry or fallback. All source and original pins unchanged after tests. Exact sanitized observations and structured result retained. No raw physical record, executable, compiler cache or private data included.
+
+The original reference v2.3.0 non-versioned key is exactly 07 and its binary value shape is raw Hash32 followed by Uint192 LE24. Original equality uses hash alone; original ordering compares numeric work then lexicographic raw hash. The helper keeps exact field equality distinct and delegates existing ordering. This strict supplied-record decoder deliberately rejects trailing bytes although original default Bincode deserialize allows them. All 56-byte patterns (including original ORIGIN/zero and max work) are accepted structurally, with no invented semantic validity. See SOURCE-README.md for the original source definitions, bounded owner scope, technical model, and future physical authority requirements; that document is the unchanged frozen pre-run plan, not the current execution outcome. Independent static cross-review manifest 7b3003dcf64be58b5da228185bd341322e54b335af2f8cafa0b90a3dfc8511b2. The supplemental ORIGINAL ORIGIN source pin is included separately.
+
+## Reproduction
+
+With a verified local Blood 0.0.22 + LLVM toolchain, use a new isolated no-network writable sandbox with original sources read-only and the above hard cap. Materialize the four existing selected-parent-order Blood source files into a fresh directory and require their BASE-4-STAGE-SHA256.txt, then add these exact two Blood files and require PROPOSED-6-STAGE-SHA256.txt. Keep the existing cap[] manifest. In that isolated staged package, with a fresh compiler database and scratch HOME/TMP, BLOOD_OFFLINE=1, BLOOD_TOOLCHAIN_AUTO=0 and BLOOD_NO_VERDICT_CACHE=1, run:
+```sh
+blood --db <scratch>/db check
+blood --db <scratch>/db lint
+blood --db <scratch>/db test --engine vm --timeout 180
+blood --db <scratch>/db test --engine native --release --timeout 300 --show-output
+```
+Require exactly 54 pass, zero fail/skip/refusal in each test engine, zero lint findings, stop any unexpected result. Prior proposal manifest preserved: its README.md name corresponds to SOURCE-README.md in this verified package; all other original files are unchanged. All expected synthetic vectors are derived from the pinned original source serialization and rank semantics by the independent Python generator. No new original Rust serializer execution occurred, and no actual database singleton was provided or queried. The source-derived vectors are **not** original-Rust-output claims, current proof evidence, or live sync progress.

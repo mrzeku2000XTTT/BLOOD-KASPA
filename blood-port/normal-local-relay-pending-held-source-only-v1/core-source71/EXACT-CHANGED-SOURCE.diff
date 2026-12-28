@@ -1,0 +1,145 @@
+--- previous/dual/entry.blood
++++ proposed/dual/entry.blood
+@@ -15,7 +15,7 @@
+ }
+ priv fn ping(pong:bool,n:u64)->Vec<u8>{kaspa.p2pcodec.encode_keepalive(kaspa.p2pcodec.Keepalive {pong:pong,nonce:n})}
+ struct PeerHandler {
+-    anchor:Anchor,roster:Roster,local_version:u32,priv incarnation:NormalPeerIncarnation,
++    anchor:Anchor,roster:Roster,local_version:u32,priv incarnation:NormalPeerIncarnation,priv local_relay:NormalLocalRelayLane,
+     started:bool=false,got_version:bool=false,got_ack:bool=false,sent_ready:bool=false,ready:bool=false,pong_seen:bool=false,calls:u64=0,pre_address:bool=false,pre_ping:bool=false
+ }
+ impl grpc.ServerHandler for PeerHandler {
+@@ -267,7 +267,7 @@
+     if !accept(mut r,[]){std.sys.Net.close_quiet(move fd);return 1}
+     let .Some(incarnation)=normal_claim_once(mut ordinary_slot,r) else{std.sys.Net.close_quiet(move fd);return 1}
+     let sock:http.H2Socket=try {http.H2Socket.accept(move fd,config())?}catch{_=>{std.sys.Stdio.eprintln("P2P h2 accept failed");return 1}}
+-    let c=grpc.ServerConnection.new_with_limits(move sock,PeerHandler {anchor:a.clone(),roster:move r,local_version:p,incarnation:move incarnation},limits(MAX_PEER))
++    let c=grpc.ServerConnection.new_with_limits(move sock,PeerHandler {anchor:a.clone(),roster:move r,local_version:p,incarnation:move incarnation,local_relay:normal_local_relay_lane()},limits(MAX_PEER))
+     defer c.close()
+     let start=std.sys.Clock.now()
+     while !c.is_closed() && !stats(read_roster(c)).active && std.sys.Clock.now()-start<4000000000 {poll_peer(mut c)}
+--- previous/dual/normal_peer_owner.blood
++++ proposed/dual/normal_peer_owner.blood
+@@ -64,6 +64,7 @@
+     // Never reset to another owner or free an exported task/lease: none
+     // is issued. This scope is retired permanently and old roster closes.
+     h.incarnation.retired=true
++    clear_normal_local_relay(mut h.local_relay)
+     close_peer(mut h.roster)
+ }
+ 
+--- previous/dual/normal_peer_owner_tests.blood
++++ proposed/dual/normal_peer_owner_tests.blood
+@@ -9,7 +9,7 @@
+     if !accept(mut r,[]){return .None}
+     let s=normal_accept_slot()
+     let .Some(n)=normal_claim_once(mut s,r) else{return .None}
+-    .Some(PeerHandler{anchor:move a,roster:move r,local_version:p,incarnation:move n})
++    .Some(PeerHandler{anchor:move a,roster:move r,local_version:p,incarnation:move n,local_relay:normal_local_relay_lane()})
+ }
+ priv fn fixture_normal_call(sid:u32,path:str)->grpc.ServerCall {
+     grpc.ServerCall.new(sid,path.clone(),grpc.Metadata.new(),.Identity,.None,limits(MAX_PEER),.Open)
+@@ -141,7 +141,8 @@
+     }
+     assert ordinary_ingress_status(f.handler,1,[255u8]).is_none()
+ }
+-test "normal peer ordinary full body callback refuses and permanently retires before any later input" {
++// Existing fixture is an empty field57 envelope tag, NOT a decoded full Block.
++test "normal peer ordinary empty field57 envelope tag refuses and permanently retires before any later input" {
+     let .Some(f)=fixture_normal_active(11) else{assert false;return}
+     let NormalCallbackFixture{handler:h,call:c}=move f
+     let .Some(w)=fixture_normal_envelope(57,0,0) else{assert false;return}
+@@ -151,6 +152,7 @@
+     assert fixture_normal_message(mut h,mut c,p2p_pairs()[0].request.clone())==grpc.Status.failed_precondition("peer owner stream")
+     assert h.calls==1 && h.roster.closures==1
+ }
++// Here the early ordinary input is likewise only an empty body-field tag.
+ test "normal peer wrong Pong and early ordinary body are terminal without permission" {
+     for wrong_pong in [true,false]{
+         let .Some(h)=fixture_normal_peer(10) else{assert false;return}
+--- previous/dual/package.blood
++++ proposed/dual/package.blood
+@@ -2,5 +2,5 @@
+  name:"kaspa_node_genesis_dual_service",
+  src:".",
+  caps:[.Clock,.Fs,.Net,.Process,.Random,.Scheduler,.Stdio,.Env],
+- deps:[Dep{name:"kaspa_daemon_config_inspect"},Dep{name:"kaspa_daemon_service_binding"},Dep {name:"grpc",caps:[.Clock,.Fs,.Net,.Process,.Random,.Scheduler]},Dep {name:"http",caps:[.Clock,.Fs,.Net,.Process,.Random,.Scheduler]},Dep {name:"kaspa_p2p_genesis_protocol"},Dep {name:"kaspa_node_rpc_genesis_parity",caps:[.Fs]},Dep {name:"kaspa_node_grpc_readonly_loopback",caps:[.Fs]},Dep {name:"kaspa_peer_handshake"},Dep {name:"kaspa_p2p_keepalive"},Dep {name:"kaspa_peer_message_stream"},Dep {name:"kaspa_peer_sync_checkpoint",caps:[.Fs]},Dep {name:"kaspa_tn10_node_startup",caps:[.Fs]},Dep {name:"kaspa_tn10_sync_progress_store",caps:[.Fs]}]
++ deps:[Dep{name:"kaspa_daemon_config_inspect"},Dep{name:"kaspa_daemon_service_binding"},Dep {name:"grpc",caps:[.Clock,.Fs,.Net,.Process,.Random,.Scheduler]},Dep {name:"http",caps:[.Clock,.Fs,.Net,.Process,.Random,.Scheduler]},Dep {name:"kaspa_p2p_genesis_protocol"},Dep {name:"kaspa_node_rpc_genesis_parity",caps:[.Fs]},Dep {name:"kaspa_node_grpc_readonly_loopback",caps:[.Fs]},Dep {name:"kaspa_peer_handshake"},Dep {name:"kaspa_p2p_keepalive"},Dep {name:"kaspa_peer_message_stream"},Dep {name:"kaspa_peer_sync_checkpoint",caps:[.Fs]},Dep {name:"kaspa_tn10_node_startup",caps:[.Fs]},Dep {name:"kaspa_tn10_sync_progress_store",caps:[.Fs]},Dep {name:"kaspa_tn10_frontier_relay_intake"}]
+ }
+--- previous/relay/intake.blood
++++ proposed/relay/intake.blood
+@@ -25,6 +25,23 @@
+     pub prior_pin:Vec<u8>,pub expanded_pin:Vec<u8>,pub revealed:Vec<Vec<u8>>,
+     pub retained_old_rows:u64,pub new_rows:u64,pub retired_outstanding:u64,pub staged_receipts:Vec<Receipt>,
+     pub renewed_plan:kaspa.tn10_frontier.Plan,pub historical_context_authenticated:bool,pub live_admission_allowed:bool
++}
++// Sealed local routed full-block evidence. A Receipt or a caller-supplied
++// report cannot mint this type. The full decoded BlockWitness is retained;
++// its structural transaction root and non-skip DECLARED target were checked
++// by the exact existing intake below. No physical peer/normal relay origin,
++// contextual work, body-status/virtual validation or IBD authority.
++priv struct DecodedRelay{priv block:kaspa.peerblockbody.BlockWitness,priv receipt:Receipt}
++pub struct LocalFullRelay{
++    priv block:kaspa.peerblockbody.BlockWitness,
++    priv receipt:Receipt,priv plan_pin:Vec<u8>
++}
++pub struct LocalFullRelayReport{
++    pub request_id:u32,pub id:Vec<u8>,pub response_sha256:Vec<u8>,
++    pub plan_pin:Vec<u8>,pub claimed_work_be:Vec<u8>,pub transaction_count:u64,
++    pub declared_target_passed:bool,pub body_root_matched:bool,
++    pub normal_peer_origin_authenticated:bool,pub contextual_work_authenticated:bool,
++    pub body_status_issued:bool,pub ibd_task_issued:bool,pub current_admission_allowed:bool
+ }
+ pub struct Session{
+     priv source:Vec<kaspa.tn10_bundle.Input>,priv visible:Vec<Vec<u8>>,
+@@ -91,7 +108,10 @@
+ // Receive only the real pinned relay response type: field2 BlockMessage,
+ // response_id echoes route, request_id=0. Header-only chunks (field41)
+ // cannot satisfy a relay request; no fake IBD or body handling.
+-pub fn receive(mut s:Session,wire:[u8])->Result<Receipt,Error>{
++// Narrow local fixture intake only. A private normal-handler owner may
++// retain this exact full evidence while still refusing real ordinary IBD.
++// No change to outstanding order, bounds, decoder, POW, or staging rules.
++priv fn receive_checked(mut s:Session,wire:[u8])->Result<DecodedRelay,Error>{
+     let .Some(env)=kaspa.peerstream.decode_envelope(wire,MAX_RELAY_BYTES) else{return .Err(.MalformedEnvelope)}
+     if env.payload_field!=2{return .Err(.WrongResponseType)}
+     if env.response_id==0||env.request_id!=0{return .Err(.WrongRoute)}
+@@ -132,7 +152,37 @@
+         live_admission_allowed:false}
+     s.receipts.push(r.clone())
+     s.pending[next].state=.Staged
+-    .Ok(move r)
++    .Ok(DecodedRelay{block:move block,receipt:move r})
++}
++// Both entry points retain the exact checked/staged intake. The old API
++// does not compute a new plan pin or return/clone the decoded BlockWitness.
++pub fn receive(mut s:Session,wire:[u8])->Result<Receipt,Error>{
++    let full=receive_checked(mut s,wire)?
++    .Ok(move full.receipt)
++}
++pub fn receive_local_full(mut s:Session,wire:[u8])->Result<LocalFullRelay,Error>{
++    let checked=receive_checked(mut s,wire)?
++    let DecodedRelay{block,receipt}=move checked
++    .Ok(LocalFullRelay{block:move block,receipt:move receipt,plan_pin:kaspa.tn10_frontier.plan_pin(s.plan)})
++}
++// A fresh unstaged *pending scope* can be moved into a one-use local owner.
++// An expanded plan may qualify if its original intake already established
++// that exact new scope; this is not a genesis or physical generation pin.
++pub fn local_unstaged_plan_pin(s:Session)->Option<Vec<u8>>{
++    if s.receipts.len()!=0||s.pending.len()==0{return .None}
++    for r in s.pending{if !(r.state is .Awaiting){return .None}}
++    let p=kaspa.tn10_frontier.plan_pin(s.plan)
++    if p.len()!=32{return .None}
++    .Some(move p)
++}
++pub fn local_full_receipt(a:LocalFullRelay)->Receipt{a.receipt.clone()}
++pub fn local_full_report(a:LocalFullRelay)->LocalFullRelayReport{
++    let r=a.receipt
++    LocalFullRelayReport{request_id:r.request_id,id:r.id.clone(),response_sha256:r.response_sha256.clone(),
++        plan_pin:a.plan_pin.clone(),claimed_work_be:a.block.header.header.blue_work_be.clone(),transaction_count:r.transaction_count,
++        declared_target_passed:r.passes_declared_target,body_root_matched:r.body_root_matched,
++        normal_peer_origin_authenticated:false,contextual_work_authenticated:false,body_status_issued:false,
++        ibd_task_issued:false,current_admission_allowed:false}
+ }
+ // Successful routed proof evidence is NOT revealed yet. Rebind against an
+ // independently supplied expanded source commitment AND opaque verified

@@ -27,7 +27,7 @@ archived candidate returns a typed RPCError for missing authenticated
 context rather than a fake admitted block.
 
 The server has fixed identity-only encoding, one stream per process,
-bounded request count, and an exact allowlist of nine methods:
+bounded request count, and an exact allowlist of ten methods:
 
 | Request | Response | Verified local semantics |
 |---|---|---|
@@ -39,7 +39,8 @@ bounded request count, and an exact allowlist of nine methods:
 | GetBlockCount 1033 | 1034 | 1 authenticated local block + 1 header; never includes observed archive candidates |
 | GetSink 1012 | 1013 | Local configured genesis identity, not live tip |
 | GetSinkBlueScore 1054 | 1055 | Actual configured genesis score zero |
-| GetBlock 1025 | 1026 | Verified genesis canonical RPC header and optional actual coinbase; missing/blocked candidates return typed RPCError field 1000 |
+| GetBlock 1025 | 1026 | Verified genesis canonical RPC header and optional actual coinbase; missing/blocked candidates return typed RPCError field 1000. High-parent and 61-level projections stay refused. The 4096-byte cap is not raised |
+| GetDaaScoreTimestampEstimate 1096 | 1097 | TN10 authenticated genesis DAA 0 at 1633687894966, plus 100 ms for each later score. The mainnet 16-point table is not used. More than 32 scores, or a product that does not fit in u64, is a typed RPCError |
 
 GetBlock response omits optional verbose data rather than invent
 difficulty, transaction compute mass, children, selected-parent history
@@ -150,3 +151,10 @@ are retained in this source-only package.
   and 6 local snapshots verified in sequence. `FIXTURES.json` holds full
   independently encoded protocol vectors; `TEST-VERIFICATION.json`
   records unit counts, `VERIFICATION.json` process and isolation evidence.
+
+GetDaaScoreTimestampEstimate was added after that recorded socket run.
+A pure dispatch test compares the TN10 genesis timestamp, score 50,
+the empty score list, a truncated payload, the 33-score bound, and an
+unproven score. The genesis parity adapter forwards those same bytes.
+The twelve-reply curl stream above was not re-run and does not include
+this method.

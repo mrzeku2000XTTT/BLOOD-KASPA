@@ -3,7 +3,10 @@
 A separate native Blood read-only adapter built on the preceding actual
 reference comparison. The original verified RPC lab and all its tests
 and native process receipts remain intact. No false full Kaspa API, live
-sync, network DAA estimate or post-genesis consensus claim.
+sync, live-chain DAA walk, or post-genesis consensus claim.
+GetDaaScoreTimestampEstimate 1096 is forwarded unchanged to the genesis
+lab. That lab answers from the authenticated TN10 genesis sample only.
+The mainnet 16-point table is not used.
 
 The previous actual mixed-node reference proof measured official
 Rusty Kaspa v2.3.0 fresh TN10 GetBlockCount 0/0 while our prior lab

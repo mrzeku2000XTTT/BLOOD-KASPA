@@ -1,0 +1,168 @@
+// SOURCE-ONLY PRIVATE SANS-I/O METER. No Net, Clock, Fs, capture, endpoint,
+// actual framing, granting authority, or public constructor. Future private
+// socket owner must bind actual H2-generated buffers before supplying counts.
+namespace kaspa.captureguard
+priv const METER_CAP:u64=67108864
+priv const METER_MESSAGE:u64=2097152
+priv const METER_CHUNK:u64=16384
+priv const METER_TOTAL_NS:u64=900000000000
+priv const METER_CONNECT_NS:u64=5000000000
+
+@derive(Copy,Eq)
+priv enum MeterDir { In, Out }
+@derive(Copy,Eq)
+priv enum MeterStop { Clock, Cap, BadToken, Uncertain, Cancelled, Eof }
+@derive(Copy,Eq)
+priv enum MeterIoResult { Positive(u64), WouldBlock, Eof, UnknownError }
+@derive(Copy,Eq)
+priv struct MeterIoKey { session:u64, revision:u64, direction:MeterDir, max:u64 }
+@derive(Copy,Eq)
+priv struct MeterRawKey { session:u64, revision:u64, direction:MeterDir, len:u64 }
+// Intentionally not Copy or Clone. Private keys stored as exact pending state;
+// never expose token construction as a public API or effect capability.
+priv struct MeterIoToken { priv key:MeterIoKey }
+priv struct MeterRawToken { priv key:MeterRawKey }
+priv struct CaptureMeter {
+    session:u64,start:u64,last:u64,
+    rev:u64=0,claimed:bool=false,stop:Option<MeterStop>=.None,uncertain:bool=false,
+    tin:u64=0,tout:u64=0,
+    rin:u64=0,rout:u64=0, // Nonrefundable raw declared-length reservations.
+    cin:u64=0,cout:u64=0, // Exact fully completed raw body counts only.
+    io:Option<MeterIoKey>=.None,raw:Option<MeterRawKey>=.None,
+    flush_left:u64=0,flush_raw:Option<u64>=.None,app_flush_done:bool=false,
+}
+priv fn meter_fresh(session:u64,now:u64)->Option<CaptureMeter>{
+    if session==0 || now>std.u64.MAX-METER_TOTAL_NS{return .None}
+    .Some(CaptureMeter{session:session,start:now,last:now})
+}
+priv fn meter_poison(mut m:CaptureMeter,because:MeterStop){if m.stop.is_none(){m.stop=.Some(because)}}
+priv fn meter_uncertain(mut m:CaptureMeter){m.uncertain=true;meter_poison(mut m,.Uncertain)}
+priv fn meter_tick(mut m:CaptureMeter,now:u64)->bool{
+    if m.stop.is_some(){return false}
+    if now<m.start || now<m.last || now-m.start>=METER_TOTAL_NS{meter_poison(mut m,.Clock);return false}
+    m.last=now;true
+}
+priv fn meter_claim(mut m:CaptureMeter,now:u64)->Option<u64>{
+    if !meter_tick(mut m,now) || m.claimed{meter_poison(mut m,.BadToken);return .None}
+    m.claimed=true
+    let end=m.start+METER_TOTAL_NS
+    .Some(if now>end-METER_CONNECT_NS{end}else{now+METER_CONNECT_NS})
+}
+priv fn meter_room(a:u64,b:u64)->Option<u64>{
+    if a>METER_CAP || b>METER_CAP-a{return .None}
+    .Some(METER_CAP-a-b)
+}
+priv fn meter_tr(m:CaptureMeter)->Option<u64>{meter_room(m.tin,m.tout)}
+priv fn meter_rr(m:CaptureMeter)->Option<u64>{meter_room(m.rin,m.rout)}
+priv fn meter_next(mut m:CaptureMeter)->Option<u64>{
+    if m.rev==std.u64.MAX{meter_poison(mut m,.BadToken);return .None}
+    m.rev+=1;.Some(m.rev)
+}
+priv fn meter_reserve_raw(mut m:CaptureMeter,d:MeterDir,n:u64,now:u64)->Option<MeterRawToken>{
+    if !meter_tick(mut m,now) || !m.claimed || m.raw.is_some() || m.io.is_some(){meter_poison(mut m,.BadToken);return .None}
+    let .Some(left)=meter_rr(m) else{meter_poison(mut m,.Cap);return .None}
+    if n==0 || n>METER_MESSAGE || n>left{meter_poison(mut m,.Cap);return .None}
+    let .Some(rev)=meter_next(mut m) else{return .None}
+    let key=MeterRawKey{session:m.session,revision:rev,direction:d,len:n}
+    if d is .In{m.rin+=n}else{m.rout+=n}
+    m.raw=.Some(key);m.app_flush_done=false
+    .Some(MeterRawToken{key:key})
+}
+// All complete generated output buffers are preflighted BEFORE first write.
+// A control flush is deliberately NOT completion evidence for an app raw token.
+priv fn meter_flush_start(mut m:CaptureMeter,bytes:u64,raw_rev:Option<u64>,now:u64)->bool{
+    if !meter_tick(mut m,now) || !m.claimed || m.io.is_some() || m.flush_left!=0{meter_poison(mut m,.BadToken);return false}
+    let .Some(left)=meter_tr(m) else{meter_poison(mut m,.Cap);return false}
+    if bytes==0 || bytes>left{meter_poison(mut m,.Cap);return false}
+    m.flush_left=bytes;m.flush_raw=raw_rev;true
+}
+priv fn meter_control_flush(mut m:CaptureMeter,bytes:u64,now:u64)->bool{
+    meter_flush_start(mut m,bytes,.None,now)
+}
+// Must be called only AFTER the future private H2 owner verifies exact sole
+// stream DATA bytes encode the exact raw token, with no pending application
+// queue. This pure meter checks length/linkage, NOT HTTP/2 or byte identity.
+priv fn meter_app_flush(mut m:CaptureMeter,t:MeterRawToken,framed_bytes:u64,now:u64)->bool{
+    if m.raw!=.Some(t.key) || t.key.direction is .In || m.app_flush_done || framed_bytes<t.key.len+5{
+        meter_poison(mut m,.BadToken);return false
+    }
+    meter_flush_start(mut m,framed_bytes,.Some(t.key.revision),now)
+}
+priv fn meter_begin(mut m:CaptureMeter,d:MeterDir,want:u64,now:u64)->Option<MeterIoToken>{
+    if !meter_tick(mut m,now) || !m.claimed || m.io.is_some(){meter_poison(mut m,.BadToken);return .None}
+    let .Some(left)=meter_tr(m) else{meter_poison(mut m,.Cap);return .None}
+    if want==0 || left==0{meter_poison(mut m,.Cap);return .None}
+    // Only read can clip to remaining capacity. A write must be a suffix of
+    // one full output buffer that already passed entire-buffer cap check.
+    if d is .Out{
+        if m.flush_left==0 || want!=m.flush_left || want>left{meter_poison(mut m,.BadToken);return .None}
+    }else if m.flush_left!=0{meter_poison(mut m,.BadToken);return .None}
+    let n=if want<left{want}else{left}
+    let cap=if n<METER_CHUNK{n}else{METER_CHUNK}
+    let .Some(rev)=meter_next(mut m) else{return .None}
+    let key=MeterIoKey{session:m.session,revision:rev,direction:d,max:cap}
+    m.io=.Some(key);.Some(MeterIoToken{key:key})
+}
+// Exact pending token reserved but the actual syscall has NOT happened.
+// This is not a zero-byte WouldBlock result: no I/O result exists. Clear only
+// the own pending grant, retain all transport/raw/flush accounting unchanged,
+// and fail closed permanently. A later retry or completion is not authorized.
+priv fn meter_abandon_before_syscall(mut m:CaptureMeter,move t:MeterIoToken,now:u64,cancelled:bool)->bool{
+    if m.io!=.Some(t.key){meter_uncertain(mut m);return false}
+    m.io=.None
+    if now>=m.last{m.last=now}
+    meter_poison(mut m,if cancelled{.Cancelled}else{.Clock})
+    true
+}
+// Must call immediately at actual syscall return, before observe cancellation
+// or later clock. Counts from positive syscall are accepted, never requested len.
+// A proven WouldBlock permits only same-output/same-suffix lower-level syscall.
+priv fn meter_settle(mut m:CaptureMeter,move token:MeterIoToken,ob:MeterIoResult,after:u64,cancelled:bool)->bool{
+    if m.io!=.Some(token.key){meter_uncertain(mut m);return false}
+    m.io=.None
+    let key=token.key
+    let .Some(left)=meter_tr(m) else{meter_uncertain(mut m);return false}
+    match ob{
+        .UnknownError=>{meter_uncertain(mut m);return false},
+        .WouldBlock=>{},
+        .Eof=>{
+            if key.direction is .Out{meter_uncertain(mut m)}else{meter_poison(mut m,.Eof)}
+            return false
+        },
+        .Positive(n)=>{
+            if n==0 || n>key.max || n>left{meter_uncertain(mut m);return false}
+            if key.direction is .In{m.tin+=n}
+            else{
+                if n>m.flush_left{meter_uncertain(mut m);return false}
+                m.tout+=n;m.flush_left-=n
+                if m.flush_left==0{
+                    if m.flush_raw is .Some(rev){
+                        if m.raw is .Some(r){
+                            if r.revision!=rev || r.direction is .In{meter_uncertain(mut m);return false}
+                            m.app_flush_done=true
+                        }else{meter_uncertain(mut m);return false}
+                    }
+                    m.flush_raw=.None
+                }
+            }
+        }
+    }
+    if cancelled{meter_poison(mut m,.Cancelled);return false}
+    meter_tick(mut m,after)
+}
+// Close only the exact own raw reservation, only observed complete envelope
+// (future deframer) or fully counted bound app flush. Necessary raw<=transport
+// consistency does NOT establish application identity or actual H2 correctness.
+priv fn meter_complete_raw(mut m:CaptureMeter,move t:MeterRawToken,actual:u64,now:u64)->bool{
+    if m.stop.is_some(){return false}
+    if m.raw!=.Some(t.key) || m.io.is_some() || actual!=t.key.len{meter_poison(mut m,.BadToken);return false}
+    if t.key.direction is .In{
+        if m.cin>m.tin || actual>m.tin-m.cin{meter_poison(mut m,.BadToken);return false}
+        m.cin+=actual
+    }else{
+        if !m.app_flush_done || m.flush_left!=0 || m.cout>m.tout || actual>m.tout-m.cout{meter_poison(mut m,.BadToken);return false}
+        m.cout+=actual
+    }
+    m.raw=.None;m.app_flush_done=false
+    meter_tick(mut m,now)
+}

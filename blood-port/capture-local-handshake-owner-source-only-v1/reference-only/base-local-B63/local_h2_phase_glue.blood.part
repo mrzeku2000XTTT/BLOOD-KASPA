@@ -1,0 +1,240 @@
+// Source-only private LOCAL TEST extension to the previously verified rootless
+// guard. No public entry, endpoint input, caller authorization, live handshake
+// or proof authority. Preserve the entire verified guard source unchanged.
+// Lower owner is minted only by h2_local_pair_fixture in a separate local-test
+// package build. Actual Net/Poll/Clock are confined to that local fixture.
+namespace kaspa.captureguard
+
+const LOCAL_NS_PER_MS:u64=1000000
+@derive(Copy,Eq)
+priv enum LocalPhaseError {Guard,Transport,Scope,Clock,Closed,Cancelled}
+priv struct GuardedLocalH2{
+    priv guard:Guard,
+    priv lower:Option<LocalH2Owner>,
+    priv fixture_session:Vec<u8>,
+    priv stream:u32,
+    priv closed:bool
+}
+priv struct LocalPhaseCounts{
+    priv guard_sent:u64,priv guard_received:u64,priv guard_wire_bytes:u64,
+    priv lower_transport_in:u64,priv lower_transport_out:u64,
+    priv lower_raw_in:u64,priv lower_raw_out:u64,
+    priv lower_reserved_in:u64,priv lower_reserved_out:u64
+}
+
+// The existing Guard works in monotonic milliseconds; lower socket meter in
+// monotonic nanoseconds. Floor-to-ms deadline is conservative by <1 ms.
+// No test caller may select elapsed time or extend a phase cutoff.
+priv fn local_phase_now_ms()->u64 needs {std.sys.Clock}{
+    std.sys.Clock.now()/LOCAL_NS_PER_MS
+}
+// Actual observed scope cancellation is terminal, including if observed after
+// pure completion but before review return. No physical metered byte rollback.
+priv fn local_phase_cancel_observed(mut g:Guard,observed:bool)->bool{
+    if observed{poison(mut g,.Interrupted);return true}
+    false
+}
+priv fn local_phase_cutoff_ns(g:Guard)->Option<u64>{
+    if g.start_ms>std.u64.MAX-ABSOLUTE_MS{return .None}
+    let absolute=g.start_ms+ABSOLUTE_MS
+    let until=absolute
+    if is_waiting(g){
+        if g.wait_from>std.u64.MAX-WAIT_MS{return .None}
+        let phase=g.wait_from+WAIT_MS
+        if phase<until{until=phase}
+    }
+    if until>std.u64.MAX/LOCAL_NS_PER_MS{return .None}
+    .Some(until*LOCAL_NS_PER_MS)
+}
+priv fn local_owner_clean(o:LocalH2Owner,session:[u8],stream:u32)->bool{
+    stream==1 && o.stream==stream && o.fixture_session==cp(session) &&
+    !o.poisoned && o.meter.claimed && o.meter.stop.is_none() && !o.meter.uncertain &&
+    o.meter.io.is_none() && o.meter.raw.is_none() && o.meter.flush_left==0 &&
+    o.meter.flush_raw.is_none() && !o.meter.app_flush_done &&
+    o.meter.cin==o.meter.rin && o.meter.cout==o.meter.rout
+}
+
+// Private fixture binding consumes the lower owner already opened on the
+// synthetic LOCAL H2 pair. No session ID, endpoint, start time, permission
+// Boolean, or handshake-authority argument is accepted from a caller.
+// second/final are merely bounded offline fixture choices.
+priv fn bind_local_h2_phase(move o:LocalH2Owner,second:bool,final_check:bool)->Option<GuardedLocalH2>
+    needs {std.sys.Net,std.sys.Poll,std.sys.Clock}{
+    let id=o.fixture_session.clone();let stream=o.stream
+    let now_ns=std.sys.Clock.now()
+    if std.tasks.scope_cancelled() || id.len()!=32 || !local_owner_clean(o,id,stream) || now_ns<o.meter.start ||
+        o.revision!=0 || o.meter.cin!=0 || o.meter.cout!=0 || o.raw_ticket.is_some() ||
+        o.prefix_len!=0 || o.remain!=0 || o.data_at!=o.data.len() || o.output.len()!=0 ||
+        http.H2Conn.queued_out(o.conn,stream)!=0{
+        h2_abort_fixture(move o);return .None
+    }
+    let .Some(g)=start_for_fixture(id,o.meter.start/LOCAL_NS_PER_MS,now_ns/LOCAL_NS_PER_MS,second,final_check) else{
+        h2_abort_fixture(move o);return .None
+    }
+    .Some(GuardedLocalH2{guard:move g,lower:.Some(move o),fixture_session:move id,stream:stream,closed:false})
+}
+
+// Sole cleanup route for this joined test owner. If guard was already Failed
+// its original exact error survives; otherwise interrupt clears pending state.
+// Lower abort consumes the private FD owner; repeating cleanup has no I/O.
+priv fn abort_local_h2_phase(mut p:GuardedLocalH2)
+    needs {std.sys.Net,std.sys.Poll,std.sys.Clock}{
+    interrupt(mut p.guard)
+    p.closed=true
+    let old=std.mem.replace<Option<LocalH2Owner>>(mut p.lower,.None)
+    let .Some(o)=old else{return}
+    h2_abort_fixture(move o)
+}
+priv fn local_phase_error(mut p:GuardedLocalH2,e:LocalPhaseError)->Result<(),LocalPhaseError>
+    needs {std.sys.Net,std.sys.Poll,std.sys.Clock}{
+    abort_local_h2_phase(mut p);.Err(e)
+}
+
+// One operation token generated ONLY inside existing private guard. Lower
+// owner receives the borrowed exact token (no caller raw wire or send_bool).
+// Lower's sealed witness exists only after full actual local H2 flush, and
+// guarded sent transition consumes the original one-use token afterwards.
+priv fn send_next_local_h2(mut p:GuardedLocalH2)->Result<(),LocalPhaseError>
+    needs {std.sys.Net,std.sys.Poll,std.sys.Clock}{
+    if p.closed || p.lower.is_none(){return .Err(.Closed)}
+    if local_phase_cancel_observed(mut p.guard,std.tasks.scope_cancelled()){return local_phase_error(mut p,.Cancelled)}
+    if p.guard.fixture_session!=p.fixture_session || p.stream!=1{return local_phase_error(mut p,.Scope)}
+    let .Ok(t)=issue_next(mut p.guard,local_phase_now_ms()) else{return local_phase_error(mut p,.Guard)}
+    let .Some(deadline)=local_phase_cutoff_ns(p.guard) else{return local_phase_error(mut p,.Clock)}
+    let old=std.mem.replace<Option<LocalH2Owner>>(mut p.lower,.None)
+    let .Some(o)=old else{return local_phase_error(mut p,.Closed)}
+    if !local_owner_clean(o,p.fixture_session,p.stream){
+        h2_abort_fixture(move o);return local_phase_error(mut p,.Scope)
+    }
+    let before_transport=o.meter.tout;let before_complete=o.meter.cout;let before_reserved=o.meter.rout
+    if local_phase_cancel_observed(mut p.guard,std.tasks.scope_cancelled()){
+        h2_abort_fixture(move o);return local_phase_error(mut p,.Cancelled)
+    }
+    let .Some(w)=h2_send_operation(mut o,t,deadline) else{
+        h2_abort_fixture(move o);return local_phase_error(mut p,.Transport)
+    }
+    // At least H2 frame header (9) plus identity gRPC frame prefix (5) plus
+    // exact operation payload must have actually flushed. Lower owner owns
+    // the actual per-syscall accounting and output-buffer emptiness proof.
+    if !local_owner_clean(o,p.fixture_session,p.stream) || w.fixture_session!=p.fixture_session ||
+        w.revision!=t.revision || o.revision!=t.revision || w.stream!=p.stream || w.wire!=t.wire ||
+        w.transport_delta<t.wire.len()+14 || o.meter.tout<before_transport || o.meter.cout<before_complete || o.meter.rout<before_reserved{
+        h2_abort_fixture(move o);return local_phase_error(mut p,.Scope)
+    }
+    if o.meter.tout-before_transport!=w.transport_delta || o.meter.cout-before_complete!=t.wire.len() ||
+        o.meter.rout-before_reserved!=t.wire.len(){
+        h2_abort_fixture(move o);return local_phase_error(mut p,.Scope)
+    }
+    // A new cancellation after physical flush cannot advance the phase; its
+    // actual socket byte counts remain in the consumed private owner.
+    if local_phase_cancel_observed(mut p.guard,std.tasks.scope_cancelled()){
+        h2_abort_fixture(move o);return local_phase_error(mut p,.Cancelled)
+    }
+    // Deadline checked again by exact old guard against actual post-flush time.
+    let done=record_sent(mut p.guard,move t,w.wire,local_phase_now_ms())
+    if !done.is_ok(){
+        h2_abort_fixture(move o);return local_phase_error(mut p,.Guard)
+    }
+    if local_phase_cancel_observed(mut p.guard,std.tasks.scope_cancelled()){
+        h2_abort_fixture(move o);return local_phase_error(mut p,.Cancelled)
+    }
+    p.lower=.Some(move o);.Ok(())
+}
+
+// No raw argument: one complete envelope receipt from lower owner only.
+// Guard must already expect receive and have no pending send. Clamp lower
+// reads to exact private phase cutoff; partial raw/H2/control cannot renew
+// guard proof inactivity. Check actual post-read time before phase advance.
+priv fn receive_next_local_h2(mut p:GuardedLocalH2)->Result<(),LocalPhaseError>
+    needs {std.sys.Net,std.sys.Poll,std.sys.Clock}{
+    if p.closed || p.lower.is_none(){return .Err(.Closed)}
+    if local_phase_cancel_observed(mut p.guard,std.tasks.scope_cancelled()){return local_phase_error(mut p,.Cancelled)}
+    if p.guard.fixture_session!=p.fixture_session || p.stream!=1{return local_phase_error(mut p,.Scope)}
+    if terminal(p.guard) || !is_waiting(p.guard) || p.guard.pending.is_some(){
+        return local_phase_error(mut p,.Guard)
+    }
+    let now=local_phase_now_ms()
+    if time_guard(mut p.guard,now).is_some(){return local_phase_error(mut p,.Clock)}
+    let .Some(deadline)=local_phase_cutoff_ns(p.guard) else{return local_phase_error(mut p,.Clock)}
+    let old=std.mem.replace<Option<LocalH2Owner>>(mut p.lower,.None)
+    let .Some(o)=old else{return local_phase_error(mut p,.Closed)}
+    if !local_owner_clean(o,p.fixture_session,p.stream){
+        h2_abort_fixture(move o);return local_phase_error(mut p,.Scope)
+    }
+    let before_complete=o.meter.cin;let before_reserved=o.meter.rin
+    if local_phase_cancel_observed(mut p.guard,std.tasks.scope_cancelled()){
+        h2_abort_fixture(move o);return local_phase_error(mut p,.Cancelled)
+    }
+    let .Some(r)=h2_read_operation(mut o,deadline) else{
+        h2_abort_fixture(move o);return local_phase_error(mut p,.Transport)
+    }
+    if !local_owner_clean(o,p.fixture_session,p.stream) || r.fixture_session!=p.fixture_session || r.stream!=p.stream ||
+        o.meter.cin<before_complete || o.meter.rin<before_reserved {
+        h2_abort_fixture(move o);return local_phase_error(mut p,.Scope)
+    }
+    if o.meter.cin-before_complete!=r.wire.len() || o.meter.rin-before_reserved!=r.wire.len(){
+        h2_abort_fixture(move o);return local_phase_error(mut p,.Scope)
+    }
+    if local_phase_cancel_observed(mut p.guard,std.tasks.scope_cancelled()){
+        h2_abort_fixture(move o);return local_phase_error(mut p,.Cancelled)
+    }
+    if !receive_wire(mut p.guard,r.wire,local_phase_now_ms()).is_ok(){
+        h2_abort_fixture(move o);return local_phase_error(mut p,.Guard)
+    }
+    if local_phase_cancel_observed(mut p.guard,std.tasks.scope_cancelled()){
+        h2_abort_fixture(move o);return local_phase_error(mut p,.Cancelled)
+    }
+    p.lower=.Some(move o);.Ok(())
+}
+
+// Test-only close boundary, still requires exact old Guard ReadyClose plus
+// structural proof Done; no test here fabricates a complete proof. A caller
+// cannot supply a close Bool or witness. Lower always consumes its socket
+// owner; only its own actual bounded close witness can precede fixture marker.
+// Never claims unseen remote suffix, original proof validation or authority.
+priv fn finish_local_h2_phase(mut p:GuardedLocalH2)->Option<GuardReview>
+    needs {std.sys.Net,std.sys.Poll,std.sys.Clock}{
+    if p.closed || p.lower.is_none(){return .None}
+    if local_phase_cancel_observed(mut p.guard,std.tasks.scope_cancelled()){
+        abort_local_h2_phase(mut p);return .None
+    }
+    if p.guard.stage!=.ReadyCloseWithFinal && p.guard.stage!=.ReadyCloseWithoutFinal{
+        abort_local_h2_phase(mut p);return .None
+    }
+    if p.guard.pending.is_some() || kaspa.captureproof.completed_counts(p.guard.proof).is_none(){
+        abort_local_h2_phase(mut p);return .None
+    }
+    if time_guard(mut p.guard,local_phase_now_ms()).is_some(){abort_local_h2_phase(mut p);return .None}
+    let .Some(deadline)=local_phase_cutoff_ns(p.guard) else{abort_local_h2_phase(mut p);return .None}
+    let old=std.mem.replace<Option<LocalH2Owner>>(mut p.lower,.None)
+    let .Some(o)=old else{abort_local_h2_phase(mut p);return .None}
+    if !local_owner_clean(o,p.fixture_session,p.stream){
+        h2_abort_fixture(move o);abort_local_h2_phase(mut p);return .None
+    }
+    if local_phase_cancel_observed(mut p.guard,std.tasks.scope_cancelled()){
+        h2_abort_fixture(move o);abort_local_h2_phase(mut p);return .None
+    }
+    let closed=h2_close_fixture(move o,deadline)
+    p.closed=true
+    let .Some(r)=closed else{interrupt(mut p.guard);return .None}
+    if r.fixture_session!=p.fixture_session || r.stream!=p.stream{interrupt(mut p.guard);return .None}
+    if local_phase_cancel_observed(mut p.guard,std.tasks.scope_cancelled()){return .None}
+    if !record_closed_for_fixture(mut p.guard,local_phase_now_ms()).is_ok(){return .None}
+    if local_phase_cancel_observed(mut p.guard,std.tasks.scope_cancelled()){return .None}
+    review(p.guard)
+}
+
+// Private local fixture counters for equality tests only, no raw FD, raw
+// payload, phase capability or authority accessor. Lower counts all socket
+// transport framing, and raw reservation/complete actual app bodies.
+priv fn local_phase_counts(p:GuardedLocalH2)->Option<LocalPhaseCounts>{
+    if p.closed{return .None}
+    if p.lower is .Some(o){
+        if !local_owner_clean(o,p.fixture_session,p.stream){return .None}
+        return .Some(LocalPhaseCounts{guard_sent:p.guard.sent,guard_received:p.guard.received,
+            guard_wire_bytes:p.guard.bytes,lower_transport_in:o.meter.tin,lower_transport_out:o.meter.tout,
+            lower_raw_in:o.meter.cin,lower_raw_out:o.meter.cout,
+            lower_reserved_in:o.meter.rin,lower_reserved_out:o.meter.rout})
+    }
+    .None
+}

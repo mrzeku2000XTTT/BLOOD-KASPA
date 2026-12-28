@@ -1,0 +1,199 @@
+// Source-only pending checks of the restricted exact original framing subset.
+// These are pure memory shapes: no socket, clock, transport permit or status.
+// Only identity envelopes, the guarded locator/header-ack operations and H2
+// control/request stream shapes from the disabled synthetic owner are exercised.
+namespace kaspa.captureguard
+
+priv fn projected_small_limits()->grpc.EnvelopeLimits {
+    grpc.EnvelopeLimits{max_recv_message_bytes:3,max_send_message_bytes:3}
+}
+
+test "projection pure exact identity locator and header acknowledgement frame bytes" {
+    // Independent protobuf key/length and gRPC flag + be-u32 length constants.
+    let loc=fixture_frame(53,[],0,0)
+    let ack=fixture_frame(42,[],0,0)
+    assert loc==[170u8,3u8,0u8]
+    assert ack==[210u8,2u8,0u8]
+    let first=grpc.frame_message(loc,.Identity,projected_small_limits())?
+    let second=grpc.frame_message(ack,.Identity,projected_small_limits())?
+    assert first==[0u8,0u8,0u8,0u8,3u8,170u8,3u8,0u8]
+    assert second==[0u8,0u8,0u8,0u8,3u8,210u8,2u8,0u8]
+    let d=grpc.Deframer.new(.Identity,projected_small_limits())
+    let output:Vec<Vec<u8>>=[]
+    grpc.Deframer.feed(mut d,first[0..3],mut output)?
+    assert output.len()==0 && grpc.Deframer.is_pending(d)
+    let continuation=std.bytes.Bytes.new()
+    continuation.push_bytes(first[3..first.len()])
+    continuation.push_bytes(second)
+    grpc.Deframer.feed(mut d,continuation.view_of(),mut output)?
+    assert output.len()==2
+    assert output[0]==loc && output[1]==ack
+    assert !grpc.Deframer.is_pending(d)
+    grpc.Deframer.finish(d)?
+}
+
+test "projection pure identity prefix cap flag and truncated finish refusal" {
+    let narrow=grpc.EnvelopeLimits{max_recv_message_bytes:2,max_send_message_bytes:2}
+    let loc=fixture_frame(53,[],0,0)
+    let sent=try{let _=grpc.frame_message(loc,.Identity,narrow)?;false}catch{e=>e.code is .ResourceExhausted}
+    assert sent
+    let recv=grpc.Deframer.new(.Identity,narrow)
+    let out:Vec<Vec<u8>>=[]
+    // Length 3 is one over this purely synthetic 2 byte test cap.
+    let oversized=try{grpc.Deframer.feed(mut recv,[0u8,0u8,0u8,0u8,3u8],mut out)?;false}catch{e=>e.code is .ResourceExhausted}
+    assert oversized && out.len()==0
+    let compressed=grpc.Deframer.new(.Identity,projected_small_limits())
+    let wrong_flag=try{grpc.Deframer.feed(mut compressed,[1u8,0u8,0u8,0u8,3u8],mut out)?;false}catch{e=>e.code is .Internal}
+    assert wrong_flag && out.len()==0
+    // Completion of a partial 5-byte prefix must fail, not emit a payload.
+    let partial=grpc.Deframer.new(.Identity,projected_small_limits())
+    grpc.Deframer.feed(mut partial,[0u8,0u8,0u8],mut out)?
+    let truncated=try{grpc.Deframer.finish(partial)?;false}catch{e=>e.code is .Internal}
+    assert truncated && out.len()==0
+}
+
+test "projection pure one-stream exact opening SETTINGS WINDOW_UPDATE and PING ACK bytes" {
+    let cfg=http.H2Config.streaming()
+    cfg.max_streams=1
+    let output=std.bytes.Bytes.new()
+    let c=http.H2Conn.open(.Client,cfg,mut output)
+    assert output.len()==70
+    assert std.bytes.eq(output.view_range(0,24),b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")
+    // Same original fixed wire settings; independent RFC frame encoding.
+    let settings_and_credit:Vec<u8>=[
+        0u8,0u8,24u8,4u8,0u8,0u8,0u8,0u8,0u8,
+        0u8,2u8,0u8,0u8,0u8,0u8,
+        0u8,3u8,0u8,0u8,0u8,0u8,
+        0u8,4u8,0u8,65u8,0u8,0u8,
+        0u8,6u8,0u8,1u8,0u8,0u8,
+        0u8,0u8,4u8,8u8,0u8,0u8,0u8,0u8,0u8,0u8,255u8,0u8,1u8]
+    assert std.bytes.eq(output.view_range(24,70),settings_and_credit)
+    output.clear()
+    let settings:Vec<u8>=[0u8,0u8,0u8,4u8,0u8,0u8,0u8,0u8,0u8]
+    let at:u64=0
+    assert http.H2Conn.receive_stream(mut c,settings,mut at,mut output)?.is_none()
+    assert at==9 && std.bytes.eq(output.view_of(),[0u8,0u8,0u8,4u8,1u8,0u8,0u8,0u8,0u8])
+    output.clear()
+    let ping:Vec<u8>=[0u8,0u8,8u8,6u8,0u8,0u8,0u8,0u8,0u8,1u8,2u8,3u8,4u8,5u8,6u8,7u8,8u8]
+    at=0
+    assert http.H2Conn.receive_stream(mut c,ping,mut at,mut output)?.is_none()
+    assert at==17 && http.H2Conn.frames_received(c)==2
+    assert std.bytes.eq(output.view_of(),[0u8,0u8,8u8,6u8,1u8,0u8,0u8,0u8,0u8,1u8,2u8,3u8,4u8,5u8,6u8,7u8,8u8])
+}
+
+test "projection pure guarded path HPACK one stream exact identity DATA and END_STREAM" {
+    // Authority is a pure fixed synthetic header string, not a connection.
+    let cfg=http.H2Config.streaming()
+    cfg.max_streams=1
+    let cout=std.bytes.Bytes.new()
+    let sout=std.bytes.Bytes.new()
+    let c=http.H2Conn.open(.Client,cfg,mut cout)
+    let s=http.H2Conn.open(.Server,cfg,mut sout)
+    let h=grpc.request_headers("/protowire.P2P/MessageStream","http","127.0.0.1:1",grpc.CallOptions.default().with_timeout_ms(900000),0)?
+    for i in 0..h.len(){
+        if std.bytes.eq(h[i].name,b"grpc-accept-encoding"){h[i].value=b"identity"}
+    }
+    let id=http.H2Conn.open_stream(mut c,move h,false,mut cout)?
+    assert id==1
+    let at:u64=0
+    let ev=http.H2Conn.receive_stream(mut s,cout.view_of(),mut at,mut sout)?
+    match move ev{
+        .Some(.Headers{stream,headers,end_stream})=>{
+            assert at==cout.len() && stream==1 && !end_stream
+            let head=grpc.parse_request_headers(move headers)?
+            assert head.path=="/protowire.P2P/MessageStream" && (head.encoding is .Identity)
+            assert (head.content_type is .GrpcProto) && !head.accepts_gzip && head.metadata.is_empty()
+        },
+        _=>{assert false;return},
+    }
+    cout.clear()
+    let loc=fixture_frame(53,[],0,0)
+    let msg=grpc.frame_message(loc,.Identity,projected_small_limits())?
+    http.H2Conn.send_data(mut c,1,msg,false,mut cout)?
+    assert http.H2Conn.queued_out(c,1)==0
+    assert std.bytes.eq(cout.view_of(),[0u8,0u8,8u8,0u8,0u8,0u8,0u8,0u8,1u8,0u8,0u8,0u8,0u8,3u8,170u8,3u8,0u8])
+    let later:u64=0
+    let data=http.H2Conn.receive_stream(mut s,cout.view_of(),mut later,mut sout)?
+    let .Some(.Data{stream,bytes,end_stream})=move data else{assert false;return}
+    assert later==17 && stream==1 && !end_stream && bytes==msg
+    let d=grpc.Deframer.new(.Identity,projected_small_limits())
+    let payloads:Vec<Vec<u8>>=[]
+    grpc.Deframer.feed(mut d,bytes,mut payloads)?
+    assert payloads.len()==1 && payloads[0]==loc
+    grpc.Deframer.finish(d)?
+    cout.clear()
+    http.H2Conn.send_data(mut c,1,[],true,mut cout)?
+    assert std.bytes.eq(cout.view_of(),[0u8,0u8,0u8,0u8,1u8,0u8,0u8,0u8,1u8])
+}
+
+test "projection pure fixed generated opening preflight refuses changed flags length order and extra controls" {
+    let cfg=http.H2Config.streaming()
+    cfg.max_streams=1
+    let out=std.bytes.Bytes.new()
+    let conn=http.H2Conn.open(.Client,cfg,mut out)
+    let h=grpc.request_headers("/protowire.P2P/MessageStream","http","127.0.0.1:1",grpc.CallOptions.default().with_timeout_ms(900000),0)?
+    for i in 0..h.len(){
+        if std.bytes.eq(h[i].name,b"grpc-accept-encoding"){h[i].value=b"identity"}
+    }
+    let stream=http.H2Conn.open_stream(mut conn,move h,false,mut out)?
+    assert stream==1
+    let exact=cp(out.view_of())
+    assert exact.len()>79 && exact[73]==1u8 && exact[74]==4u8
+    assert h2_client_controls(exact,true,1,false)
+    // The high-bit stream reserve, settings flag/size, WU order/value,
+    // premature END_STREAM, missing END_HEADERS, and initial CONT all refuse.
+    for i in 0..8 {
+        let bad=exact.clone()
+        if i==0{bad[28]=1u8}
+        else if i==1{bad[26]=18u8}
+        else if i==2{bad[69]=0u8}
+        else if i==3{bad[60]=6u8}
+        else if i==4{bad[74]=5u8}
+        else if i==5{bad[74]=0u8}
+        else if i==6{bad[73]=9u8}
+        else{bad[75]=128u8}
+        assert !h2_client_controls(bad,true,1,false)
+    }
+    let extra=std.bytes.Bytes.new()
+    extra.push_bytes(exact)
+    extra.push_bytes([0u8,0u8,0u8,4u8,1u8,0u8,0u8,0u8,0u8])
+    assert !h2_client_controls(extra.view_of(),true,1,false)
+    assert !h2_client_controls(exact[0..70],true,1,false)
+    assert !h2_client_controls(exact,true,3,false)
+    assert !h2_client_controls(exact,true,1,true)
+}
+
+test "projection pure steady exact ACK WU and sole empty close preflight malformed refusal" {
+    let settings:Vec<u8>=[0u8,0u8,0u8,4u8,1u8,0u8,0u8,0u8,0u8]
+    let ping:Vec<u8>=[0u8,0u8,8u8,6u8,1u8,0u8,0u8,0u8,0u8,1u8,2u8,3u8,4u8,5u8,6u8,7u8,8u8]
+    let window:Vec<u8>=[0u8,0u8,4u8,8u8,0u8,0u8,0u8,0u8,1u8,0u8,0u8,0u8,1u8]
+    let ending:Vec<u8>=[0u8,0u8,0u8,0u8,1u8,0u8,0u8,0u8,1u8]
+    let both=std.bytes.Bytes.new()
+    both.push_bytes(settings);both.push_bytes(ping);both.push_bytes(window)
+    assert h2_client_controls(both.view_of(),false,1,false)
+    assert h2_client_controls(ending,false,1,true)
+    assert !h2_client_controls(ending,false,1,false)
+    assert !h2_client_controls(both.view_of(),false,1,true)
+    let bad_settings=settings.clone();bad_settings[4]=0u8
+    assert !h2_client_controls(bad_settings,false,1,false)
+    let settings_body:Vec<u8>=[0u8,0u8,1u8,4u8,1u8,0u8,0u8,0u8,0u8,0u8]
+    assert !h2_client_controls(settings_body,false,1,false)
+    let bad_ping=ping.clone();bad_ping[4]=0u8
+    assert !h2_client_controls(bad_ping,false,1,false)
+    let short_ping=ping.clone();short_ping[2]=7u8
+    assert !h2_client_controls(short_ping[0..16],false,1,false)
+    for i in 0..4{
+        let bad=window.clone()
+        if i==0{bad[12]=0u8} // zero increment
+        else if i==1{bad[9]=128u8} // reserved value bit
+        else if i==2{bad[4]=1u8} // invalid flag
+        else{bad[8]=3u8} // wrong stream
+        assert !h2_client_controls(bad,false,1,false)
+    }
+    let connwindow=window.clone();connwindow[8]=0u8
+    assert h2_client_controls(connwindow,false,1,false)
+    let bad_close=ending.clone();bad_close[8]=3u8
+    assert !h2_client_controls(bad_close,false,1,true)
+    let extra=std.bytes.Bytes.new();extra.push_bytes(ending);extra.push_bytes(settings)
+    assert !h2_client_controls(extra.view_of(),false,1,true)
+}

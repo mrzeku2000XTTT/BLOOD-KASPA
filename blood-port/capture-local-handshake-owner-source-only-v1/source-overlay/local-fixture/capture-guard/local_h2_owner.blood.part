@@ -1,0 +1,629 @@
+// SOURCE-ONLY UNBUILT. LOCAL SYNTHETIC TEST OWNER ONLY. Same private namespace as
+// verified pure guard, no public constructor, no endpoint args, no live handshake,
+// no current capture/authority. Existing guard.main continues to return 3.
+namespace kaspa.captureguard
+priv const H2_FIXTURE_PATH:str="/protowire.P2P/MessageStream"
+priv const H2_FRAME_MAX:u64=16384
+priv const FIXTURE_LIMIT:u64=16777216
+priv const FIXTURE_IO_NS:u64=2000000000
+
+priv struct FixtureSocket { fd:std.os.Fd,poll:std.sys.Poller }
+// LegacyFixture route is only the prior local synthetic guard fixture, never
+// a handshake or public node; explicit Handshake blocks its operation paths.
+@derive(Copy,Eq) priv enum LocalH2ApplicationPhase{LegacyFixture,Handshake,Guarded}
+@derive(Copy,Eq) priv enum LocalH2RawRoute{Operation,Handshake}
+@derive(Copy,Eq) priv enum LocalH2HandshakeSend{Version,Verack,Ready}
+priv struct LocalH2Owner {
+    sock:FixtureSocket,conn:http.H2Conn,fixture_session:Vec<u8>,meter:CaptureMeter,
+    stream:u32=1,revision:u64=0,poisoned:bool=false,head:bool=false,application_phase:LocalH2ApplicationPhase=.LegacyFixture,
+    output:std.bytes.Bytes,decoder:grpc.Deframer,
+    data:Vec<u8>=[],data_at:u64=0,
+    prefix:[u8;5]=[0u8;5],prefix_len:u64=0,remain:u64=0,
+    raw_ticket:Option<MeterRawToken>=.None
+}
+priv struct H2FullFlush {
+    priv fixture_session:Vec<u8>,priv revision:u64,priv stream:u32,
+    priv wire:Vec<u8>,priv transport_delta:u64
+}
+priv struct H2EnvelopeReceipt {priv fixture_session:Vec<u8>,priv stream:u32,priv wire:Vec<u8>}
+priv struct LocalH2Closed {priv fixture_session:Vec<u8>,priv stream:u32}
+priv struct SyntheticH2Peer {
+    sock:FixtureSocket,conn:http.H2Conn,stream:u32=0,authority:str,head:bool=false,
+    preface:bool=false,output:std.bytes.Bytes,decoder:grpc.Deframer,
+    actual_in:u64=0,actual_out:u64=0,poisoned:bool=false,settings_acks:u64=0,ping_acks:u64=0,stream_updates:u64=0
+}
+priv fn h2_limits()->grpc.EnvelopeLimits {grpc.EnvelopeLimits{max_recv_message_bytes:METER_MESSAGE,max_send_message_bytes:METER_MESSAGE}}
+priv fn h2_config_fixture()->http.H2Config{
+    let c=http.H2Config.streaming();c.max_streams=1;c
+}
+priv fn h2_local_now()->u64 needs {std.sys.Clock}{std.sys.Clock.now()}
+priv fn h2_cutoff(m:CaptureMeter,asked:u64)->u64{let limit=m.start+METER_TOTAL_NS;if asked<limit{asked}else{limit}}
+priv fn h2_fixture_cutoff()->u64 needs {std.sys.Clock}{
+    let now=h2_local_now();if now>std.u64.MAX-FIXTURE_IO_NS{std.u64.MAX}else{now+FIXTURE_IO_NS}
+}
+priv fn h2_fixture_socket(move fd:std.os.Fd)->Option<FixtureSocket> needs {std.sys.Net,std.sys.Poll}{
+    let set_ok=try{std.sys.Net.set_nonblocking(fd,true)?;true}catch{_=>false}
+    if !set_ok{std.sys.Net.close_quiet(move fd);return .None}
+    let p:Option<std.sys.Poller>=try{.Some(std.sys.Poll.open()?)}catch{_=>.None}
+    let .Some(poll)=p else{std.sys.Net.close_quiet(move fd);return .None}
+    let ok=try{std.sys.Poll.register_fd(mut poll,fd.borrow(),std.sys.Token{raw:1},std.sys.Interest.of(.Readable))?;true}catch{_=>false}
+    if !ok{std.sys.Poll.close(mut poll)??();std.sys.Net.close_quiet(move fd);return .None}
+    .Some(FixtureSocket{fd:move fd,poll:move poll})
+}
+priv fn h2_close_socket(move s:FixtureSocket) needs {std.sys.Net,std.sys.Poll}{
+    let FixtureSocket{fd,poll}=move s
+    std.sys.Poll.close(mut poll)??();std.sys.Net.close_quiet(move fd)
+}
+priv fn h2_wait_fixture(mut s:FixtureSocket,interest:std.sys.Interest,stop:u64)->bool needs {std.sys.Poll,std.sys.Clock}{
+    let now=h2_local_now()
+    if now>=stop || std.tasks.scope_cancelled(){return false}
+    try{
+        std.sys.Poll.modify_fd(mut s.poll,s.fd.borrow(),std.sys.Token{raw:1},interest)?
+        let events:Vec<std.sys.PollEvent>=[]
+        let ready_now=h2_local_now()
+        if ready_now>=stop{return false}
+        let n=std.sys.Poll.wait(mut s.poll,mut events,.Some(stop-ready_now))?
+        n>0 && h2_local_now()<stop && !std.tasks.scope_cancelled()
+    }catch{_=>false}
+}
+priv fn h2_poison_owner(mut o:LocalH2Owner){
+    o.poisoned=true;meter_poison(mut o.meter,.BadToken)
+    o.output.clear();o.data=[];o.data_at=0
+}
+priv fn h2_gate_actual(mut o:LocalH2Owner,cutoff:u64)->bool needs {std.sys.Clock}{
+    let now=h2_local_now()
+    if std.tasks.scope_cancelled(){meter_poison(mut o.meter,.Cancelled);h2_poison_owner(mut o);return false}
+    if now>=h2_cutoff(o.meter,cutoff) || now<o.meter.last{
+        meter_poison(mut o.meter,.Clock);h2_poison_owner(mut o);return false
+    }
+    if !meter_tick(mut o.meter,now){h2_poison_owner(mut o);return false}
+    !o.poisoned
+}
+priv fn h2_abort_fixture(move o:LocalH2Owner) needs {std.sys.Net,std.sys.Poll,std.sys.Clock}{
+    let LocalH2Owner{sock,..}=move o;h2_close_socket(move sock)
+}
+priv fn h2_abort_peer_fixture(move p:SyntheticH2Peer) needs {std.sys.Net,std.sys.Poll,std.sys.Clock}{
+    let SyntheticH2Peer{sock,..}=move p;h2_close_socket(move sock)
+}
+// All actual client wire output is generated by H2Conn. One checked full buffer.
+// Every underlying SOCKET write is permitted immediately before syscall; actual
+// returned count is settled before cancellation/clock; never repeat full frame.
+priv fn h2_owner_flush_counted(mut o:LocalH2Owner,cutoff:u64)->bool
+    needs {std.sys.Net,std.sys.Poll,std.sys.Clock}{
+    let stop=h2_cutoff(o.meter,cutoff)
+    let total=o.output.len()
+    let at:u64=0
+    if total==0 || o.meter.flush_left!=total || o.poisoned{return false}
+    while at<total{
+        if !h2_wait_fixture(mut o.sock,std.sys.Interest.of(.Writable),stop){h2_poison_owner(mut o);return false}
+        let .Some(t)=meter_begin(mut o.meter,.Out,total-at,h2_local_now()) else{h2_poison_owner(mut o);return false}
+        let grant=t.key.max
+        let staging=std.bytes.Bytes.with_capacity(grant)
+        staging.push_bytes(o.output.view_range(at,at+grant))
+        // Poll readiness and reservation may precede staging/scheduling.
+        // Recheck actual monotonic guard cutoff and cancellation immediately
+        // before the socket syscall; never synthesize a WouldBlock on abandon.
+        let pre=h2_local_now();let cancelled=std.tasks.scope_cancelled()
+        if pre>=stop || pre<o.meter.last || cancelled{
+            let _=meter_abandon_before_syscall(mut o.meter,move t,pre,cancelled)
+            h2_poison_owner(mut o);return false
+        }
+        let result:MeterIoResult=try{let n=std.sys.Net.send_from(o.sock.fd,staging,0)?;.Positive(n)}
+            catch{e=>if e.kind is .WouldBlock{.WouldBlock}else{.UnknownError}}
+        let n=if result is .Positive(v){v}else{0}
+        let ok=meter_settle(mut o.meter,move t,move result,h2_local_now(),std.tasks.scope_cancelled())
+        if !ok || h2_local_now()>=stop{h2_poison_owner(mut o);return false}
+        at+=n // n==0 only confirmed WouldBlock; next iteration polls.
+    }
+    if o.meter.flush_left!=0{h2_poison_owner(mut o);return false}
+    o.output.clear();true
+}
+// Exact native residual receive cap, no probe read beyond it. H2 body is only
+// read after complete 9-byte frame prefix and bounded length.
+priv fn h2_owner_read_counted(mut o:LocalH2Owner,mut into:std.bytes.Bytes,want:u64,cutoff:u64)->bool
+    needs {std.sys.Net,std.sys.Poll,std.sys.Clock}{
+    let stop=h2_cutoff(o.meter,cutoff)
+    let start=into.len();let seen:u64=0
+    while seen<want{
+        if o.poisoned || meter_tr(o.meter)==.Some(0){h2_poison_owner(mut o);return false}
+        if !h2_wait_fixture(mut o.sock,std.sys.Interest.of(.Readable),stop){h2_poison_owner(mut o);return false}
+        let .Some(t)=meter_begin(mut o.meter,.In,want-seen,h2_local_now()) else{h2_poison_owner(mut o);return false}
+        // Poll readiness and reservation may precede staging/scheduling.
+        // Recheck actual monotonic guard cutoff and cancellation immediately
+        // before the socket syscall; never synthesize a WouldBlock on abandon.
+        let pre=h2_local_now();let cancelled=std.tasks.scope_cancelled()
+        if pre>=stop || pre<o.meter.last || cancelled{
+            let _=meter_abandon_before_syscall(mut o.meter,move t,pre,cancelled)
+            h2_poison_owner(mut o);return false
+        }
+        let result:MeterIoResult=try{
+            let n=std.sys.Net.recv_upto(o.sock.fd,mut into,t.key.max)?
+            if n==0{.Eof}else{.Positive(n)}
+        }catch{e=>if e.kind is .WouldBlock{.WouldBlock}else{.UnknownError}}
+        let n=if result is .Positive(v){v}else{0}
+        let ok=meter_settle(mut o.meter,move t,move result,h2_local_now(),std.tasks.scope_cancelled())
+        if !ok || h2_local_now()>=stop{h2_poison_owner(mut o);return false}
+        seen+=n
+        if into.len()!=start+seen{h2_poison_owner(mut o);return false}
+    }
+    true
+}
+priv fn h2_len(b:[u8],at:u64)->u64{
+    (b[at].to_u64()<<16)|(b[at+1].to_u64()<<8)|b[at+2].to_u64()
+}
+priv fn h2_sid(b:[u8],at:u64)->u32{
+    ((b[at+5].to_u32()<<24)|(b[at+6].to_u32()<<16)|(b[at+7].to_u32()<<8)|b[at+8].to_u32()) & 0x7fff_ffff
+}
+priv fn h2_client_controls(bytes:[u8],opening:bool,stream:u32,ending:bool)->bool{
+    // Strict output-shape witness for this fixed ONE-stream localhost fixture,
+    // not a generic H2 peer/parser. Original H2Conn owns HPACK and generation.
+    if stream!=1 || (opening && ending){return false}
+    if ending{
+        return std.bytes.eq(bytes,[0u8,0u8,0u8,0u8,1u8,0u8,0u8,0u8,1u8])
+    }
+    let at:u64=0
+    if opening{
+        // Exact current h2_config_fixture(): streaming, max_streams=1, fixed
+        // advertised stream/header-list/connection windows. No repeated or
+        // reordered control, ACK, or alternative config before HEADERS.
+        if bytes.len()<=70 || !std.bytes.eq(bytes[0..24],b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n") ||
+           !std.bytes.eq(bytes[24..70],[
+               0u8,0u8,24u8,4u8,0u8,0u8,0u8,0u8,0u8,
+               0u8,2u8,0u8,0u8,0u8,0u8,
+               0u8,3u8,0u8,0u8,0u8,0u8,
+               0u8,4u8,0u8,65u8,0u8,0u8,
+               0u8,6u8,0u8,1u8,0u8,0u8,
+               0u8,0u8,4u8,8u8,0u8,0u8,0u8,0u8,0u8,0u8,255u8,0u8,1u8]){return false}
+        at=70
+        let first=true
+        while at<bytes.len(){
+            if bytes.len()-at<9 || bytes[at+5]>=128u8{return false}
+            let n=h2_len(bytes,at);if n==0 || n>H2_FRAME_MAX || n>bytes.len()-at-9{return false}
+            let ty=bytes[at+3];let fl=bytes[at+4];let id=h2_sid(bytes,at)
+            if id!=stream || ty!=(if first{1u8}else{9u8}) || (fl!=0u8 && fl!=4u8){return false}
+            // Original h2_emit fills every non-final fragment to its frame cap.
+            if fl==0u8 && n!=H2_FRAME_MAX{return false}
+            at+=9+n;first=false
+            if fl==4u8{return at==bytes.len()}
+        }
+        return false // missing END_HEADERS
+    }
+    // Steady generated control frames only. No HEADERS, END_STREAM, reset,
+    // GOAWAY or application DATA through this path; each actual byte is still
+    // separately metered by the unchanged caller before its socket syscall.
+    while at<bytes.len(){
+        if bytes.len()-at<9 || bytes[at+5]>=128u8{return false}
+        let n=h2_len(bytes,at);if n>H2_FRAME_MAX || n>bytes.len()-at-9{return false}
+        let ty=bytes[at+3];let fl=bytes[at+4];let id=h2_sid(bytes,at)
+        if ty==4u8{
+            if id!=0 || fl!=1u8 || n!=0{return false}
+        }else if ty==6u8{
+            if id!=0 || fl!=1u8 || n!=8{return false}
+        }else if ty==8u8{
+            if (id!=0 && id!=stream) || fl!=0u8 || n!=4{return false}
+            if bytes[at+9]>=128u8 ||
+               (bytes[at+9]==0u8 && bytes[at+10]==0u8 && bytes[at+11]==0u8 && bytes[at+12]==0u8){return false}
+        }else{return false}
+        at+=9+n
+    }
+    at==bytes.len()
+}
+priv fn h2_control_counted(mut o:LocalH2Owner,opening:bool,ending:bool,cutoff:u64)->bool
+    needs {std.sys.Net,std.sys.Poll,std.sys.Clock}{
+    if o.output.len()==0{return !ending && !opening}
+    if !h2_client_controls(o.output.view_of(),opening,o.stream,ending) ||
+        !meter_control_flush(mut o.meter,o.output.len(),h2_local_now()){
+        h2_poison_owner(mut o);return false
+    }
+    h2_owner_flush_counted(mut o,cutoff)
+}
+// Verify actual generated DATA wire, exact sole stream and exact original gRPC
+// payload bytes, no unexpected control/data interleave or queued remainder.
+priv fn h2_app_bytes_equal(output:[u8],wire:[u8],stream:u32)->bool{
+    let at:u64=0;let payload_at:u64=0
+    while at<output.len(){
+        if output.len()-at<9{return false}
+        let n=h2_len(output,at)
+        if n==0 || n>H2_FRAME_MAX || n>output.len()-at-9 || n>wire.len()-payload_at ||
+           output[at+3]!=0 || output[at+4]!=0 || h2_sid(output,at)!=stream ||
+           !std.bytes.eq(output[at+9..at+9+n],wire[payload_at..payload_at+n]){return false}
+        at+=9+n;payload_at+=n
+    }
+    at==output.len() && payload_at==wire.len() && payload_at>0
+}
+// One exact private actual output implementation for the two fixed typed
+// owners below. It retains original single raw reservation and full H2
+// framing checks. No caller-visible generic/raw send is added.
+priv fn h2_send_owned_app(mut o:LocalH2Owner,route:LocalH2RawRoute,wire:[u8],cutoff_ns:u64)->Option<u64>
+    needs {std.sys.Net,std.sys.Poll,std.sys.Clock}{
+    if !h2_route_allowed(o,route) || o.poisoned || wire.len()==0 || wire.len()>(if route is .Handshake{kaspa.peerhandshake.MAX_WIRE}else{METER_MESSAGE}) || o.output.len()!=0 ||
+       http.H2Conn.queued_out(o.conn,o.stream)!=0 || o.raw_ticket.is_some() || o.prefix_len!=0 ||
+       o.remain!=0 || o.data_at!=o.data.len() || grpc.Deframer.is_pending(o.decoder){h2_poison_owner(mut o);return .None}
+    if !h2_gate_actual(mut o,cutoff_ns){return .None}
+    let before=o.meter.tout
+    let .Some(raw)=meter_reserve_raw(mut o.meter,.Out,wire.len(),h2_local_now()) else{h2_poison_owner(mut o);return .None}
+    let f:Option<Vec<u8>>=try{.Some(grpc.frame_message(wire,.Identity,h2_limits())?)}catch{_=>.None}
+    let .Some(frame)=f else{h2_poison_owner(mut o);return .None}
+    if http.H2Conn.send_credit(o.conn,o.stream)<frame.len().to_i64(){h2_poison_owner(mut o);return .None}
+    let ok=try{http.H2Conn.send_data(mut o.conn,o.stream,frame,false,mut o.output)?;true}catch{_=>false}
+    if !ok || http.H2Conn.queued_out(o.conn,o.stream)!=0 ||
+       !h2_app_bytes_equal(o.output.view_of(),frame,o.stream) ||
+       !meter_app_flush(mut o.meter,raw,o.output.len(),h2_local_now()) ||
+       !h2_owner_flush_counted(mut o,cutoff_ns){
+        h2_poison_owner(mut o);return .None
+    }
+    if !h2_gate_actual(mut o,cutoff_ns){return .None}
+    if !meter_complete_raw(mut o.meter,move raw,wire.len(),h2_local_now()) ||
+       !h2_gate_actual(mut o,cutoff_ns){h2_poison_owner(mut o);return .None}
+    .Some(o.meter.tout-before)
+}
+priv fn h2_send_operation(mut o:LocalH2Owner,t:NextWire,cutoff_ns:u64)->Option<H2FullFlush>
+    needs {std.sys.Net,std.sys.Poll,std.sys.Clock}{
+    if o.application_phase==.Handshake || o.poisoned || t.fixture_session!=o.fixture_session || o.revision==std.u64.MAX ||
+       t.revision!=o.revision+1 || o.output.len()!=0 || http.H2Conn.queued_out(o.conn,o.stream)!=0 ||
+       o.raw_ticket.is_some() || o.prefix_len!=0 || o.data_at!=o.data.len(){
+        h2_poison_owner(mut o);return .None
+    }
+    let .Some(delta)=h2_send_owned_app(mut o,.Operation,t.wire,cutoff_ns)else{return .None}
+    o.revision=t.revision
+    .Some(H2FullFlush{fixture_session:o.fixture_session.clone(),revision:t.revision,stream:o.stream,
+        wire:t.wire.clone(),transport_delta:delta})
+}
+priv fn local_h2_handshake_id()->Vec<u8>{Vec.filled(16,222u8)}
+priv fn local_h2_handshake_wire(kind:LocalH2HandshakeSend)->Option<Vec<u8>>{
+    if kind is .Verack{return .Some(kaspa.peerhandshake.encode_verack())}
+    if kind is .Ready{return .Some(kaspa.peerhandshake.encode_ready())}
+    kaspa.peerhandshake.encode_version(kaspa.peerhandshake.VersionInfo{
+        protocol_version:11,services:0,timestamp_bits:0,address:.None,peer_id:local_h2_handshake_id(),
+        user_agent:cp(b"/BloodOfflineCaptureFixture/"),disable_relay_tx:true,subnetwork_id:.None,network:kaspa.peerhandshake.tn10_name()})
+}
+// The future private handshake controller predicts legal next event first.
+// The lower accepts only fixed typed controls derived here, never raw wire.
+// No handshake may alter the independent operation revision.
+priv fn h2_send_handshake_control(mut o:LocalH2Owner,kind:LocalH2HandshakeSend,cutoff:u64)->Option<Vec<u8>>
+    needs {std.sys.Net,std.sys.Poll,std.sys.Clock}{
+    if o.application_phase!=.Handshake || o.revision!=0 || o.stream!=1{h2_poison_owner(mut o);return .None}
+    let .Some(wire)=local_h2_handshake_wire(kind)else{h2_poison_owner(mut o);return .None}
+    if wire.len()==0 || wire.len()>kaspa.peerhandshake.MAX_WIRE{h2_poison_owner(mut o);return .None}
+    let .Some(_)=h2_send_owned_app(mut o,.Handshake,wire,cutoff)else{return .None}
+    .Some(move wire)
+}
+// No-copy outer span scan: strict varints and one unique length-delimited
+// payload + uint32 routes in any order. Reject forbidden tags before cloning
+// nested content or handing raw bytes to operation Guard. Exact full existing
+// peerstream decoder still used independently by Guard.
+priv fn h2_varint(raw:[u8],at:u64)->Option<(u64,u64)>{
+    let p=at;let v:u64=0
+    for i in 0..10{
+        if p>=raw.len(){return .None};let b=raw[p].to_u64();p+=1
+        if i==9 && b>1{return .None}
+        if b<128{
+            if i!=0 && b==0{return .None}
+            return .Some((v|(b<<(7*i)),p))
+        };v=v|((b&127)<<(7*i))
+    }
+    .None
+}
+priv fn h2_allowed_operation_span(raw:[u8])->bool{
+    let at:u64=0;let tag:u64=0;let seen_req=false;let seen_resp=false
+    while at<raw.len(){
+        let .Some((key,p))=h2_varint(raw,at) else{return false};at=p
+        if key==808 || key==816{
+            let .Some((v,q))=h2_varint(raw,at) else{return false};at=q
+            if v>4294967295{return false}
+            if key==808{if seen_resp{return false};seen_resp=true}else{if seen_req{return false};seen_req=true}
+        }else{
+            if tag!=0 || key&7!=2{return false}
+            tag=key>>3
+            if tag!=54 && tag!=41 && tag!=43 && tag!=64 && tag!=65{return false}
+            let .Some((n,q))=h2_varint(raw,at) else{return false}
+            if n>raw.len()-q{return false};at=q+n
+        }
+    }
+    tag!=0
+}
+priv fn h2_owner_frame(mut o:LocalH2Owner,cutoff:u64)->Option<std.bytes.Bytes>
+    needs {std.sys.Net,std.sys.Poll,std.sys.Clock}{
+    let b=std.bytes.Bytes.with_capacity(H2_FRAME_MAX+9)
+    if !h2_owner_read_counted(mut o,mut b,9,cutoff){return .None}
+    let n=h2_len(b.view_of(),0)
+    if n>H2_FRAME_MAX || (n>0 && !h2_owner_read_counted(mut o,mut b,n,cutoff)){h2_poison_owner(mut o);return .None}
+    .Some(move b)
+}
+// Consume at most one complete gRPC message from exactly one buffered H2 DATA
+// event. Prefix bytes are fixed 5-byte storage; reserve RAW length before
+// original Deframer.feed on prefix/body. Retain at most one event suffix.
+priv fn h2_route_allowed(o:LocalH2Owner,route:LocalH2RawRoute)->bool{
+    if route is .Handshake{return o.application_phase==.Handshake && o.revision==0 && o.stream==1}
+    o.application_phase!=.Handshake
+}
+priv fn h2_take_raw_scoped(mut o:LocalH2Owner,route:LocalH2RawRoute,cutoff:u64)->Option<Vec<u8>> needs {std.sys.Clock}{
+    if !h2_route_allowed(o,route){h2_poison_owner(mut o);return .None}
+    let max=if route is .Handshake{kaspa.peerhandshake.MAX_WIRE}else{METER_MESSAGE}
+    let out:Vec<Vec<u8>>=[]
+    while o.data_at<o.data.len(){
+        if o.raw_ticket.is_none(){
+            while o.prefix_len<5 && o.data_at<o.data.len(){
+                o.prefix[o.prefix_len]=o.data[o.data_at];o.prefix_len+=1;o.data_at+=1
+            }
+            if o.prefix_len<5{return .None}
+            let n=(o.prefix[1].to_u64()<<24)|(o.prefix[2].to_u64()<<16)|(o.prefix[3].to_u64()<<8)|o.prefix[4].to_u64()
+            if o.prefix[0]!=0 || n==0 || n>max{h2_poison_owner(mut o);return .None}
+            if !h2_gate_actual(mut o,cutoff){return .None}
+            let now=h2_local_now()
+            let .Some(t)=meter_reserve_raw(mut o.meter,.In,n,now) else{h2_poison_owner(mut o);return .None}
+            o.raw_ticket=.Some(move t);o.remain=n
+            let ok=try{grpc.Deframer.feed(mut o.decoder,o.prefix,mut out)?;true}catch{_=>false}
+            if !ok || out.len()!=0{h2_poison_owner(mut o);return .None}
+        }
+        let avail=o.data.len()-o.data_at
+        let n=if avail<o.remain{avail}else{o.remain}
+        if n==0{return .None}
+        if !h2_gate_actual(mut o,cutoff){return .None}
+        let ok=try{grpc.Deframer.feed(mut o.decoder,o.data[o.data_at..o.data_at+n],mut out)?;true}catch{_=>false}
+        if !h2_gate_actual(mut o,cutoff){return .None}
+        if !ok{h2_poison_owner(mut o);return .None}
+        o.data_at+=n;o.remain-=n
+        if o.remain==0{
+            let old=std.mem.replace<Option<MeterRawToken>>(mut o.raw_ticket,.None)
+            let .Some(t)=old else{h2_poison_owner(mut o);return .None}
+            if out.len()!=1 || out[0].len()!=t.key.len || h2_local_now()>=cutoff || !meter_complete_raw(mut o.meter,move t,out[0].len(),h2_local_now()){
+                h2_poison_owner(mut o);return .None
+            }
+            o.prefix_len=0;o.prefix=[0u8;5]
+            let allowed=if route is .Handshake{kaspa.peerhandshake.decode_message(out[0]).is_some()}else{h2_allowed_operation_span(out[0])}
+            if !allowed || !h2_gate_actual(mut o,cutoff){h2_poison_owner(mut o);return .None}
+            return .Some(out[0].clone())
+        }
+        if out.len()!=0{h2_poison_owner(mut o);return .None}
+    }
+    .None
+}
+priv fn h2_read_scoped(mut o:LocalH2Owner,route:LocalH2RawRoute,cutoff_ns:u64)->Option<H2EnvelopeReceipt>
+    needs {std.sys.Net,std.sys.Poll,std.sys.Clock}{
+    if !h2_route_allowed(o,route){h2_poison_owner(mut o);return .None}
+    if o.poisoned || o.meter.io.is_some() || o.meter.flush_left!=0{return .None}
+    loop{
+        if !h2_gate_actual(mut o,cutoff_ns){return .None}
+        if o.data_at<o.data.len(){
+            let before=o.data_at
+            let raw=h2_take_raw_scoped(mut o,route,h2_cutoff(o.meter,cutoff_ns))
+            if !h2_gate_actual(mut o,cutoff_ns){return .None}
+            let consumed=o.data_at-before
+            let ok=try{http.H2Conn.release_stream_capacity(mut o.conn,o.stream,consumed,mut o.output)?;true}catch{_=>false}
+            if !ok || !h2_control_counted(mut o,false,false,cutoff_ns){h2_poison_owner(mut o);return .None}
+            if o.data_at==o.data.len(){o.data=[];o.data_at=0}
+            if !h2_gate_actual(mut o,cutoff_ns){return .None}
+            if raw is .Some(w){return .Some(H2EnvelopeReceipt{fixture_session:o.fixture_session.clone(),stream:o.stream,wire:move w})}
+        }
+        let .Some(frame)=h2_owner_frame(mut o,cutoff_ns) else{return .None}
+        let at:u64=0
+        let event:Option<Option<http.H2StreamEvent>>=try{
+            .Some(http.H2Conn.receive_stream(mut o.conn,frame.view_of(),mut at,mut o.output)?)
+        }catch{_=>.None}
+        let .Some(ev)=event else{h2_poison_owner(mut o);return .None}
+        if at!=frame.len(){h2_poison_owner(mut o);return .None}
+        match move ev{
+            .None=>{
+                if !h2_control_counted(mut o,false,false,cutoff_ns){return .None}
+            },
+            .Some(.Headers{stream,headers,end_stream})=>{
+                if stream!=o.stream || end_stream || o.head{h2_poison_owner(mut o);return .None}
+                let head:Option<grpc.ResponseHead>=try{.Some(grpc.parse_response_headers(move headers)?)}catch{_=>.None}
+                let .Some(h)=head else{h2_poison_owner(mut o);return .None}
+                if h.http_status!=200 || !h.content_type.is_grpc() || !(h.encoding is .Identity){h2_poison_owner(mut o);return .None}
+                o.head=true;if !h2_control_counted(mut o,false,false,cutoff_ns){return .None}
+            },
+            .Some(.Data{stream,bytes,end_stream})=>{
+                if stream!=o.stream || end_stream || !o.head || o.data.len()!=0 || bytes.len()==0{
+                    h2_poison_owner(mut o);return .None
+                }
+                // Don't flush any auto controls before bounded DATA validation;
+                // next loop consumes/prefix-checks one and flushes only on success.
+                o.data=move bytes;o.data_at=0
+            },
+            _=>{h2_poison_owner(mut o);return .None}
+        }
+    }
+}
+priv fn h2_read_operation(mut o:LocalH2Owner,cutoff_ns:u64)->Option<H2EnvelopeReceipt>
+    needs {std.sys.Net,std.sys.Poll,std.sys.Clock}{h2_read_scoped(mut o,.Operation,cutoff_ns)}
+priv fn h2_read_handshake(mut o:LocalH2Owner,cutoff_ns:u64)->Option<H2EnvelopeReceipt>
+    needs {std.sys.Net,std.sys.Poll,std.sys.Clock}{h2_read_scoped(mut o,.Handshake,cutoff_ns)}
+priv fn h2_close_fixture(move o:LocalH2Owner,cutoff_ns:u64)->Option<LocalH2Closed>
+    needs {std.sys.Net,std.sys.Poll,std.sys.Clock}{
+    let clean=o.application_phase!=.Handshake && h2_gate_actual(mut o,cutoff_ns) && o.raw_ticket.is_none() && o.prefix_len==0 && o.remain==0 && o.data_at==o.data.len() &&
+       !grpc.Deframer.is_pending(o.decoder) && o.meter.io.is_none() && o.meter.raw.is_none() &&
+       o.meter.flush_left==0 && o.output.len()==0 && http.H2Conn.queued_out(o.conn,o.stream)==0
+    let id=o.fixture_session.clone();let stream=o.stream
+    let ok=if clean{
+        let made=try{http.H2Conn.send_data(mut o.conn,o.stream,[],true,mut o.output)?;true}catch{_=>false}
+        made && h2_control_counted(mut o,false,true,cutoff_ns) && h2_gate_actual(mut o,cutoff_ns)
+    }else{false}
+    h2_abort_fixture(move o)
+    if ok{.Some(LocalH2Closed{fixture_session:move id,stream:stream})}else{.None}
+}
+// Independent fixture peer. No capture-owned FD is returned/accepted here.
+// This peer's test-only raw fragment sender is not reachable from LocalH2Owner.
+priv fn h2_peer_flush(mut p:SyntheticH2Peer,cutoff:u64)->bool needs {std.sys.Net,std.sys.Poll,std.sys.Clock}{
+    let at:u64=0;let total=p.output.len()
+    if total>FIXTURE_LIMIT-p.actual_out{return false}
+    while at<total{
+        if !h2_wait_fixture(mut p.sock,std.sys.Interest.of(.Writable),cutoff){return false}
+        let r:Option<u64>=try{.Some(std.sys.Net.send_from(p.sock.fd,p.output,at)?)}catch{e=>if e.kind is .WouldBlock{.None}else{return false}}
+        if r is .Some(n){
+            if n==0 || n>total-at{return false}
+            p.actual_out+=n;at+=n
+        }
+    }
+    p.output.clear();true
+}
+priv fn h2_peer_read_exact(mut p:SyntheticH2Peer,mut b:std.bytes.Bytes,n:u64,cutoff:u64)->bool
+    needs {std.sys.Net,std.sys.Poll,std.sys.Clock}{
+    if n>FIXTURE_LIMIT-p.actual_in{return false}
+    let at:u64=0
+    while at<n{
+        if !h2_wait_fixture(mut p.sock,std.sys.Interest.of(.Readable),cutoff){return false}
+        let r:Option<u64>=try{.Some(std.sys.Net.recv_upto(p.sock.fd,mut b,n-at)?)}catch{e=>if e.kind is .WouldBlock{.None}else{return false}}
+        if r is .Some(count){
+            if count==0 || count>n-at{return false}
+            p.actual_in+=count;at+=count
+        }
+    }
+    true
+}
+priv fn h2_peer_read_frame(mut p:SyntheticH2Peer,cutoff:u64)->Option<std.bytes.Bytes>
+    needs {std.sys.Net,std.sys.Poll,std.sys.Clock}{
+    let b=std.bytes.Bytes.with_capacity(H2_FRAME_MAX+9)
+    if !p.preface{
+        if !h2_peer_read_exact(mut p,mut b,24,cutoff) || !std.bytes.eq(b.view_of(),b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"){return .None}
+        p.preface=true;return .Some(move b)
+    }
+    if !h2_peer_read_exact(mut p,mut b,9,cutoff){return .None}
+    let n=h2_len(b.view_of(),0)
+    if n>H2_FRAME_MAX || (n>0 && !h2_peer_read_exact(mut p,mut b,n,cutoff)){return .None}
+    let ty=b.byte(3);let fl=b.byte(4);let sid=h2_sid(b.view_of(),0)
+    if ty==4 && fl==1 && sid==0 && n==0{p.settings_acks+=1}
+    if ty==6 && fl==1 && sid==0 && n==8 && std.bytes.eq(b.view_range(9,17),[1u8,2u8,3u8,4u8,5u8,6u8,7u8,8u8]){p.ping_acks+=1}
+    if ty==8 && sid==1 && n==4{p.stream_updates+=1}
+    .Some(move b)
+}
+priv fn h2_fixture_peer_receive(mut p:SyntheticH2Peer,cutoff_ns:u64)->Option<Vec<u8>>
+    needs {std.sys.Net,std.sys.Poll,std.sys.Clock}{
+    if p.poisoned{return .None}
+    if !h2_peer_flush(mut p,cutoff_ns){p.poisoned=true;return .None}
+    loop{
+        let .Some(f)=h2_peer_read_frame(mut p,cutoff_ns) else{p.poisoned=true;return .None}
+        let at:u64=0
+        let event:Option<Option<http.H2StreamEvent>>=try{
+            .Some(http.H2Conn.receive_stream(mut p.conn,f.view_of(),mut at,mut p.output)?)
+        }catch{_=>.None}
+        let .Some(e)=event else{p.poisoned=true;return .None}
+        if at!=f.len(){p.poisoned=true;return .None}
+        match move e{
+            .None=>(),
+            .Some(.Headers{stream,headers,end_stream})=>{
+                if p.head || stream!=1 || end_stream{p.poisoned=true;return .None}
+                // Independently ensure request authority/scheme exact local fixture.
+                let auth=false;let scheme=false
+                for h in headers{
+                    if std.bytes.eq(h.name,b":authority") && std.bytes.eq(h.value,p.authority){auth=true}
+                    if std.bytes.eq(h.name,b":scheme") && std.bytes.eq(h.value,b"http"){scheme=true}
+                }
+                let head:Option<grpc.RequestHead>=try{.Some(grpc.parse_request_headers(move headers)?)}catch{_=>.None}
+                let .Some(h)=head else{p.poisoned=true;return .None}
+                if !auth || !scheme || h.path!=H2_FIXTURE_PATH || !(h.encoding is .Identity) || h.accepts_gzip || !h.metadata.is_empty(){
+                    p.poisoned=true;return .None
+                }
+                p.head=true;p.stream=stream
+                let ok=try{http.H2Conn.send_headers(mut p.conn,stream,grpc.response_headers(.Identity,grpc.Metadata.new()),false,mut p.output)?;true}catch{_=>false}
+                if !ok{p.poisoned=true;return .None}
+            },
+            .Some(.Data{stream,bytes,end_stream})=>{
+                if !p.head || stream!=p.stream || end_stream{p.poisoned=true;return .None}
+                let out:Vec<Vec<u8>>=[]
+                let ok=try{
+                    grpc.Deframer.feed(mut p.decoder,bytes,mut out)?
+                    http.H2Conn.release_stream_capacity(mut p.conn,stream,bytes.len(),mut p.output)?
+                    true
+                }catch{_=>false}
+                if !ok || out.len()>1{p.poisoned=true;return .None}
+                if !h2_peer_flush(mut p,cutoff_ns){p.poisoned=true;return .None}
+                if out.len()==1{return .Some(out[0].clone())}
+            },
+            _=>{p.poisoned=true;return .None}
+        }
+        if !h2_peer_flush(mut p,cutoff_ns){p.poisoned=true;return .None}
+    }
+}
+priv fn h2_fixture_peer_send_fragment(mut p:SyntheticH2Peer,frame_bytes:[u8],cutoff_ns:u64)->bool
+    needs {std.sys.Net,std.sys.Poll,std.sys.Clock}{
+    if p.poisoned || !p.head || frame_bytes.len()==0 || frame_bytes.len()>H2_FRAME_MAX ||
+       p.output.len()!=0 || http.H2Conn.send_credit(p.conn,p.stream)<frame_bytes.len().to_i64(){return false}
+    let ok=try{http.H2Conn.send_data(mut p.conn,p.stream,frame_bytes,false,mut p.output)?;true}catch{_=>false}
+    if !ok || http.H2Conn.queued_out(p.conn,p.stream)!=0{p.poisoned=true;return false}
+    h2_peer_flush(mut p,cutoff_ns)
+}
+priv fn h2_fixture_peer_send(mut p:SyntheticH2Peer,body:[u8],cutoff_ns:u64)->bool
+    needs {std.sys.Net,std.sys.Poll,std.sys.Clock}{
+    let encoded:Option<Vec<u8>>=try{.Some(grpc.frame_message(body,.Identity,h2_limits())?)}catch{_=>.None}
+    let .Some(f)=encoded else{return false}
+    // Test-only small frames; explicit fragment helper covers split prefix
+    // and malformed/oversize declarations for negative scenarios.
+    h2_fixture_peer_send_fragment(mut p,f,cutoff_ns)
+}
+// Fixture-only direct transport PING from scripted peer; exact canonical
+// stream0/len8, original owner H2Conn handles echo, actual client output metered.
+// No arbitrary outgoing raw control method exported for LocalH2Owner.
+priv fn h2_fixture_peer_ping(mut p:SyntheticH2Peer,cutoff_ns:u64)->bool
+    needs {std.sys.Net,std.sys.Poll,std.sys.Clock}{
+    if p.poisoned || p.output.len()!=0{return false}
+    p.output.push_bytes([0u8,0u8,8u8,6u8,0u8,0u8,0u8,0u8,0u8,1u8,2u8,3u8,4u8,5u8,6u8,7u8,8u8])
+    h2_peer_flush(mut p,cutoff_ns)
+}
+// Drain already-sent client frames after clean close, through exact original
+// H2Conn, so independent peer octet counts include ACKs/WINDOW_UPDATE/END.
+// No remote bytes after close are promised checked or used for Guard review.
+priv fn h2_fixture_peer_observe_half_close(mut p:SyntheticH2Peer,cutoff_ns:u64)->bool
+    needs {std.sys.Net,std.sys.Poll,std.sys.Clock}{
+    if p.poisoned || !p.head{return false}
+    loop{
+        let .Some(f)=h2_peer_read_frame(mut p,cutoff_ns) else{return false}
+        let at:u64=0
+        let ev:Option<Option<http.H2StreamEvent>>=try{.Some(http.H2Conn.receive_stream(mut p.conn,f.view_of(),mut at,mut p.output)?)}catch{_=>.None}
+        let .Some(e)=ev else{return false}
+        if at!=f.len(){return false}
+        // Do NOT emit any automatic response after client deliberately closes.
+        p.output.clear()
+        if e is .Some(.Data{stream,bytes,end_stream}){
+            return stream==p.stream && bytes.len()==0 && end_stream && !grpc.Deframer.is_pending(p.decoder)
+        }
+        if e.is_some(){return false}
+    }
+}
+// Single constructor for test-only ephemeral localhost pair. It does not
+// accept an FD/address or live permit from the caller. No retry/fallback.
+priv fn h2_fixture_error()->std.sys.IoError{std.sys.IoError{kind:.Invalid,path:"local H2 fixture refused"}}
+priv fn h2_local_pair_fixture(id:[u8])->Result<(LocalH2Owner,SyntheticH2Peer),std.sys.IoError>
+    needs {std.sys.Net,std.sys.Poll,std.sys.Clock}{
+    if id.len()!=32{return .Err(h2_fixture_error())}
+    let epoch:u64=0;for i in 0..8{epoch=(epoch<<8)|id[i].to_u64()}
+    let .Some(m)=meter_fresh(epoch,h2_local_now()) else{return .Err(h2_fixture_error())}
+    let .Some(connect_cutoff)=meter_claim(mut m,h2_local_now()) else{return .Err(h2_fixture_error())}
+    let listener=try{std.sys.Net.listen(std.sys.SocketAddr.localhost(0),std.sys.ListenOptions{backlog:1,reuse_addr:false})?}
+    let .Ok(l)=listener else{return .Err(h2_fixture_error())}
+    defer std.sys.Net.close_quiet(move l)
+    let port=try{std.sys.Net.local_port(l)?}
+    let .Ok(port)=port else{return .Err(h2_fixture_error())}
+    let now=h2_local_now()
+    if port==0 || now>=connect_cutoff{return .Err(h2_fixture_error())}
+    let left=connect_cutoff-now
+    let a=try{std.sys.Net.connect(std.sys.SocketAddr.localhost(port),.Some(std.os.Timespec{sec:(left/1000000000).to_i64(),nsec:(left%1000000000).to_i64()}))?}
+    let .Ok(a)=a else{return .Err(h2_fixture_error())}
+    if h2_local_now()>=connect_cutoff{std.sys.Net.close_quiet(move a);return .Err(h2_fixture_error())}
+    let b=try{std.sys.Net.accept_nonblocking(l)?}
+    let .Ok(b)=b else{std.sys.Net.close_quiet(move a);return .Err(h2_fixture_error())}
+    let .Some(cs)=h2_fixture_socket(move a) else{std.sys.Net.close_quiet(move b);return .Err(h2_fixture_error())}
+    let .Some(ps)=h2_fixture_socket(move b) else{h2_close_socket(move cs);return .Err(h2_fixture_error())}
+    let out=std.bytes.Bytes.new()
+    let conn=http.H2Conn.open(.Client,h2_config_fixture(),mut out)
+    let pout=std.bytes.Bytes.new()
+    let pc=http.H2Conn.open(.Server,h2_config_fixture(),mut pout)
+    let authority="127.0.0.1:${port}"
+    let owner=LocalH2Owner{sock:move cs,conn:move conn,fixture_session:cp(id),meter:move m,output:move out,
+        decoder:grpc.Deframer.new(.Identity,h2_limits())}
+    let peer=SyntheticH2Peer{sock:move ps,conn:move pc,authority:authority.clone(),output:move pout,
+        decoder:grpc.Deframer.new(.Identity,h2_limits())}
+    let headers:Option<Vec<http.H2Field>>=try{
+        .Some(grpc.request_headers(H2_FIXTURE_PATH,"http",authority,grpc.CallOptions.default().with_timeout_ms(900000),0)?)
+    }catch{_=>.None}
+    let .Some(h)=headers else{h2_abort_fixture(move owner);h2_abort_peer_fixture(move peer);return .Err(h2_fixture_error())}
+    for i in 0..h.len(){
+        if std.bytes.eq(h[i].name,b"grpc-accept-encoding"){h[i].value=b"identity"}
+    }
+    let stream:Option<u32>=try{.Some(http.H2Conn.open_stream(mut owner.conn,move h,false,mut owner.output)?)}catch{_=>.None}
+    if stream!=.Some(1) || !h2_control_counted(mut owner,true,false,h2_fixture_cutoff()){
+        h2_abort_fixture(move owner);h2_abort_peer_fixture(move peer);return .Err(h2_fixture_error())
+    }
+    .Ok((move owner,move peer))
+}

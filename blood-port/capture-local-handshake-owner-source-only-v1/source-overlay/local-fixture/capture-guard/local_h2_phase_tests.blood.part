@@ -1,0 +1,191 @@
+// Source-only UNRUN tests of actual local H2 socket pair + verified pure guard.
+// All local effects are test-root only, inside future isolated localhost
+// native harness. Synthetic locator/range grouping and partial proof end are
+// not actual Kaspa peer history or current proof. No full proof is constructed.
+namespace kaspa.captureguard
+
+priv fn local_peer_cutoff(p:GuardedLocalH2)->Option<u64> needs {std.sys.Clock}{
+    let .Some(phase)=local_phase_cutoff_ns(p.guard) else{return .None}
+    let local=h2_fixture_cutoff()
+    .Some(if local<phase{local}else{phase})
+}
+// The scripted peer's expected application bytes are a separate oracle. The
+// client cannot select outgoing wire, and the peer actually receives it via
+// the original H2+identity gRPC framing path on localhost.
+priv fn local_expect_request(mut p:GuardedLocalH2,mut peer:SyntheticH2Peer,expected:[u8])->bool
+    needs {std.sys.Net,std.sys.Poll,std.sys.Clock}{
+    if !send_next_local_h2(mut p).is_ok(){return false}
+    let .Some(cutoff)=local_peer_cutoff(p) else{return false}
+    let .Some(actual)=h2_fixture_peer_receive(mut peer,cutoff) else{return false}
+    actual==cp(expected)
+}
+priv fn local_fixture_response(mut p:GuardedLocalH2,mut peer:SyntheticH2Peer,body:[u8])->bool
+    needs {std.sys.Net,std.sys.Poll,std.sys.Clock}{
+    let .Some(cutoff)=local_peer_cutoff(p) else{return false}
+    if !h2_fixture_peer_send(mut peer,body,cutoff){return false}
+    receive_next_local_h2(mut p).is_ok()
+}
+priv fn local_counts_exact(p:GuardedLocalH2,peer:SyntheticH2Peer,sent:u64,received:u64)->bool{
+    let .Some(c)=local_phase_counts(p) else{return false}
+    c.guard_sent==sent && c.guard_received==received &&
+    c.lower_raw_in==c.lower_reserved_in && c.lower_raw_out==c.lower_reserved_out &&
+    c.lower_raw_in+c.lower_raw_out==c.guard_wire_bytes &&
+    c.lower_transport_in>=c.lower_raw_in && c.lower_transport_out>=c.lower_raw_out &&
+    c.lower_transport_in<=peer.actual_out && c.lower_transport_out>=peer.actual_in
+}
+// Peer may have unread client control ACKs or already sent peer controls
+// client hasn't drained; no false equality of incomplete wire prefixes.
+
+priv fn local_two_ranges_then_incomplete_proof(mut p:GuardedLocalH2,mut peer:SyntheticH2Peer)->bool
+    needs {std.sys.Net,std.sys.Poll,std.sys.Clock}{
+    let .Some(l)=decode_locator(fixture_locator_payload()) else{return false}
+    if !local_expect_request(mut p,mut peer,fixture_frame(53,[],0,0)){return false}
+    if !local_fixture_response(mut p,mut peer,fixture_frame(54,fixture_locator_payload(),0,0)){return false}
+    if !local_expect_request(mut p,mut peer,fixture_frame(45,pair(l[1],l[0]),0,0)){return false}
+    if !local_fixture_response(mut p,mut peer,fixture_frame(41,first_range_body(),0,0)){return false}
+    if !local_expect_request(mut p,mut peer,fixture_frame(42,[],0,0)){return false}
+    if !local_fixture_response(mut p,mut peer,fixture_frame(43,[],0,0)){return false}
+    if !local_expect_request(mut p,mut peer,fixture_frame(45,pair(l[2],l[1]),0,0)){return false}
+    if !local_fixture_response(mut p,mut peer,fixture_frame(41,second_range_body(),0,0)){return false}
+    if !local_expect_request(mut p,mut peer,fixture_frame(42,[],0,0)){return false}
+    if !local_fixture_response(mut p,mut peer,fixture_frame(43,[],0,0)){return false}
+    if !local_expect_request(mut p,mut peer,fixture_frame(48,[],71,0)){return false}
+    if p.guard.stage!=.ProofRead || p.guard.ranges_done!=2 || p.guard.range_headers.len()!=3 ||
+        p.guard.high_work.len()!=24 || review(p.guard).is_some() || !local_counts_exact(p,peer,6,5){return false}
+    // Deliberately incomplete proof: real local transport delivers explicit
+    // END at route71 with no levels. Exact old proof core must refuse; no
+    // fake complete proof, no close witness that could make a review.
+    let .Some(cutoff)=local_peer_cutoff(p) else{return false}
+    if !h2_fixture_peer_send(mut peer,fixture_frame(65,[],0,71),cutoff){return false}
+    let r=receive_next_local_h2(mut p)
+    r is .Err(.Guard) && p.guard.stage==.Failed && p.guard.error==.Some(.Proof) &&
+        p.closed && p.lower.is_none() && review(p.guard).is_none()
+}
+priv fn run_local_two_ranges()->bool needs {std.sys.Net,std.sys.Poll,std.sys.Clock}{
+    let .Ok(pair)=h2_local_pair_fixture(fixture_id(31)) else{return false}
+    let (owner,peer)=move pair
+    let .Some(p)=bind_local_h2_phase(move owner,true,true) else{h2_abort_peer_fixture(move peer);return false}
+    let ok=local_two_ranges_then_incomplete_proof(mut p,mut peer)
+    // Joined owner abort on every early return; if already closed it's no-op.
+    abort_local_h2_phase(mut p);h2_abort_peer_fixture(move peer)
+    ok
+}
+
+priv fn local_split_prefix_ping_then_locator(mut p:GuardedLocalH2,mut peer:SyntheticH2Peer)->bool
+    needs {std.sys.Net,std.sys.Poll,std.sys.Clock}{
+    if !local_expect_request(mut p,mut peer,fixture_frame(53,[],0,0)){return false}
+    let raw=fixture_frame(54,fixture_locator_payload(),0,0)
+    let f:Option<Vec<u8>>=try{.Some(grpc.frame_message(raw,.Identity,h2_limits())?)}catch{_=>.None}
+    let .Some(frame)=f else{return false}
+    if frame.len()<6{return false}
+    let .Some(cutoff)=local_peer_cutoff(p) else{return false}
+    // Actual two H2 DATA frames, three-byte partial identity prefix followed
+    // by rest; actual intervening HTTP/2 PING is transport-only, not proof
+    // wait renewal or an extra application response.
+    if !h2_fixture_peer_send_fragment(mut peer,frame[0..3],cutoff){return false}
+    if !h2_fixture_peer_ping(mut peer,cutoff){return false}
+    if !h2_fixture_peer_send_fragment(mut peer,frame[3..frame.len()],cutoff){return false}
+    if !receive_next_local_h2(mut p).is_ok(){return false}
+    let .Some(c)=local_phase_counts(p) else{return false}
+    if p.guard.stage!=.RangeSend || c.guard_sent!=1 || c.guard_received!=1 ||
+        !local_counts_exact(p,peer,1,1) || c.lower_raw_in!=raw.len() ||
+        c.lower_transport_in!=peer.actual_out || review(p.guard).is_some(){return false}
+    let r=finish_local_h2_phase(mut p)
+    r.is_none() && p.guard.stage==.Failed && p.closed && p.lower.is_none()
+}
+priv fn run_local_split_prefix()->bool needs {std.sys.Net,std.sys.Poll,std.sys.Clock}{
+    let .Ok(pair)=h2_local_pair_fixture(fixture_id(32)) else{return false}
+    let (owner,peer)=move pair
+    let .Some(p)=bind_local_h2_phase(move owner,false,false) else{h2_abort_peer_fixture(move peer);return false}
+    let ok=local_split_prefix_ping_then_locator(mut p,mut peer)
+    abort_local_h2_phase(mut p);h2_abort_peer_fixture(move peer)
+    ok
+}
+
+priv fn local_wrong_route(mut p:GuardedLocalH2,mut peer:SyntheticH2Peer)->bool
+    needs {std.sys.Net,std.sys.Poll,std.sys.Clock}{
+    if !local_expect_request(mut p,mut peer,fixture_frame(53,[],0,0)){return false}
+    let .Some(cutoff)=local_peer_cutoff(p) else{return false}
+    // Allowed transport tag, but wrong operation response ID. No generic
+    // lower raw caller may advance local guard simply because H2 decoded it.
+    if !h2_fixture_peer_send(mut peer,fixture_frame(54,fixture_locator_payload(),0,1),cutoff){return false}
+    let r=receive_next_local_h2(mut p)
+    r is .Err(.Guard) && p.guard.error==.Some(.Route) && p.guard.stage==.Failed &&
+        p.closed && p.lower.is_none() && review(p.guard).is_none()
+}
+priv fn run_local_wrong_route()->bool needs {std.sys.Net,std.sys.Poll,std.sys.Clock}{
+    let .Ok(pair)=h2_local_pair_fixture(fixture_id(33)) else{return false}
+    let (owner,peer)=move pair
+    let .Some(p)=bind_local_h2_phase(move owner,false,false) else{h2_abort_peer_fixture(move peer);return false}
+    let ok=local_wrong_route(mut p,mut peer)
+    abort_local_h2_phase(mut p);h2_abort_peer_fixture(move peer)
+    ok
+}
+priv fn local_second_request_refused(mut p:GuardedLocalH2,mut peer:SyntheticH2Peer)->bool
+    needs {std.sys.Net,std.sys.Poll,std.sys.Clock}{
+    if !local_expect_request(mut p,mut peer,fixture_frame(53,[],0,0)){return false}
+    let r=send_next_local_h2(mut p)
+    if !(r is .Err(.Guard)) || p.guard.sent!=1 || p.guard.error!=.Some(.Order) ||
+        !p.closed || p.lower.is_some(){return false}
+    // Peer saw exactly the first app message; there must be no second
+    // complete app request before actual owner hard-close. This is bounded
+    // local peer parser observation, not a claim about a remote peer.
+    h2_fixture_peer_receive(mut peer,h2_fixture_cutoff()).is_none() && review(p.guard).is_none()
+}
+priv fn run_local_second_request()->bool needs {std.sys.Net,std.sys.Poll,std.sys.Clock}{
+    let .Ok(pair)=h2_local_pair_fixture(fixture_id(34)) else{return false}
+    let (owner,peer)=move pair
+    let .Some(p)=bind_local_h2_phase(move owner,false,false) else{h2_abort_peer_fixture(move peer);return false}
+    let ok=local_second_request_refused(mut p,mut peer)
+    abort_local_h2_phase(mut p);h2_abort_peer_fixture(move peer)
+    ok
+}
+
+priv fn run_local_truncated_peer_close()->bool needs {std.sys.Net,std.sys.Poll,std.sys.Clock}{
+    let .Ok(pair)=h2_local_pair_fixture(fixture_id(36)) else{return false}
+    let (owner,peer)=move pair
+    let .Some(p)=bind_local_h2_phase(move owner,false,false) else{h2_abort_peer_fixture(move peer);return false}
+    if !local_expect_request(mut p,mut peer,fixture_frame(53,[],0,0)){
+        abort_local_h2_phase(mut p);h2_abort_peer_fixture(move peer);return false
+    }
+    let .Some(cutoff)=local_peer_cutoff(p) else{
+        abort_local_h2_phase(mut p);h2_abort_peer_fixture(move peer);return false
+    }
+    // A native local peer emits only three prefix bytes, then actually closes.
+    // No complete app body, no phase transition or returned envelope.
+    if !h2_fixture_peer_send_fragment(mut peer,[0u8,0u8,0u8],cutoff){
+        abort_local_h2_phase(mut p);h2_abort_peer_fixture(move peer);return false
+    }
+    h2_abort_peer_fixture(move peer)
+    let r=receive_next_local_h2(mut p)
+    let ok=r is .Err(.Transport) && p.guard.stage==.Failed &&
+        p.guard.sent==1 && p.guard.received==0 && p.closed && p.lower.is_none() &&
+        review(p.guard).is_none()
+    abort_local_h2_phase(mut p);ok
+}
+
+test "pure phase cutoff private actual-IO glue uses earlier exact guard waits and overflow refusal"{
+    let .Some(g)=start_for_fixture(fixture_id(35),100,100,false,false) else{assert false;return}
+    assert local_phase_cutoff_ns(g)==.Some((100+ABSOLUTE_MS)*LOCAL_NS_PER_MS)
+    g.stage=.InitialLocatorRead;g.wait_from=200
+    assert local_phase_cutoff_ns(g)==.Some((200+WAIT_MS)*LOCAL_NS_PER_MS)
+    g.wait_from=ABSOLUTE_MS
+    assert local_phase_cutoff_ns(g)==.Some((100+ABSOLUTE_MS)*LOCAL_NS_PER_MS)
+    g.wait_from=std.u64.MAX
+    assert local_phase_cutoff_ns(g).is_none()
+}
+test "native local H2 exact two narrow public header fixture ranges and incomplete proof END refusal"{
+    provide{std.sys.Net.Live,std.sys.Poll.Live,std.sys.Clock.Live}{assert run_local_two_ranges()}
+}
+test "native local H2 split gRPC identity prefix with intervening transport ping yields one locator then early close refusal"{
+    provide{std.sys.Net.Live,std.sys.Poll.Live,std.sys.Clock.Live}{assert run_local_split_prefix()}
+}
+test "native local H2 allowed tag wrong operation response route refuses"{
+    provide{std.sys.Net.Live,std.sys.Poll.Live,std.sys.Clock.Live}{assert run_local_wrong_route()}
+}
+test "native local H2 second request before first response never emits second operation"{
+    provide{std.sys.Net.Live,std.sys.Poll.Live,std.sys.Clock.Live}{assert run_local_second_request()}
+}
+test "native local H2 truncated identity prefix then actual peer close never records a complete envelope"{
+    provide{std.sys.Net.Live,std.sys.Poll.Live,std.sys.Clock.Live}{assert run_local_truncated_peer_close()}
+}

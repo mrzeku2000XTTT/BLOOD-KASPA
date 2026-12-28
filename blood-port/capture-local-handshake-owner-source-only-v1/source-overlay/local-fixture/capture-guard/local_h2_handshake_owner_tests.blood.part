@@ -1,0 +1,146 @@
+// Proposed actual LOCAL synthetic pair groups, ALL UNRUN. No public peer,
+// original proof, chain owner, clock injection or runtime readiness claim.
+namespace kaspa.captureguard
+priv fn local_handshake_test_version(protocol:u32)->Option<Vec<u8>>{
+    kaspa.peerhandshake.encode_version(kaspa.peerhandshake.VersionInfo{protocol_version:protocol,services:0,timestamp_bits:0,address:.None,
+        peer_id:Vec.filled(16,223u8),user_agent:cp(b"/BloodOfflineFixturePeer/"),disable_relay_tx:true,subnetwork_id:.None,network:kaspa.peerhandshake.tn10_name()})
+}
+priv fn local_handshake_expect_control(mut o:LocalHandshakeOwner,mut peer:SyntheticH2Peer,kind:LocalH2HandshakeSend)->bool
+    needs {std.sys.Net,std.sys.Poll,std.sys.Clock}{
+    let .Some(expected)=local_h2_handshake_wire(kind)else{return false}
+    if !send_local_handshake(mut o,kind){return false}
+    let .Some(w)=h2_fixture_peer_receive(mut peer,h2_fixture_cutoff())else{return false}
+    w==expected
+}
+priv fn local_handshake_peer_control(mut o:LocalHandshakeOwner,mut peer:SyntheticH2Peer,raw:[u8])->bool
+    needs {std.sys.Net,std.sys.Poll,std.sys.Clock}{
+    h2_fixture_peer_send(mut peer,raw,h2_fixture_cutoff()) && receive_local_handshake(mut o)
+}
+priv fn local_handshake_four(mut o:LocalHandshakeOwner,mut peer:SyntheticH2Peer,protocol:u32,crossed:bool)->bool
+    needs {std.sys.Net,std.sys.Poll,std.sys.Clock}{
+    let .Some(ver)=local_handshake_test_version(protocol)else{return false}
+    let ack=kaspa.peerhandshake.encode_verack()
+    if !local_handshake_expect_control(mut o,mut peer,.Version){return false}
+    if crossed{
+        if !local_handshake_peer_control(mut o,mut peer,ack) || !local_handshake_peer_control(mut o,mut peer,ver){return false}
+        return local_handshake_expect_control(mut o,mut peer,.Verack)
+    }
+    if !local_handshake_peer_control(mut o,mut peer,ver) || !local_handshake_expect_control(mut o,mut peer,.Verack){return false}
+    local_handshake_peer_control(mut o,mut peer,ack)
+}
+priv fn local_handshake_six(mut o:LocalHandshakeOwner,mut peer:SyntheticH2Peer,crossed:bool)->bool
+    needs {std.sys.Net,std.sys.Poll,std.sys.Clock}{
+    if !local_handshake_four(mut o,mut peer,11,crossed){return false}
+    let r=kaspa.peerhandshake.encode_ready()
+    if crossed{return local_handshake_peer_control(mut o,mut peer,r) && local_handshake_expect_control(mut o,mut peer,.Ready)}
+    local_handshake_expect_control(mut o,mut peer,.Ready) && local_handshake_peer_control(mut o,mut peer,r)
+}
+priv fn local_handshake_snapshot(p:LocalHandshakeOwner)->Option<LocalHandshakePin>{
+    if p.lower is .Some(o){return .Some(local_handshake_pin(o))};.None
+}
+priv fn local_handshake_then_locator(crossed:bool)->bool needs {std.sys.Net,std.sys.Poll,std.sys.Clock}{
+    let .Ok((lo,peer))=h2_local_pair_fixture(fixture_id(41))else{return false}
+    let start=lo.meter.start
+    let .Some(h)=open_local_handshake_owner(move lo)else{h2_abort_peer_fixture(move peer);return false}
+    if !local_handshake_six(mut h,mut peer,crossed){abort_local_handshake_owner(mut h);h2_abort_peer_fixture(move peer);return false}
+    let .Some(before)=local_handshake_snapshot(h)else{abort_local_handshake_owner(mut h);h2_abort_peer_fixture(move peer);return false}
+    let .Some(outver)=local_h2_handshake_wire(.Version)else{abort_local_handshake_owner(mut h);h2_abort_peer_fixture(move peer);return false}
+    let .Some(inver)=local_handshake_test_version(11)else{abort_local_handshake_owner(mut h);h2_abort_peer_fixture(move peer);return false}
+    if before.cin!=inver.len()+6 || before.cout!=outver.len()+6 || before.rin!=before.cin || before.rout!=before.cout{
+        abort_local_handshake_owner(mut h);h2_abort_peer_fixture(move peer);return false
+    }
+    let .Some(p)=finish_local_handshake_owner(move h,false,false)else{h2_abort_peer_fixture(move peer);return false}
+    let ok=local_handshake_postbind(mut p,mut peer,before,start)
+    abort_local_h2_phase(mut p);h2_abort_peer_fixture(move peer);ok
+}
+priv fn local_handshake_postbind(mut p:GuardedLocalH2,mut peer:SyntheticH2Peer,before:LocalHandshakePin,start:u64)->bool
+    needs {std.sys.Net,std.sys.Poll,std.sys.Clock}{
+    let .Some(base)=local_phase_counts(p)else{return false}
+    if p.guard.start_ms!=start/LOCAL_NS_PER_MS || p.guard.bytes!=0 || base.lower_raw_in!=before.cin || base.lower_raw_out!=before.cout ||
+       base.lower_transport_in!=before.tin || base.lower_transport_out!=before.tout{return false}
+    let request=fixture_frame(53,[],0,0)
+    if !local_expect_request(mut p,mut peer,request){return false}
+    let .Some(after)=local_phase_counts(p)else{return false}
+    p.guard.stage==.InitialLocatorRead && p.guard.sent==1 && p.guard.received==0 && p.guard.bytes==request.len() &&
+    after.lower_raw_out==base.lower_raw_out+request.len() && after.lower_reserved_out==base.lower_reserved_out+request.len() &&
+    after.lower_raw_in==base.lower_raw_in && after.lower_transport_out>=base.lower_transport_out+request.len()+14 && review(p.guard).is_none()
+}
+test "local metered handshake six real fixture controls to same-owner first locator, standard and crossed"{
+    provide{std.sys.Net.Live,std.sys.Poll.Live,std.sys.Clock.Live}{assert local_handshake_then_locator(false);assert local_handshake_then_locator(true)}
+}
+// Observe lower directly only in private negative tests, never mint an
+// actual receipt or pass a caller bool to the joined owner. Prefix framing
+// denial must precede any raw charge (transport already physically counted).
+priv fn local_handshake_lower_negative(mode:u8)->bool needs {std.sys.Net,std.sys.Poll,std.sys.Clock}{
+    let .Ok((lo,peer))=h2_local_pair_fixture(fixture_id(42))else{return false}
+    let .Some(h)=open_local_handshake_owner(move lo)else{h2_abort_peer_fixture(move peer);return false}
+    if !local_handshake_expect_control(mut h,mut peer,.Version){abort_local_handshake_owner(mut h);h2_abort_peer_fixture(move peer);return false}
+    let taken=std.mem.replace<Option<LocalH2Owner>>(mut h.lower,.None)
+    let .Some(o)=taken else{h2_abort_peer_fixture(move peer);return false}
+    let start=local_handshake_pin(o);let cutoff=h2_fixture_cutoff();let sent=false
+    if mode==0{sent=h2_fixture_peer_send_fragment(mut peer,[0u8,0u8,0u8,2u8,1u8],cutoff)}
+    else if mode==1{sent=h2_fixture_peer_send(mut peer,fixture_frame(54,fixture_locator_payload(),0,0),cutoff)}
+    else{sent=h2_fixture_peer_send(mut peer,fixture_frame(19,[],1,0),cutoff)}
+    let refused=sent && h2_read_handshake(mut o,cutoff).is_none() && o.poisoned
+    let accounted=if mode==0{o.meter.rin==start.rin && o.meter.cin==start.cin}else{o.meter.rin>start.rin && o.meter.rin==o.meter.cin}
+    let ok=refused && accounted && o.meter.tin>start.tin && o.revision==0
+    h2_abort_fixture(move o);abort_local_handshake_owner(mut h);h2_abort_peer_fixture(move peer);ok
+}
+test "local handshake strict 512 prefix before raw reserve, early operation and routed control refuse"{
+    provide{std.sys.Net.Live,std.sys.Poll.Live,std.sys.Clock.Live}{for i in 0..3{assert local_handshake_lower_negative(i.to_u8())}}
+}
+priv fn local_handshake_v10_or_premature(mode:u8)->bool needs {std.sys.Net,std.sys.Poll,std.sys.Clock}{
+    let .Ok((lo,peer))=h2_local_pair_fixture(fixture_id(43))else{return false}
+    let .Some(h)=open_local_handshake_owner(move lo)else{h2_abort_peer_fixture(move peer);return false}
+    let denied=if mode==0{!local_handshake_four(mut h,mut peer,10,false)}else{!send_local_handshake(mut h,.Ready)}
+    let ok=denied && h.closed && h.lower.is_none() && !h.complete
+    abort_local_handshake_owner(mut h);h2_abort_peer_fixture(move peer);ok
+}
+test "local handshake v10 and early Ready close owning local socket without operation authority"{
+    provide{std.sys.Net.Live,std.sys.Poll.Live,std.sys.Clock.Live}{assert local_handshake_v10_or_premature(0);assert local_handshake_v10_or_premature(1)}
+}
+priv fn local_handshake_suffix_refused()->bool needs {std.sys.Net,std.sys.Poll,std.sys.Clock}{
+    let .Ok((lo,peer))=h2_local_pair_fixture(fixture_id(44))else{return false}
+    let .Some(h)=open_local_handshake_owner(move lo)else{h2_abort_peer_fixture(move peer);return false}
+    if !local_handshake_four(mut h,mut peer,11,false) || !local_handshake_expect_control(mut h,mut peer,.Ready){abort_local_handshake_owner(mut h);h2_abort_peer_fixture(move peer);return false}
+    let r=kaspa.peerhandshake.encode_ready()
+    let framed:Option<Vec<u8>>=try{.Some(grpc.frame_message(r,.Identity,h2_limits())?)}catch{_=>.None}
+    let .Some(f)=framed else{abort_local_handshake_owner(mut h);h2_abort_peer_fixture(move peer);return false}
+    let both=f.clone();for x in f{both.push(x)}
+    if !h2_fixture_peer_send_fragment(mut peer,both,h2_fixture_cutoff()) || !receive_local_handshake(mut h) || !h.complete{
+        abort_local_handshake_owner(mut h);h2_abort_peer_fixture(move peer);return false
+    }
+    // At least one complete adjacent frame is retained in the same DATA
+    // event. A second Ready must not leak into Guard operation authority.
+    let result=finish_local_handshake_owner(move h,false,false)
+    if result is .Some(p){abort_local_h2_phase(mut p);h2_abort_peer_fixture(move peer);return false}
+    h2_abort_peer_fixture(move peer);true
+}
+test "local handshake complete Ready with unread coalesced suffix cannot bind guard"{
+    provide{std.sys.Net.Live,std.sys.Poll.Live,std.sys.Clock.Live}{assert local_handshake_suffix_refused()}
+}
+
+// Direct private negative probe against the old fixture operation entry; no
+// actual send must occur in handshake scope. Separately incomplete phase
+// consumption must close without returning any guard, even if no raw yet.
+priv fn local_handshake_early_operation_refused()->bool needs {std.sys.Net,std.sys.Poll,std.sys.Clock}{
+    let .Ok((lo,peer))=h2_local_pair_fixture(fixture_id(45))else{return false}
+    let .Some(h)=open_local_handshake_owner(move lo)else{h2_abort_peer_fixture(move peer);return false}
+    let .Some(o)=std.mem.replace<Option<LocalH2Owner>>(mut h.lower,.None)else{h2_abort_peer_fixture(move peer);return false}
+    let pin=local_handshake_pin(o)
+    let .Some(g)=start_for_fixture(o.fixture_session,o.meter.start/LOCAL_NS_PER_MS,h2_local_now()/LOCAL_NS_PER_MS,false,false)else{h2_abort_fixture(move o);abort_local_handshake_owner(mut h);h2_abort_peer_fixture(move peer);return false}
+    let .Ok(t)=issue_next(mut g,h2_local_now()/LOCAL_NS_PER_MS)else{h2_abort_fixture(move o);abort_local_handshake_owner(mut h);h2_abort_peer_fixture(move peer);return false}
+    let denied=h2_send_operation(mut o,t,h2_fixture_cutoff()).is_none() && o.poisoned && o.revision==0 &&
+        o.meter.rout==pin.rout && o.meter.tout==pin.tout
+    h2_abort_fixture(move o);abort_local_handshake_owner(mut h);h2_abort_peer_fixture(move peer);denied
+}
+priv fn local_handshake_incomplete_refused()->bool needs {std.sys.Net,std.sys.Poll,std.sys.Clock}{
+    let .Ok((lo,peer))=h2_local_pair_fixture(fixture_id(46))else{return false}
+    let .Some(h)=open_local_handshake_owner(move lo)else{h2_abort_peer_fixture(move peer);return false}
+    let result=finish_local_handshake_owner(move h,false,false)
+    if result is .Some(p){abort_local_h2_phase(mut p);h2_abort_peer_fixture(move peer);return false}
+    h2_abort_peer_fixture(move peer);true
+}
+test "local handshake blocks direct old operation entry and incomplete owner bind"{
+    provide{std.sys.Net.Live,std.sys.Poll.Live,std.sys.Clock.Live}{assert local_handshake_early_operation_refused();assert local_handshake_incomplete_refused()}
+}

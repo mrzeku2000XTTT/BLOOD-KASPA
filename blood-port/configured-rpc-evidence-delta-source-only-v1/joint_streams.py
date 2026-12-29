@@ -283,21 +283,12 @@ def grpc_frames(body):
     return out
 
 
-def status_follows_frames(headers, body, code):
+def status_artifact(headers, body, code):
+    """One status field beside the body. Curl dump line order is not arrival time."""
     headers = as_bytes(headers)
     body = as_bytes(body)
     if b"grpc-status" in body.lower():
         raise AssertionError("status inside frames")
-    lines = [line for line in headers.splitlines() if line.strip()]
-    if not lines:
-        raise AssertionError("headers")
-    found = []
-    for index, line in enumerate(lines):
-        key, sep, _value = line.partition(b":")
-        if sep and key.strip(b" \t").lower() == b"grpc-status":
-            found.append(index)
-    if found != [len(lines) - 1]:
-        raise AssertionError("status does not follow frames")
     one_status(headers, code)
 
 
@@ -320,7 +311,7 @@ def bind_query_receipt(receipt, status):
     parsed = grpc_frames(response)
     if [as_bytes(frame) for frame in receipt["frames"]] != parsed:
         raise AssertionError("frames")
-    status_follows_frames(receipt["headers"], response, status)
+    status_artifact(receipt["headers"], response, status)
     return parsed
 
 

@@ -17,3 +17,5 @@ A later qualified runner, not this package, would pin the 478/479 ledgers and th
 The same binary would still run the previous 35 services (7 legacy, 2 timing, 8 missing-method status 3, 18 DAA) and 12 preflight refusals. New work is 36 services: per protocol, 17 terminal services plus one active/post encounter, on both v10 and v11. The active stream is 15 frames then one status 0, with the roster frame checked by existing `dual.inspect_peer`. The post-peer stream is 12 frames then one status 0. A terminal stream is either two reply frames then one status 12, or zero frames then one status. No per-message trailers. Cap 16, two slots, no third slot, no fake profile, and no UTXO index.
 
 Until the missing-input matrix in `CONTRACT.json` is present on an authorized route, those asserts must not be launched.
+
+PYEXE stays `Path(sys.executable).resolve()` with its old pin. The retired `configured-rpc-check-dec27-0725/ws` tree is compared with the BASE ledger and is not retrieved or executed.

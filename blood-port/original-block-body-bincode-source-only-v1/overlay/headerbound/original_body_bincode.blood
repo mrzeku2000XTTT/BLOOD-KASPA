@@ -1,0 +1,80 @@
+// Original DbBlockTransactionsStore value only. Consumes the existing opaque
+// isolated Bound; no body status, generation lease, UTXO or write authority.
+// Rust BlockBody(Arc<Vec<Transaction>>) uses serde Bincode 1.3.3 fixed-int
+// little endian, NOT protobuf, canonical hash preimages, or Borsh.
+namespace kaspa.header_bound_lane
+
+// Existing isolated profile: <=128 transactions, <=65536 canonical bytes
+// per tx and <=1048576 canonical bytes total. Bincode adds cached ID32 and
+// an unconditional mass8 when v0 canonical omitted zero mass, plus count8.
+const ORIGINAL_BODY_BINCODE_MAX:u64=1053704
+priv fn original_bincode_bytes(mut out:Vec<u8>,v:[u8]){
+    out.push_u64_le(v.len())
+    out.push_bytes(v)
+}
+priv fn append_original_body_tx(mut out:Vec<u8>,t:kaspa.validation.Tx,ident:kaspa.tx_acceptance.Identity)->bool{
+    if t.version>1||t.inputs.len()>128||t.outputs.len()>128||t.payload.len()>65536{return false}
+    out.push_u16_le(t.version)
+    out.push_u64_le(t.inputs.len())
+    for inp in t.inputs{
+        if inp.signature_script.len()>8192{return false}
+        out.push_bytes(inp.transaction_id);out.push_u32_le(inp.index)
+        original_bincode_bytes(mut out,inp.signature_script)
+        // Serde sequence BEFORE flat compute commit in BOTH v0 and v1;
+        // canonical v0 hash preimage is a different field order.
+        out.push_u64_le(inp.sequence)
+        if t.version==0{
+            let .Sigops(n)=inp.commit else{return false}
+            out.push(n)
+        }else{
+            let .Budget(n)=inp.commit else{return false}
+            out.push_u16_le(n)
+        }
+    }
+    out.push_u64_le(t.outputs.len())
+    for o in t.outputs{
+        if o.script.len()>8192{return false}
+        out.push_u64_le(o.value);out.push_u16_le(o.script_version)
+        original_bincode_bytes(mut out,o.script)
+        if t.version==0{
+            if o.covenant.is_some(){return false}
+        }else if o.covenant is .Some(c){
+            // Bincode serde Option discriminator is one byte. CovenantBinding
+            // is u16 authorizing_input followed by fixed hash32 tuple.
+            out.push(1);out.push_u16_le(c.authorizing_input);out.push_bytes(c.id)
+        }else{out.push(0)}
+    }
+    out.push_u64_le(t.lock_time);out.push_bytes(t.subnet);out.push_u64_le(t.gas)
+    original_bincode_bytes(mut out,t.payload)
+    out.push_u64_le(t.storage_mass)
+    out.push_bytes(ident.id)
+    true
+}
+// Byte representation, not a new original-status token. The eventual
+// actual write owner must consume its own same-generation validated task,
+// recompute this value on that task's Bound and recheck its original key.
+pub fn original_block_body_bincode_value(b:Bound)->Option<Vec<u8>>{
+    let id=kaspa.hash.header_hash(b.header)?
+    if id!=b.id{return .None}
+    let s=kaspa.covenant_lane_body.summary(b.body)
+    if !s.body_isolated||s.accepted_past_authenticated||s.current_authority||
+        s.expected_merkle!=b.header.hash_merkle_root||s.count==0||s.count>128{return .None}
+    let out:Vec<u8>=[]
+    out.push_u64_le(s.count)
+    let canonical_total:u64=0
+    for j in 0..s.count{
+        let t=kaspa.covenant_lane_body.transaction(b.body,j)?
+        let ident=kaspa.tx_acceptance.identity(t)?
+        if ident.canonical_bytes>65536||ident.canonical_bytes>1048576-canonical_total{return .None}
+        canonical_total+=ident.canonical_bytes
+        let extra=if t.version==0&&t.storage_mass==0{40u64}else{32u64}
+        let size=ident.canonical_bytes+extra
+        // Refuse before appending any tx whose original stored value would
+        // exceed this bounded isolated profile, independently of hash size.
+        if out.len()>ORIGINAL_BODY_BINCODE_MAX||size>ORIGINAL_BODY_BINCODE_MAX-out.len(){return .None}
+        let start=out.len()
+        if !append_original_body_tx(mut out,t,ident){return .None}
+        if out.len()-start!=size{return .None}
+    }
+    .Some(move out)
+}

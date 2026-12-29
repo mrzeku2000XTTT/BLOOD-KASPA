@@ -1,0 +1,105 @@
+namespace kaspa.ibd
+
+priv fn full_chunk()->Vec<u8> {
+    let data=prefix1024()
+    data.push_bytes(last_one())
+    move data
+}
+
+priv fn ordinary(mut s:Session)->bool {
+    let locator:Vec<u8>=[]
+    append_hash(mut locator,10,sink_id())
+    append_hash(mut locator,10,low_id())
+    if receive_locator(mut s,resp(54,locator,0),[0,1],100).is_none() { return false }
+    if receive_locator(mut s,resp(54,locator,0),[0,1],200).is_none() { return false }
+    let .Some(req)=begin_headers(mut s,true,sink_id(),300) else { return false }
+    request_equals(req,45,0,pair(low_id(),sink_id()))
+}
+
+test "boundary ordinary receive follows sender range through two ACKs" {
+    for version in [10u32,11u32] {
+        let .Some(init)=start(version,17,0) else { assert false; return }
+        let s=move init.session
+        assert ordinary(mut s)
+        let first=receive_headers(mut s,resp(41,full_chunk(),0),400)
+        if !extended_receiver() {
+            assert first.is_none() && s.phase==.Failed && s.headers.len()==0
+            assert acknowledge_headers(mut s,401).is_none()
+            continue
+        }
+        assert first.is_some() && s.phase==.HeadersAck && s.headers.len()==1025
+        let .Some(ack1)=acknowledge_headers(mut s,401) else { assert false; return }
+        assert request_equals(ack1,42,0,[])
+        assert receive_headers(mut s,resp(41,remaining173(),0),500).is_some()
+        assert s.phase==.HeadersAck && s.headers.len()==1198 && s.headers_chunks==2
+        let .Some(ack2)=acknowledge_headers(mut s,501) else { assert false; return }
+        assert request_equals(ack2,42,0,[]) && s.phase==.Headers
+        assert receive_headers(mut s,resp(43,[],0),600).is_some()
+        assert s.phase==.HeaderGate
+        let expected=expected_pairs()
+        assert expected.len()==s.headers.len()*64
+        for i in 0..s.headers.len() {
+            let j=i*64
+            assert s.headers[i].hash==cp(expected[j..j+32])
+            assert s.headers[i].root==cp(expected[j+32..j+64])
+        }
+        assert after_headers(mut s,HeaderGate {validated:false,relay_known:true},601).is_none()
+        assert s.phase==.Failed
+    }
+}
+
+test "boundary 1024 fits both ordinary and generic decoders" {
+    let .Some(init)=start(11,17,0) else { assert false; return }
+    let s=move init.session
+    assert ordinary(mut s)
+    assert receive_headers(mut s,resp(41,prefix1024(),0),400).is_some()
+    assert s.phase==.HeadersAck && s.headers.len()==1024
+    assert kaspa.peerheader.decode_headers_chunk(prefix1024()).is_some()
+    assert kaspa.peerheader.decode_headers_chunk(full_chunk()).is_none()
+}
+
+test "boundary 1026 or truncated 1025 rejects before any header is stored" {
+    let chunk=full_chunk()
+    for truncated in [false,true] {
+        let .Some(init)=start(11,17,0) else { assert false; return }
+        let s=move init.session
+        assert ordinary(mut s)
+        let data=if truncated { cp(chunk[0..chunk.len()-1]) } else { cp(chunk) }
+        if !truncated { data.push_bytes(extra_one()) }
+        assert receive_headers(mut s,resp(41,data,0),400).is_none()
+        assert s.phase==.Failed && s.headers.len()==0 && s.headers_chunks==0
+        assert acknowledge_headers(mut s,401).is_none()
+    }
+}
+
+test "boundary antipast does not gain an extra header" {
+    let .Some(init)=start(11,17,0) else { assert false; return }
+    let s=move init.session
+    assert header_flow(mut s)
+    assert after_headers(mut s,HeaderGate {validated:true,relay_known:false},601).is_some()
+    assert s.phase==.Antipast
+    assert receive_headers(mut s,resp(41,full_chunk(),0),602).is_none()
+    assert s.phase==.Failed && s.headers.len()==2
+}
+
+test "boundary session total still stops at 4096" {
+    let .Some(init)=start(11,17,0) else { assert false; return }
+    let s=move init.session
+    assert ordinary(mut s)
+    assert MAX_HEADERS==4096
+    // Seed only the count to isolate the aggregate guard before duplicate checks.
+    for _ in 0..3072 {
+        s.headers.push(HeaderRef {hash:low_id(),root:sink_id()})
+    }
+    assert receive_headers(mut s,resp(41,full_chunk(),0),400).is_none()
+    assert s.phase==.Failed && s.headers.len()==3072 && s.headers_chunks==0
+}
+
+test "boundary extended chunk still rejects nonblank response route" {
+    let .Some(init)=start(11,17,0) else { assert false; return }
+    let s=move init.session
+    assert ordinary(mut s)
+    assert receive_headers(mut s,resp(41,full_chunk(),17),400).is_none()
+    assert s.phase==.Failed && s.headers.len()==0 && s.headers_chunks==0
+    assert acknowledge_headers(mut s,401).is_none()
+}

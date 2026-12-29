@@ -1,0 +1,422 @@
+"""Independent GetDaaScoreTimestampEstimate reference and staged Blood runner.
+
+The sample table and interpolation follow pinned Rusty Kaspa v2.3.0
+get_chain_block_samples and get_daa_score_timestamp_estimate_call.
+Python float is IEEE-754 binary64, the same width Rust uses for this cast.
+This file does not contact a network.
+"""
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+PORT = HERE.parent
+GRPC = PORT / "peer-grpc-transport" / "pkg"
+U64_MAX = 18446744073709551615
+TARGET_MS = 100
+MAX_SCORES = 32
+BOUND = "archival DAA sample query exceeds 32 scores"
+SAMPLES = [
+    (0, 1636298787842),
+    (87133, 1636386662010),
+    (176797, 1636473700804),
+    (264837, 1636560706885),
+    (355974, 1636650005662),
+    (445152, 1636737841327),
+    (536709, 1636828600930),
+    (624635, 1636912614350),
+    (712234, 1636999362832),
+    (801831, 1637088292662),
+    (890716, 1637174890675),
+    (978396, 1637260956454),
+    (1068387, 1637349078269),
+    (1139626, 1637418723538),
+    (1218320, 1637495941516),
+    (1312860, 1637609671037),
+]
+VCVARS = r"C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat"
+CLANG = r"C:\Program Files\LLVM\bin\clang.exe"
+
+
+def sat_add(left, right):
+    if left > U64_MAX - right:
+        return U64_MAX
+    return left + right
+
+
+def sat_sub(left, right):
+    if left < right:
+        return 0
+    return left - right
+
+
+def sat_mul(left, right):
+    if left == 0 or right == 0:
+        return 0
+    if left > U64_MAX // right:
+        return U64_MAX
+    return left * right
+
+
+def estimate(scores):
+    if len(scores) > MAX_SCORES:
+        raise ValueError("bound")
+    order = list(range(len(scores)))
+    for index in range(1, len(order)):
+        key = order[index]
+        cursor = index
+        while cursor > 0 and scores[order[cursor - 1]] < scores[key]:
+            order[cursor] = order[cursor - 1]
+            cursor -= 1
+        order[cursor] = key
+    out = [0] * len(scores)
+    newest = len(SAMPLES) - 1
+    req = 0
+    while req < len(scores):
+        current = scores[order[req]]
+        daa, stamp = SAMPLES[newest]
+        if daa <= current:
+            if newest + 1 == len(SAMPLES):
+                adjustment = sat_mul(current - daa, TARGET_MS)
+            else:
+                next_daa, next_stamp = SAMPLES[newest + 1]
+                if next_daa <= daa:
+                    raise ValueError("sample order")
+                between = sat_sub(next_stamp, stamp)
+                query_span = float(current - daa)
+                header_span = float(next_daa - daa)
+                adjustment = int(float(between) * (query_span / header_span))
+            out[order[req]] = sat_add(stamp, adjustment)
+            req += 1
+        else:
+            if newest == 0:
+                raise ValueError("unresolved")
+            newest -= 1
+    return out
+
+
+def varint(value):
+    out = bytearray()
+    number = int(value)
+    while True:
+        piece = number & 0x7F
+        number >>= 7
+        if number:
+            out.append(piece | 0x80)
+        else:
+            out.append(piece)
+            return bytes(out)
+
+
+def tag(field, wire):
+    return varint((field << 3) | wire)
+
+
+def envelope(request_id, field, payload):
+    head = b""
+    if request_id:
+        head = tag(101, 0) + varint(request_id)
+    return head + tag(field, 2) + varint(len(payload)) + payload
+
+
+def packed(values):
+    if not values:
+        return b""
+    body = b"".join(varint(item) for item in values)
+    return tag(1, 2) + varint(len(body)) + body
+
+
+def request_bytes(request_id, scores):
+    return envelope(request_id, 1096, packed(scores))
+
+
+def ok_response(request_id, stamps):
+    return envelope(request_id, 1097, packed(stamps))
+
+
+def err_response(request_id, message):
+    raw = message.encode("ascii")
+    inner = tag(1, 2) + varint(len(raw)) + raw
+    payload = tag(1000, 2) + varint(len(inner)) + inner
+    return envelope(request_id, 1097, payload)
+
+
+def fn_line(name, value):
+    return 'fn %s()->str{"%s"}' % (name, value)
+
+
+def records_text():
+    cases = [
+        ("empty", 1, []),
+        ("ends", 2, [0, 1312860]),
+        ("interior", 3, [40000]),
+        ("future", 4, [1312910]),
+        ("order", 5, [1250000, 0, 1312860, 40000, 40000]),
+        ("bound", 6, [0] * 33),
+    ]
+    rows = []
+    for name, request_id, scores in cases:
+        rows.append(("%s_request_hex" % name, request_bytes(request_id, scores).hex()))
+        if name == "bound":
+            response = err_response(request_id, BOUND)
+        else:
+            response = ok_response(request_id, estimate(scores))
+        rows.append(("%s_response_hex" % name, response.hex()))
+    lines = [
+        "// Generated by verify.py --emit from the pinned 16-point sample table.",
+        "namespace kaspa.daa_timestamp_estimate",
+        "",
+    ]
+    lines.extend(fn_line(name, value) for name, value in rows)
+    return ("\n".join(lines) + "\n").encode("ascii")
+
+
+def source_ledger():
+    rows = []
+    for path in sorted(HERE.rglob("*")):
+        if not path.is_file() or path.name == "SOURCE-SHA256.txt" or "__pycache__" in path.parts:
+            continue
+        rel = path.relative_to(HERE).as_posix()
+        rows.append("%s  %s" % (hashlib.sha256(path.read_bytes()).hexdigest(), rel))
+    return ("\n".join(rows) + "\n").encode("ascii")
+
+
+def prove():
+    source = (HERE / "estimate.blood").read_text(encoding="utf-8")
+    for daa, stamp in SAMPLES:
+        if str(daa) not in source or str(stamp) not in source:
+            raise SystemExit("sample missing from estimate.blood: %s %s" % (daa, stamp))
+    if "100" not in source:
+        raise SystemExit("target time missing")
+    for index, (daa, stamp) in enumerate(SAMPLES):
+        got = estimate([daa])
+        if got != [stamp]:
+            raise SystemExit("sample %s estimated %s" % (index, got))
+    if estimate([1312910]) != [SAMPLES[-1][1] + 5000]:
+        raise SystemExit("extrapolation mismatch")
+    ordered = estimate([1250000, 0, 1312860, 40000, 40000])
+    if ordered[1] != SAMPLES[0][1] or ordered[2] != SAMPLES[-1][1] or ordered[3] != ordered[4]:
+        raise SystemExit("order mismatch %s" % ordered)
+    if estimate([40000])[0] <= SAMPLES[0][1] or estimate([40000])[0] >= SAMPLES[1][1]:
+        raise SystemExit("interior outside first gap")
+    text = records_text()
+    current = (HERE / "records.blood").read_bytes()
+    if current != text:
+        raise SystemExit("records.blood does not match the independent encoder")
+    print("PASS independent interpolation and response bytes", len(text))
+    print("interior", estimate([40000])[0])
+    print("order", ordered)
+    ledger = HERE / "SOURCE-SHA256.txt"
+    if ledger.read_bytes() != source_ledger():
+        raise SystemExit("SOURCE-SHA256.txt does not match the package bytes")
+    print("PASS source ledger", len(ledger.read_bytes().splitlines()), "files")
+
+
+def blood_executable():
+    chosen = os.environ.get("BLOOD_EXE", "").strip()
+    if chosen:
+        return chosen
+    found = shutil.which("blood")
+    if found:
+        return found
+    default = r"C:\Users\mrzek\.blood-0.0.22\bin\blood.exe"
+    if Path(default).exists():
+        return default
+    raise SystemExit("blood executable not found; set BLOOD_EXE")
+
+
+def copy_tree(source, dest):
+    shutil.copytree(source, dest, ignore=shutil.ignore_patterns(".blood", "__pycache__"))
+
+
+def stage_workspace():
+    dest = Path(tempfile.mkdtemp(prefix="bk007-"))
+    package = dest / "estimate"
+    package.mkdir()
+    for source in sorted(HERE.glob("*.blood")):
+        shutil.copyfile(source, package / source.name)
+    copy_tree(GRPC, dest / "pkg")
+    members = [
+        "estimate",
+        "pkg/grpc",
+        "pkg/http",
+        "pkg/proto",
+        "pkg/schedule",
+        "pkg/tls",
+        "pkg/tls/io",
+        "pkg/verify",
+    ]
+    (dest / "workspace.blood").write_bytes(
+        ('Workspace { members: %s, toolchain: "0.0.22" }\n' % json.dumps(members)).encode("ascii")
+    )
+    return dest
+
+
+def base_env():
+    env = dict(os.environ)
+    env["BLOOD_TOOLCHAIN_AUTO"] = "0"
+    env["BLOOD_OFFLINE"] = "1"
+    env["BLOOD_NO_VERDICT_CACHE"] = "1"
+    return env
+
+
+def native_env():
+    out = Path(tempfile.gettempdir()) / "bk007-vcenv.json"
+    helper = Path(tempfile.gettempdir()) / "bk007-vcenv-dump.py"
+    helper.write_bytes(
+        ("import json, os, pathlib\npathlib.Path(%r).write_bytes(json.dumps(dict(os.environ)).encode())\n" % str(out)).encode("ascii")
+    )
+    script = Path(tempfile.gettempdir()) / "bk007-vcenv.cmd"
+    script.write_bytes(
+        (
+            "@echo off\r\n"
+            'call "%s" >nul\r\n'
+            'set "BLOOD_CC=%s"\r\n'
+            'set "PATH=%s;%%PATH%%"\r\n'
+            "set BLOOD_TOOLCHAIN_AUTO=0\r\n"
+            "set BLOOD_OFFLINE=1\r\n"
+            "set BLOOD_NO_VERDICT_CACHE=1\r\n"
+            '"%s" "%s"\r\n'
+            % (VCVARS, CLANG, str(Path(CLANG).parent), sys.executable, helper)
+        ).encode("ascii")
+    )
+    subprocess.run(["cmd", "/c", str(script)], check=True)
+    env = json.loads(out.read_bytes())
+    env["BLOOD_TOOLCHAIN_AUTO"] = "0"
+    env["BLOOD_OFFLINE"] = "1"
+    env["BLOOD_NO_VERDICT_CACHE"] = "1"
+    env["BLOOD_CC"] = CLANG
+    return env
+
+
+def run_blood(dest, args, env):
+    exe = blood_executable()
+    print("RUN", " ".join(args), flush=True)
+    subprocess.run([exe] + args, cwd=dest, env=env, check=True)
+
+
+def wait_line(lines, lock, prefix, timeout):
+    end = time.time() + timeout
+    while time.time() < end:
+        with lock:
+            for line in lines:
+                if line.startswith(prefix):
+                    return line
+        time.sleep(0.05)
+    raise SystemExit("timeout waiting for " + prefix)
+
+
+def socket_roundtrip(exe, env):
+    server = subprocess.Popen(
+        [str(exe), "server"],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=env,
+    )
+    lines = []
+    errors = []
+    lock = threading.Lock()
+
+    def pump(pipe, sink):
+        try:
+            for raw in iter(pipe.readline, b""):
+                text = raw.decode("utf-8", "replace")
+                with lock:
+                    sink.append(text)
+        finally:
+            pipe.close()
+
+    threading.Thread(target=pump, args=(server.stdout, lines), daemon=True).start()
+    threading.Thread(target=pump, args=(server.stderr, errors), daemon=True).start()
+    try:
+        ready = wait_line(lines, lock, "READY 127.0.0.1 ", 30)
+        if "archivalOnly=true" not in ready or "currentAdmission=false" not in ready or "liveSync=false" not in ready:
+            raise SystemExit(ready)
+        port = ready.split()[2]
+        modes = ["valid", "malformed", "unsupported", "wrong-path"]
+        for index, mode in enumerate(modes, 1):
+            client = subprocess.run(
+                [str(exe), "client", port, mode],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                env=env,
+                timeout=40,
+            )
+            out = client.stdout.decode("utf-8", "replace")
+            err = client.stderr.decode("utf-8", "replace")
+            print(out.strip())
+            if err.strip():
+                print(err.strip())
+            if client.returncode != 0 or ("CLIENT PASS %s" % mode) not in out:
+                raise SystemExit("client %s failed rc=%s" % (mode, client.returncode))
+            wait_line(lines, lock, "CONNECTION %s CLOSED" % index, 20)
+        closed = wait_line(lines, lock, "SERVER CLOSED", 20)
+        server.wait(timeout=20)
+        if server.returncode != 0:
+            raise SystemExit("server rc %s" % server.returncode)
+        print("PASS local socket", closed.strip())
+    finally:
+        if server.poll() is None:
+            server.kill()
+        with lock:
+            err_text = "".join(errors).strip()
+        if err_text:
+            print(err_text)
+
+
+def run_engine(engine):
+    prove()
+    dest = stage_workspace()
+    env = native_env() if engine == "native" else base_env()
+    try:
+        run_blood(dest, ["check", "estimate"], env)
+        lint = subprocess.run(
+            [blood_executable(), "lint", "estimate"],
+            cwd=dest,
+            env=env,
+            check=False,
+            capture_output=True,
+        )
+        lint_text = lint.stdout.decode("utf-8", "replace") + lint.stderr.decode("utf-8", "replace")
+        print(lint_text.strip())
+        if lint.returncode != 0 or "0 lint findings" not in lint_text:
+            raise SystemExit("lint findings")
+        timeout = "600" if engine == "native" else "180"
+        args = ["test", "estimate", "--engine", engine, "--timeout", timeout]
+        if engine == "native":
+            args.append("--release")
+        run_blood(dest, args, env)
+        if engine == "native":
+            binary = dest / "daa-timestamp-estimate.exe"
+            run_blood(dest, ["build", "kaspa.daa_timestamp_estimate.main", "-o", str(binary), "--release"], env)
+            socket_roundtrip(binary, env)
+        print("PASS blood", engine)
+    finally:
+        shutil.rmtree(dest, ignore_errors=True)
+
+
+def main():
+    if "--emit" in sys.argv:
+        (HERE / "records.blood").write_bytes(records_text())
+        print("emitted records.blood", estimate([40000])[0])
+    if "--ledger" in sys.argv:
+        (HERE / "SOURCE-SHA256.txt").write_bytes(source_ledger())
+        print("wrote ledger", len(source_ledger().splitlines()))
+    if "--engine" in sys.argv:
+        index = sys.argv.index("--engine")
+        run_engine(sys.argv[index + 1])
+        return
+    if "--emit" not in sys.argv and "--ledger" not in sys.argv:
+        prove()
+
+
+if __name__ == "__main__":
+    main()

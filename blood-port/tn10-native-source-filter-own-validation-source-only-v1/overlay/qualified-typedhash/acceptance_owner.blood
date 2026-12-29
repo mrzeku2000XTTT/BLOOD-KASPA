@@ -1,0 +1,112 @@
+// Source-only successor of the actual contextual-transaction-acceptance owner.
+// Existing qualified-typedhash/identity.blood stays unchanged. No duplicated
+// identity definitions or interpreter. Keep its exact private row-producing
+// process, use the existing qualified chain-sequence script owner, and pass
+// only the actual POV score needed by that process (not caller trust flags).
+// Direct original populate/maturity/amount failures are split from local
+// script failures so a bounded interpreter refusal cannot cause a merge decline.
+namespace kaspa.tx_acceptance
+
+pub const MAX_TX:u64=32
+pub const MAX_ROWS:u64=256
+pub const MAX_DAA:u64=9223372036854775807
+
+@derive(Copy)
+priv struct Source {hash:[u8;32],header_daa:u64,median_ms:u64}
+@derive(Copy)
+priv struct AcceptedRef {source:u64,ordinal:u64,id:[u8;32],full_hash:[u8;32]}
+@derive(Copy)
+pub enum Error {
+    MissingRoots,MissingOrderAuthority,MissingSourceAuthority,MissingActivationAuthority,
+    MissingPrestateAuthority,MissingCoinbaseContext,Bounds,InvalidSource(u64),InvalidOrder(u64),
+    Encoding(u64),IdentityMismatch(u64),DuplicateTx(u64),SameSourceChain(u64,u64),
+    UnsupportedCoinbase(u64),UnsupportedSubnet(u64),BeforeState,BeforeRootMismatch,AfterState,AfterRootMismatch,
+    MissingInput(u64,u64),ImmatureInput(u64,u64),InputAmountOverflow(u64),InputAmountTooHigh(u64),FutureInput(u64,u64),OutputCollision(u64,u64),Amount(u64),
+    Script(u64,kaspa.chain_seq_script.Error),Mass(u64,kaspa.validation.Rule),
+    FeeOrMassMismatch(u64),StateMismatch,Overflow
+}
+pub struct TxReceipt {
+    source:u64,ordinal:u64,id:[u8;32],full_hash:[u8;32],
+    fee:u64,storage:u64,compute:u64,transient:u64,inputs:Vec<kaspa.chain_seq_script.Execution>,
+    diff:kaspa.utxostate.Diff
+}
+priv fn vbytes(a:[u8])->Vec<u8>{let out:Vec<u8>=[];out.push_bytes(a);move out}
+priv fn plus(a:u64,b:u64)->Result<u64,Error>{
+    if b>std.u64.MAX-a{return .Err(.Overflow)};.Ok(a+b)
+}
+priv fn to_entry(r:kaspa.utxostate.Record)->Option<kaspa.context_validation.UtxoEntry>{
+    let .Some(id)=a32(r.tx_id) else{return .None}
+    let cov:Option<[u8;32]>=.None
+    if r.covenant_id is .Some(b){let .Some(c)=a32(b) else{return .None};cov=.Some(c)}
+    .Some(kaspa.context_validation.UtxoEntry{transaction_id:id,index:r.index,
+        unspent:true,amount:r.amount,script_version:r.script_version,script:r.script.clone(),
+        block_daa_score:r.daa_score,is_coinbase:r.coinbase,covenant_id:cov})
+}
+priv fn process(state:kaspa.utxostate.State,t:kaspa.validation.Tx,source:Source,r:AcceptedRef,pov:u64,at:u64)->Result<TxReceipt,Error>{
+    // Actual prestate lookup and exact witness; no external populated inputs
+    // or script verdicts are accepted.
+    let remove:Vec<kaspa.utxostate.Record>=[];let view:Vec<kaspa.context_validation.UtxoEntry>=[]
+    let icells:Vec<kaspa.mass.Cell>=[];let ocells:Vec<kaspa.mass.Cell>=[]
+    let tin:u64=0;let tout:u64=0
+    // Original populate first, then original maturity and input/output amount
+    // checks. Direct, source-derived rejections are kept separate from
+    // the local script engine (whose failures never become merge declines).
+    for i in 0..t.inputs.len(){
+        let input=t.inputs[i]
+        let .Some(old)=kaspa.utxostate.get(state,input.transaction_id,input.index) else{return .Err(.MissingInput(at,i))}
+        remove.push(old.clone())
+    }
+    for i in 0..remove.len(){
+        let old=remove[i]
+        if old.coinbase{
+            let .Ok(mature)=kaspa.context_validation.coinbase_mature(true,old.daa_score,pov) else{return .Err(.FutureInput(at,i))}
+            if !mature{return .Err(.ImmatureInput(at,i))}
+        }
+    }
+    for old in remove{
+        if old.amount>std.u64.MAX-tin{return .Err(.InputAmountOverflow(at))}
+        tin+=old.amount
+        if tin>kaspa.mass.max_sompi(){return .Err(.InputAmountTooHigh(at))}
+    }
+    for o in t.outputs{tout=plus(tout,o.value)?}
+    if tout>tin{return .Err(.Amount(at))}
+    // Keep original existing local representation/mass/script checks as
+    // holds for any unproven error, not original consensus rejection labels.
+    for i in 0..remove.len(){
+        let old=remove[i]
+        if old.daa_score>pov{return .Err(.FutureInput(at,i))}
+        let .Some(entry)=to_entry(old) else{return .Err(.BeforeState)}
+        let .Some(p)=kaspa.mass.plurality(old.script.len(),old.covenant_id.is_some()) else{return .Err(.FeeOrMassMismatch(at))}
+        icells.push(kaspa.mass.Cell{amount:old.amount,plurality:p})
+        view.push(move entry)
+    }
+    let add:Vec<kaspa.utxostate.Record>=[]
+    for i in 0..t.outputs.len(){
+        let o=t.outputs[i]
+        if kaspa.utxostate.get(state,r.id,i.to_u32()).is_some(){return .Err(.OutputCollision(at,i))}
+        let .Some(p)=kaspa.mass.plurality(o.script.len(),o.covenant.is_some()) else{return .Err(.FeeOrMassMismatch(at))}
+        ocells.push(kaspa.mass.Cell{amount:o.value,plurality:p})
+        let cov:Option<Vec<u8>>=if o.covenant is .Some(c){.Some(vbytes(c.id))}else{.None}
+        add.push(kaspa.utxostate.Record{tx_id:vbytes(r.id),index:i.to_u32(),amount:o.value,
+            script_version:o.script_version,script:o.script.clone(),daa_score:pov,coinbase:false,covenant_id:cov})
+    }
+    // Exact native 10BPS parameter subset. All current scripts, including
+    // actual covenant-derived IDs, are validated before any new state.
+    let ctx=kaspa.v1_context.V1Context{post_toccata:true,header:kaspa.context_validation.HeaderContext{
+        header_daa_score:source.header_daa,past_median_time_ms:source.median_ms,pov_daa_score:pov}}
+    let all=kaspa.chain_seq_script.validate_programs(t,view,ctx)
+    if all is .Err(e){return .Err(.Script(at,e))}
+    let .Ok(checked)=all else{return .Err(.StateMismatch)}
+    if checked.inputs.len()!=t.inputs.len(){return .Err(.StateMismatch)}
+    if tout>tin{return .Err(.Amount(at))}
+    let fee=tin-tout
+    let .Some(m)=kaspa.mass.calculate(false,icells,ocells,kaspa.mass.storage_param()) else{return .Err(.FeeOrMassMismatch(at))}
+    if m!=t.storage_mass||m!=checked.storage_mass||fee!=checked.fee{return .Err(.FeeOrMassMismatch(at))}
+    let nc=kaspa.validation.noncontextual_masses(t,kaspa.validation.default_limits(),1,10)
+    if nc is .Err(e){return .Err(.Mass(at,e))}
+    let .Ok(mass)=nc else{return .Err(.StateMismatch)}
+    .Ok(TxReceipt{source:r.source,ordinal:r.ordinal,id:r.id,full_hash:r.full_hash,fee:fee,storage:m,
+        compute:mass.compute_mass,transient:mass.transient_mass,inputs:checked.inputs.clone(),
+        diff:kaspa.utxostate.Diff{remove:move remove,add:move add}})
+}
+

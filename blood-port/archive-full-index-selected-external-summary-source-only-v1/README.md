@@ -1,0 +1,11 @@
+# Selected archival response external summaries (source-only)
+
+This is a versioned successor of PR 224 exact head 190cc84a3569714752ceeadb926148e4338165d6. Main and all previous canonical paths are unchanged. No existing stage or runtime was executed. Independent static review covered bounds, full row identity, membership, class separation, checked sum and prior source preservation.
+
+Original stable Rusty Kaspa v2.3.0 commit 2607c4629fe3eddad4e957247c6955358fc96e04: wallet/core/src/utxo/context.rs:447–502 captures vacant pending/confirmed input order; wallet/core/src/storage/transaction/record.rs:524–541 uses first group member DAA and sum; utils/src/hashmap.rs:40–50 pushes members in encounter order. Original record source blob a402f6ddfea50d68e8e8436b91212ffe23d44019 SHA256 0eab06902db634888b54794a2d6b6179dd0ebfa209d1eb02af333f462afeb162; hashmap blob b0d8dd9affd784857e5f3340f51d3bdeb6f99ec3 SHA256 1f630fbfd6ddfecb0964af6c945fed843fbc92a59e18199e8a62f3af91aa2093.
+
+The existing exact selected page keeps row order. Discovery BTreeMap order is a membership proof, not first member order. This adds optional complete single-page per-class per-tx diagnostics (member_count, checked value, first_selected_daa), excludes stasis, checks exact full tracked row identity and bounded unique member ownership, preserves old Discovery and prior contribution. It does not reproduce original RPC arrival or Rust HashMap/HashSet inter-group order, combine partial pages, apply wallet balances, sign, spend or grant current authority.
+
+Prospective stage only: start from PR224 140-file ledger d3e46ce871fafcef6c3d2e2603b3ee3653ba9366e7fda5be239db47bc9dcdf65. Replace one existing full-address/scan_page.blood source with overlay/full-address/scan_page.blood, add one scan_external_summary_tests.blood, keep 139 other stage files byte-identical. Exact 141-file PROPOSED-VM-SHA256.txt SHA256 136191546703cde745eb3c87fcaa05fd8a40ec4a5b9e3fbb3926898532e2492c. Not a launcher.
+
+Three proposed VM groups all UNRUN; one same-tx mature selected DAA189 vs wrong sorted key190, pending DAA191, complete vs partial, empty/stasis-only, malformed membership and amount/DAA mismatch. No native test or genuine RPC response. Runtime HOLD.

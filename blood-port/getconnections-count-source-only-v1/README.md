@@ -20,3 +20,4 @@ Pinned id-4 wires, not executed here:
 - one active peer `[168, 6, 4, 250, 68, 2, 16, 1]`
 
 No compiler, stage, generator, download, network, or runtime was used. Tests are source only and UNRUN.
+R2 tests call rpc and rpc_phase for Idle, Handshaking, PingPending, Active, and Closed, including explicit false and Active then Closed. Malformed controls are nested [8, 0, 8, 0], invalid [8, 2], field 2 [16, 0], and a non-varint wire type. The successor state owner is unchanged. Old dual/state_tests.blood stays byte-identical. Prospective ledgers are pure 475 to 476 and native 476 to 477: one state replacement and one added test. PR 216 is a separate cold-peer proof recheck and does not overlap.

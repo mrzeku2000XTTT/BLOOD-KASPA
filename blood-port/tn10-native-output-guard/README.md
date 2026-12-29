@@ -1,7 +1,8 @@
 # Offline-node operator output guard (source only)
 
-Assignment BK-GROK-033. Source review of the public offline-node delivery
-between prior public `tn10-native-node`
+Assignment BK-GROK-033, same-PR correction BK-GROK-033-R1. The source
+review below is still the public offline-node delivery between prior
+public `tn10-native-node`
 `a0113bfdd21b09b9b10cf7eeb3fd1099760cd7ec` and main
 `288ebb7982bd873176b5f245ab7a940e2a1a1009`.
 Pinned reference remains rusty-kaspa 2.3.0
@@ -29,7 +30,8 @@ direct difference for those three owners plus their verification notes.
 
 ## Existing owners are unchanged
 
-No existing init, status, query, EOF, or recover body was edited.
+No existing function body was modified. The notes below name the
+unchanged init, status, query, EOF, and recover bodies.
 
 `archive-indexed-persistent-state/disk.blood`
 
@@ -68,9 +70,10 @@ No existing init, status, query, EOF, or recover body was edited.
   It does not call `publish_candidates`, `finish`, or `stage_intent`.
 - `generation_previous` returns `r.manifest.previous.clone()`.
 
-The appended functions cannot move either active pointer. There is no
-semantic regression to duplicate or replace. The existing CLI commands
-in `blood-port/tn10-native-node/README.md` stay as they are.
+The appended functions cannot move either active pointer. No existing
+function body was modified. Fresh runtime compatibility remains
+unverified. That is not a proof of no semantic regression. The existing
+CLI commands in `blood-port/tn10-native-node/README.md` stay as they are.
 
 ## The actual gap
 
@@ -91,20 +94,35 @@ That does not cover `OUTPUT_BIN`. This package does not edit
 
 ## This patch
 
-`guard.py` `destination_absent` accepts a path only when all of these
-hold:
+`guard.py` `snapshot_absent_destination(operator_root, destination)` is
+check-only. The operator root is an explicit argument. There is no
+default root, environment root, or current directory. The snapshot is
+returned only when all of these hold:
 
-- the path is absolute
-- `os.lstat` of the destination raises `FileNotFoundError` (an existing
-  file or symlink is refused)
-- the parent exists, `lstat` says it is a directory, and it is not a
-  symlink
+- both paths are absolute lexical POSIX paths below the filesystem root
+- neither path contains an empty component, `.`, or `..`
+- the destination is strictly inside the operator root by path
+  components, not by a string prefix
+- every ancestor from the first component through the parent exists,
+  `lstat` says it is a directory, and it is not a symlink
+- `lstat` of the destination raises `FileNotFoundError`
 
-The function does not create or copy. `main` writes a refusal and returns
-2, so running the file does not launch a node and does not call the
-check. `test.sh` does not call this module. `HANDOFF.diff` is a note,
-not a patch, and must not be applied.
+A returned snapshot is boolean false. `publication_permission`,
+`held_directory_identity`, and `check_to_copy_race_closed` are false.
+Success means only that this snapshot passed. It is not publication
+permission. The precheck cannot close a check-to-copy race and is not
+no-overwrite or no-symlink publication.
 
-No fresh qualified build was run. Tests for the existing node stay
+The function does not create, copy, replace, or export. `main` writes a
+refusal and returns 2, so running the file does not launch a node and
+does not call the check. `test.sh` does not call this module.
+`HANDOFF.diff` is a note, not a patch, and must not be applied. It
+requires a later held verified directory identity and an atomic
+absent-only no-follow, no-replace publication. It does not authorize
+check then cp.
+
+No existing function body was modified. No fresh qualified build was
+run. Fresh runtime compatibility remains unverified. That is not a
+proof of no semantic regression. Tests for the existing node stay
 UNRUN. Runtime stays HOLD. The `VERIFICATION.md` paragraphs that claim
 earlier reruns are not results of this assignment.

@@ -1,0 +1,52 @@
+// Bounded receive transport only. The future actual request owner must
+// supply #254's matching sealed ProofSession and invoke it per callback.
+// No current code calls open_normal_proof_receive: task/source is missing.
+namespace kaspa.dual_node
+const NORMAL_PROOF_PAYLOAD_MAX:u64=20971520
+const NORMAL_PROOF_OUTER_MAX:u64=20971532
+priv struct NormalProofReceiveWindow{
+    priv accepted_tick:u64,priv stream:u32,priv peer_identity:Vec<u8>,priv trigger:Vec<u8>
+}
+priv enum NormalProofFrame { Ordinary,Proof(kaspa.peerstream.Envelope),Refused }
+priv fn normal_proof_window_matches(h:PeerHandler,c:grpc.ServerCall,w:NormalProofReceiveWindow)->bool{
+    local_relay_gate(h,c).is_ok()&&h.incarnation.protocol==11&&
+    w.accepted_tick==h.incarnation.accepted_tick&&w.stream==c.id()&&
+    w.peer_identity==h.incarnation.peer_identity&&w.trigger.len()==32
+}
+// Only real per-call DATA callback can pass the grpc boundary gate.
+// Trigger is correlation data, NOT authorization or proof verification.
+// Wire route ID is zero (not the nonzero HTTP/2 stream identifier).
+priv fn open_normal_proof_receive(mut h:PeerHandler,mut c:grpc.ServerCall,trigger:[u8])->bool{
+    if h.proof_receive.is_some() || local_relay_gate(h,c).is_err() ||
+        h.incarnation.protocol!=11||trigger.len()!=32||
+        trigger==Vec.filled(32,0u8)||trigger==Vec.filled(32,254u8){return false}
+    if !c.dual_begin_proof_receive(){return false}
+    h.proof_receive=.Some(NormalProofReceiveWindow{
+        accepted_tick:h.incarnation.accepted_tick,stream:c.id(),
+        peer_identity:h.incarnation.peer_identity.clone(),trigger:copy_bytes(trigger)})
+    true
+}
+priv fn normal_proof_frame(h:PeerHandler,c:grpc.ServerCall,wire:[u8])->NormalProofFrame{
+    let .Some(w)=h.proof_receive else{return .Refused}
+    if !normal_proof_window_matches(h,c,w)||!c.dual_proof_message_boundary(){return .Refused}
+    classify_normal_proof_wire(wire)
+}
+// Framing classification only, not a proof-body validator.
+priv fn classify_normal_proof_wire(wire:[u8])->NormalProofFrame{
+    let .Some(e)=kaspa.peerstream.decode_envelope(wire,NORMAL_PROOF_OUTER_MAX) else{return .Refused}
+    if e.payload_field==64||e.payload_field==65{
+        if e.request_id!=0||e.response_id!=0||e.payload.len()>NORMAL_PROOF_PAYLOAD_MAX{return .Refused}
+        return .Proof(move e)
+    }
+    // All other legacy messages still obey the old cap and dispatch.
+    if wire.len()>MAX_PEER{return .Refused}
+    .Ordinary
+}
+// The actual proof state owner calls this on completion/interruption.
+// No proof is declared complete by this framing operation alone.
+priv fn close_normal_proof_receive(mut h:PeerHandler,mut c:grpc.ServerCall)->bool{
+    let .Some(w)=h.proof_receive else{return false}
+    if !normal_proof_window_matches(h,c,w)||!c.dual_end_proof_receive(){return false}
+    h.proof_receive=.None
+    true
+}

@@ -1,0 +1,129 @@
+// SOURCE ONLY. Exact prior actual official aggregate gRPC response receipts
+// used as independent expected digests. Only disposable private fixtures.
+namespace kaspa.archiveindex
+priv fn lease_chain_v2_test_frame(mut stream:Vec<u8>,raw:[u8]){
+ let n=raw.len()
+ // Original oracle frames each protobuf as >BI flag=0, length before bytes.
+ stream.push(0)
+ stream.push(((n>>24)&255).to_u8());stream.push(((n>>16)&255).to_u8())
+ stream.push(((n>>8)&255).to_u8());stream.push((n&255).to_u8())
+ for b in raw{stream.push(b)}
+}
+priv fn lease_chain_v2_test_conf(slot:u64)->Option<u64>{
+ if slot==0{return .None}
+ if slot==1{return .Some(0)}
+ if slot==2{return .Some(1)}
+ if slot==3{return .Some(5)}
+ if slot==4{return .Some(6)}
+ .Some(18446744073709551615u64)
+}
+priv fn lease_chain_v2_test_one(l:ArchiveFamilyReadLease,e:ReadIdentity,wire:[u8],mut responses:Vec<u8>)->bool needs {std.sys.Fs}{
+ let .Ok(reply)=project_archive_chain_v2_lease(l,e,wire) else{return false}
+ if !notice_identity_same(reply.identity,e)||!reply.historical_only||reply.current_authority||reply.message.len()==0{return false}
+ lease_chain_v2_test_frame(mut responses,reply.message)
+ true
+}
+priv fn lease_chain_v2_test_batches(l:ArchiveFamilyReadLease,s:ReadSession,j:u64)->bool needs {std.sys.Fs}{
+ let e=read_identity(s)
+ for slot in 0..6{
+  let .Some(g)=lease_chain_v2_golden(e.row,slot) else{return false}
+  let requests:Vec<u8>=[];let replies:Vec<u8>=[]
+  for start in 213..223{
+   let .Some(b)=block(s.verified.index,start) else{return false}
+   let raw=lease_chain_v2_test_wire(b.id,1000+j*100+slot*10+start-213,.Some(0),lease_chain_v2_test_conf(slot))
+   lease_chain_v2_test_frame(mut requests,raw)
+   if !lease_chain_v2_test_one(l,e,raw,mut replies){return false}
+  }
+  if digest(requests)!=g.request_digest||digest(replies)!=g.response_digest||replies.len()!=g.response_size{return false}
+ }
+ true
+}
+priv fn lease_chain_v2_test_controls(l:ArchiveFamilyReadLease,s:ReadSession)->bool needs {std.sys.Fs}{
+ let e=read_identity(s);let requests:Vec<u8>=[];let replies:Vec<u8>=[]
+ let .Some(known)=block(s.verified.index,220) else{return false}
+ let .Some(earlier)=block(s.verified.index,212) else{return false}
+ let levels:Vec<Option<u8>>=[.None,.Some(1),.Some(2),.Some(3)]
+ for k in 0..4{
+  let raw=lease_chain_v2_test_wire(known.id,1900+k,levels[k],.None)
+  lease_chain_v2_test_frame(mut requests,raw)
+  if !lease_chain_v2_test_one(l,e,raw,mut replies){return false}
+ }
+ let prior=lease_chain_v2_test_wire(earlier.id,1910,.Some(0),.None)
+ let absent=lease_chain_v2_test_wire(Vec.filled(32,255u8),1911,.Some(0),.None)
+ for raw in [prior,absent]{
+  lease_chain_v2_test_frame(mut requests,raw)
+  if !lease_chain_v2_test_one(l,e,raw,mut replies){return false}
+ }
+ let g=lease_chain_v2_golden_controls()
+ digest(requests)==g.request_digest&&digest(replies)==g.response_digest&&replies.len()==g.response_size
+}
+test "native held archive v2 exact 18 prior official frame-batch digests across selected sibling generations"{
+ provide{std.sys.Host}{
+  let dir=std.test.TempDir.new()?
+  defer std.test.TempDir.close_quiet(move dir)
+  let cat=dir.join("qualified.idx")?;let cp_path=dir.join("active.cp")?;let wal=dir.join("active.wal")?
+  let .Ok(s)=notify_test_fixture(cat,cp_path,wal) else{assert false;return}
+  let a=read_identity(s)
+  let .Ok(l)=open_archive_family_lease(cat,cp_path,wal,s.verified,a.pin) else{assert false;return}
+  let cat0=std.sys.Fs.read(cat)?;let cp0=std.sys.Fs.read(cp_path)?;let wal0=std.sys.Fs.read(wal)?
+  assert a.row==220&&lease_chain_v2_test_batches(l,s,0)
+  assert std.sys.Fs.read(cat)?==cat0&&std.sys.Fs.read(cp_path)?==cp0&&std.sys.Fs.read(wal)?==wal0
+  assert notify_test_unpaired_commit(cat,cp_path,wal,s,222) is .Ok(_)
+  let .Ok(next)=notify_test_reopen(cat,cp_path,wal,s) else{assert false;return}
+  let n=read_identity(next)
+  let .Ok(l2)=open_archive_family_lease(cat,cp_path,wal,next.verified,n.pin) else{assert false;return}
+  let req=lease_chain_v2_test_wire(a.hash,900,.Some(0),.None)
+  let typed=lease_chain_v2_test_wire(a.hash,901,.None,.None)
+  assert project_archive_chain_v2_lease(l,a,req) is .Err(.Indexed(.Family(.Stale)))
+  assert project_archive_chain_v2_lease(l,a,typed) is .Err(.Indexed(.Family(.Stale)))
+  assert project_archive_chain_v2_lease(l,n,req) is .Err(.WrongIdentity)
+  let cp1=std.sys.Fs.read(cp_path)?;let wal1=std.sys.Fs.read(wal)?
+  assert n.row==222&&lease_chain_v2_test_batches(l2,next,1)
+  assert std.sys.Fs.read(cat)?==cat0&&std.sys.Fs.read(cp_path)?==cp1&&std.sys.Fs.read(wal)?==wal1
+  assert notify_test_unpaired_commit(cat,cp_path,wal,next,221) is .Ok(_)
+  let .Ok(last)=notify_test_reopen(cat,cp_path,wal,next) else{assert false;return}
+  let b=read_identity(last)
+  assert b.row==221&&b.root==n.root&&b.sequence==n.sequence&&b.pin!=n.pin
+  assert project_archive_chain_v2_lease(l2,n,req) is .Err(.Indexed(.Family(.Stale)))
+  let .Ok(l3)=open_archive_family_lease(cat,cp_path,wal,last.verified,b.pin) else{assert false;return}
+  let cp2=std.sys.Fs.read(cp_path)?;let wal2=std.sys.Fs.read(wal)?
+  assert lease_chain_v2_test_batches(l3,last,2)&&lease_chain_v2_test_controls(l3,last)
+  let .Ok(old)=project_archive_rpc(cat,cp_path,wal,last,req) else{assert false;return}
+  let .Ok(actual)=project_archive_chain_v2_lease(l3,b,req) else{assert false;return}
+  assert actual.message==old&&actual.historical_only&&!actual.current_authority
+  assert std.sys.Fs.read(cat)?==cat0&&std.sys.Fs.read(cp_path)?==cp2&&std.sys.Fs.read(wal)?==wal2
+ }
+}
+test "native held archive v2 refuses same-byte physical replacement including typed scoped refusal"{
+ provide{std.sys.Host}{
+  let dir=std.test.TempDir.new()?
+  defer std.test.TempDir.close_quiet(move dir)
+  let cat=dir.join("qualified.idx")?;let cp_path=dir.join("active.cp")?;let wal=dir.join("active.wal")?
+  let replacement=dir.join("replacement.idx")?
+  let .Ok(s)=notify_test_fixture(cat,cp_path,wal) else{assert false;return}
+  let a=read_identity(s)
+  let .Ok(l)=open_archive_family_lease(cat,cp_path,wal,s.verified,a.pin) else{assert false;return}
+  let .Some(start)=block(s.verified.index,213) else{assert false;return}
+  let req=lease_chain_v2_test_wire(start.id,90,.Some(0),.None)
+  let typed=lease_chain_v2_test_wire(start.id,91,.None,.None)
+  let .Ok(prepared)=project_archive_chain_v2_lease(l,a,req) else{assert false;return}
+  let .Ok(refused)=project_archive_chain_v2_lease(l,a,typed) else{assert false;return}
+  let cat0=std.sys.Fs.read(cat)?;let cp0=std.sys.Fs.read(cp_path)?;let wal0=std.sys.Fs.read(wal)?
+  std.sys.Fs.write(replacement,cat0.clone())?
+  let old=std.sys.Fs.lstat(cat)?;let new=std.sys.Fs.lstat(replacement)?
+  assert old.file_id().is_some()&&new.file_id().is_some()&&old.file_id()!=new.file_id()
+  std.sys.Fs.rename(replacement,cat)?
+  assert project_archive_chain_v2_lease(l,a,req) is .Err(.Indexed(.Family(.Stale)))
+  assert project_archive_chain_v2_lease(l,a,typed) is .Err(.Indexed(.Family(.Stale)))
+  // Syntactic refusal is nonobserving even when the physical owner is stale.
+  assert project_archive_chain_v2_lease(l,a,[162,63,0]) is .Err(.Unsupported)
+  assert project_archive_chain_v2_lease(l,a,[210,69,0]) is .Err(.Malformed)
+  let bad=a.clone();bad.root=Vec.filled(32,0u8)
+  assert project_archive_chain_v2_lease(l,bad,req) is .Err(.WrongIdentity)
+  let .Ok(fresh)=open_archive_family_lease(cat,cp_path,wal,s.verified,a.pin) else{assert false;return}
+  let .Ok(next)=project_archive_chain_v2_lease(fresh,a,req) else{assert false;return}
+  let .Ok(next_refused)=project_archive_chain_v2_lease(fresh,a,typed) else{assert false;return}
+  assert prepared.message==next.message&&refused.message==next_refused.message
+  assert std.sys.Fs.read(cat)?==cat0&&std.sys.Fs.read(cp_path)?==cp0&&std.sys.Fs.read(wal)?==wal0
+ }
+}

@@ -1,0 +1,144 @@
+// SOURCE ONLY. Bind existing sealed archive logical catalogue/selected-path
+// lookups to the source56 checked physical read lease. Not physical full
+// selected-chain maps, original pruning history/status/body or current DAG.
+// No new parser, writer, public listener, notification or wallet authority.
+namespace kaspa.archiveindex
+
+@derive(Copy,Eq)pub enum ArchiveIndexedReadError{
+ KeyShape,OutsideSelectedPath,NotOnSelectedPath,OutsideCatalogue,NotInBoundedCatalogue,
+ NoStoredGenesisBlock,Binding,Corrupt,Family(ArchiveFamilyReadError)
+}
+@derive(Copy,Eq)pub enum ArchiveCataloguePointKind{GenesisIndexSentinel,ArchivedSourceBlock}
+pub struct ArchiveIndexedPoint{
+ pub identity:ReadIdentity,pub archive_row:u64,pub id:Vec<u8>,
+ pub selected_height:Option<u64>,pub kind:ArchiveCataloguePointKind
+}
+pub struct ArchiveIndexedSourceRecord{
+ pub location:ArchiveIndexedPoint,pub block_record:BlockRead
+}
+priv enum ArchiveIndexLocator{
+ SelectedHeight(u64),SelectedHash(Vec<u8>),CatalogueRow(u64),CatalogueHash(Vec<u8>)
+}
+priv fn indexed_guard(l:ArchiveFamilyReadLease)->Result<(),ArchiveIndexedReadError> needs {std.sys.Fs}{
+ let checked=family_guard(l)
+ if checked is .Err(e){return .Err(.Family(e))}
+ .Ok(())
+}
+// Existing get_chain_state verifies full *logical* selected archive path
+// against actual physical marker digest and witnesses, and UTXO snapshot.
+// Ensure reverse membership of every returned path item using existing
+// bounded catalogue selectors. No new path parser, no DB-wide scan.
+priv fn indexed_chain(s:ReadSession)->Result<ChainRead,ArchiveIndexedReadError>{
+ let .Ok(c)=get_chain_state(s) else{return .Err(.Binding)}
+ let n=c.path_rows.len();let i=s.verified.index
+ if !notice_identity_same(c.identity,s.identity)||n==0||n>LAST+1||c.path_ids.len()!=n||
+    c.records.len()!=s.identity.count||c.path_rows[0]!=0||c.path_ids[0]!=i.genesis||
+    c.path_rows[n-1]!=s.identity.row||c.path_ids[n-1]!=s.identity.hash{return .Err(.Corrupt)}
+ for k in 0..n{
+  let row=c.path_rows[k];let id=c.path_ids[k]
+  if row>LAST||id.len()!=32||(k>0&&row<=c.path_rows[k-1])||row_for_hash(i,id)!=.Some(row){return .Err(.Corrupt)}
+ }
+ .Ok(c.clone())
+}
+priv fn indexed_point(s:ReadSession,c:ChainRead,row:u64)->Result<ArchiveIndexedPoint,ArchiveIndexedReadError>{
+ let i=s.verified.index
+ if row>LAST{return .Err(.OutsideCatalogue)}
+ let id:Vec<u8>=[]
+ let kind:ArchiveCataloguePointKind=.GenesisIndexSentinel
+ if row==0{id=i.genesis.clone()}
+ else{
+  let .Some(b)=block(i,row) else{return .Err(.Corrupt)}
+  if b.row!=row{return .Err(.Corrupt)}
+  id=b.id.clone();kind=.ArchivedSourceBlock
+ }
+ if id.len()!=32||row_for_hash(i,id)!=.Some(row){return .Err(.Corrupt)}
+ let height:Option<u64>=.None
+ for k in 0..c.path_rows.len(){
+  if c.path_rows[k]==row{
+   if height.is_some()||c.path_ids[k]!=id{return .Err(.Corrupt)}
+   height=.Some(k)
+  }else if c.path_ids[k]==id{return .Err(.Corrupt)}
+ }
+ if row==0&&height!=.Some(0){return .Err(.Corrupt)}
+ .Ok(ArchiveIndexedPoint{identity:s.identity.clone(),archive_row:row,id:move id,selected_height:height,kind:kind})
+}
+priv fn indexed_locate(s:ReadSession,q:ArchiveIndexLocator)->Result<ArchiveIndexedPoint,ArchiveIndexedReadError>{
+ let c=indexed_chain(s)?;let i=s.verified.index
+ match q{
+  .SelectedHeight(height)=>{
+   if height>=c.path_rows.len(){return .Err(.OutsideSelectedPath)}
+   let row=c.path_rows[height];let wanted=c.path_ids[height].clone()
+   let point=indexed_point(s,c,row)?
+   if point.selected_height!=.Some(height)||point.id!=wanted{return .Err(.Corrupt)}
+   .Ok(point.clone())
+  },
+  .SelectedHash(id)=>{
+   let .Some(row)=row_for_hash(i,id) else{return .Err(.NotInBoundedCatalogue)}
+   let point=indexed_point(s,c,row)?
+   if point.id!=id{return .Err(.Corrupt)}
+   if point.selected_height.is_none(){return .Err(.NotOnSelectedPath)}
+   .Ok(point.clone())
+  },
+  .CatalogueRow(row)=>indexed_point(s,c,row),
+  .CatalogueHash(id)=>{
+   let .Some(row)=row_for_hash(i,id) else{return .Err(.NotInBoundedCatalogue)}
+   let point=indexed_point(s,c,row)?
+   if point.id!=id{return .Err(.Corrupt)}
+   .Ok(point.clone())
+  }
+ }
+}
+// Every logical positive OR bounded absence/refusal is rechecked after
+// observation. No caller path/revision/report accepted after lease open.
+priv fn indexed_checked(l:ArchiveFamilyReadLease,q:ArchiveIndexLocator)->Result<ArchiveIndexedPoint,ArchiveIndexedReadError> needs {std.sys.Fs}{
+ indexed_guard(l)?
+ let result=indexed_locate(l.reader,q)
+ indexed_guard(l)?
+ match result{.Ok(p)=>.Ok(p.clone()),.Err(e)=>.Err(e)}
+}
+pub fn read_archive_selected_height(l:ArchiveFamilyReadLease,height:u64)->Result<ArchiveIndexedPoint,ArchiveIndexedReadError> needs {std.sys.Fs}{
+ indexed_checked(l,.SelectedHeight(height))
+}
+pub fn read_archive_selected_hash(l:ArchiveFamilyReadLease,id:[u8])->Result<ArchiveIndexedPoint,ArchiveIndexedReadError> needs {std.sys.Fs}{
+ if id.len()!=32{return .Err(.KeyShape)}
+ indexed_checked(l,.SelectedHash(cp(id)))
+}
+pub fn read_archive_catalogue_row(l:ArchiveFamilyReadLease,row:u64)->Result<ArchiveIndexedPoint,ArchiveIndexedReadError> needs {std.sys.Fs}{
+ indexed_checked(l,.CatalogueRow(row))
+}
+pub fn read_archive_catalogue_hash(l:ArchiveFamilyReadLease,id:[u8])->Result<ArchiveIndexedPoint,ArchiveIndexedReadError> needs {std.sys.Fs}{
+ if id.len()!=32{return .Err(.KeyShape)}
+ indexed_checked(l,.CatalogueHash(cp(id)))
+}
+priv fn indexed_source_record(s:ReadSession,id:[u8])->Result<ArchiveIndexedSourceRecord,ArchiveIndexedReadError>{
+ let p=indexed_locate(s,.CatalogueHash(cp(id)))?
+ if p.kind==.GenesisIndexSentinel{return .Err(.NoStoredGenesisBlock)}
+ // Actual existing sealed archived source header/body reader. No attempt
+ // to read or reconstruct original physical 02/17/07 from this catalogue.
+ let .Ok(record)=get_block(s,id) else{return .Err(.Binding)}
+ if !notice_identity_same(record.identity,p.identity)||record.indexed.row!=p.archive_row||
+    record.indexed.id!=p.id||record.selected_height!=p.selected_height||record.selected!=p.selected_height.is_some(){return .Err(.Corrupt)}
+ .Ok(ArchiveIndexedSourceRecord{location:p.clone(),block_record:record.clone()})
+}
+pub fn read_archive_indexed_source_record(l:ArchiveFamilyReadLease,id:[u8])->Result<ArchiveIndexedSourceRecord,ArchiveIndexedReadError> needs {std.sys.Fs}{
+ if id.len()!=32{return .Err(.KeyShape)}
+ indexed_guard(l)?
+ let result=indexed_source_record(l.reader,id)
+ indexed_guard(l)?
+ match result{.Ok(r)=>.Ok(r.clone()),.Err(e)=>.Err(e)}
+}
+// Typed outpoint access delegates to source56 actual physical family read
+// + archived witness. Never use catalogue-only record or reinterpret its
+// exact MissingRecord/UnsupportedFamily/other refusal as a current result.
+pub fn read_archive_indexed_outpoint(l:ArchiveFamilyReadLease,id:[u8],output_index:u32)->Result<ArchiveStoredFamilyRead,ArchiveIndexedReadError> needs {std.sys.Fs}{
+ if id.len()!=32{return .Err(.KeyShape)}
+ let .Some(key)=kaspa.utxokey.encode_key(id,output_index) else{return .Err(.KeyShape)}
+ let r=read_archive_family(l,pref(27,key))
+ if r is .Err(e){return .Err(.Family(e))}
+ let .Ok(observed)=r else{return .Err(.Binding)}
+ if !notice_identity_same(observed.identity,l.reader.identity){return .Err(.Corrupt)}
+ let .Utxo(actual)=observed.value else{return .Err(.Corrupt)}
+ if actual.tx_id!=id||actual.index!=output_index{return .Err(.Corrupt)}
+ indexed_guard(l)?
+ .Ok(observed.clone())
+}

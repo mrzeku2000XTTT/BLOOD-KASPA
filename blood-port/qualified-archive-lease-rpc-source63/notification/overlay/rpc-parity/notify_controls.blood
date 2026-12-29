@@ -1,0 +1,97 @@
+// SOURCE-ONLY proposal for the EXISTING RPC parity namespace.
+// No listener, no subscription authority, no event producer, no dispatch
+// registration. Pure control/format helpers for future private archive
+// transition verification. Never called on the current route.
+namespace kaspa.rpc_parity
+
+@derive(Copy,Eq)
+priv enum NotifyTopic {BlockAdded,VirtualChainChanged}
+@derive(Copy,Eq)
+priv enum NotifyChainMode {Off,Reduced,All}
+@derive(Copy,Eq)
+priv struct NotifyControl {id:u64,topic:NotifyTopic,start:bool,include_ids:bool}
+@derive(Copy,Eq)
+priv struct NotifyMutation {topic:NotifyTopic,start:bool,include_ids:bool}
+@derive(Copy,Eq)
+priv struct NotifySubscriptionShape {block_added:bool,chain:NotifyChainMode}
+priv struct NotifyTransitionShape {next:NotifySubscriptionShape,mutations:Vec<NotifyMutation>}
+
+// Existing strict outer envelope is reused. The initial *private lab*
+// nested parser deliberately refuses unknown command/bool values and
+// duplicate/unknown fields. Original Rust maps any non-1 i32 command to
+// Start (see pinned notify/subscription/mod.rs); live parity is NOT claimed.
+priv fn notify_parse_control(wire:[u8])->Option<NotifyControl>{
+ let .Some(r)=request(wire) else{return .None}
+ let topic:NotifyTopic=if r.field==1007{.BlockAdded}else if r.field==1022{.VirtualChainChanged}else{return .None}
+ let at:u64=0;let seen_command=false;let seen_include=false
+ let start=true;let include=false
+ while at<r.data.len(){
+    let .Some(k)=vr(r.data,at) else{return .None}
+    let .Some(v)=vr(r.data,k.next) else{return .None}
+    at=v.next
+    if k.value==808{
+      if seen_command||v.value>1{return .None}
+      seen_command=true;start=v.value==0
+    }else if k.value==8&&(topic is .VirtualChainChanged){
+      if seen_include||v.value>1{return .None}
+      seen_include=true;include=v.value==1
+    }else{return .None}
+ }
+ .Some(NotifyControl{id:r.id,topic:topic,start:start,include_ids:include})
+}
+priv fn notify_shape_idle()->NotifySubscriptionShape{
+ NotifySubscriptionShape{block_added:false,chain:.Off}
+}
+priv fn notify_mutation(topic:NotifyTopic,start:bool,include_ids:bool)->NotifyMutation{
+ NotifyMutation{topic:topic,start:start,include_ids:include_ids}
+}
+// Original v2.3 single-subscriber transition table; no real registration.
+// BlockAdded is an all/none subscription. Virtual reduced->all stops
+// reduced THEN starts all; all->reduced starts reduced THEN stops all.
+// Stop always removes the active scope regardless of requested verbosity.
+priv fn notify_apply_shape(s:NotifySubscriptionShape,c:NotifyControl)->NotifyTransitionShape{
+ let next=s
+ let mutations:Vec<NotifyMutation>=[]
+ if c.topic is .BlockAdded{
+   if s.block_added!=c.start{
+      next.block_added=c.start
+      mutations.push(notify_mutation(.BlockAdded,c.start,false))
+   }
+ }else{
+   let target:NotifyChainMode=if !c.start{.Off}else if c.include_ids{.All}else{.Reduced}
+   if s.chain!=target{
+      if s.chain is .Off{
+         mutations.push(notify_mutation(.VirtualChainChanged,true,target is .All))
+      }else if target is .Off{
+         mutations.push(notify_mutation(.VirtualChainChanged,false,s.chain is .All))
+      }else if s.chain is .Reduced{
+         mutations.push(notify_mutation(.VirtualChainChanged,false,false))
+         mutations.push(notify_mutation(.VirtualChainChanged,true,true))
+      }else{
+         mutations.push(notify_mutation(.VirtualChainChanged,true,false))
+         mutations.push(notify_mutation(.VirtualChainChanged,false,true))
+      }
+      next.chain=target
+   }
+ }
+ NotifyTransitionShape{next:next,mutations:move mutations}
+}
+// Wire-shape helpers for tests only; no success ACK can be returned from
+// current or archived dispatch without a real sealed subscription owner.
+priv fn notify_ack_shape(c:NotifyControl)->kaspa.rpc_lab.Reply{
+ let f:u32=if c.topic is .BlockAdded{1008}else{1023}
+ wrap(c.id,f,[])
+}
+// Reduced virtual notification shape ONLY. No caller-supplied path is
+// recorded as committed history. A future transition owner must supply
+// the sealed actual committed path. No accepted IDs or BlockAdded event.
+priv fn notify_reduced_virtual_shape(removed:Vec<Vec<u8>>,added:Vec<Vec<u8>>)->kaspa.rpc_lab.Reply{
+ // Each 32-byte id emits one 66-byte string field. A zero-id outer
+ // response with 62 hashes is exactly 4096 bytes. Reject before allocating
+ // the response if the existing per-message bound cannot be met.
+ if removed.len()>62||added.len()>62||removed.len()+added.len()>62{return .Malformed}
+ let p:Vec<u8>=[]
+ for h in removed{if h.len()!=32{return .Malformed};bytes(mut p,1,hx(h))}
+ for h in added{if h.len()!=32{return .Malformed};bytes(mut p,3,hx(h))}
+ wrap(0,1024,p)
+}

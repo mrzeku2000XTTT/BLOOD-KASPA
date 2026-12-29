@@ -1,0 +1,205 @@
+// Native test-only source. All disk writes go to fresh std.test.TempDir.
+// Actual original archived owner commits; not original live notifications.
+namespace kaspa.archive_fixture_rpc
+priv fn notify_native_record(raw:[u8])->Vec<u8>{
+ let b:Vec<u8>=[0]
+ for x in pipe_length(raw.len()){b.push(x)}
+ for x in raw{b.push(x)}
+ move b
+}
+priv fn notification_wire0()->Vec<u8>{[130,64,66,26,64,101,99,51,101,53,99,97,57,56,99,52,50,57,52,100,55,48,49,100,49,51,100,48,100,102,55,102,100,55,102,57,55,100,50,56,102,56,48,98,99,48,51,48,54,54,101,51,100,55,50,56,49,98,57,51,56,54,99,99,97,57,53,51,52]}
+priv fn notification_wire1()->Vec<u8>{[130,64,132,1,10,64,101,99,51,101,53,99,97,57,56,99,52,50,57,52,100,55,48,49,100,49,51,100,48,100,102,55,102,100,55,102,57,55,100,50,56,102,56,48,98,99,48,51,48,54,54,101,51,100,55,50,56,49,98,57,51,56,54,99,99,97,57,53,51,52,26,64,52,57,101,53,49,98,50,54,50,101,54,54,53,55,97,52,49,50,98,98,49,53,52,98,101,50,55,50,51,57,55,53,56,52,57,51,53,101,48,98,101,52,54,53,52,97,100,48,101,54,51,52,50,53,99,51,98,100,51,51,97,102,53,56]}
+priv fn notification_wire2()->Vec<u8>{[130,64,132,1,10,64,52,57,101,53,49,98,50,54,50,101,54,54,53,55,97,52,49,50,98,98,49,53,52,98,101,50,55,50,51,57,55,53,56,52,57,51,53,101,48,98,101,52,54,53,52,97,100,48,101,54,51,52,50,53,99,51,98,100,51,51,97,102,53,56,26,64,101,99,51,101,53,99,97,57,56,99,52,50,57,52,100,55,48,49,100,49,51,100,48,100,102,55,102,100,55,102,57,55,100,50,56,102,56,48,98,99,48,51,48,54,54,101,51,100,55,50,56,49,98,57,51,56,54,99,99,97,57,53,51,52]}
+priv fn native_notify_start(mut s:kaspa.rpc_parity.ArchiveNotifySession,cat:str,cp:str,wal:str)->bool needs {std.sys.Fs}{
+ if kaspa.rpc_parity.archive_notify_control(mut s,cat,cp,wal,notify_native_record([242,63,0]))!=.AckReady{return false}
+ let .Some(ack)=kaspa.rpc_parity.archive_notify_output(mut s,cat,cp,wal) else{return false}
+ ack==notify_native_record([250,63,0])&&kaspa.rpc_parity.archive_notify_registered(s)&&kaspa.rpc_parity.archive_notify_output_done(mut s,cat,cp,wal,ack,true)
+}
+priv fn native_notify_event(mut s:kaspa.rpc_parity.ArchiveNotifySession,cat:str,cp:str,wal:str,move n:kaspa.archiveindex.ArchiveVirtualTransition,w:[u8])->bool needs {std.sys.Fs}{
+ if kaspa.rpc_parity.archive_notify_committed(mut s,cat,cp,wal,move n)!=.EventReady{return false}
+ let .Some(frame)=kaspa.rpc_parity.archive_notify_output(mut s,cat,cp,wal) else{return false}
+ // Native owner output is exact independently derived protobuf shape, in
+ // one whole gRPC frame. This is a local test sink, not network traffic.
+ frame==notify_native_record(w)&&kaspa.rpc_parity.archive_notify_message(w)==.Some(.ReducedVirtual)&&
+ kaspa.rpc_parity.archive_notify_output_done(mut s,cat,cp,wal,frame,true)
+}
+test "native archive notification real fresh commits append sibling reverse and no replay"{
+ provide {std.sys.Host}{
+  let dir=std.test.TempDir.new()?
+  defer std.test.TempDir.close_quiet(move dir)
+  let cat=dir.join("qualified.idx")?;let cp=dir.join("active.cp")?;let wal=dir.join("active.wal")?
+  let .Ok(old)=kaspa.archiveindex.notify_test_fixture(cat,cp,wal) else{assert false;return}
+  let a=kaspa.archiveindex.read_identity(old)
+  let scope:kaspa.rpc_parity.ScopeRoute=.Archive(a.pin.clone())
+  assert kaspa.rpc_parity.open_archive_notify(.Current,old.clone(),cat,cp,wal).is_none()
+  assert kaspa.rpc_parity.open_archive_notify(.Archive(Vec.filled(32,0u8)),old.clone(),cat,cp,wal).is_none()
+  let .Some(s)=kaspa.rpc_parity.open_archive_notify(scope,old.clone(),cat,cp,wal) else{assert false;return}
+  let original_cat=std.sys.Fs.read(cat)?;let original_cp=std.sys.Fs.read(cp)?;let original_wal=std.sys.Fs.read(wal)?
+  assert kaspa.rpc_parity.dispatch_archive_record_batch(scope,old.clone(),cat,cp,wal,notify_native_record([242,63,0])) is .Unsupported
+  assert !kaspa.rpc_parity.archive_notify_registered(s)&&kaspa.rpc_parity.archive_notify_output(mut s,cat,cp,wal).is_none()
+  assert native_notify_start(mut s,cat,cp,wal)
+  assert std.sys.Fs.read(cat)?==original_cat&&std.sys.Fs.read(cp)?==original_cp&&std.sys.Fs.read(wal)?==original_wal
+  let .Ok(one)=kaspa.archiveindex.notify_test_commit(cat,cp,wal,old,222) else{assert false;return}
+  let .Ok(first)=kaspa.archiveindex.notify_test_reopen(cat,cp,wal,old) else{assert false;return}
+  let b=kaspa.archiveindex.read_identity(first)
+  assert b.row==222&&b.revision==1&&b.root!=a.root&&b.pin!=a.pin
+  let cp1=std.sys.Fs.read(cp)?;let wal1=std.sys.Fs.read(wal)?
+  assert kaspa.archiveindex.notify_test_commit(cat,cp,wal,old,222) is .Err(.Stale)
+  assert native_notify_event(mut s,cat,cp,wal,move one,notification_wire0())
+  assert std.sys.Fs.read(cat)?==original_cat&&std.sys.Fs.read(cp)?==cp1&&std.sys.Fs.read(wal)?==wal1
+  let .Ok(two)=kaspa.archiveindex.notify_test_commit(cat,cp,wal,first,221) else{assert false;return}
+  let .Ok(second)=kaspa.archiveindex.notify_test_reopen(cat,cp,wal,first) else{assert false;return}
+  let c=kaspa.archiveindex.read_identity(second)
+  assert c.row==221&&c.revision==2&&c.root==b.root&&c.sequence==b.sequence&&c.path!=b.path&&c.pin!=b.pin
+  let cp2=std.sys.Fs.read(cp)?;let wal2=std.sys.Fs.read(wal)?
+  assert native_notify_event(mut s,cat,cp,wal,move two,notification_wire1())
+  assert std.sys.Fs.read(cat)?==original_cat&&std.sys.Fs.read(cp)?==cp2&&std.sys.Fs.read(wal)?==wal2
+  let .Ok(three)=kaspa.archiveindex.notify_test_commit(cat,cp,wal,second,222) else{assert false;return}
+  let .Ok(third)=kaspa.archiveindex.notify_test_reopen(cat,cp,wal,second) else{assert false;return}
+  let d=kaspa.archiveindex.read_identity(third)
+  assert d.row==222&&d.revision==3&&d.path==b.path&&d.pin!=b.pin&&d.root==b.root
+  let cp3=std.sys.Fs.read(cp)?;let wal3=std.sys.Fs.read(wal)?
+  assert native_notify_event(mut s,cat,cp,wal,move three,notification_wire2())
+  assert std.sys.Fs.read(cat)?==original_cat&&std.sys.Fs.read(cp)?==cp3&&std.sys.Fs.read(wal)?==wal3
+  // Stop irrespective of requested verbosity, id0 ACK remains typed.
+  assert kaspa.rpc_parity.archive_notify_control(mut s,cat,cp,wal,notify_native_record([242,63,5,8,1,168,6,1]))==.AckReady
+  let .Some(stop)=kaspa.rpc_parity.archive_notify_output(mut s,cat,cp,wal) else{assert false;return}
+  assert stop==notify_native_record([250,63,0])&&!kaspa.rpc_parity.archive_notify_registered(s)
+  assert kaspa.rpc_parity.archive_notify_output_done(mut s,cat,cp,wal,stop,true)
+  let .Ok(four)=kaspa.archiveindex.notify_test_commit(cat,cp,wal,third,221) else{assert false;return}
+  let .Ok(fourth)=kaspa.archiveindex.notify_test_reopen(cat,cp,wal,third) else{assert false;return}
+  let e=kaspa.archiveindex.read_identity(fourth)
+  assert e.row==221&&e.revision==4
+  let cp4=std.sys.Fs.read(cp)?;let wal4=std.sys.Fs.read(wal)?
+  assert kaspa.rpc_parity.archive_notify_committed(mut s,cat,cp,wal,move four)==.NoEvent
+  assert kaspa.rpc_parity.archive_notify_output(mut s,cat,cp,wal).is_none()
+  assert kaspa.rpc_parity.archive_notify_finish(mut s,cat,cp,wal)
+  assert kaspa.rpc_parity.archive_notify_closed(s)&&!kaspa.rpc_parity.archive_notify_registered(s)
+  let next_scope:kaspa.rpc_parity.ScopeRoute=.Archive(e.pin.clone())
+  let .Some(re)=kaspa.rpc_parity.open_archive_notify(next_scope,fourth.clone(),cat,cp,wal) else{assert false;return}
+  assert !kaspa.rpc_parity.archive_notify_registered(re)&&kaspa.rpc_parity.archive_notify_output(mut re,cat,cp,wal).is_none()
+  assert std.sys.Fs.read(cat)?==original_cat&&std.sys.Fs.read(cp)?==cp4&&std.sys.Fs.read(wal)?==wal4
+  assert native_notify_start(mut re,cat,cp,wal)
+  // Ordinary unpaired write is not an event. Old read pin cannot repin
+  // silently, even at the same source and same UTXO root.
+  assert kaspa.archiveindex.notify_test_unpaired_commit(cat,cp,wal,fourth,222) is .Ok(_)
+  let cp5=std.sys.Fs.read(cp)?;let wal5=std.sys.Fs.read(wal)?
+  assert kaspa.rpc_parity.archive_notify_control(mut re,cat,cp,wal,notify_native_record([242,63,0]))==.Closed
+  assert kaspa.rpc_parity.archive_notify_output(mut re,cat,cp,wal).is_none()&&kaspa.rpc_parity.archive_notify_closed(re)
+  assert std.sys.Fs.read(cat)?==original_cat&&std.sys.Fs.read(cp)?==cp5&&std.sys.Fs.read(wal)?==wal5
+ }
+}
+test "native archive notification pending overflow disconnect stale path and bounded batch lifecycle"{
+ provide {std.sys.Host}{
+  let dir=std.test.TempDir.new()?
+  defer std.test.TempDir.close_quiet(move dir)
+  let cat=dir.join("qualified.idx")?;let cp=dir.join("active.cp")?;let wal=dir.join("active.wal")?
+  let .Ok(initial)=kaspa.archiveindex.notify_test_fixture(cat,cp,wal) else{assert false;return}
+  let a=kaspa.archiveindex.read_identity(initial);let scope:kaspa.rpc_parity.ScopeRoute=.Archive(a.pin.clone())
+  let start=notify_native_record([242,63,0])
+  let .Some(late)=kaspa.rpc_parity.open_archive_notify(scope,initial.clone(),cat,cp,wal) else{assert false;return}
+  assert kaspa.rpc_parity.archive_notify_control(mut late,cat,cp,wal,start)==.AckReady
+  let .Some(pending)=kaspa.rpc_parity.archive_notify_output(mut late,cat,cp,wal) else{assert false;return}
+  assert pending==notify_native_record([250,63,0])
+  // Deliberately leave ACK outstanding; actual separate private writer
+  // commits. Delivery refusers never roll back or send partial old output.
+  let .Ok(n)=kaspa.archiveindex.notify_test_commit(cat,cp,wal,initial,222) else{assert false;return}
+  let .Ok(now)=kaspa.archiveindex.notify_test_reopen(cat,cp,wal,initial) else{assert false;return}
+  let b=kaspa.archiveindex.read_identity(now)
+  let saved_cat=std.sys.Fs.read(cat)?;let saved_cp=std.sys.Fs.read(cp)?;let saved_wal=std.sys.Fs.read(wal)?
+  assert kaspa.rpc_parity.archive_notify_committed(mut late,cat,cp,wal,move n)==.Closed
+  assert kaspa.rpc_parity.archive_notify_closed(late)&&kaspa.rpc_parity.archive_notify_output(mut late,cat,cp,wal).is_none()
+  assert b.row==222&&b.revision==1&&!kaspa.rpc_parity.archive_notify_output_done(mut late,cat,cp,wal,pending,true)
+  assert std.sys.Fs.read(cat)?==saved_cat&&std.sys.Fs.read(cp)?==saved_cp&&std.sys.Fs.read(wal)?==saved_wal
+  let new_scope:kaspa.rpc_parity.ScopeRoute=.Archive(b.pin.clone())
+  let .Some(disconnected)=kaspa.rpc_parity.open_archive_notify(new_scope,now.clone(),cat,cp,wal) else{assert false;return}
+  assert kaspa.rpc_parity.archive_notify_control(mut disconnected,cat,cp,wal,start)==.AckReady
+  let .Some(ack)=kaspa.rpc_parity.archive_notify_output(mut disconnected,cat,cp,wal) else{assert false;return}
+  assert !kaspa.rpc_parity.archive_notify_output_done(mut disconnected,cat,cp,wal,ack,false)
+  assert kaspa.rpc_parity.archive_notify_closed(disconnected)&&!kaspa.rpc_parity.archive_notify_registered(disconnected)
+  let .Some(wrong)=kaspa.rpc_parity.open_archive_notify(new_scope,now.clone(),cat,cp,wal) else{assert false;return}
+  assert kaspa.rpc_parity.archive_notify_control(mut wrong,cat,wal,cp,start)==.Closed
+  let .Some(limit)=kaspa.rpc_parity.open_archive_notify(new_scope,now.clone(),cat,cp,wal) else{assert false;return}
+  assert !kaspa.rpc_parity.archive_notify_registered(limit)
+  for _ in 0..kaspa.rpc_parity.ARCHIVE_NOTIFY_BATCHES{assert native_notify_start(mut limit,cat,cp,wal)}
+  assert kaspa.rpc_parity.archive_notify_batches(limit)==32
+  assert kaspa.rpc_parity.archive_notify_control(mut limit,cat,cp,wal,start)==.Closed
+  assert kaspa.rpc_parity.archive_notify_output(mut limit,cat,cp,wal).is_none()
+  assert std.sys.Fs.read(cat)?==saved_cat&&std.sys.Fs.read(cp)?==saved_cp&&std.sys.Fs.read(wal)?==saved_wal
+ }
+}
+test "native archive notification same-spelling inode replacement raw rotation and hardlink close physical cursor"{
+ provide {std.sys.Host}{
+  let dir=std.test.TempDir.new()?
+  defer std.test.TempDir.close_quiet(move dir)
+  let cat=dir.join("qualified.idx")?;let cp=dir.join("active.cp")?;let wal=dir.join("active.wal")?
+  let retained=dir.join("retained-catalogue.idx")?;let replacement=dir.join("replacement-catalogue.idx")?
+  let alias=dir.join("fixture-hardlink.idx")?
+  let .Ok(old)=kaspa.archiveindex.notify_test_fixture(cat,cp,wal) else{assert false;return}
+  let a=kaspa.archiveindex.read_identity(old);let route:kaspa.rpc_parity.ScopeRoute=.Archive(a.pin.clone())
+  let cat0=std.sys.Fs.read(cat)?;let cp0=std.sys.Fs.read(cp)?;let wal0=std.sys.Fs.read(wal)?
+  let .Some(before)=kaspa.rpc_parity.open_archive_notify(route,old.clone(),cat,cp,wal) else{assert false;return}
+  let .Some(waiting)=kaspa.rpc_parity.open_archive_notify(route,old.clone(),cat,cp,wal) else{assert false;return}
+  let start=notify_native_record([242,63,0])
+  assert kaspa.rpc_parity.archive_notify_control(mut before,cat,cp,wal,start)==.AckReady
+  // Same spelling and exact old bytes, new physical inode. No success
+  // response from previously registered/pending owner despite logical pin.
+  std.sys.Fs.rename(cat,retained)?;std.sys.Fs.write(cat,cat0.clone())?
+  assert kaspa.archiveindex.read_still_active(cat,cp,wal,old) is .Ok(_)
+  assert kaspa.rpc_parity.archive_notify_control(mut waiting,cat,cp,wal,start)==.Closed
+  assert kaspa.rpc_parity.archive_notify_closed(waiting)&&kaspa.rpc_parity.archive_notify_output(mut waiting,cat,cp,wal).is_none()
+  assert kaspa.rpc_parity.archive_notify_output(mut before,cat,cp,wal).is_none()
+  assert kaspa.rpc_parity.archive_notify_closed(before)&&!kaspa.rpc_parity.archive_notify_registered(before)
+  assert std.sys.Fs.read(cat)?==cat0&&std.sys.Fs.read(retained)?==cat0&&std.sys.Fs.read(cp)?==cp0&&std.sys.Fs.read(wal)?==wal0
+  // Preserve both files; restore old name only to isolate the subsequent
+  // distinct actual checkpoint-rotation control. Closed reader not reused.
+  std.sys.Fs.rename(cat,replacement)?;std.sys.Fs.rename(retained,cat)?
+  let .Some(s)=kaspa.rpc_parity.open_archive_notify(route,old.clone(),cat,cp,wal) else{assert false;return}
+  assert native_notify_start(mut s,cat,cp,wal)
+  let .Ok(n)=kaspa.archiveindex.notify_test_commit(cat,cp,wal,old,222) else{assert false;return}
+  let .Ok(now)=kaspa.archiveindex.notify_test_reopen(cat,cp,wal,old) else{assert false;return}
+  let b=kaspa.archiveindex.read_identity(now)
+  assert kaspa.rpc_parity.archive_notify_committed(mut s,cat,cp,wal,move n)==.EventReady
+  let .Some(pending)=kaspa.rpc_parity.archive_notify_output(mut s,cat,cp,wal) else{assert false;return}
+  assert pending==notify_native_record(notification_wire0())
+  let cp1=std.sys.Fs.read(cp)?;let wal1=std.sys.Fs.read(wal)?
+  // A legitimate existing checkpoint rotation can leave identical logical
+  // active pin; physical event scope must nevertheless close before credit.
+  let .Ok(rotated)=kaspa.archiveindex.notify_test_rotate(cat,cp,wal,old,222) else{assert false;return}
+  assert rotated.clean&&rotated.row==222&&rotated.revision==1
+  assert kaspa.archiveindex.read_still_active(cat,cp,wal,now) is .Ok(_)
+  let cp2=std.sys.Fs.read(cp)?;let wal2=std.sys.Fs.read(wal)?
+  assert cp2!=cp1||wal2!=wal1
+  assert !kaspa.rpc_parity.archive_notify_output_done(mut s,cat,cp,wal,pending,true)
+  assert kaspa.rpc_parity.archive_notify_closed(s)&&kaspa.rpc_parity.archive_notify_output(mut s,cat,cp,wal).is_none()
+  assert std.sys.Fs.read(cat)?==cat0&&std.sys.Fs.read(cp)?==cp2&&std.sys.Fs.read(wal)?==wal2
+  // New explicit physical observation is allowed and starts all-off, not
+  // historical event replay. Old event/reader remains closed.
+  let new_route:kaspa.rpc_parity.ScopeRoute=.Archive(b.pin.clone())
+  let .Some(fresh)=kaspa.rpc_parity.open_archive_notify(new_route,now.clone(),cat,cp,wal) else{assert false;return}
+  assert !kaspa.rpc_parity.archive_notify_registered(fresh)&&kaspa.rpc_parity.archive_notify_output(mut fresh,cat,cp,wal).is_none()
+  assert native_notify_start(mut fresh,cat,cp,wal)
+  // Separate pending-event pre-output rotation control, as opposed to the
+  // previous post-transport-settlement refusal of the old physical scope.
+  let .Ok(n2)=kaspa.archiveindex.notify_test_commit(cat,cp,wal,now,221) else{assert false;return}
+  let .Ok(after2)=kaspa.archiveindex.notify_test_reopen(cat,cp,wal,now) else{assert false;return}
+  let c=kaspa.archiveindex.read_identity(after2)
+  assert c.revision==2&&c.row==221&&c.root==b.root&&c.path!=b.path
+  assert kaspa.rpc_parity.archive_notify_committed(mut fresh,cat,cp,wal,move n2)==.EventReady
+  let .Ok(rotated2)=kaspa.archiveindex.notify_test_rotate(cat,cp,wal,now,221) else{assert false;return}
+  assert rotated2.clean&&rotated2.row==221&&rotated2.revision==2
+  assert kaspa.archiveindex.read_still_active(cat,cp,wal,after2) is .Ok(_)
+  let cp3=std.sys.Fs.read(cp)?;let wal3=std.sys.Fs.read(wal)?
+  assert kaspa.rpc_parity.archive_notify_output(mut fresh,cat,cp,wal).is_none()&&kaspa.rpc_parity.archive_notify_closed(fresh)
+  let route2:kaspa.rpc_parity.ScopeRoute=.Archive(c.pin.clone())
+  let .Some(fresh2)=kaspa.rpc_parity.open_archive_notify(route2,after2.clone(),cat,cp,wal) else{assert false;return}
+  assert !kaspa.rpc_parity.archive_notify_registered(fresh2)&&kaspa.rpc_parity.archive_notify_output(mut fresh2,cat,cp,wal).is_none()
+  assert kaspa.rpc_parity.archive_notify_finish(mut fresh2,cat,cp,wal)
+  // Link count is physical authority: regular catalogue now has a
+  // second literal name and may not open a subscription cursor.
+  std.sys.Fs.link_os(std.path.OsPath.from_str(cat),std.path.OsPath.from_str(alias))?
+  assert kaspa.rpc_parity.open_archive_notify(route2,after2.clone(),cat,cp,wal).is_none()
+  assert std.sys.Fs.read(cat)?==cat0&&std.sys.Fs.read(alias)?==cat0&&std.sys.Fs.read(replacement)?==cat0
+  assert std.sys.Fs.read(cp)?==cp3&&std.sys.Fs.read(wal)?==wal3
+ }
+}

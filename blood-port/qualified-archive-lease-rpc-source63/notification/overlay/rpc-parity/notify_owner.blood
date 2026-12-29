@@ -1,0 +1,153 @@
+// Explicit archive-only, read-only registration and typed event owner.
+// Current RPC dispatch, response-only record batch and genesis H2 service
+// remain unchanged. No client can request a storage commit or event.
+namespace kaspa.rpc_parity
+pub const ARCHIVE_NOTIFY_BATCHES:u64=32
+@derive(Copy,Eq)
+pub enum ArchiveNotifyResult {AckReady,EventReady,NoEvent,Malformed,Unsupported,Closed}
+@derive(Copy,Eq)
+pub enum ArchiveNotifyMessage {Ack(u64),ReducedVirtual}
+priv struct NotifyPrepared {next:NotifySubscriptionShape,bytes:Vec<u8>}
+priv enum NotifyPrepare {Ready(NotifyPrepared),Malformed,Unsupported}
+
+// Prepare the entire correlated control batch before changing state. One
+// default-id zero allowed per batch, identical ID replay across completed
+// batches allowed; unsolicited notification fields are not control methods.
+priv fn notify_prepare(s:NotifySubscriptionShape,records:[u8])->NotifyPrepare{
+ if records.len()==0||records.len()>LOCAL_RPC_STREAM_LIMIT{return .Malformed}
+ let next=s;let seen:Vec<u64>=[];let out:Vec<u8>=[];let at:u64=0
+ while at<records.len(){
+  if seen.len()>=MAX_CALLS{return .Malformed}
+  let .Complete(n)=kaspa.grpc_record.inspect_record(records,at,MAX_MESSAGE) else{return .Malformed}
+  let .Some(raw)=kaspa.grpc_record.deframe_exact(records[at..at+n],MAX_MESSAGE) else{return .Malformed}
+  at+=n
+  let .Some(r)=request(raw) else{return .Malformed}
+  for id in seen{if id==r.id{return .Malformed}}
+  seen.push(r.id)
+  if r.field!=1007&&r.field!=1022{return .Unsupported}
+  let .Some(c)=notify_parse_control(raw) else{return .Malformed}
+  // Full-ID start and BlockAdded remain unsupported. As in original
+  // table, either requested verbosity of Stop removes the active scope.
+  if c.topic is .BlockAdded || (c.start&&c.include_ids){return .Unsupported}
+  let step=notify_apply_shape(next,c)
+  if step.next.block_added||step.next.chain is .All{return .Unsupported}
+  let .Message(ack)=notify_ack_shape(c) else{return .Malformed}
+  let .Some(frame)=kaspa.grpc_record.frame_message(ack,MAX_MESSAGE) else{return .Malformed}
+  if frame.len()>LOCAL_RPC_STREAM_LIMIT-out.len(){return .Malformed}
+  for b in frame{out.push(b)}
+  next=step.next
+ }
+ .Ready(NotifyPrepared{next:next,bytes:move out})
+}
+priv fn notify_decode_hash(raw:[u8])->Option<Vec<u8>>{
+ if raw.len()!=64{return .None}
+ let out:Vec<u8>=[]
+ for j in 0..32{
+  let .Some(a)=path_nibble(raw[2*j]) else{return .None}
+  let .Some(b)=path_nibble(raw[2*j+1]) else{return .None}
+  out.push(a*16+b)
+ }
+ .Some(move out)
+}
+// Strict typed archive-output grammar. This identifies a shape only, not
+// current or authenticated history. ACK 1023 (even id0) and event 1024
+// (only canonical id0) cannot substitute for one another.
+pub fn archive_notify_message(raw:[u8])->Option<ArchiveNotifyMessage>{
+ let .Some(r)=request(raw) else{return .None}
+ if r.field==1023{
+  if r.data.len()!=0{return .None}
+  let .Message(c)=wrap(r.id,1023,[]) else{return .None}
+  if c!=raw{return .None}
+  return .Some(.Ack(r.id))
+ }
+ if r.field!=1024||r.id!=0{return .None}
+ let removed:Vec<Vec<u8>>=[];let added:Vec<Vec<u8>>=[];let pos:u64=0;let adding=false
+ while pos<r.data.len(){
+  if removed.len()+added.len()>=62{return .None}
+  let .Some(k)=vr(r.data,pos) else{return .None}
+  let .Some(n)=vr(r.data,k.next) else{return .None}
+  if n.value!=64||n.value>r.data.len()-n.next{return .None}
+  let .Some(h)=notify_decode_hash(r.data[n.next..n.next+n.value]) else{return .None}
+  pos=n.next+n.value
+  if k.value==10&&!adding{removed.push(move h)}
+  else if k.value==26{adding=true;added.push(move h)}
+  else{return .None}
+ }
+ if removed.len()+added.len()==0{return .None}
+ let .Message(exact)=notify_reduced_virtual_shape(removed,added) else{return .None}
+ if exact!=raw{return .None}
+ .Some(.ReducedVirtual)
+}
+pub struct ArchiveNotifySession{
+ priv reader:kaspa.archiveindex.ArchiveNotifyCursor,priv shape:NotifySubscriptionShape,
+ priv pending:Option<Vec<u8>>,priv batches:u64,priv closed:bool,
+ priv cat:str,priv checkpoint:str,priv wal:str
+}
+pub fn open_archive_notify(route:ScopeRoute,move s:kaspa.archiveindex.ReadSession,cat:str,checkpoint:str,wal:str)->Option<ArchiveNotifySession> needs {std.sys.Fs}{
+ let .Archive(pin)=route else{return .None}
+ if kaspa.archiveindex.read_identity(s).pin!=pin{return .None}
+ let .Ok(cursor)=kaspa.archiveindex.open_archive_notify_cursor(cat,checkpoint,wal,move s) else{return .None}
+ .Some(ArchiveNotifySession{reader:move cursor,shape:notify_shape_idle(),pending:.None,batches:0,closed:false,cat:cat,checkpoint:checkpoint,wal:wal})
+}
+pub fn close_archive_notify(mut s:ArchiveNotifySession){
+ s.closed=true;s.shape=notify_shape_idle();s.pending=.None
+}
+pub fn archive_notify_registered(s:ArchiveNotifySession)->bool{!s.closed&&s.shape.chain is .Reduced}
+pub fn archive_notify_closed(s:ArchiveNotifySession)->bool{s.closed}
+pub fn archive_notify_batches(s:ArchiveNotifySession)->u64{s.batches}
+priv fn archive_notify_can_prepare(s:ArchiveNotifySession)->bool{
+ !s.closed&&s.pending.is_none()&&s.batches<ARCHIVE_NOTIFY_BATCHES
+}
+priv fn archive_notify_paths(s:ArchiveNotifySession,cat:str,checkpoint:str,wal:str)->bool{
+ s.cat==cat&&s.checkpoint==checkpoint&&s.wal==wal
+}
+priv fn archive_notify_fresh(s:ArchiveNotifySession,cat:str,checkpoint:str,wal:str)->bool needs {std.sys.Fs}{
+ !s.closed&&archive_notify_paths(s,cat,checkpoint,wal)&&(kaspa.archiveindex.archive_notify_cursor_active(cat,checkpoint,wal,s.reader) is .Ok(_))
+}
+pub fn archive_notify_control(mut s:ArchiveNotifySession,cat:str,checkpoint:str,wal:str,records:[u8])->ArchiveNotifyResult needs {std.sys.Fs}{
+ if !archive_notify_can_prepare(s)||!archive_notify_fresh(s,cat,checkpoint,wal){
+  close_archive_notify(mut s);return .Closed
+ }
+ let prepared=notify_prepare(s.shape,records)
+ if prepared is .Malformed{close_archive_notify(mut s);return .Malformed}
+ if prepared is .Unsupported{close_archive_notify(mut s);return .Unsupported}
+ let .Ready(p)=prepared else{close_archive_notify(mut s);return .Closed}
+ // Recheck exact read pin after complete parse before registration and ACK.
+ if !archive_notify_fresh(s,cat,checkpoint,wal){close_archive_notify(mut s);return .Closed}
+ s.shape=p.next;s.pending=.Some(move p.bytes);s.batches+=1;.AckReady
+}
+// Trusted in-process archival producer callback only. An opaque freshly
+// committed notice is required; wire data cannot create or route a notice.
+// No inference from new read status, restart, same-root sibling or replay.
+pub fn archive_notify_committed(mut s:ArchiveNotifySession,cat:str,checkpoint:str,wal:str,move n:kaspa.archiveindex.ArchiveVirtualTransition)->ArchiveNotifyResult needs {std.sys.Fs}{
+ if !archive_notify_can_prepare(s)||!archive_notify_paths(s,cat,checkpoint,wal){close_archive_notify(mut s);return .Closed}
+ let next=kaspa.archiveindex.advance_archive_notice(cat,checkpoint,wal,s.reader,move n)
+ let .Ok(p)=next else{close_archive_notify(mut s);return .Closed}
+ // The post-state was freshly checked by the owner. Advance even while
+ // unsubscribed; do not emit a made-up backlog to a later subscriber.
+ s.reader=move p.next
+ if !(s.shape.chain is .Reduced){return .NoEvent}
+ let .Message(raw)=notify_reduced_virtual_shape(p.removed,p.added) else{close_archive_notify(mut s);return .Closed}
+ let .Some(frame)=kaspa.grpc_record.frame_message(raw,MAX_MESSAGE) else{close_archive_notify(mut s);return .Closed}
+ if archive_notify_message(raw)!=.Some(.ReducedVirtual){close_archive_notify(mut s);return .Closed}
+ s.pending=.Some(move frame);s.batches+=1;.EventReady
+}
+// One outstanding response/event batch. Caller must use these exact bytes
+// and settle only after transport acceptance. Recheck pin immediately
+// before output. A failed write/overflow/disconnect resets the subscriber;
+// no committed archive generation is altered or silently republished.
+pub fn archive_notify_output(mut s:ArchiveNotifySession,cat:str,checkpoint:str,wal:str)->Option<Vec<u8>> needs {std.sys.Fs}{
+ if !archive_notify_fresh(s,cat,checkpoint,wal){close_archive_notify(mut s);return .None}
+ if s.pending is .Some(b){return .Some(b.clone())}
+ .None
+}
+pub fn archive_notify_output_done(mut s:ArchiveNotifySession,cat:str,checkpoint:str,wal:str,sent:[u8],success:bool)->bool needs {std.sys.Fs}{
+ if s.closed||!success{close_archive_notify(mut s);return false}
+ let .Some(p)=s.pending else{close_archive_notify(mut s);return false}
+ if p!=sent||!archive_notify_fresh(s,cat,checkpoint,wal){close_archive_notify(mut s);return false}
+ s.pending=.None;true
+}
+pub fn archive_notify_finish(mut s:ArchiveNotifySession,cat:str,checkpoint:str,wal:str)->bool needs {std.sys.Fs}{
+ let ok=s.pending.is_none()&&archive_notify_fresh(s,cat,checkpoint,wal)
+ close_archive_notify(mut s);ok
+}

@@ -1,0 +1,66 @@
+// SOURCE ONLY. Original official GetBlock *payload* serialization from
+// existing checked archive lease. No current route, GetBlocks expansion,
+// listener, client write, original status/body-family inference or new proof.
+namespace kaspa.archiveindex
+@derive(Copy,Eq)
+pub enum ArchiveLeaseBlockError{WrongIdentity,Malformed,Unsupported,Bounds,Binding,Indexed(ArchiveIndexedReadError)}
+@derive(Copy,Eq)
+pub enum ArchiveLeaseBlockCoverage{CatalogueSource,NotInBoundedCatalogue,GenesisSentinelNotStored}
+pub struct ArchiveLeaseBlockReply{
+ pub identity:ReadIdentity,pub message:Vec<u8>,pub coverage:ArchiveLeaseBlockCoverage,
+ pub location:Option<ArchiveIndexedPoint>,pub historical_only:bool,pub current_authority:bool
+}
+priv fn lease_block_guard(l:ArchiveFamilyReadLease)->Result<(),ArchiveLeaseBlockError> needs {std.sys.Fs}{
+ let r=indexed_guard(l)
+ if r is .Err(e){return .Err(.Indexed(e))}
+ .Ok(())
+}
+priv fn lease_block_reply(l:ArchiveFamilyReadLease,raw:Vec<u8>,kind:ArchiveLeaseBlockCoverage,loc:Option<ArchiveIndexedPoint>)->Result<ArchiveLeaseBlockReply,ArchiveLeaseBlockError>{
+ if raw.len()>QUERY_LIMIT{return .Err(.Bounds)}
+ .Ok(ArchiveLeaseBlockReply{identity:l.reader.identity.clone(),message:move raw,coverage:kind,
+    location:move loc,historical_only:true,current_authority:false})
+}
+priv fn lease_block_message(l:ArchiveFamilyReadLease,r:QReq,op:QOp)->Result<ArchiveLeaseBlockReply,ArchiveLeaseBlockError> needs {std.sys.Fs}{
+ // Source57 distinguishes sealed bounded catalogue from physically stored
+ // original bodies/status and selected path. A known off-path/later source
+ // row can be projected under the *historical catalogue* contract only.
+ let found=read_archive_indexed_source_record(l,op.hash)
+ if found is .Err(e){
+  if e==ArchiveIndexedReadError.NotInBoundedCatalogue{
+   return lease_block_reply(l,qfailure(r,"block not found in bounded archive"),.NotInBoundedCatalogue,.None)
+  }
+  if e==ArchiveIndexedReadError.NoStoredGenesisBlock{
+   return lease_block_reply(l,qfailure(r,"block not found in bounded archive"),.GenesisSentinelNotStored,.None)
+  }
+  return .Err(.Indexed(e))
+ }
+ let .Ok(b)=found else{return .Err(.Binding)}
+ let loc=b.location
+ if !notice_identity_same(loc.identity,l.reader.identity)||!notice_identity_same(b.block_record.identity,l.reader.identity)||
+    loc.id!=op.hash||b.block_record.indexed.id!=op.hash||loc.archive_row!=b.block_record.indexed.row||
+    loc.selected_height!=b.block_record.selected_height||loc.kind!=ArchiveCataloguePointKind.ArchivedSourceBlock{
+  return .Err(.Binding)
+ }
+ let encoded=archive_block_payload(b.block_record,r,op)
+ if encoded is .Err(e){if e==Error.Bounds{return .Err(.Bounds)};return .Err(.Binding)}
+ let .Ok(bytes)=encoded else{return .Err(.Binding)}
+ lease_block_reply(l,bytes,.CatalogueSource,.Some(loc.clone()))
+}
+// No caller-provided filesystem paths, raw typed records, forgeable status,
+// or generation substitutes. The caller must hold actual opaque read lease.
+// All generation coordinates are checked, not just the informational pin.
+// Syntactic rejects make no observation. Well-formed projection and any
+// typed bounded absence are returned only after the exact physical guard
+// rechecks after encoding; no concurrent writer/ABA claim.
+pub fn project_archive_getblock_lease(l:ArchiveFamilyReadLease,expected:ReadIdentity,wire:[u8])->Result<ArchiveLeaseBlockReply,ArchiveLeaseBlockError> needs {std.sys.Fs}{
+ if !notice_identity_same(expected,l.reader.identity){return .Err(.WrongIdentity)}
+ let .Some(r)=qparse(wire) else{return .Err(.Malformed)}
+ // Old qualified GetBlocks (1031) and other methods stay unsupported here;
+ // the existing separate archive range owner is not replaced or modified.
+ if r.field!=1025{return .Err(.Unsupported)}
+ let .Some(op)=qop(r) else{return .Err(.Malformed)}
+ lease_block_guard(l)?
+ let pending=lease_block_message(l,r,op)
+ lease_block_guard(l)?
+ match pending{.Ok(reply)=>.Ok(reply.clone()),.Err(e)=>.Err(e)}
+}

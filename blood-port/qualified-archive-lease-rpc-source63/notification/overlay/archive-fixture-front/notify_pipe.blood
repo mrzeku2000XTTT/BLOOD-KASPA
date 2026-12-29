@@ -1,0 +1,114 @@
+// Explicit in-process local archive registration lane. No Net capability,
+// no current route, no writer command. Reuses the exact previous bounded
+// u32-BE request and status+u32-BE response private pipe framing helpers,
+// qualified to this existing Stdio owner; no original response-only parser
+// or correlation behavior changed.
+namespace kaspa.archive_fixture_rpc
+@derive(Copy)
+priv enum PipeError {Truncated,InvalidLength,Io,Limit}
+priv fn pipe_length(n:u64)->Vec<u8>{
+ [(n>>24).to_u8(),((n>>16)&255).to_u8(),((n>>8)&255).to_u8(),(n&255).to_u8()]
+}
+priv fn decode_pipe_length(b:[u8])->Option<u64>{
+ if b.len()!=4{return .None}
+ let n=(b[0].to_u64()<<24)|(b[1].to_u64()<<16)|(b[2].to_u64()<<8)|b[3].to_u64()
+ if n==0||n>kaspa.rpc_parity.LOCAL_RPC_STREAM_LIMIT{return .None}
+ .Some(n)
+}
+priv fn framed_reply(r:kaspa.rpc_lab.Reply)->Option<Vec<u8>>{
+ let out:Vec<u8>=[]
+ if r is .Malformed{return .Some([1u8,0,0,0,0])}
+ if r is .Unsupported{return .Some([2u8,0,0,0,0])}
+ let .Message(b)=r else{return .None}
+ if b.len()==0||b.len()>kaspa.rpc_parity.LOCAL_RPC_STREAM_LIMIT{return .None}
+ out.push(0);for x in pipe_length(b.len()){out.push(x)}
+ for x in b{out.push(x)}
+ .Some(move out)
+}
+// One bounded read with no read-ahead into the next batch. A truncated
+// header/body EOF refuses the stream, and never dispatches partial input.
+priv fn pipe_read_n(n:u64,allow_eof:bool)->Result<Option<Vec<u8>>,PipeError> needs {std.sys.Stdio}{
+ if n==0||n>kaspa.rpc_parity.LOCAL_RPC_STREAM_LIMIT{return .Err(.InvalidLength)}
+ let out:Vec<u8>=[]
+ while out.len()<n{
+    let chunk=std.bytes.Bytes.new()
+    let rr=try std.sys.Stdio.read_in_max(mut chunk,n-out.len())
+    let .Ok(got)=rr else{return .Err(.Io)}
+    if got==0{
+       if allow_eof&&out.len()==0{return .Ok(.None)}
+       return .Err(.Truncated)
+    }
+    if got!=chunk.len()||got>n-out.len(){return .Err(.Io)}
+    for x in chunk.view_of(){out.push(x)}
+ }
+ .Ok(.Some(move out))
+}
+// Shared write boundary for prepared ACK or typed archive-event batch.
+// Output returned by the same owner is the only accepted write payload.
+priv fn notify_write_pending(mut s:kaspa.rpc_parity.ArchiveNotifySession,cat:str,cp:str,wal:str)->u8 needs {std.sys.Fs,std.sys.Stdio}{
+ let .Some(raw)=kaspa.rpc_parity.archive_notify_output(mut s,cat,cp,wal) else{return 2}
+ let .Some(frame)=framed_reply(.Message(raw.clone())) else{kaspa.rpc_parity.close_archive_notify(mut s);return 3}
+ let sent=try std.sys.Stdio.write_out(frame)
+ if sent is .Err{let _=kaspa.rpc_parity.archive_notify_output_done(mut s,cat,cp,wal,raw,false);return 4}
+ if !kaspa.rpc_parity.archive_notify_output_done(mut s,cat,cp,wal,raw,true){return 2}
+ 0
+}
+// Trusted same-process producer transport seam; never selected by a client
+// request or CLI write action. Storage commit has returned before this
+// call, so sending cannot hold or roll back the journal write.
+pub fn notify_send_owner_commit(mut s:kaspa.rpc_parity.ArchiveNotifySession,cat:str,cp:str,wal:str,move n:kaspa.archiveindex.ArchiveVirtualTransition)->u8 needs {std.sys.Fs,std.sys.Stdio}{
+ let k=kaspa.rpc_parity.archive_notify_committed(mut s,cat,cp,wal,move n)
+ if k is .NoEvent{return 0}
+ if k is .EventReady{return notify_write_pending(mut s,cat,cp,wal)}
+ kaspa.rpc_parity.close_archive_notify(mut s);2
+}
+// This explicit pipe has no producer and never polls or reconstructs
+// external commits. A cold state change unpaired with an in-process
+// notice invalidates its cursor and ends it; no fake event. A future
+// trusted writer calls the same owner's archive_notify_committed() and
+// this write boundary. No client message carries a notice or can commit.
+priv fn notify_pipe_run(mut s:kaspa.rpc_parity.ArchiveNotifySession,cat:str,cp:str,wal:str)->u8 needs {std.sys.Fs,std.sys.Stdio}{
+ while kaspa.rpc_parity.archive_notify_batches(s)<kaspa.rpc_parity.ARCHIVE_NOTIFY_BATCHES{
+  let h=pipe_read_n(4,true)
+  if h is .Ok(.None){
+   if kaspa.rpc_parity.archive_notify_finish(mut s,cat,cp,wal){return 0};return 2
+  }
+  let .Ok(.Some(header))=h else{kaspa.rpc_parity.close_archive_notify(mut s);return 2}
+  let .Some(n)=decode_pipe_length(header) else{kaspa.rpc_parity.close_archive_notify(mut s);return 2}
+  let .Ok(.Some(body))=pipe_read_n(n,false) else{kaspa.rpc_parity.close_archive_notify(mut s);return 2}
+  let result=kaspa.rpc_parity.archive_notify_control(mut s,cat,cp,wal,body)
+  if result is .AckReady{
+   let code=notify_write_pending(mut s,cat,cp,wal)
+   if code!=0{return code}
+  }else if result is .Malformed||result is .Unsupported{
+   // No successful partial output or registration survives a terminal
+   // malformed/unsupported batch; exact existing status-only frame.
+   let reply:kaspa.rpc_lab.Reply=if result is .Malformed{.Malformed}else{.Unsupported}
+   let .Some(frame)=framed_reply(reply) else{return 3}
+   if (try std.sys.Stdio.write_out(frame)) is .Err{return 4}
+   return 2
+  }else{kaspa.rpc_parity.close_archive_notify(mut s);return 2}
+ }
+ // At most 32 completed batches; inspect only EOF or the next 4-byte
+ // header then reject, never consume a 33rd body. No hard Stdio deadline.
+ let h=pipe_read_n(4,true)
+ if h is .Ok(.None){
+  if kaspa.rpc_parity.archive_notify_finish(mut s,cat,cp,wal){return 0}
+ }
+ kaspa.rpc_parity.close_archive_notify(mut s);2
+}
+pub fn notify_command()->u8 needs {std.sys.Fs,std.sys.Env,std.sys.Stdio}{
+ if std.sys.Env.arg(0)!=.Some("--offline-archive-fixture-notify"){return refused("archive notification command")}
+ let .Some(dir)=std.sys.Env.arg(1) else{return refused("private archive directory required")}
+ let .Some(pin)=std.sys.Env.arg(2) else{return refused("archive read identity required")}
+ if std.sys.Env.arg(3)!=.Some("--custom450-reduced-only")||std.sys.Env.arg(4).is_some(){return refused("explicit --custom450-reduced-only required")}
+ if !archive_dir_ok(dir){return refused("invalid archive directory")}
+ let .Some(route)=kaspa.rpc_parity.archive_route_for_pin(pin) else{return refused("archive read identity")}
+ let cat=archive_path(dir,"qualified.idx")
+ let cp=archive_path(dir,"active.cp")
+ let wal=archive_path(dir,"active.wal")
+ let opened=if route is .Archive(expected){kaspa.archiveindex.open_original_read_fixture(cat,cp,wal,expected)}else{return refused("archive route required")}
+ let .Ok(s)=opened else{return refused("archive read refused")}
+ let .Some(owner)=kaspa.rpc_parity.open_archive_notify(route,move s,cat,cp,wal) else{return refused("archive notification pin refused")}
+ notify_pipe_run(mut owner,cat,cp,wal)
+}

@@ -1,0 +1,78 @@
+// SOURCE ONLY. Explicit historical qualified archive read-lease projection.
+// Same official payload schemas as the separately verified scope6 dynamic
+// archive, but this is the actual bounded single CP/WAL owner (not scope6,
+// an original physical DAG or current virtual state). No listener/dispatch
+// expansion, writer, wallet/mempool, arbitrary query or new capability.
+namespace kaspa.archiveindex
+
+@derive(Copy,Eq)
+pub enum ArchiveLeaseTipStatsError{WrongIdentity,Malformed,Unsupported,Bounds,Binding,Indexed(ArchiveIndexedReadError)}
+@derive(Copy,Eq)
+pub enum ArchiveLeaseTipStatsCoverage{SelectedTipHash,SelectedTipBlueScore,UnavailableCurrentCount,UnavailableCurrentDag}
+pub struct ArchiveLeaseTipStatsReply{
+ pub identity:ReadIdentity,pub message:Vec<u8>,pub coverage:ArchiveLeaseTipStatsCoverage,
+ pub selected_tip:Option<ArchiveIndexedPoint>,pub historical_only:bool,pub current_authority:bool
+}
+priv fn lease_tip_stats_guard(l:ArchiveFamilyReadLease)->Result<(),ArchiveLeaseTipStatsError> needs {std.sys.Fs}{
+ let checked=indexed_guard(l)
+ if checked is .Err(e){return .Err(.Indexed(e))}
+ .Ok(())
+}
+priv fn lease_tip_stats_reply(l:ArchiveFamilyReadLease,raw:Vec<u8>,kind:ArchiveLeaseTipStatsCoverage,tip:Option<ArchiveIndexedPoint>)->Result<ArchiveLeaseTipStatsReply,ArchiveLeaseTipStatsError>{
+ if raw.len()>QUERY_LIMIT{return .Err(.Bounds)}
+ .Ok(ArchiveLeaseTipStatsReply{identity:l.reader.identity.clone(),message:move raw,coverage:kind,
+    selected_tip:move tip,historical_only:true,current_authority:false})
+}
+priv fn lease_tip_stats_message(l:ArchiveFamilyReadLease,r:QReq)->Result<ArchiveLeaseTipStatsReply,ArchiveLeaseTipStatsError> needs {std.sys.Fs}{
+ // Original GetBlockCount estimates virtual DAA minus retention-root DAA.
+ // GetBlockDagInfo also requires virtual parents/bits/PMT/DAA/pruning.
+ // Neither state is supplied by this lease. Use existing exact official
+ // typed refusal instead of catalogue count, height, sink DAA or default.
+ if r.field==1033{return lease_tip_stats_reply(l,qfailure(r,COUNT_REFUSAL),.UnavailableCurrentCount,.None)}
+ if r.field==1035{return lease_tip_stats_reply(l,qfailure(r,DAG_REFUSAL),.UnavailableCurrentDag,.None)}
+ if r.field!=1012&&r.field!=1054{return .Err(.Unsupported)}
+ let selected=read_archive_historical_selected_path(l,.SelectedPath)
+ if selected is .Err(.Indexed(e)){return .Err(.Indexed(e))}
+ let .Ok(path)=selected else{return .Err(.Binding)}
+ let n=path.path_rows.len()
+ if !notice_identity_same(path.identity,l.reader.identity)||n==0||path.path_ids.len()!=n||
+    path.path_rows[n-1]!=path.identity.row||path.path_ids[n-1]!=path.identity.hash{return .Err(.Binding)}
+ // Do not substitute another catalogue row (even equal-score/root sibling)
+ // or reconstruct a header from a marker. Actual sealed indexed source
+ // contains reconstructed archival GHOSTDAG score already checked against
+ // canonical header by verify -> archive_context -> archive_windows.
+ let found=read_archive_indexed_source_record(l,path.path_ids[n-1])
+ if found is .Err(e){return .Err(.Indexed(e))}
+ let .Ok(b)=found else{return .Err(.Binding)}
+ let location=b.location;let record=b.block_record
+ if !notice_identity_same(location.identity,path.identity)||!notice_identity_same(record.identity,path.identity)||
+    location.kind!=ArchiveCataloguePointKind.ArchivedSourceBlock||location.archive_row!=path.identity.row||
+    location.id!=path.identity.hash||location.selected_height!=.Some(n-1)||
+    record.indexed.row!=location.archive_row||record.indexed.id!=location.id||
+    !record.selected||record.selected_height!=location.selected_height||
+    record.header.blue_score!=record.indexed.blue{return .Err(.Binding)}
+ let body:Vec<u8>=[]
+ if r.field==1012{
+  qtext(mut body,1,hex(location.id))
+  return lease_tip_stats_reply(l,qwrap(r,body),.SelectedTipHash,.Some(location.clone()))
+ }
+ // Official GetSinkBlueScore response field 1; actual reconstructed sink
+ // BLUE score, not DAA, row, selected height or original current virtual.
+ qnum(mut body,1,record.indexed.blue)
+ lease_tip_stats_reply(l,qwrap(r,body),.SelectedTipBlueScore,.Some(location.clone()))
+}
+// Explicit method-specific local callable. The caller holds actual opaque
+// ArchiveFamilyReadLease; input identity must match all 11 owner fields.
+// Syntax/method refusal is non-observing. Every supported success/error
+// projection is checked physically before and after complete encoding.
+// Existing stable private-directory/single-writer lease limits unchanged.
+pub fn project_archive_selected_tip_stats_lease(l:ArchiveFamilyReadLease,expected:ReadIdentity,wire:[u8])->Result<ArchiveLeaseTipStatsReply,ArchiveLeaseTipStatsError> needs {std.sys.Fs}{
+ if !notice_identity_same(expected,l.reader.identity){return .Err(.WrongIdentity)}
+ let .Some(r)=qparse(wire) else{return .Err(.Malformed)}
+ if r.field!=1012&&r.field!=1054&&r.field!=1033&&r.field!=1035{return .Err(.Unsupported)}
+ if r.payload.len()!=0{return .Err(.Malformed)}
+ lease_tip_stats_guard(l)?
+ let pending=lease_tip_stats_message(l,r)
+ lease_tip_stats_guard(l)?
+ match pending{.Ok(reply)=>.Ok(reply.clone()),.Err(e)=>.Err(e)}
+}

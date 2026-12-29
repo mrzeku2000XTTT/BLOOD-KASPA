@@ -1,0 +1,168 @@
+// Additive strict structural transaction/body conversion. The old transport
+// and its callers remain unchanged. No PoW, topology, status or UTXO authority.
+namespace kaspa.peerblockbody
+
+priv struct TypedRawBinding {authorizer:u64,hash:Option<Vec<u8>>}
+priv struct TypedOutputProjection {wire:Vec<u8>,binding:Option<TypedRawBinding>}
+
+// Decode structurally first; defer semantic u16/id-width checks until
+// the transaction's final version is known (original v0 ignores the object).
+// This inherits the old strict subset: unknown/duplicate/noncanonical fields
+// remain unsupported. It is not a general permissive prost implementation.
+priv fn typed_raw_hash(data:[u8])->Option<Vec<u8>>{
+    if data.len()==0{return .Some([])}
+    let k=varint(data,0)?
+    if k.value!=10{return .None}
+    let s=span(data,k.next)?
+    if s.end!=data.len(){return .None}
+    .Some(cp(data[s.start..s.end]))
+}
+priv fn typed_raw_binding(data:[u8])->Option<TypedRawBinding>{
+    let p:u64=0
+    let seen:u64=0
+    let a:u64=0
+    let h:Option<Vec<u8>>=.None
+    while p<data.len(){
+        let k=varint(data,p)?
+        p=k.next
+        if k.value==8{
+            if seen&1!=0{return .None}
+            seen=seen|1
+            let n=varint(data,p)?
+            p=n.next
+            if n.value>4294967295{return .None}
+            a=n.value
+        }else if k.value==18{
+            if seen&2!=0{return .None}
+            seen=seen|2
+            let s=span(data,p)?
+            p=s.end
+            h=.Some(typed_raw_hash(data[s.start..s.end])?)
+        }else{return .None}
+    }
+    .Some(TypedRawBinding{authorizer:a,hash:move h})
+}
+priv fn typed_output_projection(data:[u8])->Option<TypedOutputProjection>{
+    let p:u64=0
+    let seen:u64=0
+    let wire:Vec<u8>=[]
+    let bound:Option<TypedRawBinding>=.None
+    while p<data.len(){
+        let old=p
+        let k=varint(data,p)?
+        p=k.next
+        let f=k.value>>3
+        if f==0||f>3{return .None}
+        let bit=1u64<<f
+        if seen&bit!=0{return .None}
+        seen=seen|bit
+        if k.value==8{
+            let n=varint(data,p)?
+            p=n.next
+        }else if k.value==18||k.value==26{
+            let s=span(data,p)?
+            p=s.end
+            if k.value==26{
+                bound=.Some(typed_raw_binding(data[s.start..s.end])?)
+                continue
+            }
+        }else{return .None}
+        wire.push_bytes(data[old..p])
+    }
+    .Some(TypedOutputProjection{wire:move wire,binding:move bound})
+}
+priv fn typed_put_varint(mut out:Vec<u8>,v:u64){
+    let n=v
+    while n>=128{out.push(((n&127)|128).to_u8());n=n>>7}
+    out.push(n.to_u8())
+}
+priv fn typed_binding(raw:TypedRawBinding)->Option<kaspa.validation.Covenant>{
+    if raw.authorizer>65535{return .None}
+    let .Some(h)=raw.hash else{return .None}
+    if h.len()!=32{return .None}
+    let id:[u8;32]=[0u8;32]
+    for i in 0..32{id[i]=h[i]}
+    .Some(kaspa.validation.Covenant{authorizing_input:raw.authorizer.to_u16(),id:id})
+}
+
+// Reuse the old decoder on an exact non-covenant projection, not its
+// projected identity as a witness for a covenant transaction. Its checks
+// for required fields, versions, scalar widths, order, duplicate fields,
+// and bounds are inherited; only the known binding field is split out.
+priv fn typed_wire_transaction(data:[u8])->Option<Vec<u8>>{
+    if data.len()>MAX_TX_WIRE{return .None}
+    let projected:Vec<u8>=[]
+    let bindings:Vec<Option<TypedRawBinding>>=[]
+    let p:u64=0
+    while p<data.len(){
+        let old=p
+        let k=varint(data,p)?
+        p=k.next
+        if k.value==8||k.value==32||k.value==48||k.value==72{
+            let n=varint(data,p)?
+            p=n.next
+        }else if k.value==18||k.value==26||k.value==42||k.value==66{
+            let s=span(data,p)?
+            p=s.end
+            if k.value==26{
+                if bindings.len()>=MAX_TX_COUNT{return .None}
+                let o=typed_output_projection(data[s.start..s.end])?
+                projected.push(26)
+                typed_put_varint(mut projected,o.wire.len())
+                projected.push_bytes(o.wire)
+                bindings.push(move o.binding)
+                continue
+            }
+        }else{return .None}
+        projected.push_bytes(data[old..p])
+    }
+    let legacy=decode_transaction(projected)?
+    let tx=kaspa.covenant_lane_body.parse_full_typed(legacy.canonical)?
+    if tx.outputs.len()!=bindings.len(){return .None}
+    let restored=false
+    if tx.version==1{
+        for i in 0..bindings.len(){
+            if bindings[i] is .Some(b){
+                tx.outputs[i].covenant=.Some(typed_binding(b)?)
+                restored=true
+            }
+        }
+    }
+    // v0 discards the already structurally decoded binding before semantic
+    // conversion, including missing id and authorizer above u16.
+    let canonical=kaspa.tx_acceptance.canonical_preimage(tx,true)?
+    if canonical.len()>65536{return .None}
+    let identity=kaspa.tx_acceptance.identity(tx)?
+    if identity.canonical_bytes!=canonical.len(){return .None}
+    if !restored&&(canonical!=legacy.canonical||cp(identity.id)!=legacy.id||cp(identity.full_hash)!=legacy.full_hash){return .None}
+    .Some(move canonical)
+}
+
+// Preimages are untrusted content only; this does not issue a body or state
+// permit. The existing typed body owner does the real isolated-body checks.
+pub fn typed_body_preimages(data:[u8])->Option<Vec<Vec<u8>>>{
+    if data.len()>MAX_BODY_WIRE{return .None}
+    let p:u64=0
+    let total:u64=0
+    let body:Vec<Vec<u8>>=[]
+    while p<data.len(){
+        if body.len()>=MAX_TX_COUNT{return .None}
+        let k=varint(data,p)?
+        if k.value!=10{return .None}
+        let s=span(data,k.next)?
+        p=s.end
+        let tx=typed_wire_transaction(data[s.start..s.end])?
+        if tx.len()>MAX_CANONICAL_BODY-total{return .None}
+        total+=tx.len();body.push(move tx)
+    }
+    if body.len()==0{return .None}
+    .Some(move body)
+}
+
+@derive(Copy,Eq)
+pub enum TypedBodyWireError{MalformedOrUnsupported,Bound(kaspa.header_bound_lane.Error)}
+pub fn bind_typed_body_wire(header:[u8],id:[u8],wire:[u8],limits:kaspa.covenant_lane_body.Limits)->Result<kaspa.header_bound_lane.Bound,TypedBodyWireError>{
+    let .Some(body)=typed_body_preimages(wire) else{return .Err(.MalformedOrUnsupported)}
+    let r=kaspa.header_bound_lane.bind(header,id,body,limits)
+    match move r{.Ok(bound)=>.Ok(move bound),.Err(e)=>.Err(.Bound(e))}
+}

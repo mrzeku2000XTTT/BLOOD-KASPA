@@ -1,0 +1,126 @@
+// SOURCE ONLY / UNRUN. Exact emitted UTXO-diff and normalized
+// UtxoMultisets record pair, linked to existing immutable Committed states.
+// A row projection is format/content consistency, NOT block acceptance,
+// original-generation enrollment, a DB batch, status or current authority.
+namespace kaspa.utxo_diff_value
+
+@derive(Copy,Eq)
+pub enum BlockUtxoEffectError{Bounds,Key,Diff(Error),State,Multiset,Root,Content}
+pub struct ProjectedBlockUtxoRows{
+    priv candidate:Vec<u8>,priv prior:kaspa.utxocommitment.Committed,priv next:kaspa.utxocommitment.Committed,
+    priv prior_root:Vec<u8>,priv next_root:Vec<u8>,priv diff_key:Vec<u8>,priv diff_value:Vec<u8>,
+    priv multiset_key:Vec<u8>,priv multiset_value:Vec<u8>
+}
+pub struct BlockUtxoRowsReport{
+    pub candidate:Vec<u8>,pub prior_root:Vec<u8>,pub next_root:Vec<u8>,pub prior_count:u64,pub next_count:u64,
+    pub current_diff_key:Vec<u8>,pub canonical_local_diff_value:Vec<u8>,pub multiset_key:Vec<u8>,pub normalized_multiset_value:Vec<u8>,
+    pub content_consistency_checked:bool,pub original_physical_generation_verified:bool,pub current_authority:bool
+}
+priv fn projected_key_pair(id:[u8])->Option<(Vec<u8>,Vec<u8>)>{
+    if id.len()!=32{return .None}
+    let .Ok(d)=kaspa.versioned_keys.write_key(kaspa.versioned_keys.utxo_diffs_layout(),id) else{return .None}
+    let .Some(layout)=kaspa.versioned_keys.layout([26u8],32,.None) else{return .None}
+    let .Ok(m)=kaspa.versioned_keys.write_key(layout,id) else{return .None}
+    .Some((kaspa.versioned_keys.bytes(d),kaspa.versioned_keys.bytes(m)))
+}
+// A source-derived strict emitted value: Uint3072 is a fixed tuple of
+// 48 little-endian u64 limbs, not a length-prefixed vec, a 32-byte digest,
+// or the full two-field VirtualState MuHash. The original store's raw
+// Uint3072 reader is looser; an out-of-field integer is rejected here.
+pub fn normalized_original_multiset_root(raw:[u8])->Option<Vec<u8>>{
+    let .Some(m)=kaspa.utxocommitment.deserialize(raw) else{return .None}
+    if kaspa.utxocommitment.serialize(m)!=.Some(cp(raw)){return .None}
+    kaspa.utxocommitment.finalize(m)
+}
+priv fn projected_state_side_size(rows:[kaspa.utxostate.Record],mut total:u64)->Result<(),BlockUtxoEffectError>{
+    if rows.len()>MAX_SIDE_ROWS{return .Err(.Bounds)}
+    for r in rows{
+        if r.tx_id.len()!=32{return .Err(.Diff(.Malformed))}
+        if r.script.len()>kaspa.utxovalue.MAX_LAB_SCRIPT_BYTES{return .Err(.Bounds)}
+        let tail:u64=0
+        if r.covenant_id is .Some(x){
+            if x.len()!=32{return .Err(.Diff(.Malformed))}
+            tail=32
+        }
+        // Full 36-byte key + fixed current entry 28 + script + optional hash.
+        let bytes=64+r.script.len()+tail
+        if bytes>MAX_DIFF_BYTES-total{return .Err(.Bounds)}
+        total+=bytes
+    }
+    .Ok(())
+}
+priv fn projected_state_record(r:kaspa.utxostate.Record)->Record{
+    Record{tx_id:r.tx_id.clone(),index:r.index,entry:kaspa.utxovalue.Entry{
+        amount:r.amount,version:r.script_version,script:r.script.clone(),block_daa_score:r.daa_score,
+        is_coinbase:r.coinbase,covenant_id:r.covenant_id.clone()}}
+}
+priv fn projected_state_diff(d:kaspa.utxostate.Diff)->Result<Diff,BlockUtxoEffectError>{
+    // Preflight both sides as one bounded emitted row before copying scripts.
+    let total:u64=16
+    projected_state_side_size(d.add,mut total)?
+    projected_state_side_size(d.remove,mut total)?
+    // Original add_entry/remove_entry cancel matching outpoint+DAA.
+    // Different-DAA replacements remain representable in a net diff.
+    for a in d.add{for r in d.remove{
+        if a.tx_id==r.tx_id&&a.index==r.index&&a.daa_score==r.daa_score{return .Err(.Content)}
+    }}
+    let adds:Vec<Record>=[];let removes:Vec<Record>=[]
+    for r in d.add{adds.push(projected_state_record(r))}
+    for r in d.remove{removes.push(projected_state_record(r))}
+    .Ok(Diff{add:move adds,remove:move removes})
+}
+priv fn projected_same_state(a:kaspa.utxocommitment.Committed,b:kaspa.utxocommitment.Committed)->bool{
+    let x=kaspa.utxocommitment.serialize(kaspa.utxocommitment.accumulator(a))
+    let y=kaspa.utxocommitment.serialize(kaspa.utxocommitment.accumulator(b))
+    x.is_some()&&x==y&&kaspa.utxostate.equal(kaspa.utxocommitment.current(a),kaspa.utxocommitment.current(b))
+}
+// Actual selected-parent and accepted-past state, and the exact derived
+// net diff, are external consensus prerequisites. This codec only checks
+// their immutable content relationship and original output framing. The
+// caller-provided expected commitment and block hash do not authenticate
+// them. No state is returned as newly accepted or made current.
+pub fn project_block_utxo_rows(id:[u8],prior:kaspa.utxocommitment.Committed,next:kaspa.utxocommitment.Committed,
+    net:kaspa.utxostate.Diff,expected_header_commitment:[u8])->Result<ProjectedBlockUtxoRows,BlockUtxoEffectError>{
+    let .Some((dk,mk))=projected_key_pair(id) else{return .Err(.Key)}
+    if expected_header_commitment.len()!=32{return .Err(.Root)}
+    let d=projected_state_diff(net)?
+    let raw=encode_diff(d,.Current)
+    if raw is .Err(e){return .Err(.Diff(e))}
+    let .Ok(diff_bytes)=move raw else{return .Err(.Content)}
+    let .Ok(applied)=kaspa.utxocommitment.apply(prior,net) else{return .Err(.State)}
+    if !projected_same_state(applied,next){return .Err(.Content)}
+    let .Some(before_root)=kaspa.utxocommitment.root(prior) else{return .Err(.Multiset)}
+    let .Some(after_root)=kaspa.utxocommitment.root(next) else{return .Err(.Multiset)}
+    if after_root!=expected_header_commitment{return .Err(.Root)}
+    let .Some(residue)=kaspa.utxocommitment.serialize(kaspa.utxocommitment.accumulator(next)) else{return .Err(.Multiset)}
+    if normalized_original_multiset_root(residue)!=.Some(after_root.clone()){return .Err(.Multiset)}
+    .Ok(ProjectedBlockUtxoRows{candidate:cp(id),prior:move prior,next:move next,prior_root:move before_root,next_root:move after_root,
+        diff_key:move dk,diff_value:move diff_bytes,multiset_key:move mk,multiset_value:move residue})
+}
+pub fn projected_block_utxo_rows(p:ProjectedBlockUtxoRows)->BlockUtxoRowsReport{
+    BlockUtxoRowsReport{candidate:p.candidate.clone(),prior_root:p.prior_root.clone(),next_root:p.next_root.clone(),
+        prior_count:kaspa.utxostate.count(kaspa.utxocommitment.current(p.prior)),next_count:kaspa.utxostate.count(kaspa.utxocommitment.current(p.next)),
+        current_diff_key:p.diff_key.clone(),canonical_local_diff_value:p.diff_value.clone(),
+        multiset_key:p.multiset_key.clone(),normalized_multiset_value:p.multiset_value.clone(),
+        content_consistency_checked:true,original_physical_generation_verified:false,current_authority:false}
+}
+// Reference reads preserve actual physical map order/bytes in the outside
+// owner's generation digest. Rust HashMap ordering is not prescribed. This
+// comparison normalizes only the decoded ordered diff for semantic equality;
+// it neither replaces the observed row nor asserts byte-identical Rust output.
+pub fn supplied_block_utxo_rows_match(p:ProjectedBlockUtxoRows,dk:[u8],dv:[u8],mk:[u8],mv:[u8])->Result<(),BlockUtxoEffectError>{
+    if dk!=p.diff_key||mk!=p.multiset_key{return .Err(.Key)}
+    let decoded=decode_diff(dv,.Current)
+    if decoded is .Err(e){return .Err(.Diff(e))}
+    let .Ok(d)=move decoded else{return .Err(.Content)}
+    let ordered=encode_ordered(d.diff,.Current)
+    if ordered is .Err(e){return .Err(.Diff(e))}
+    let .Ok(emitted)=move ordered else{return .Err(.Content)}
+    if emitted!=dv{return .Err(.Content)}
+    let canonical=encode_diff(d.diff,.Current)
+    if canonical is .Err(e){return .Err(.Diff(e))}
+    let .Ok(value)=move canonical else{return .Err(.Content)}
+    if value!=p.diff_value{return .Err(.Content)}
+    if mv!=p.multiset_value||normalized_original_multiset_root(mv)!=.Some(p.next_root.clone()){return .Err(.Multiset)}
+    .Ok(())
+}

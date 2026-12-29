@@ -1,0 +1,202 @@
+// SOURCE ONLY; ALL NEW TESTS UNRUN.
+// Genuine receipt-gated affected-output SDK record model. No outgoing
+// registry, persisted history, notification delivery, clock, or funds.
+namespace kaspa.wallet_cli
+priv const RECEIPT_TX_MAX:u64=128
+priv const RECEIPT_TX_JSON_MAX:u64=262144
+@derive(Copy,Eq)
+priv enum ReceiptTxAction{RemoveMature,RemovePending,RemoveStasis,Add,Promote,Revive,MetadataOnly}
+priv struct ReceiptTxItem{action:ReceiptTxAction,row:kaspa.wallet_notify.Tracked}
+priv struct ReceiptTxGroup{action:ReceiptTxAction,tx_id:Vec<u8>,block_daa:u64,coinbase:bool,
+    bucket:kaspa.wallet_readonly.Maturity,value:u64,rows:Vec<kaspa.wallet_notify.Tracked>}
+priv struct ReceiptTxGroups{all:Vec<ReceiptTxGroup>,suppressed:u64,metadata_only:u64,covered:u64}
+priv struct ReceiptTxAudit{decision:kaspa.wallet_bridge.Decision,groups:Option<ReceiptTxGroups>}
+priv fn receipt_tx_code(a:ReceiptTxAction)->u8{
+    match a{.RemoveMature=>0,.RemovePending=>1,.RemoveStasis=>2,.Add=>3,.Promote=>4,.Revive=>5,.MetadataOnly=>6}
+}
+priv fn receipt_tx_tracked(t:Option<kaspa.wallet_notify.Tracked>,r:Option<kaspa.wallet_bridge.Row>)->bool{
+    if t is .Some(x){
+        let .Some(y)=r else{return false}
+        let a=WatchRow{address:"",record:x.record.clone(),maturity:x.bucket}
+        let b=WatchRow{address:"",record:y.record.clone(),maturity:y.bucket}
+        x.watch==y.watch&&x.bucket==y.bucket&&stable(a,b)&&x.record.daa_score==y.record.daa_score
+    }else{r.is_none()}
+}
+priv fn receipt_tx_item(t:kaspa.wallet_notify.Transition,e:kaspa.wallet_bridge.Event,daa_phase:bool)->Result<ReceiptTxItem,Error>{
+    if !receipt_tx_tracked(t.old,e.before)||!receipt_tx_tracked(t.new,e.after){return .Err(.Binding)}
+    let action=match t.kind{
+        .Removed=>{
+            if daa_phase||e.kind!=.Removed||t.new.is_some(){return .Err(.Binding)}
+            let .Some(r)=t.old else{return .Err(.Binding)}
+            match r.bucket{.Confirmed=>ReceiptTxAction.RemoveMature,.Pending=>ReceiptTxAction.RemovePending,.Stasis=>ReceiptTxAction.RemoveStasis}
+        },
+        .Added=>{if daa_phase||e.kind!=.Added||t.old.is_some(){return .Err(.Binding)};ReceiptTxAction.Add},
+        .Updated=>{if daa_phase||e.kind!=.Updated{return .Err(.Binding)};ReceiptTxAction.MetadataOnly},
+        .Promoted=>{
+            if !daa_phase||e.kind!=.Maturity{return .Err(.Binding)}
+            let .Some(a)=t.old else{return .Err(.Binding)};let .Some(b)=t.new else{return .Err(.Binding)}
+            if a.bucket!=.Pending||b.bucket!=.Confirmed{return .Err(.Binding)}
+            ReceiptTxAction.Promote
+        },
+        .Revived=>{
+            if !daa_phase||e.kind!=.Maturity{return .Err(.Binding)}
+            let .Some(a)=t.old else{return .Err(.Binding)};let .Some(b)=t.new else{return .Err(.Binding)}
+            if a.bucket!=.Stasis||b.bucket!=.Pending{return .Err(.Binding)}
+            ReceiptTxAction.Revive
+        }
+    }
+    let row=if t.new is .Some(r){r.clone()}else if t.old is .Some(r){r.clone()}else{return .Err(.Binding)}
+    if row.watch!=t.watch||event_key(row.record)?!=t.key{return .Err(.Binding)}
+    .Ok(ReceiptTxItem{action:action,row:move row})
+}
+// Original groups by txid within one context/operation. Removals further
+// split by actual old bucket. Add-group maturity/record DAA use first
+// entry upstream; heterogeneous groups refuse rather than guess order.
+priv fn receipt_tx_group_items(items:std.BTreeMap<Vec<u8>,ReceiptTxItem>)->Result<ReceiptTxGroups,Error>{
+    if items.len()>RECEIPT_TX_MAX{return .Err(.Usage)}
+    let result:std.BTreeMap<Vec<u8>,ReceiptTxGroup>=std.BTreeMap.new()
+    let covered:u64=0;let metadata_only:u64=0
+    for ent in items.entries_cloned(){
+        let x=ent.1;let r=x.row
+        if ent.0!=event_key(r.record)?{return .Err(.Binding)}
+        covered+=1
+        if x.action==.MetadataOnly{metadata_only+=1;continue}
+        let k:Vec<u8>=[receipt_tx_code(x.action)];k.push_bytes(r.record.tx_id)
+        let g=if result.get_cloned(k) is .Some(existing){existing.clone()}else{
+            ReceiptTxGroup{action:x.action,tx_id:r.record.tx_id.clone(),block_daa:r.record.daa_score,
+                coinbase:r.record.coinbase,bucket:r.bucket,value:0,rows:[]}
+        }
+        if g.action!=x.action||g.tx_id!=r.record.tx_id||g.block_daa!=r.record.daa_score||
+           g.coinbase!=r.record.coinbase||g.bucket!=r.bucket{return .Err(.Binding)}
+        g.value=amount_change(g.value,r.record.amount,true)?
+        g.rows.push(r.clone())
+        result.insert(move k,move g)
+    }
+    let all:Vec<ReceiptTxGroup>=[];let suppressed:u64=0
+    for ent in result.entries_cloned(){
+        let g=ent.1
+        if g.rows.len()==0{return .Err(.Binding)}
+        if g.action==.Add&&g.bucket==.Stasis{
+            if !g.coinbase{return .Err(.Binding)}
+            suppressed+=g.rows.len()
+        }else{all.push(g.clone())}
+    }
+    .Ok(ReceiptTxGroups{all:move all,suppressed:suppressed,metadata_only:metadata_only,covered:covered})
+}
+priv fn receipt_tx_trial(p:kaspa.wallet_bridge.Projection,t:kaspa.wallet_bridge.Trial)->Result<ReceiptTxGroups,Error>{
+    if p.events.len()>RECEIPT_TX_MAX{return .Err(.Usage)}
+    if t.refusal.is_some()||!t.snapshot_matches||t.classifier_disagrees!=0||t.full!=.Some(p.after){return .Err(.Binding)}
+    let .Some(s)=t.step else{return .Err(.Binding)}
+    if s.ignored!=0||s.daa_events.len()+s.utxo_events.len()!=p.events.len(){return .Err(.Binding)}
+    let events:std.BTreeMap<Vec<u8>,kaspa.wallet_bridge.Event>=std.BTreeMap.new()
+    for e in p.events{
+        let r=if e.before is .Some(v){v.clone()}else if e.after is .Some(v){v.clone()}else{return .Err(.Binding)}
+        let k=event_key(r.record)?
+        if events.contains(k){return .Err(.Binding)}
+        events.insert(move k,e.clone())
+    }
+    let items:std.BTreeMap<Vec<u8>,ReceiptTxItem>=std.BTreeMap.new()
+    for e in s.daa_events{
+        let .Some(expected)=events.get_cloned(e.key) else{return .Err(.Binding)}
+        if items.contains(e.key){return .Err(.Binding)}
+        items.insert(e.key.clone(),receipt_tx_item(e,expected,true)?)
+    }
+    for e in s.utxo_events{
+        let .Some(expected)=events.get_cloned(e.key) else{return .Err(.Binding)}
+        if items.contains(e.key){return .Err(.Binding)}
+        items.insert(e.key.clone(),receipt_tx_item(e,expected,false)?)
+    }
+    if items.len()!=events.len(){return .Err(.Binding)}
+    receipt_tx_group_items(items)
+}
+priv fn receipt_tx_fields(g:ReceiptTxGroup,after_daa:u64)->Result<str,Error>{
+    // TransactionRecord::is_coinbase true ONLY for Incoming;
+    // record display maturity ignores UTXO stasis (record.rs 391-451).
+    let kind=match g.action{
+        .RemoveMature=>"External",.RemovePending=>"Reorg",.RemoveStasis=>"Stasis",
+        .Add=>"Incoming",.Promote=>"Incoming",.Revive=>"Incoming",.MetadataOnly=>{return .Err(.Binding)}
+    }
+    let event=match g.action{
+        .RemoveMature=>"Maturity",.RemovePending=>"Reorg",.RemoveStasis=>"Stasis",
+        .Add=>"Pending",.Promote=>"Maturity",.Revive=>"Pending",.MetadataOnly=>{return .Err(.Binding)}
+    }
+    let transition=match g.action{
+        .RemoveMature=>"RemovedConfirmed",.RemovePending=>"RemovedPending",.RemoveStasis=>"RemovedStasis",
+        .Add=>"Added",.Promote=>"PendingToConfirmed",.Revive=>"StasisToPending",.MetadataOnly=>{return .Err(.Binding)}
+    }
+    if g.action==.Add&&g.bucket==.Stasis{return .Err(.Binding)}
+    let record_coinbase=kind=="Incoming"&&g.coinbase
+    let params=kaspa.wallet_readonly.parameters(.Devnet)
+    let limit=if record_coinbase{params.coinbase_maturity}else{params.user_maturity}
+    // Display at sealed after endpoint, NOT a fabricated callback time.
+    if g.block_daa>after_daa||g.block_daa>std.u64.MAX-limit{return .Err(.Binding)}
+    let display=if after_daa<g.block_daa+limit{"Pending"}else{"Confirmed"}
+    .Ok("{\"sdkRecordKind\":\"${kind}\",\"wouldNotify\":\"${event}\",\"localTransition\":\"${transition}\",\"outputBucket\":\"${stage_name(g.bucket)}\",\"recordBlockDaa\":${g.block_daa},\"sdkRecordIsCoinbase\":${jb(record_coinbase)},\"recordMaturityAtAfterEndpoint\":\"${display}\",\"valueSompi\":\"${g.value}\",\"aggregateInputValueSompi\":\"${g.value}\"}")
+}
+priv fn receipt_tx_groups_json(g:ReceiptTxGroups,addresses:[str],after_daa:u64)->Result<str,Error>{
+    let out="["
+    let count=g.suppressed+g.metadata_only
+    for x in g.all{
+        let rows="["
+        let sum:u64=0;let prev:Option<Vec<u8>>=.None
+        for r in x.rows{
+            let k=event_key(r.record)?
+            if prev is .Some(p){if bytes_cmp(p,k)!=.Less{return .Err(.Binding)}}
+            prev=.Some(k)
+            if r.watch>=addresses.len()||r.record.tx_id!=x.tx_id||r.record.daa_score!=x.block_daa||
+               r.record.coinbase!=x.coinbase||r.bucket!=x.bucket{return .Err(.Binding)}
+            sum=amount_change(sum,r.record.amount,true)?
+            let row=WatchRow{address:addresses[r.watch].clone(),record:r.record.clone(),maturity:r.bucket}
+            let _=notify_entry(row)? // existing canonical address/script/covenant check
+            let cov=if r.record.covenant_id is .Some(id){jhex(id)}else{"null"}
+            if rows!="["{rows="${rows},"}
+            rows="${rows}{\"address\":\"${row.address}\",\"index\":${r.record.index},\"amountSompi\":\"${r.record.amount}\",\"scriptVersion\":${r.record.script_version},\"script\":${jhex(r.record.script)},\"outputCoinbase\":${jb(r.record.coinbase)},\"covenantId\":${cov}}"
+        }
+        if sum!=x.value||x.rows.len()==0{return .Err(.Binding)}
+        count+=x.rows.len()
+        rows="${rows}]"
+        let fields=receipt_tx_fields(x,after_daa)?
+        if out!="["{out="${out},"}
+        out="${out}{\"txid\":${jhex(x.tx_id)},\"utxoEntries\":${rows},\"record\":${fields}}"
+        if out.len()>RECEIPT_TX_JSON_MAX{return .Err(.Usage)}
+    }
+    if count!=g.covered{return .Err(.Binding)}
+    .Ok("${out}]")
+}
+priv fn receipt_tx_audit(p:kaspa.wallet_bridge.Projection,addresses:[str])->Result<ReceiptTxAudit,Error>{
+    if p.events.len()>RECEIPT_TX_MAX{return .Err(.Usage)}
+    let slots:Vec<u64>=[];for i in 0..addresses.len(){slots.push(i)}
+    let .Ok(a)=kaspa.wallet_bridge.audit_orders(p,slots) else{return .Err(.Binding)}
+    // Existing reducer deliberately does not demote on reverse DAA or
+    // adjudicate order-dependent endpoints. Never invent a history there.
+    if a.decision!=.BothExact||!a.same_final_state||a.current_authority{
+        return .Ok(ReceiptTxAudit{decision:a.decision,groups:.None})
+    }
+    let d=receipt_tx_trial(p,a.daa_first)?;let u=receipt_tx_trial(p,a.utxo_first)?
+    if d.covered!=u.covered||d.suppressed!=u.suppressed||d.metadata_only!=u.metadata_only||
+       receipt_tx_groups_json(d,addresses,p.after_daa)?!=receipt_tx_groups_json(u,addresses,p.after_daa)?{
+        return .Ok(ReceiptTxAudit{decision:.OrderDependent,groups:.None})
+    }
+    .Ok(ReceiptTxAudit{decision:a.decision,groups:.Some(move d)})
+}
+priv fn verify_receipt_transaction_groups(path:str,old:EventSnapshot,now:EventSnapshot,addresses:[str])->Result<str,Error> needs {std.sys.Fs}{
+    let verified=verified_export_file(path,old,now,addresses)?
+    let p=b_projection(old,now,addresses)?
+    // Exact prior export counts both sides of update, not maturity-only.
+    let added:u64=0;let removed:u64=0;let updates:u64=0
+    for e in p.events{
+        match e.kind{.Added=>{added+=1},.Removed=>{removed+=1},
+            .Updated=>{added+=1;removed+=1;updates+=1},.Maturity=>{}}
+    }
+    if verified.counts.added!=added||verified.counts.removed!=removed||verified.counts.pairs!=updates||
+       verified.utxo_present!=(added+removed!=0)||verified.daa_present!=(p.before_daa!=p.after_daa){return .Err(.NotificationProvenance)}
+    let a=receipt_tx_audit(p,addresses)?
+    let body="\"status\":\"RequiresResnapshotOrOrderEvidence\",\"groups\":null,\"recordGroupCount\":null,\"suppressedStasisAddedOutpoints\":null,\"metadataOnlyOutpoints\":null,\"coveredOutpoints\":null"
+    if a.groups is .Some(g){
+        let records=receipt_tx_groups_json(g,addresses,p.after_daa)?
+        body="\"status\":\"BothOrdersSameRecordSet\",\"groups\":${records},\"recordGroupCount\":${g.all.len()},\"suppressedStasisAddedOutpoints\":${g.suppressed},\"metadataOnlyOutpoints\":${g.metadata_only},\"coveredOutpoints\":${g.covered}"
+    }
+    let text="{\"mode\":\"historical-verified-receipt-sdk-transaction-groups\",\"receiptSha256\":\"${verified.digest}\",\"before\":${source_json(old)},\"after\":${source_json(now)},\"affectedOutpoints\":${p.events.len()},\"beforeTotals\":${totals_json(p.before)},\"afterTotals\":${totals_json(p.after)},\"endpointDecision\":\"${decision_name(a.decision)}\",${body},\"semantics\":\"UnorderedAffectedSubsetUnderNoOutgoingRegistryModel\",\"actualOutgoingRegistryKnown\":false,\"actualTransactionHistory\":false,\"actualNotificationOrderKnown\":false,\"actualNotificationsEmitted\":false,\"actualRecordTimeKnown\":false,\"historicalOnly\":true,\"ownershipVerified\":false,\"currentAuthority\":false,\"liveBalanceAvailable\":false,\"persistentWrites\":false}"
+    if text.len()>RECEIPT_TX_JSON_MAX{return .Err(.Usage)}
+    .Ok(move text)
+}

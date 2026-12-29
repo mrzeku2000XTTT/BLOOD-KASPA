@@ -1,0 +1,19 @@
+# BK-IVY-RECONCILE-041: genuine busy sibling-reader case5 caller
+SOURCE ONLY / UNCOMPILED / UNEXECUTED.
+
+Activation https://github.com/mrzeku2000XTTT/BLOOD-KASPA/pull/221#issuecomment-8172598704;
+queued exact scope PR216 comment8172338684, PING8172773047.
+Current base 379d47baf12c2ca2e4471354596e6ccdef1a80c3, prior #221 frozen d8a80b5fe7317cade8e35c67a0fa57b114c612f3 independent static PASS.
+Rusty Kaspa reference 2607c4629fe3eddad4e957247c6955358fc96e04.
+
+One versioned caller source overlay. Preserve all prior #190 case1 and three original named tests, all #174 case5, #183 original setup, actual on-demand peer dispatcher and #221 cold owner. No added owner, fake reader, fixture constructor, socket, second cursor checkpoint, output bytes or current authority.
+
+Exact original #190 caller at 03a34cc5fe1467d5bbde78e0c5baf614d943451f Git4c8fc05f503814ce370e9d2a64929f875f4d875e, 5153B SHA21dbe32b7d17208274685c1f7b9d981980dda7ae41331b079a1005d26457c97d; #174 case5 Gitce202ba0ecd2ab66350435339744b5e76831c0ac L189-199; #183 actual setup Git77116577c003169ba88bbd0a203c9f36d50c0034 L31-57 and actual snapshot Git6950989f32a8fc9c8d2038dc7a25b1b9fbc4cee3 L21-79. Setup opens/rechecks the real proof and high-state, restricts exact archive p206/high320, and creates two genuine local ordinary reader states. This is not a physical socket lease.
+
+Original archive-live-on-demand-peer/app/on_demand.blood Git1834808270c387a6eb28a792b1a4e52348418637 5733B SHAe508578badef095a0fc6a68fd35fc9c0b775c236062349d978c2fa0a45d7a3ca. Copy-only stage Git24ffb8d2... L26 and locator-stage Git4cd8f535eec10db8e3a771ae3b5a7ca5b2941ad3 L19 insert one field46/53 branch before field45; expected5811B SHA f39976fddaffe33755fa7dbe8dcabb1cf4cef60ebdf1c221c53a6b708c907d56 matches existing row52 independently; no modifications. Existing field45 branch checks canonical payload and actual range masks, activates selected rows and next_headers verifies canonical headers before emitting field41. Actual peer_view range point/high p206/high320 yields115 rows, next first chunk24. Use existing actual service.view.point/high and original peersync/ondemand codecs. Need actual successful return, not merely requests counter (which increments before all validation).
+
+New private caller obtains genuine retained service from unchanged #221 cold owner, calls exact setup, checks both genuine readers idle/empty/count0, opens existing read-backed snapshot, performs one actual local field45 route0 once on sibling only, checks one existing verified field41/0/0 with24 decoded headers, actual sibling active 115 indices0..114, next24,count1,route0 and primary stays idle/empty/count0. Recheck exact owner before invoking unchanged genuine case5. Case5 opens idle diagnostic, refuses both busy open/begin with OrdinaryReaderBusy and checks local diagnostic progress plus all five busy fields unchanged. Recheck same exact snapshot again before success. No ACK or continuation claim. Only returns typed Result<(),...>; no wire bytes escape. New error variants preserve actual owner/setup/snapshot/dispatcher and expected refusal failures; no claim compiled.
+
+External genuine retained packed input, paired historical prefixes and qualified execution remain unavailable. No NEW named test, no test selected or executed, no synthetic busy reader. Old three named tests unchanged. Source-only real existing case5 caller path is prepared, not a result. No stage, compile/run, raw fixture, network, current/live authority, funds or self merge.
+
+Proposed map400 only row43 changes, 399 rows unchanged including all four BK040 replacements. Exact source 8343B SHA dcb09a17699a9884a3937b7be9d8ec7fc44064095155e19a33707253472f1f9e, EOF suffix 3190B SHA 107c97fdfa7586fcc9d0385e28f7ba0864ecb0b5040951ea8cda1b517d66df36, map 36515B SHA 834d221a8de6000269dbc0a6faa1da991e70c40eadf1d7aafbdbbceae2d8113b. Independent source and map static QA passed. Actual runtime HOLD.

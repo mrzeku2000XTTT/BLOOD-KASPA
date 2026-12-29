@@ -1,0 +1,3 @@
+# Strict original BlockStatus metadata correction only
+
+The initial source-only draft remains immutable. The prior other-type actual Bincode reference README digest was transcribed incorrectly (61 hex, omitted 631). Exact public source bytes at the pinned main and same Git blob give the 64-hex corrected digest in CORRECTION.json. SOURCE-PINS-CORRECTED.json is the exact prior SOURCE-PINS.json with only that one field changed. All original source, tests, source map and prior manifests remain byte-identical; this sibling supersedes only that metadata field. No new code, compiler, runtime, original status serializer, DB read, physical/current authority or merge result.

@@ -32,3 +32,8 @@ Wrong network, peer incarnation, route, session or replayed receipt: reject the 
 
 ## Unrun and open
 Collection, comparisons, negative cases, staging, compilation, lint, VM/native tests and peer connection are UNRUN. Qualified collection scope, evidence-source authentication, atomic owner readback, production exposure of fields, Rust mapping and current RPC option semantics remain to be established. Existing project holds remain in force. No positive live-sync claim.
+## Pinned Rust RPC observations (source only)
+
+At Rust 2607c4629fe3eddad4e957247c6955358fc96e04, rpc/service/src/service.rs implements GetInfo and GetSyncStatus differently. GetInfo.is_synced uses is_sink_recent_and_connected(sink_daa_score_timestamp). GetSyncStatus additionally requires !async_is_consensus_in_transitional_ibd_state(). Record the method and exact inputs separately; do not equate their booleans or use either alone as proof of Blood acceptance. The Blood live gate above is a proposed stricter verifier requirement, not a claim that these Rust RPCs expose a durable generation binding.
+
+GetBlock calls async_get_block_even_if_header_only(request.hash) and passes request.include_transactions to both converter flags. A successful response alone does not prove a full accepted body or committed virtual effect. Record the hash, method, option, returned data and independently qualified status/commit evidence; do not compare omitted data as present. GetVirtualChainFromBlockV2 rejects transitional IBD and defaults absent data_verbosity_level to Full. Preserve the actual option and response/error in comparisons. These are source mappings, not runtime observations; other RPC option mappings remain unqualified.

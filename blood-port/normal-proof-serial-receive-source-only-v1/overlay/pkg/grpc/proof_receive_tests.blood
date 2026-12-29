@@ -1,0 +1,73 @@
+// Unrun pure framing/boundary tests only. No socket, H2 peer, proof,
+// authority or task; test-only flags model the real on_data callback window.
+namespace grpc;
+priv fn dual_proof_test_call(path:str,encoding:Compression)->ServerCall{
+    ServerCall.new(1,path.clone(),Metadata.new(),encoding,.None,
+        EnvelopeLimits{max_recv_message_bytes:512,max_send_message_bytes:512},.Open)
+}
+priv fn dual_proof_test_feed(mut c:ServerCall,data:[u8],mut out:Vec<Vec<u8>>)->bool{
+    try{c.feed_deframer(data,mut out)?;true}catch{_=>false}
+}
+test "proof receive cap opens at actual framing boundary only; no default or send change"{
+    let c=dual_proof_test_call("/protowire.P2P/MessageStream",.Identity)
+    assert !c.dual_begin_proof_receive() && c.max_recv_bytes()==512
+    c.dual_receive_boundary=true
+    assert !c.dual_begin_proof_receive()
+    c.dual_receive_last=true
+    assert c.dual_begin_proof_receive() && c.dual_proof_serial
+    assert c.max_recv_bytes()==20971532 && c.limits().max_send_message_bytes==512
+    assert c.dual_proof_message_boundary()
+    assert !c.dual_begin_proof_receive()
+    let other=dual_proof_test_call("/protowire.P2P/MessageStream",.Identity)
+    let rpc=dual_proof_test_call("/protowire.RPC/MessageStream",.Identity)
+    let gzip=dual_proof_test_call("/protowire.P2P/MessageStream",.Gzip)
+    rpc.dual_receive_boundary=true;rpc.dual_receive_last=true
+    gzip.dual_receive_boundary=true;gzip.dual_receive_last=true
+    assert !rpc.dual_begin_proof_receive()&&!gzip.dual_begin_proof_receive()
+    assert other.max_recv_bytes()==512&&!other.dual_proof_serial
+    c.dual_receive_boundary=false
+    assert !c.dual_end_proof_receive()
+    c.dual_receive_boundary=true;c.dual_receive_last=false
+    assert c.dual_end_proof_receive()&&c.max_recv_bytes()==512&&c.dual_proof_serial
+    assert !c.dual_begin_proof_receive()
+}
+test "proof receive exact size header bound and partial decoder refuses cap changes"{
+    let exact=dual_proof_test_call("/protowire.P2P/MessageStream",.Identity)
+    exact.dual_receive_boundary=true;exact.dual_receive_last=true
+    assert exact.dual_begin_proof_receive()
+    let out:Vec<Vec<u8>>=[]
+    // 20 MiB payload plus 12-byte outer bound; header only.
+    assert dual_proof_test_feed(mut exact,[0u8,1,64,0,12],mut out)
+    assert out.len()==0&&exact.deframer.is_pending()&&exact.deframer.length==20971532
+    assert !exact.dual_end_proof_receive()
+    let over=dual_proof_test_call("/protowire.P2P/MessageStream",.Identity)
+    over.dual_receive_boundary=true;over.dual_receive_last=true
+    assert over.dual_begin_proof_receive()
+    assert !dual_proof_test_feed(mut over,[0u8,1,64,0,13],mut out)
+    assert over.deframer.poisoned&&out.len()==0&&!over.dual_end_proof_receive()
+    let partial=dual_proof_test_call("/protowire.P2P/MessageStream",.Identity)
+    assert dual_proof_test_feed(mut partial,[0u8,0],mut out)
+    assert dual_proof_segment(partial,8)==3
+    partial.dual_receive_boundary=true;partial.dual_receive_last=true
+    assert !partial.dual_begin_proof_receive()
+}
+test "proof serial segment ends before coalesced oversized legacy successor"{
+    let c=dual_proof_test_call("/protowire.P2P/MessageStream",.Identity)
+    c.dual_receive_boundary=true;c.dual_receive_last=true
+    assert c.dual_begin_proof_receive()
+    let wire:Vec<u8>=[0,0,0,0,2,17,18,0,0,0,2,1]
+    let out:Vec<Vec<u8>>=[]
+    let n=dual_proof_segment(c,wire.len())
+    assert n==5&&dual_proof_test_feed(mut c,wire[0..n],mut out)&&out.len()==0
+    let k=dual_proof_segment(c,wire.len()-n)
+    assert k==2&&dual_proof_test_feed(mut c,wire[n..n+k],mut out)
+    assert out==[[17u8,18]]&&!c.deframer.is_pending()
+    // Model the exact callback after one full frame, before its successor.
+    c.dual_receive_boundary=true;c.dual_receive_last=false
+    assert c.dual_end_proof_receive()
+    assert c.max_recv_bytes()==512
+    let next:Vec<Vec<u8>>=[]
+    assert dual_proof_segment(c,wire.len()-n-k)==5
+    assert !dual_proof_test_feed(mut c,wire[n+k..wire.len()],mut next)
+    assert next.len()==0&&c.deframer.poisoned
+}

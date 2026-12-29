@@ -1,20 +1,21 @@
 #!/usr/bin/env python3
-"""BK-GROK-024-R1 review-only selection. Does not stage, unpack, or search.
+"""BK-GROK-024-R2 pure review metadata. No filesystem selection and no stage.
 
-Each of the 73 ledger rows has one designated kind. file and prospective rows
-must be that exact regular file. The bundle package row is the known literal.
-The generated seed row has no output file; its only input path is checked and
-then refused. No recursive name search and no symlink follow.
+Reconcile an in-memory prior 67-path map to the 73-path table. This does not
+read files, does not qualify readiness, and does not propose a session test.
 """
-from pathlib import Path
-import hashlib, os, stat, sys
-VERSION = "BK-GROK-024-R1"
+VERSION = "BK-GROK-024-R2"
 FROZEN_R2 = "fb69b9decab53c26190acd6d3222339047027ce5"
-SEED_INPUT_SHA256 = "fb287a23c881ee032f3555dad0891ae82562e836c3d09e1f835a02177d38da68"
 OLD_WORKSPACE = "7ef71e75b178ff8a8975d7e3e475adebc639614d73b47879845a5bed302be101"
-BUNDLE_LITERAL = """Package {name:\"kaspa_tn10_header_bundle_context\",src:\".\",caps:[],deps:[Dep{name:\"kaspa_header_parser\"}]}\n"""
+NEW_WORKSPACE = "2b8bf8254ed556b5d6bc7bae12c22c1e6f8009e8eef9a00fcab7b7832c3fb901"
+SEED_OUTPUT = "mempool/archived_seed_tests.blood"
+SEED_OUTPUT_SHA256 = "eb163e4f7fa9df30fde524dd288ff2244684ee1cfe998d540934b9c4b560b992"
+SEED_INPUT = "mempool-validation/native-full-tests.blood.native"
+SEED_INPUT_SHA256 = "fb287a23c881ee032f3555dad0891ae82562e836c3d09e1f835a02177d38da68"
+FILE_READINESS = "not performed"
 POSITIVE_OPEN_PROMOTION_TEST = None
-HOLD_REASON = "readiness HOLD; generated seed has no designated regular file and no session is proposed"
+HOLD_REASON = "generated seed output is absent; positive PromotionSession fixture stays HOLD; file readiness is not performed"
+KIND_COUNTS = {"file": 68, "prospective": 3, "literal": 1, "generated": 1}
 CHAIN = {
     "archive-mempool-preflight/stage.py": "f7f70039c34685e894c9539812425c7a5831530d876ef78470cd48b670b66f83",
     "archive-orphan-population-policy/stage.py": "e17b324d6ea49d8477cbb7f7c26e312715c83152477e01f3195d93973e736e21",
@@ -22,7 +23,7 @@ CHAIN = {
     "archive-mempool-priority-sequence/stage.py": "44687b13e24abcf439646039cce8ed3a4e41f8cfbbbe1e8ded1f7b71587fb5fb",
     "tn10-mempool-readonly-rpc/stage_archive.py": "464ad7ef0af8fafd14fa6ec9331c19291bbc9a67f3a591261c5cabe7ebeed1cf",
 }
-# dest, kind, designated path relative to blood-port, ledger pin
+# dest, kind, designated recipe path, ledger pin. Paths are metadata only.
 ROWS = (
     ("availability/availability.blood", "file", "utxo-availability-evidence/availability.blood", "a2dadb9d23b5cb2ff008e9e87c683c4341915c6a38414af76f40a42d9f99d89e"),
     ("availability/package.blood", "file", "utxo-availability-evidence/package.blood", "73ebd761ebdb06b869003c59ca5342fd0ccdcdf6580c6f6b9fe9e52653006ee3"),
@@ -100,75 +101,47 @@ ROWS = (
 )
 
 def fail(message):
-    raise SystemExit("BK-GROK-024-R1 fail closed: " + message)
+    raise SystemExit("BK-GROK-024-R2 fail closed: " + message)
 
-def read_regular(path):
-    if path.is_symlink():
-        fail("symlink " + path.as_posix())
-    try:
-        info = path.lstat()
-    except FileNotFoundError:
-        fail("missing " + path.as_posix())
-    if not stat.S_ISREG(info.st_mode):
-        fail("not a regular file " + path.as_posix())
-    fd = os.open(path, os.O_RDONLY)
-    try:
-        return os.read(fd, info.st_size + 1)
-    finally:
-        os.close(fd)
-
-def sha_bytes(data):
-    return hashlib.sha256(data).hexdigest()
-
-def parse(text):
-    out = {}
-    for line in text.splitlines():
-        if line.strip():
-            digest, name = line.split("  ", 1)
-            if name in out:
-                fail("duplicate ledger path " + name)
-            out[name] = digest
-    return out
-
-def select(port):
-    """Refuse readiness unless every designated row matches. Writes nothing."""
-    port = Path(port)
-    for rel, pin in CHAIN.items():
-        if sha_bytes(read_regular(port / rel)) != pin:
-            fail("stage source pin mismatch " + rel)
-    prior = parse((port / "archive-mempool-preflight" / "STAGED-SHA256.txt").read_text(encoding="utf-8"))
-    if len(prior) != 67 or prior.get("workspace.blood") != OLD_WORKSPACE:
-        fail("prior 67 ledger mismatch")
-    if len(ROWS) != 73:
-        fail("row table is not 73")
-    chosen = {}
-    for dest, kind, src, pin in ROWS:
-        if dest in chosen:
-            fail("duplicate row " + dest)
-        if kind == "literal":
-            if sha_bytes(BUNDLE_LITERAL.encode()) != pin:
-                fail("bundle literal pin mismatch")
-            chosen[dest] = pin
+def reconcile(prior):
+    """Map a prior 67-pin dict to the 73-pin table. Does not touch disk."""
+    if not isinstance(prior, dict):
+        fail("prior ledger is not a map")
+    if len(prior) != 67 or len(set(prior)) != 67:
+        fail("prior ledger is not 67 unique paths")
+    expected = {}
+    additions = []
+    for dest, kind, _src, pin in ROWS:
+        if dest.startswith("rpc/") or dest.startswith("leaf/"):
+            additions.append((dest, pin))
             continue
-        if kind == "generated":
-            data = read_regular(port / src)
-            if sha_bytes(data) != SEED_INPUT_SHA256:
-                fail("generated seed input mismatch")
-            fail("generated seed output has no designated regular file")
-        if kind not in ("file", "prospective"):
-            fail("unknown kind " + kind)
-        if sha_bytes(read_regular(port / src)) != pin:
-            fail("mismatched " + src)
-        chosen[dest] = pin
-        if kind == "file" and dest in prior and prior[dest] != pin:
-            fail("prior ledger disagrees " + dest)
-    if chosen.get("mempool/archived_seed_tests.blood") != prior.get("mempool/archived_seed_tests.blood"):
+        expected[dest] = OLD_WORKSPACE if dest == "workspace.blood" else pin
+    if len(expected) != 67 or prior != expected:
+        fail("prior pins do not match the embedded 67-path map")
+    if prior.get("workspace.blood") != OLD_WORKSPACE:
+        fail("prior workspace pin mismatch")
+    if prior.get(SEED_OUTPUT) != SEED_OUTPUT_SHA256:
         fail("prior seed pin mismatch")
-    if len(chosen) != 73:
-        fail("selection is not 73 rows")
+    chosen = {name: digest for name, digest in prior.items() if name != "workspace.blood"}
+    chosen["workspace.blood"] = NEW_WORKSPACE
+    for dest, pin in additions:
+        if dest in prior or dest in chosen:
+            fail("duplicate addition " + dest)
+        chosen[dest] = pin
+    if len(chosen) != 73 or len(additions) != 6:
+        fail("workspace replacement plus six additions is not 73")
+    table = {dest: pin for dest, _kind, _src, pin in ROWS}
+    if set(chosen) != set(table) or any(chosen[name] != table[name] for name in table):
+        fail("extra path or pin mismatch")
+    counts = {"file": 0, "prospective": 0, "literal": 0, "generated": 0}
+    for _dest, kind, _src, _pin in ROWS:
+        if kind not in counts:
+            fail("unknown kind " + kind)
+        counts[kind] += 1
+    if counts != KIND_COUNTS:
+        fail("kind counts are not 68 direct, 3 prospective, 1 literal, 1 generated")
     return chosen
 
 if __name__ == "__main__":
     print(HOLD_REASON)
-    print("select() not run", VERSION)
-    sys.exit(2)
+    print("reconcile() not run; file readiness not performed", VERSION)

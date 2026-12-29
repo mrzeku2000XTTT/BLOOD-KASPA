@@ -1,0 +1,99 @@
+// SOURCE ONLY / ALL NEW TARGET TESTS UNRUN.
+// Complete bounded, receipt-gated legacy response -> existing SDK scan
+// model. This is not registration, a persisted wallet or a new RPC route.
+namespace kaspa.wallet_cli
+priv struct ReceiptScanAudit{fresh:u64,repeated_ignored:u64,discovery_groups:u64,stasis:u64}
+priv fn receipt_scan_rows_match(s:kaspa.wallet_notify.State,exact:std.BTreeMap<Vec<u8>,WatchRow>,addresses:[str],daa:u64,total:kaspa.wallet_readonly.Balance)->Result<(),Error>{
+    let .Ok(q)=kaspa.wallet_notify.summary(s) else{return .Err(.Binding)}
+    if q.daa!=daa||q.current_authority||q.classifier_disagrees!=0||sbtot(q)!=btot(total){return .Err(.Binding)}
+    if q.mature_count+q.pending_count+q.stasis_count!=exact.len(){return .Err(.Binding)}
+    for kv in exact.entries_cloned(){
+        let expected=kv.1
+        let .Some(t)=kaspa.wallet_notify.lookup(s,expected.record.tx_id,expected.record.index) else{return .Err(.Binding)}
+        let mapped=b_row(.Some(expected),addresses)?
+        let .Some(w)=mapped else{return .Err(.Binding)}
+        let got=WatchRow{address:expected.address.clone(),record:t.record.clone(),maturity:t.bucket}
+        if t.watch!=w.watch||t.bucket!=expected.maturity||
+           !stable(expected,got)||got.record.daa_score!=expected.record.daa_score{return .Err(.Binding)}
+    };.Ok(())
+}
+// Independently verify the actual existing scan discovery roster rather than
+// creating a competing group reducer. Exact pending/mature membership,
+// one group per bucket/tx, no stasis discovery; deterministic local order
+// is a diagnostic property, not the original HashMap's intra-bucket order.
+priv fn receipt_scan_groups_match(discovery:[kaspa.wallet_notify.Discovery],exact:std.BTreeMap<Vec<u8>,WatchRow>)->Result<(),Error>{
+    if discovery.len()>exact.len(){return .Err(.Binding)}
+    let seen:std.BTreeMap<Vec<u8>,bool>=std.BTreeMap.new()
+    let groups:std.BTreeMap<Vec<u8>,bool>=std.BTreeMap.new()
+    let mature_phase=false
+    let prior_tx:Option<Vec<u8>>=.None
+    for g in discovery{
+        if g.tx_id.len()!=32||g.outpoints.len()==0||g.outpoints.len()>RECEIPT_UTXO_MAX||
+           g.bucket==.Stasis{return .Err(.Binding)}
+        if g.bucket==.Pending&&mature_phase{return .Err(.Binding)}
+        if g.bucket==.Confirmed&&!mature_phase{mature_phase=true;prior_tx=.None}
+        if prior_tx is .Some(p){if bytes_cmp(p,g.tx_id)!=.Less{return .Err(.Binding)}}
+        prior_tx=.Some(g.tx_id.clone())
+        let group:Vec<u8>=[if g.bucket==.Pending{0u8}else{1u8}]
+        group.push_bytes(g.tx_id)
+        if groups.contains(group){return .Err(.Binding)};groups.insert(move group,true)
+        let prior_point:Option<Vec<u8>>=.None
+        for key in g.outpoints{
+            if key.len()!=36||seen.contains(key){return .Err(.Binding)}
+            if prior_point is .Some(p){if bytes_cmp(p,key)!=.Less{return .Err(.Binding)}}
+            prior_point=.Some(key.clone())
+            let .Some(r)=exact.get_cloned(key) else{return .Err(.Binding)}
+            if r.record.tx_id!=g.tx_id||r.maturity!=g.bucket{return .Err(.Binding)}
+            seen.insert(key.clone(),true)
+        }
+    }
+    for kv in exact.entries_cloned(){
+        if seen.contains(kv.0)!=(kv.1.maturity!=.Stasis){return .Err(.Binding)}
+    };.Ok(())
+}
+priv fn receipt_complete_scan_model(decoded:[WatchRow],exact:std.BTreeMap<Vec<u8>,WatchRow>,addresses:[str],daa:u64,total:kaspa.wallet_readonly.Balance)->Result<ReceiptScanAudit,Error>{
+    if decoded.len()>RECEIPT_UTXO_MAX||exact.len()>RECEIPT_UTXO_MAX{return .Err(.Usage)}
+    if decoded.len()!=exact.len(){return .Err(.NotificationProvenance)}
+    let validated=receipt_utxo_watches(addresses)?
+    if validated.len()!=addresses.len(){return .Err(.Watch)}
+    let slots:Vec<u64>=[];for i in 0..addresses.len(){slots.push(i)}
+    let notices:Vec<kaspa.wallet_notify.Notice>=[]
+    let seen:std.BTreeMap<Vec<u8>,bool>=std.BTreeMap.new()
+    for d in decoded{
+        let k=event_key(d.record)?
+        if seen.contains(k){return .Err(.NotificationProvenance)}
+        let .Some(expected)=exact.get_cloned(k) else{return .Err(.NotificationProvenance)}
+        // Wire decoder's local maturity placeholder is not authoritative.
+        // Exact proven record and watch binding, then use existing SDK
+        // scan classifier at the actual sealed historical after DAA.
+        if !stable(d,expected)||d.record.daa_score!=expected.record.daa_score{return .Err(.NotificationProvenance)}
+        let mapped=b_row(.Some(expected),addresses)?
+        let .Some(w)=mapped else{return .Err(.Binding)}
+        notices.push(kaspa.wallet_notify.Notice{watch:.Some(w.watch),record:d.record.clone()})
+        seen.insert(move k,true)
+    }
+    let .Ok(start)=kaspa.wallet_notify.start(.Devnet,daa,slots) else{return .Err(.Binding)}
+    let .Ok(fresh)=kaspa.wallet_notify.extend_scan(start,daa,notices) else{return .Err(.Binding)}
+    if fresh.captured_daa!=daa||fresh.inserted!=exact.len()||fresh.ignored!=0{return .Err(.Binding)}
+    receipt_scan_rows_match(fresh.state,exact,addresses,daa,total)?
+    receipt_scan_groups_match(fresh.discovery,exact)?
+    // The same exact response scanned again is vacant-only: preserve
+    // every previously tracked row, no new discovery and no writes.
+    let .Ok(repeated)=kaspa.wallet_notify.extend_scan(fresh.state,daa,notices) else{return .Err(.Binding)}
+    if repeated.captured_daa!=daa||repeated.inserted!=0||repeated.ignored!=exact.len()||
+       repeated.discovery.len()!=0{return .Err(.Binding)}
+    receipt_scan_rows_match(repeated.state,exact,addresses,daa,total)?
+    .Ok(ReceiptScanAudit{fresh:fresh.inserted,repeated_ignored:repeated.ignored,
+        discovery_groups:fresh.discovery.len(),stasis:total.stasis_utxo_count})
+}
+priv fn verify_receipt_utxo_scan_file(receipt_path:str,query_path:str,old:EventSnapshot,now:EventSnapshot,addresses:[str])->Result<str,Error> needs {std.sys.Fs}{
+    // Single shared exact query-file verification returns the very same
+    // typed rows decoded before the byte comparison, with no second read
+    // and no raw caller rows accepted into a scanner.
+    let p=verified_receipt_utxo_query_file(receipt_path,query_path,old,now,addresses)?
+    let daa=kaspa.wallet_readonly.snapshot_daa(now.snapshot)
+    let exact=event_rows(kaspa.utxo_availability.full_rows(now.root.state),addresses,daa)?
+    if p.count!=p.rows.len(){return .Err(.Binding)}
+    let a=receipt_complete_scan_model(p.rows,exact,addresses,daa,kaspa.wallet_readonly.balance_total(now.snapshot))?
+    .Ok("{\"mode\":\"historical-verified-receipt-utxo-scan-model\",\"receiptSha256\":\"${p.receipt_digest}\",\"rpcPayloadSha256\":\"${p.payload_digest}\",\"source\":${source_json(now)},\"resultSemantics\":\"BoundedCompleteHistoricScanModelNotWalletState\",\"scanSequence\":\"ColdExactAfterRootThenRepeat\",\"capturedDaa\":${daa},\"entryCount\":${p.count},\"freshInserted\":${a.fresh},\"repeatIgnored\":${a.repeated_ignored},\"discoveryGroups\":${a.discovery_groups},\"stasisCount\":${a.stasis},\"exactTypedRosterMatched\":true,\"classifierDisagrees\":0,\"localVacantOnlyRepeatVerified\":true,\"historicalOnly\":true,\"currentAuthority\":false,\"liveBalanceAvailable\":false,\"actualRpcExchange\":false,\"subscriptionEstablished\":false,\"networkWatchesRegistered\":false,\"actualDiscoveryDelivered\":false,\"notificationsApplied\":false,\"ownershipVerified\":false,\"persistentWrites\":false}")
+}

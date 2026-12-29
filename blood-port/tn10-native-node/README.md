@@ -29,6 +29,7 @@ blood-tn10-node --offline-node init /private/dir/node
 blood-tn10-node --offline-node status /private/dir/node
 blood-tn10-node --offline-node ingest-recorded-evidence /private/dir/node
 blood-tn10-node --offline-node query /private/dir/node row 2
+blood-tn10-node --offline-node query /private/dir/node hash <64 hex>
 blood-tn10-node --offline-node query /private/dir/node routes
 blood-tn10-node --offline-node query /private/dir/node parents 0 64
 blood-tn10-node --offline-node run /private/dir/node
@@ -65,10 +66,25 @@ blood-tn10-node --offline-node recover /private/dir/node --prior-process-stopped
   authenticated pending durable intent if applicable, then starts and
   shuts down on EOF just as run. Read-only status never performs this
   reconciliation. An already clean marker directs the operator to run.
-- `query ... row|routes|parents|missing-inputs` reopens exact verified
+- `query ... row|routes|parents|missing-inputs|hash` reopens exact verified
   state with no writes. For candidate rows both existing startup
   local predecessor index and existing checkpoint query are checked
   against the same opaque recovered source and exact blocked status.
+  `hash` takes exactly 64 hexadecimal characters, either case, and no
+  prefix or whitespace. It resolves that id through the existing startup
+  `candidate` owner, binds the returned index with the existing `row`
+  result, and emits the existing candidate JSON. Genesis-only,
+  malformed, unknown, foreign, and detached lookups refuse. This is a
+  historical CLI convenience. It is not a GetBlock RPC and it is not
+  consensus parity. The pinned Rusty Kaspa 2.3.0 reference named for this
+  scope is `service.rs` GetBlock lines 524-532, which reads a typed
+  `request.hash`, and `hashes` `lib.rs` lines 157-165, which is a fixed
+  decode, at `2607c4629fe3eddad4e957247c6955358fc96e04`. Those files were
+  not re-fetched for this patch. `kaspa.nodecli.decode_hex`
+  is the existing strict ASCII decoder, but that package depends on
+  header, proof-of-work, and ghostdag, so this package does not import it.
+  No existing startup or row function body was modified. Fresh runtime
+  compatibility remains unverified.
   For this small partial pool the original251 transaction diagnostics
   are not present; missing-inputs refuses with unavailable scope
   rather than claiming no missing inputs. The separate larger

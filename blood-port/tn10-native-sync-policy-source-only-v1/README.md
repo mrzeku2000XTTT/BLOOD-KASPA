@@ -21,6 +21,6 @@ The latter also negates transitional IBD. The proposed anticone/UTXO/SMT
 gates have NOT been proven equivalent to that predicate; no exact RPC parity
 is claimed.
 
-Boundary and refusal tests are UNRUN. No compile, runtime, live network,
-durable generation or sync proof is claimed. Independent review and a
-separately qualified execution scope remain required.
+Exploratory check was clean and 6 VM tests passed in an unqualified scope. Native
+and qualified tests remain UNRUN. No node runtime, live network, durable generation
+or sync proof is claimed. Independent review remains required.

@@ -1,0 +1,139 @@
+// Actual local captured-witness acquisition in the same unified native
+// node process. No public transport or historical live-route permission.
+namespace kaspa.tn10_native_node
+const WITNESS_PATH:str="/protowire.P2P/MessageStream"
+const WITNESS_CAP:u64=16384
+struct WitnessRequest{priv route:u32,priv id:Vec<u8>,priv request:Vec<u8>,priv response_sha:Vec<u8>}
+priv fn wbytes(a:[u8])->Vec<u8>{let b:Vec<u8>=[];b.push_bytes(a);move b}
+priv fn wsha(a:[u8])->Vec<u8>{wbytes(std.crypto.sha256(a))}
+priv fn wget(a:[u8],at:u64,n:u64)->u64{
+ let x:u64=0;for i in 0..n{x=x|(a[at+i].to_u64()<<(i*8))};x
+}
+priv fn whash(s:str)->Option<Vec<u8>>{
+ if s.len()!=64{return .None};let b:Vec<u8>=[]
+ for i in 0..32{
+  let x=s.byte(i*2);let y=s.byte(i*2+1)
+  if !(x>=48&&x<=57||x>=97&&x<=102)||!(y>=48&&y<=57||y>=97&&y<=102){return .None}
+  b.push(((if x<=57{x-48}else{x-87})<<4)|(if y<=57{y-48}else{y-87}))
+ };.Some(move b)
+}
+priv fn request_matches(raw:[u8],route:u32,id:[u8])->bool{
+ if route==0||id.len()!=32||raw.len()>4096{return false}
+ let .Some(e)=kaspa.peerstream.decode_envelope(raw,4096) else{return false}
+ if e.request_id!=route||e.response_id!=0||e.payload_field!=10{return false}
+ let .Some(.RequestRelayBlocks(h))=kaspa.peersync.decode_payload(10,e.payload) else{return false}
+ h.len()==1&&h[0]==id
+}
+priv fn witness_plan(raw:[u8])->Option<Vec<WitnessRequest>>{
+ if raw.len()<10||raw.len()>65536||raw[0..8]!=b"KBNWIT01"{return .None}
+ let n=wget(raw,8,2);if n==0||n>32{return .None}
+ let pos:u64=10;let out:Vec<WitnessRequest>=[];let used:Vec<Vec<u8>>=[]
+ for _ in 0..n{
+  if raw.len()-pos<72{return .None}
+  let route=wget(raw,pos,4).to_u32();let id=wbytes(raw[pos+4..pos+36]);let sz=wget(raw,pos+36,4);pos+=40
+  if route==0||sz==0||sz>4096||raw.len()-pos<32||sz>raw.len()-pos-32||used.contains(id){return .None}
+  let req=wbytes(raw[pos..pos+sz]);pos+=sz
+  let expected=wbytes(raw[pos..pos+32]);pos+=32
+  if !request_matches(req,route,id)||expected==Vec.filled(32,0u8){return .None}
+  used.push(id.clone());out.push(WitnessRequest{route:route,id:move id,request:move req,response_sha:move expected})
+ }
+ if pos!=raw.len(){return .None};.Some(move out)
+}
+priv fn chosen(x:kaspa.tn10_native_acquisition.BatchReceipt,w:WitnessRequest)->bool{
+ let s=kaspa.tn10_native_node.summary(x.native.snapshot)
+ if !s.lifecycle.clean_shutdown||s.lifecycle.synced||s.lifecycle.current_admission_allowed||s.lifecycle.current_active_utxo{return false}
+ let .Some(q)=x.multi else{return false}
+ if q.current_admission||q.active_utxo||q.actual_history_authorized||q.action.transmission_allowed{return false}
+ q.action.route==.Some(w.route)&&q.action.id==w.id
+}
+priv fn same_prior(a:kaspa.tn10_native_acquisition.BatchReceipt,b:kaspa.tn10_native_acquisition.BatchReceipt)->bool{
+ let s=kaspa.tn10_native_node.summary(a.native.snapshot);let t=kaspa.tn10_native_node.summary(b.native.snapshot)
+ let .Some(x)=a.multi else{return false};let .Some(y)=b.multi else{return false}
+ s.lifecycle_digest==t.lifecycle_digest&&s.lifecycle.progress_generation==t.lifecycle.progress_generation&&s.lifecycle.catalogue==t.lifecycle.catalogue&&
+ x.phase_pin==y.phase_pin&&x.reference_pin==y.reference_pin&&x.action.route==y.action.route&&x.action.id==y.action.id
+}
+priv fn msg(mut c:grpc.Channel,rx:grpc.CallReceiver)->Vec<u8> needs {std.sys.Net,std.sys.Poll,std.sys.Clock} fails {grpc.Status}{
+ let .Some(b)=grpc.Channel.recv(mut c,rx)? else{fail grpc.Status.internal("early witness EOF")};move b
+}
+priv fn keepalive(pong:bool)->Vec<u8>{kaspa.p2pcodec.encode_keepalive(kaspa.p2pcodec.Keepalive{pong:pong,nonce:271})}
+priv fn witness_handshake(mut c:grpc.Channel,tx:grpc.CallSender,rx:grpc.CallReceiver)->bool needs {std.sys.Net,std.sys.Poll,std.sys.Clock} fails {grpc.Status}{
+ let peer=Vec.filled(16,11u8)
+ let .Some(v)=kaspa.peerhandshake.encode_version(kaspa.peerhandshake.VersionInfo{
+  protocol_version:11,services:0,timestamp_bits:std.i64.cast_unsigned(std.sys.Clock.wall().ns/1000000),address:.None,
+  peer_id:peer.clone(),user_agent:wbytes(b"/BloodArchiveWitnessClient:0.0.22/"),disable_relay_tx:true,subnetwork_id:.None,network:kaspa.peerhandshake.tn10_name()}) else{return false}
+ grpc.Channel.send(mut c,tx,v)?
+ let got_v=false;let got_ack=false
+ for _ in 0..2{
+  let .Some(h)=kaspa.peerhandshake.decode_message(msg(mut c,rx)?) else{return false}
+  if h is .Version(o){
+   if got_v||o.peer_id!=Vec.filled(16,221u8)||o.user_agent!=wbytes(b"/BloodArchiveWitness:0.0.22/")||o.protocol_version!=11||
+      !(kaspa.peerhandshake.gate(o,peer,[127,0,0,1],[]) is .Accepted(11)){return false}
+   got_v=true;grpc.Channel.send(mut c,tx,kaspa.peerhandshake.encode_verack())?
+  }else if h is .Verack{if got_ack{return false};got_ack=true}else{return false}
+ }
+ if !got_v||!got_ack||!(kaspa.peerhandshake.decode_message(msg(mut c,rx)?) is .Some(.Ready)){return false}
+ grpc.Channel.send(mut c,tx,kaspa.peerhandshake.encode_ready())?
+ if msg(mut c,rx)?!=keepalive(false){return false}
+ grpc.Channel.send(mut c,tx,keepalive(true))?;true
+}
+priv fn fetch_stream(mut c:grpc.Channel,x:kaspa.tn10_native_acquisition.RuntimeSource,ref:[u8],requests:[WitnessRequest])->bool
+ needs {std.sys.Fs,std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Stdio} fails {grpc.Status}{
+ let pair=grpc.Channel.bidi_stream(mut c,WITNESS_PATH,grpc.CallOptions.default().with_timeout_ms(60000))?
+ let tx=pair.0;let rx=pair.1
+ if !witness_handshake(mut c,tx,rx)?{return false}
+ if emit("{\"event\":\"isolated-witness-handshake\",\"localOnly\":true,\"protocol\":11,\"historicalRoutesReplayOnly\":true,\"transmissionAllowed\":false}")!=0{return false}
+ // Each verified receipt is independently durable; never roll back a
+ // prior committed source on a later transport failure. Rebind fresh
+ // actual selected dependency and exact previous generation before send
+ // and again before durable apply, not a supplied route/status claim.
+ for w in requests{
+  let .Ok(prior)=kaspa.tn10_native_acquisition.batch_status(x,ref) else{return false}
+  if !chosen(prior,w){return false}
+  grpc.Channel.send(mut c,tx,w.request)?
+  let wire=msg(mut c,rx)?
+  if wire.len()>WITNESS_CAP||wsha(wire)!=w.response_sha{return false}
+  let .Some(en)=kaspa.peerstream.decode_envelope(wire,WITNESS_CAP) else{return false}
+  if en.request_id!=0||en.response_id!=w.route||en.payload_field!=2{return false}
+  let .Ok(now)=kaspa.tn10_native_acquisition.batch_status(x,ref) else{return false}
+  if !chosen(now,w)||!same_prior(prior,now){return false}
+  // Real multiroute verifier checks exact ID, canonical header/body, fixed
+  // PoW and existing route, using only network-returned raw bytes.
+  let .Ok(staged)=kaspa.tn10_native_acquisition.batch_apply(x,ref,.Receive(wire)) else{return false}
+  let .Some(a)=staged.multi else{return false}
+  let .Some(b)=prior.multi else{return false}
+  if a.staged_count!=b.staged_count+1||a.events!=b.events+1||a.closure_pin!=b.closure_pin||
+     a.current_admission||a.active_utxo||a.actual_history_authorized||a.action.transmission_allowed{return false}
+  if kaspa.tn10_native_acquisition.emit_witness_receipt(staged)!=0{return false}
+ }
+ grpc.Channel.half_close(mut c,tx)?
+ let end=grpc.Channel.recv(mut c,rx)?;grpc.Channel.release(mut c,rx)
+ end.is_none()
+}
+priv fn isolated_fetch_command()->u8 needs {std.sys.Fs,std.sys.Env,std.sys.Stdio,std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Random,http.HostLookup}{
+ let .Some(prefix)=std.sys.Env.arg(1) else{return err("Private prefix required")}
+ let .Some(roster)=std.sys.Env.arg(2) else{return err("Independent roster required")}
+ let .Some(pin)=std.sys.Env.arg(3) else{return err("Roster SHA required")}
+ let .Some(look)=std.sys.Env.arg(5) else{return err("Independent lookahead pin required")}
+ let .Some(p)=std.sys.Env.arg(6) else{return err("Explicit loopback witness port required")}
+ let .Some(file)=std.sys.Env.arg(7) else{return err("Pinned request-only witness plan required")}
+ let .Some(sha)=std.sys.Env.arg(8) else{return err("Independent request plan hash required")}
+ if std.sys.Env.arg(9)!=.Some("--isolated-loopback-witness")||std.sys.Env.arg(10).is_some(){return err("Explicit isolated witness-only approval required")}
+ let .Some(port)=number(p,65535) else{return err("Invalid witness port")};if port<1024{return err("Invalid witness port")}
+ let .Some(ref)=whash(look) else{return err("Invalid lookahead pin")}
+ let .Some(expected)=whash(sha) else{return err("Invalid plan SHA")}
+ let .Ok(raw)=kaspa.tn10_native_acquisition.read_pinned(file,65536,expected) else{return err("Pinned witness request plan refused")}
+ let .Some(requests)=witness_plan(raw) else{return err("Witness request plan malformed")}
+ let .Ok(x)=kaspa.tn10_native_acquisition.runtime_source(prefix,roster,pin) else{return err("Runtime roster refused")}
+ let .Ok(prior)=kaspa.tn10_native_acquisition.batch_status(x,ref) else{return err("Durable source gate refused")}
+ if !chosen(prior,requests[0]){return err("Wrong current captured dependency; no socket opened")}
+ let c:grpc.Channel=try{
+  let cfg=grpc.ChannelConfig.cleartext("127.0.0.1",port.to_u16())?.with_private_ips().with_connect_timeout_ms(2000)
+   .with_default_timeout_ms(60000).with_envelope_limits(grpc.EnvelopeLimits{max_recv_message_bytes:WITNESS_CAP,max_send_message_bytes:WITNESS_CAP})
+   .with_queue_limits(16,131072)
+  grpc.Channel.open(move cfg)?
+ }catch{e=>{std.sys.Stdio.eprintln("Isolated loopback witness connection refused: $e");return 2}}
+ let ok=try{fetch_stream(mut c,x,ref,requests)?}catch{e=>{std.sys.Stdio.eprintln("Captured witness stream failed: $e");false}}
+ grpc.Channel.close(move c)
+ if !ok{return err("Captured witness exchange refused; preserve already verified durable receipts")}
+ 0
+}

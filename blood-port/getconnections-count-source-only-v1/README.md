@@ -8,7 +8,8 @@ The canonical overlay is not modified. No second roster is introduced. `successo
 - Exact field-1 true `[8, 1]` is `Unsupported`. Any other payload is `Malformed`.
 - `clients` is omitted. `peers` is 1 only when `Roster.phase` is `Active`, otherwise the response body is empty.
 - The pre-peer probe allowlist remains 1016 and 1094. Method 1102 is not added to it.
-- Ordinary `rpc(a, r, wire)` still calls `rpc_phase(..., false)`.
+- Ordinary `rpc(a, r, wire)` still calls `rpc_phase(..., false)`. On that path only, field 1102 returns the count message. The probe path still refuses it.
+- Canonical `overlay/dual/entry.blood` is unchanged and still calls the canonical `rpc_phase`. This successor is not staged into that listener.
 
 Pinned id-4 wires, not executed here:
 

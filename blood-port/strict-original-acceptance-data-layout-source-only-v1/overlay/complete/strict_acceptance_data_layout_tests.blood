@@ -1,0 +1,93 @@
+// UNRUN synthetic controls, no real transaction, DB row, or authority.
+namespace kaspa.archive_complete
+priv fn a211_test_le32(mut b:Vec<u8>,n:u32){
+ for i in 0..4{b.push(((n.to_u64()>>(8*i))&255).to_u8())}
+}
+priv fn a211_test_key(v:u8)->Vec<u8>{
+ let k:Vec<u8>=[1u8];k.push_bytes(Vec.filled(32,v));move k
+}
+priv fn a211_test_group(mut b:Vec<u8>,v:u8,n:u64){
+ b.push_bytes(Vec.filled(32,v));b.push_u64_le(n)
+}
+priv fn a211_test_tx(mut b:Vec<u8>,v:u8,n:u32){
+ b.push_bytes(Vec.filled(32,v));a211_test_le32(mut b,n)
+}
+priv fn a211_test_nested()->Vec<u8>{
+ let raw:Vec<u8>=[];raw.push_u64_le(3)
+ a211_test_group(mut raw,0x11u8,4)
+ a211_test_tx(mut raw,0x77u8,0x01020304u32)
+ a211_test_tx(mut raw,0x77u8,0x01020304u32)
+ a211_test_tx(mut raw,0x77u8,0xffffffffu32)
+ a211_test_tx(mut raw,0x33u8,0)
+ a211_test_group(mut raw,0x11u8,0)
+ a211_test_group(mut raw,0,1);a211_test_tx(mut raw,0,2)
+ move raw
+}
+test "original AcceptanceData empty vector and empty group differ from absent or malformed supplied row" {
+ let raw:Vec<u8>=Vec.filled(8,0u8)
+ let .Ok(v)=strict_original_acceptance_row(a211_test_key(0x88u8),raw) else{assert false;return}
+ assert v.accepting_block_hash==Vec.filled(32,0x88u8)&&v.value.groups.len()==0&&v.value.total_transactions==0
+ assert strict_original_acceptance_data([]) is .Err(.Truncated)
+ let one:Vec<u8>=[];one.push_u64_le(1);a211_test_group(mut one,0,0)
+ assert one.len()==48
+ let .Ok(v)=strict_original_acceptance_row(a211_test_key(0),one) else{assert false;return}
+ assert v.accepting_block_hash==Vec.filled(32,0u8)&&v.value.groups.len()==1&&v.value.total_transactions==0
+ assert v.value.groups[0].block_hash==Vec.filled(32,0u8)&&v.value.groups[0].accepted_transactions.len()==0
+ let bad=a211_test_key(0x55u8);bad[0]=23u8
+ assert strict_original_acceptance_row(bad,raw) is .Err(.Key)
+ let long=a211_test_key(0x55u8)
+ assert strict_original_acceptance_row(long[0..32],raw) is .Err(.Key)
+ long.push(1)
+ assert strict_original_acceptance_row(long,raw) is .Err(.Key)
+ assert strict_original_acceptance_row([],raw) is .Err(.Key)
+}
+test "original AcceptanceData nested exact field order full u32 indices and duplicates retained" {
+ let raw=a211_test_nested()
+ assert raw.len()==308&&raw[0..8]==[3,0,0,0,0,0,0,0]
+ assert raw[8..40]==Vec.filled(32,0x11u8)&&raw[40..48]==[4,0,0,0,0,0,0,0]
+ assert raw[48..80]==Vec.filled(32,0x77u8)&&raw[80..84]==[4,3,2,1]
+ assert raw[152..156]==[255,255,255,255]&&raw[224..232]==Vec.filled(8,0u8)
+ let .Ok(v)=strict_original_acceptance_data(raw) else{assert false;return}
+ assert v.groups.len()==3&&v.total_transactions==5
+ let a=v.groups[0];let b=v.groups[1];let c=v.groups[2]
+ assert a.block_hash==Vec.filled(32,0x11u8)&&b.block_hash==a.block_hash&&b.accepted_transactions.len()==0
+ assert a.accepted_transactions.len()==4
+ assert a.accepted_transactions[0].transaction_id==Vec.filled(32,0x77u8)&&a.accepted_transactions[0].index_within_block==0x01020304u32
+ assert a.accepted_transactions[1].transaction_id==a.accepted_transactions[0].transaction_id&&a.accepted_transactions[1].index_within_block==0x01020304u32
+ assert a.accepted_transactions[2].transaction_id==a.accepted_transactions[0].transaction_id&&a.accepted_transactions[2].index_within_block==0xffffffffu32
+ assert a.accepted_transactions[3].transaction_id==Vec.filled(32,0x33u8)&&a.accepted_transactions[3].index_within_block==0
+ assert c.block_hash==Vec.filled(32,0u8)&&c.accepted_transactions.len()==1&&c.accepted_transactions[0].transaction_id==Vec.filled(32,0u8)&&c.accepted_transactions[0].index_within_block==2
+}
+test "original AcceptanceData rejects all truncated prefixes and strict trailing bytes" {
+ let raw=a211_test_nested()
+ for n in 0..raw.len(){assert strict_original_acceptance_data(raw[0..n]) is .Err(.Truncated)}
+ raw.push(0)
+ assert strict_original_acceptance_data(raw) is .Err(.Trailing)
+ let empty:Vec<u8>=Vec.filled(9,0u8)
+ assert strict_original_acceptance_data(empty) is .Err(.Trailing)
+}
+test "original AcceptanceData rejects forged count caps and reserved remaining group geometry before list allocation" {
+ let huge:Vec<u8>=[];huge.push_u64_le(std.u64.MAX)
+ assert strict_original_acceptance_data(huge) is .Err(.Bounds)
+ let group:Vec<u8>=[];group.push_u64_le(A211_ACCEPT_GROUP_MAX+1)
+ assert strict_original_acceptance_data(group) is .Err(.Bounds)
+ let tx:Vec<u8>=[];tx.push_u64_le(1);a211_test_group(mut tx,0,std.u64.MAX)
+ assert strict_original_acceptance_data(tx) is .Err(.Bounds)
+ let short:Vec<u8>=[];short.push_u64_le(2);a211_test_group(mut short,0,1);a211_test_group(mut short,1,0)
+ // First group advertises a tx but would consume required next group header.
+ assert short.len()==88&&strict_original_acceptance_data(short) is .Err(.Truncated)
+ let over=Vec.filled(A211_ACCEPT_VALUE_MAX+1,0u8)
+ assert strict_original_acceptance_data(over) is .Err(.Bounds)
+}
+test "original AcceptanceData aggregate cap exact boundary preflight and one more entry refusal" {
+ // Exercise preflight at the exact local shape bound, without creating
+ // the 16,384 decoded per-transaction allocations in this control.
+ let raw:Vec<u8>=[];raw.push_u64_le(A211_ACCEPT_GROUP_MAX)
+ a211_test_group(mut raw,0,A211_ACCEPT_TX_MAX);raw.push_bytes(Vec.filled(A211_ACCEPT_TX_MAX*36,0u8))
+ for _ in 1..A211_ACCEPT_GROUP_MAX{a211_test_group(mut raw,0,0)}
+ assert raw.len()==A211_ACCEPT_VALUE_MAX
+ let .Ok((g,n))=strict_original_acceptance_preflight(raw) else{assert false;return}
+ assert g==A211_ACCEPT_GROUP_MAX&&n==A211_ACCEPT_TX_MAX
+ let last_count=raw.len()-8;raw[last_count]=1u8
+ assert strict_original_acceptance_data(raw) is .Err(.Bounds)
+}

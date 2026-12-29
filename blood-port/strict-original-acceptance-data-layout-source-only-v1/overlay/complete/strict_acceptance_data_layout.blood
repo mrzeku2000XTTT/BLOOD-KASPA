@@ -1,0 +1,71 @@
+// SOURCE ONLY / UNRUN. Original fixed-int Bincode AcceptanceDataEntry
+// supplied-layout reader. No DB access, owner, accepted transaction proof,
+// state/admission or public API. Keep raw order, empty groups and duplicates.
+namespace kaspa.archive_complete
+priv const A211_ACCEPT_GROUP_MAX:u64=256
+priv const A211_ACCEPT_TX_MAX:u64=16384
+// 8 + 40*GROUP_MAX + 36*TX_MAX; local bounded diagnostic only, not consensus.
+priv const A211_ACCEPT_VALUE_MAX:u64=600072
+@derive(Copy,Eq)priv enum OriginalAcceptanceLayoutError{Key,Bounds,Truncated,Trailing}
+priv struct OriginalAcceptedTxBytes{priv transaction_id:Vec<u8>,priv index_within_block:u32}
+priv struct OriginalMergesetAcceptanceBytes{priv block_hash:Vec<u8>,priv accepted_transactions:Vec<OriginalAcceptedTxBytes>}
+priv struct OriginalAcceptanceDataBytes{priv groups:Vec<OriginalMergesetAcceptanceBytes>,priv total_transactions:u64}
+priv struct OriginalAcceptanceRowBytes{priv accepting_block_hash:Vec<u8>,priv value:OriginalAcceptanceDataBytes}
+// Full two-pass preflight: inspect only fixed-width count words with the
+// existing private f211 cursor. No hash or variable-sized list copied yet.
+// Reject cap violations before multiplication or row allocation; ensure
+// the remaining group headers fit independently of each nested tx vector.
+priv fn strict_original_acceptance_preflight(raw:[u8])->Result<(u64,u64),OriginalAcceptanceLayoutError>{
+ if raw.len()>A211_ACCEPT_VALUE_MAX{return .Err(.Bounds)}
+ let c=Full211Cursor{at:0}
+ let .Some(groups)=f211_uint(raw,mut c,8) else{return .Err(.Truncated)}
+ if groups>A211_ACCEPT_GROUP_MAX{return .Err(.Bounds)}
+ if groups>(raw.len()-c.at)/40{return .Err(.Truncated)}
+ let total:u64=0
+ for j in 0..groups{
+  if c.at>raw.len()||40>raw.len()-c.at{return .Err(.Truncated)}
+  c.at+=32
+  let .Some(n)=f211_uint(raw,mut c,8) else{return .Err(.Truncated)}
+  if n>A211_ACCEPT_TX_MAX-total{return .Err(.Bounds)}
+  // groups is already capped, j<groups, multiplication by 40 bounded.
+  let next_headers=(groups-j-1)*40
+  let left=raw.len()-c.at
+  if next_headers>left||n>(left-next_headers)/36{return .Err(.Truncated)}
+  // n bounded by both aggregate cap and the remaining actual bytes.
+  c.at+=n*36;total+=n
+ }
+ if c.at!=raw.len(){return .Err(.Trailing)}
+ .Ok((groups,total))
+}
+priv fn strict_original_acceptance_data(raw:[u8])->Result<OriginalAcceptanceDataBytes,OriginalAcceptanceLayoutError>{
+ let (groups,total)=strict_original_acceptance_preflight(raw)?
+ let c=Full211Cursor{at:0}
+ let .Some(n)=f211_uint(raw,mut c,8) else{return .Err(.Truncated)}
+ if n!=groups{return .Err(.Truncated)}
+ let rows:Vec<OriginalMergesetAcceptanceBytes>=[];let seen:u64=0
+ for _ in 0..n{
+  let .Some(block_hash)=f211_read(raw,mut c,32) else{return .Err(.Truncated)}
+  let .Some(count)=f211_uint(raw,mut c,8) else{return .Err(.Truncated)}
+  // Same immutable input; keep defensive cap before creating a new list.
+  if count>total-seen{return .Err(.Bounds)}
+  let accepted:Vec<OriginalAcceptedTxBytes>=[]
+  for _ in 0..count{
+   let .Some(transaction_id)=f211_read(raw,mut c,32) else{return .Err(.Truncated)}
+   let .Some(index)=f211_uint(raw,mut c,4) else{return .Err(.Truncated)}
+   accepted.push(OriginalAcceptedTxBytes{transaction_id:move transaction_id,index_within_block:index.to_u32()})
+  }
+  seen+=count
+  rows.push(OriginalMergesetAcceptanceBytes{block_hash:move block_hash,accepted_transactions:move accepted})
+ }
+ if seen!=total{return .Err(.Truncated)}
+ if c.at!=raw.len(){return .Err(.Trailing)}
+ .Ok(OriginalAcceptanceDataBytes{groups:move rows,total_transactions:total})
+}
+// Original DbAcceptanceDataStore uses the unversioned 0x01||Hash key.
+// This checks supplied key/value shape only; even zero hash is parseable
+// raw bytes. No family enrollment, missing-row inference or authority.
+priv fn strict_original_acceptance_row(key:[u8],raw:[u8])->Result<OriginalAcceptanceRowBytes,OriginalAcceptanceLayoutError>{
+ if key.len()!=33||key[0]!=1{return .Err(.Key)}
+ let data=strict_original_acceptance_data(raw)?
+ .Ok(OriginalAcceptanceRowBytes{accepting_block_hash:cp(key[1..33]),value:move data})
+}

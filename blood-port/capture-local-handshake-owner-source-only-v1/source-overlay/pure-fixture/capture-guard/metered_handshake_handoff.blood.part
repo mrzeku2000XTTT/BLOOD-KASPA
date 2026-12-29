@@ -1,0 +1,294 @@
+// SOURCE-ONLY private sans-I/O owner MODEL. No local or external socket,
+// effect, public API, peer capture/admission permit or physical witness.
+// Actual LocalH2Owner has no metered handshake producer yet. Only the
+// private fixture tests can construct this proposed transition owner.
+namespace kaspa.captureguard
+const HANDOFF_NS_PER_MS:u64=1000000
+const HANDOFF_VERSION_NS:u64=4000000000
+const HANDOFF_READY_NS:u64=8000000000
+@derive(Copy,Eq) priv enum HandoffPhase{Controls,Ready,Guarded,Failed}
+@derive(Copy,Eq) priv enum LocalControlKind{Version,Verack,Ready,Inbound}
+@derive(Copy,Eq) priv struct HandoffMeterPin{
+    session:u64,start:u64,last:u64,revision:u64,
+    tin:u64,tout:u64,rin:u64,rout:u64,cin:u64,cout:u64
+}
+// Non-Copy/Clone; both are private, and token is consumed exactly once.
+priv struct HandoffPending{
+    serial:u64,generation:u64,kind:LocalControlKind,before:HandoffMeterPin,wire:Vec<u8>
+}
+priv struct HandoffControlToken{
+    fixture:Vec<u8>,stream:u32,serial:u64,generation:u64,
+    kind:LocalControlKind,before:HandoffMeterPin,wire:Vec<u8>
+}
+// Authored pure-fixture boundary, NOT a real H2 receipt. Future actual
+// binder must inspect the SAME owned LocalH2Owner fields directly, incl
+// exact response header, stream, deframer, buffers and actual owner epoch.
+@derive(Copy) priv struct HandoffFixtureBoundary{
+    stream:u32,operation_revision:u64,identity_head:bool,
+    raw_ticket_pending:bool,partial_prefix:bool,partial_body:bool,
+    unread_data:bool,pending_output:bool,queued_h2_output:bool
+}
+priv struct ProposedFirstLocatorToken{
+    priv fixture:Vec<u8>,priv generation:u64,priv stream:u32,priv before:HandoffMeterPin,priv operation:NextWire
+}
+priv struct ProposedMeteredHandshake{
+    fixture:Vec<u8>,generation:u64,stream:u32,origin_start:u64,meter_session:u64,
+    meter:CaptureMeter,last_control_pin:HandoffMeterPin,phase:HandoffPhase,pending:Option<HandoffPending>,serial:u64,control_declared:Option<u64>=.None,owned_raw:Option<MeterRawToken>=.None,
+    events:Vec<kaspa.peerhandshake.TranscriptEvent>,peer_gate:Option<kaspa.peerhandshake.GateDecision>,
+    peer_identity:Vec<u8>,negotiated:u32=0,ready_from:u64=0,
+    local_version:bool=false,local_verack:bool=false,local_ready:bool=false,
+    peer_version:bool=false,inbound:u64=0,outbound:u64=0,
+    baseline:Option<HandoffMeterPin>=.None,guard:Option<Guard>=.None,
+    first_send_before:Option<HandoffMeterPin>=.None
+}
+priv fn handoff_meter_pin(m:CaptureMeter)->HandoffMeterPin{
+    HandoffMeterPin{session:m.session,start:m.start,last:m.last,revision:m.rev,
+        tin:m.tin,tout:m.tout,rin:m.rin,rout:m.rout,cin:m.cin,cout:m.cout}
+}
+priv fn handoff_meter_clean(m:CaptureMeter)->bool{
+    m.claimed && m.stop.is_none() && !m.uncertain && m.io.is_none() && m.raw.is_none() &&
+    m.flush_left==0 && m.flush_raw.is_none() && !m.app_flush_done && m.cin==m.rin && m.cout==m.rout &&
+    m.cin<=m.tin && m.cout<=m.tout && meter_tr(m).is_some() && meter_rr(m).is_some()
+}
+priv fn handoff_epoch(id:[u8])->u64{
+    if id.len()!=32{return 0}
+    let n:u64=0;for i in 0..8{n=(n<<8)|id[i].to_u64()};n
+}
+priv fn handoff_same_owner(s:ProposedMeteredHandshake)->bool{
+    s.generation!=0 && s.fixture.len()==32 && s.stream==1 && s.meter_session==handoff_epoch(s.fixture) &&
+    s.meter_session!=0 && s.meter.session==s.meter_session && s.meter.start==s.origin_start
+}
+// Move ONE original already-claimed pure meter into the model. No new meter,
+// counter reset or new timer in the transition. Fixture generation is authored
+// solely for these tests, not evidence of actual connection uniqueness.
+priv fn new_proposed_metered_handshake(id:[u8],generation:u64,move m:CaptureMeter)->Option<ProposedMeteredHandshake>{
+    let epoch=handoff_epoch(id)
+    if epoch==0 || generation==0 || m.session!=epoch || !handoff_meter_clean(m) ||
+       m.cin!=0 || m.cout!=0 || m.last<m.start || m.start>std.u64.MAX-METER_TOTAL_NS || m.last-m.start>=HANDOFF_VERSION_NS{return .None}
+    let start=m.start;let pin=handoff_meter_pin(m)
+    .Some(ProposedMeteredHandshake{fixture:cp(id),generation:generation,stream:1,origin_start:start,meter_session:epoch,
+        meter:move m,last_control_pin:pin,phase:.Controls,pending:.None,serial:0,events:[],peer_gate:.None,peer_identity:[]})
+}
+priv fn handoff_poison(mut s:ProposedMeteredHandshake,because:MeterStop){
+    meter_poison(mut s.meter,because);s.phase=.Failed;s.pending=.None;s.control_declared=.None;s.first_send_before=.None
+    let _=std.mem.replace<Option<Guard>>(mut s.guard,.None)
+    let _=std.mem.replace<Option<MeterRawToken>>(mut s.owned_raw,.None)
+    // No counter refund/restart or second claim, even on replay or bad token.
+}
+priv fn handoff_bad_control(mut s:ProposedMeteredHandshake)->Option<HandoffControlToken>{handoff_poison(mut s,.BadToken);.None}
+// H2 controls may increase transport/revision but never raw counts outside
+// one owned message settlement; a hidden coalesced completed body cannot bind.
+priv fn handoff_same_raw_baseline(p:HandoffMeterPin,m:CaptureMeter)->bool{
+    m.session==p.session && m.start==p.start && m.last>=p.last && m.rev>=p.revision &&
+    m.tin>=p.tin && m.tout>=p.tout && ((m.tin==p.tin && m.tout==p.tout)||m.rev>p.revision) && m.rin==p.rin && m.rout==p.rout && m.cin==p.cin && m.cout==p.cout
+}
+priv fn handoff_control_clock(s:ProposedMeteredHandshake,now:u64)->bool{
+    if !handoff_same_owner(s) || now<s.origin_start || now<s.meter.last || now-s.origin_start>=METER_TOTAL_NS{return false}
+    if s.events.len()<4{return now-s.origin_start<HANDOFF_VERSION_NS}
+    now>=s.ready_from && now-s.ready_from<HANDOFF_READY_NS
+}
+priv fn handoff_outbound_wire(s:ProposedMeteredHandshake,kind:LocalControlKind)->Option<Vec<u8>>{
+    if kind is .Version{
+        if s.local_version{return .None};return .Some(offline_local_version())
+    }
+    if kind is .Verack{
+        if !s.peer_version || s.local_verack{return .None};return .Some(kaspa.peerhandshake.encode_verack())
+    }
+    if kind is .Ready{
+        if s.negotiated!=11 || s.events.len()<4 || s.local_ready{return .None};return .Some(kaspa.peerhandshake.encode_ready())
+    }
+    if kind is .Inbound{return .Some([])}
+    .None
+}
+// Before ANY proposed control I/O, own one token. Outbound bytes are derived
+// from exact existing codec and local fixture identity; inbound carries no
+// caller wire. The future real lower must reserve a <=512-byte handshake
+// raw prefix before allocation, and not route data until the same token
+// completely settles. No real I/O is implemented by this model.
+priv fn issue_proposed_handshake_control(mut s:ProposedMeteredHandshake,kind:LocalControlKind,now:u64)->Option<HandoffControlToken>{
+    if s.phase!=.Controls || s.pending.is_some() || s.control_declared.is_some() || s.owned_raw.is_some() || !handoff_meter_clean(s.meter) || !handoff_same_raw_baseline(s.last_control_pin,s.meter) || s.serial>=6{return handoff_bad_control(mut s)}
+    if !handoff_control_clock(s,now) || !meter_tick(mut s.meter,now){handoff_poison(mut s,.Clock);return .None}
+    let .Some(wire)=handoff_outbound_wire(s,kind)else{return handoff_bad_control(mut s)}
+    if kind!=.Inbound{
+        let .Some(rr)=meter_rr(s.meter)else{return handoff_bad_control(mut s)}
+        let .Some(tr)=meter_tr(s.meter)else{return handoff_bad_control(mut s)}
+        if wire.len()==0 || wire.len()>kaspa.peerhandshake.MAX_WIRE || wire.len()>rr || wire.len()+14>tr{handoff_poison(mut s,.Cap);return .None}
+    }else{
+        // No unknown raw length is reserved here; distinct lower prefix gate.
+        if meter_rr(s.meter)==.Some(0) || meter_tr(s.meter)==.Some(0){handoff_poison(mut s,.Cap);return .None}
+    }
+    s.serial+=1
+    let before=handoff_meter_pin(s.meter)
+    s.pending=.Some(HandoffPending{serial:s.serial,generation:s.generation,kind:kind,before:before,wire:wire.clone()})
+    .Some(HandoffControlToken{fixture:s.fixture.clone(),stream:s.stream,serial:s.serial,generation:s.generation,
+        kind:kind,before:before,wire:move wire})
+}
+// Before the projected lower reserves the identity gRPC body, require
+// exact live pending token, <=512 handshake body and shared raw budget.
+// Test-only callback; actual owner must inspect own decoder/prefix and
+// actual cancellation/clock before reservation and syscalls.
+priv fn proposed_control_raw_preflight(mut s:ProposedMeteredHandshake,t:HandoffControlToken,n:u64,now:u64)->bool{
+    if s.phase!=.Controls || s.control_declared.is_some() || s.owned_raw.is_some() || !handoff_same_owner(s) || !handoff_meter_clean(s.meter){handoff_poison(mut s,.BadToken);return false}
+    let .Some(p)=s.pending else{handoff_poison(mut s,.BadToken);return false}
+    if t.fixture!=s.fixture || t.stream!=s.stream || t.generation!=s.generation || p.generation!=s.generation ||
+       t.serial!=s.serial || t.serial!=p.serial || t.kind!=p.kind || t.wire!=p.wire || t.before!=p.before ||
+       !handoff_same_raw_baseline(p.before,s.meter){handoff_poison(mut s,.BadToken);return false}
+    if !handoff_control_clock(s,now) || !meter_tick(mut s.meter,now){handoff_poison(mut s,.Clock);return false}
+    let .Some(rr)=meter_rr(s.meter)else{handoff_poison(mut s,.Cap);return false}
+    let .Some(tr)=meter_tr(s.meter)else{handoff_poison(mut s,.Cap);return false}
+    if n==0 || n>kaspa.peerhandshake.MAX_WIRE || n>rr{handoff_poison(mut s,.Cap);return false}
+    if t.kind!=.Inbound && (n!=t.wire.len() || n+14>tr){handoff_poison(mut s,.Cap);return false}
+    // One exact owned raw reservation now, never caller-precompleted evidence.
+    let direction=if t.kind is .Inbound{.In}else{.Out}
+    let .Some(r)=meter_reserve_raw(mut s.meter,direction,n,now)else{handoff_poison(mut s,.BadToken);return false}
+    s.owned_raw=.Some(move r);s.control_declared=.Some(n);true
+}
+// Bind as-yet-uncompleted raw reservation to the exact owner token and the
+// prior aggregate baseline. No alternate/split completion may be supplied.
+// The old meter holds its private key, raw charges and transport separately.
+priv fn handoff_exact_pending_raw(before:HandoffMeterPin,m:CaptureMeter,key:MeterRawKey,direction:MeterDir,n:u64)->bool{
+    if n==0 || n>METER_MESSAGE || !m.claimed || m.stop.is_some() || m.uncertain ||
+       m.raw!=.Some(key) || key.session!=before.session || key.direction!=direction || key.len!=n ||
+       key.revision<=before.revision || key.revision>m.rev || m.session!=before.session || m.start!=before.start ||
+       m.last<before.last || m.tin<before.tin || m.tout<before.tout || m.rin<before.rin || m.rout<before.rout ||
+       m.cin!=before.cin || m.cout!=before.cout || meter_tr(m).is_none() || meter_rr(m).is_none(){return false}
+    if direction is .In{return m.rin-before.rin==n && m.rout==before.rout}
+    m.rout-before.rout==n && m.rin==before.rin
+}
+// Pure model lower-boundary outbound flush. Caller never creates or moves
+// a raw token. Borrow the sole owned token and restore it without completing;
+// future real owner must additionally validate exact generated frame bytes.
+priv fn proposed_owned_app_flush(mut s:ProposedMeteredHandshake,framed:u64,now:u64)->bool{
+    if s.phase!=.Controls && s.phase!=.Guarded{return handoff_bad_observation(mut s)}
+    if !handoff_same_owner(s){return handoff_bad_observation(mut s)}
+    let prior=std.mem.replace<Option<MeterRawToken>>(mut s.owned_raw,.None)
+    let .Some(r)=prior else{return handoff_bad_observation(mut s)}
+    let n=r.key.len
+    if n==0 || n>METER_MESSAGE || framed<n+14 || !meter_app_flush(mut s.meter,r,framed,now){return handoff_bad_observation(mut s)}
+    s.owned_raw=.Some(move r);true
+}
+// Sole completion path: exact own pending key, declared one-message raw diff,
+// untouched completed counters, no outstanding I/O, and fully bound flush.
+// Only then consume old raw token once; no previously completed totals suffice.
+priv fn complete_proposed_owned_raw(mut s:ProposedMeteredHandshake,before:HandoffMeterPin,direction:MeterDir,n:u64,now:u64)->bool{
+    let prior=std.mem.replace<Option<MeterRawToken>>(mut s.owned_raw,.None)
+    let .Some(r)=prior else{return false}
+    if !handoff_exact_pending_raw(before,s.meter,r.key,direction,n) || s.meter.io.is_some() || s.meter.flush_left!=0 ||
+       s.meter.flush_raw.is_some() || (direction is .In && s.meter.app_flush_done) ||
+       (direction is .Out && (!s.meter.app_flush_done || s.meter.tout-before.tout<n+14)){return false}
+    if !meter_complete_raw(mut s.meter,move r,n,now){return false}
+    handoff_exact_raw_delta(before,s.meter,direction==.In,n)
+}
+priv fn handoff_exact_raw_delta(before:HandoffMeterPin,after:CaptureMeter,inbound:bool,n:u64)->bool{
+    if n==0 || n>METER_MESSAGE || !handoff_meter_clean(after) || after.session!=before.session || after.start!=before.start ||
+       after.last<before.last || after.rev<=before.revision || after.tin<before.tin || after.tout<before.tout ||
+       after.rin<before.rin || after.rout<before.rout || after.cin<before.cin || after.cout<before.cout{return false}
+    // Inbound may consume earlier retained DATA; do not claim each raw body
+    // requires new socket bytes this call. Cumulative raw<=transport holds.
+    if inbound{return after.rin-before.rin==n && after.cin-before.cin==n && after.rout==before.rout && after.cout==before.cout}
+    // Existing lower one outbound application flush includes 5 gRPC+9 H2.
+    after.rout-before.rout==n && after.cout-before.cout==n && after.rin==before.rin && after.cin==before.cin && after.tout-before.tout>=n+14
+}
+priv fn handoff_bad_observation(mut s:ProposedMeteredHandshake)->bool{handoff_poison(mut s,.BadToken);false}
+// Called only by pure fixtures after exact meter transitions. In production
+// the future private H2 owner must generate the raw/transport receipt from
+// real full flush/read and invoke this boundary internally, not accept
+// caller observations as permission. Exact counters are necessary, not
+// sufficient, proof of a real socket, deframer or handshake.
+priv fn settle_proposed_handshake_control(mut s:ProposedMeteredHandshake,move t:HandoffControlToken,raw:[u8],now:u64)->bool{
+    if s.phase!=.Controls || !handoff_same_owner(s) || s.control_declared!=.Some(raw.len()){return handoff_bad_observation(mut s)}
+    s.control_declared=.None
+    let current=std.mem.replace<Option<HandoffPending>>(mut s.pending,.None)
+    let .Some(p)=current else{return handoff_bad_observation(mut s)}
+    if t.fixture!=s.fixture || t.stream!=s.stream || t.generation!=s.generation || p.generation!=s.generation ||
+       t.serial!=s.serial || t.serial!=p.serial || t.kind!=p.kind || t.before!=p.before || t.wire!=p.wire ||
+       raw.len()==0 || raw.len()>kaspa.peerhandshake.MAX_WIRE ||
+       (t.kind!=.Inbound && cp(raw)!=p.wire)){
+        return handoff_bad_observation(mut s)
+    }
+    if !complete_proposed_owned_raw(mut s,p.before,if t.kind is .Inbound{.In}else{.Out},raw.len(),now){return handoff_bad_observation(mut s)}
+    if !handoff_control_clock(s,now) || !meter_tick(mut s.meter,now){handoff_poison(mut s,.Clock);return false}
+    let .Some(msg)=kaspa.peerhandshake.decode_message(raw) else{return handoff_bad_observation(mut s)}
+    if t.kind is .Inbound{
+        if msg is .Version(v){
+            if s.peer_version{return handoff_bad_observation(mut s)}
+            s.peer_version=true;s.peer_identity=v.peer_id.clone()
+            s.peer_gate=.Some(kaspa.peerhandshake.gate(v,offline_handshake_id(),[127,0,0,1],[]))
+            s.events.push(.PeerVersion(v.clone()))
+        }else if msg is .Verack{s.events.push(.PeerVerack)}
+        else if msg is .Ready{s.events.push(.PeerReady)}
+        else{return handoff_bad_observation(mut s)}
+        s.inbound+=1
+    }else{
+        if t.kind is .Version && msg is .Version(_){s.local_version=true;s.events.push(.LocalVersion)}
+        else if t.kind is .Verack && msg is .Verack{s.local_verack=true;s.events.push(.LocalVerack)}
+        else if t.kind is .Ready && msg is .Ready{s.local_ready=true;s.events.push(.LocalReady)}
+        else{return handoff_bad_observation(mut s)}
+        s.outbound+=1
+    }
+    let checked=kaspa.peerhandshake.evaluate_transcript(s.events,offline_handshake_id(),[127,0,0,1],[])
+    if s.events.len()<6{
+        if !(checked is .Incomplete){return handoff_bad_observation(mut s)}
+        if s.events.len()==4{
+            if !(s.peer_gate is .Some(.Accepted(11))){return handoff_bad_observation(mut s)}
+            s.negotiated=11;s.ready_from=now
+        }
+    }else{
+        if !(checked is .Complete(11)) || s.negotiated!=11 || s.inbound!=3 || s.outbound!=3{return handoff_bad_observation(mut s)}
+        s.phase=.Ready
+    }
+    s.last_control_pin=handoff_meter_pin(s.meter);true
+}
+priv fn fixture_boundary_clean(b:HandoffFixtureBoundary)->bool{
+    b.stream==1 && b.operation_revision==0 && b.identity_head && !b.raw_ticket_pending && !b.partial_prefix && !b.partial_body &&
+    !b.unread_data && !b.pending_output && !b.queued_h2_output
+}
+// One-way pure-model bind. Require exact original meter + full handshake,
+// empty modeled lower boundary and original deadline. Keep meter raw and
+// transport totals, revision and start untouched; guard counts start at 0
+// for operations only. No copy/new meter or new capability is minted.
+priv fn bind_proposed_metered_capture(mut s:ProposedMeteredHandshake,b:HandoffFixtureBoundary,now:u64,second:bool,final_check:bool)->bool{
+    if s.phase!=.Ready || s.pending.is_some() || s.control_declared.is_some() || s.owned_raw.is_some() || s.baseline.is_some() || s.guard.is_some() ||
+       s.serial!=6 || s.events.len()!=6 || s.negotiated!=11 || s.peer_identity.len()!=16 ||
+       !handoff_same_owner(s) || !handoff_meter_clean(s.meter) || !handoff_same_raw_baseline(s.last_control_pin,s.meter) || !fixture_boundary_clean(b){return handoff_bad_observation(mut s)}
+    if !handoff_control_clock(s,now) || !meter_tick(mut s.meter,now){handoff_poison(mut s,.Clock);return false}
+    let .Some(g)=start_for_fixture(s.fixture,s.origin_start/HANDOFF_NS_PER_MS,now/HANDOFF_NS_PER_MS,second,final_check)else{handoff_poison(mut s,.Clock);return false}
+    s.baseline=.Some(handoff_meter_pin(s.meter));s.guard=.Some(move g);s.phase=.Guarded;true
+}
+// Only a demonstrative first guarded operation. Existing pure guard issues
+// exact locator request. Preserve shared raw+transport budget across the
+// handshake/operation seam; lower still has the final actual I/O budget.
+priv fn issue_proposed_first_locator(mut s:ProposedMeteredHandshake,now:u64)->Option<ProposedFirstLocatorToken>{
+    if s.phase!=.Guarded || s.first_send_before.is_some() || s.owned_raw.is_some() || !handoff_same_owner(s) || !handoff_meter_clean(s.meter){handoff_poison(mut s,.BadToken);return .None}
+    let .Some(base)=s.baseline else{handoff_poison(mut s,.BadToken);return .None}
+    if !meter_tick(mut s.meter,now){handoff_poison(mut s,.Clock);return .None}
+    let old=std.mem.replace<Option<Guard>>(mut s.guard,.None)
+    let .Some(g)=old else{handoff_poison(mut s,.BadToken);return .None}
+    let .Some(wire)=planned_wire(g,.InitialLocator)else{handoff_poison(mut s,.BadToken);return .None}
+    if g.stage!=.InitialLocatorSend || g.revision!=0 || g.bytes!=0 || g.fixture_session!=s.fixture ||
+       !handoff_same_raw_baseline(base,s.meter){handoff_poison(mut s,.BadToken);return .None}
+    let .Some(rr)=meter_rr(s.meter)else{handoff_poison(mut s,.Cap);return .None}
+    let .Some(tr)=meter_tr(s.meter)else{handoff_poison(mut s,.Cap);return .None}
+    if wire.len()>rr || wire.len()+14>tr{handoff_poison(mut s,.Cap);return .None}
+    let .Ok(t)=issue_next(mut g,now/HANDOFF_NS_PER_MS)else{handoff_poison(mut s,.Clock);return .None}
+    let before=handoff_meter_pin(s.meter)
+    let .Some(r)=meter_reserve_raw(mut s.meter,.Out,wire.len(),now)else{handoff_poison(mut s,.BadToken);return .None}
+    s.owned_raw=.Some(move r);s.first_send_before=.Some(before);s.guard=.Some(move g)
+    .Some(ProposedFirstLocatorToken{fixture:s.fixture.clone(),generation:s.generation,stream:s.stream,before:before,operation:move t})
+}
+// Pure fixture completion only; real owner creates its private actual flush
+// receipt and joins this same old guard step after transport validation.
+priv fn settle_proposed_first_locator(mut s:ProposedMeteredHandshake,move t:ProposedFirstLocatorToken,raw:[u8],now:u64)->bool{
+    if s.phase!=.Guarded || !handoff_same_owner(s){return handoff_bad_observation(mut s)}
+    let old=std.mem.replace<Option<HandoffMeterPin>>(mut s.first_send_before,.None)
+    let .Some(before)=old else{return handoff_bad_observation(mut s)}
+    if t.fixture!=s.fixture || t.generation!=s.generation || t.stream!=s.stream || t.before!=before ||
+       t.operation.fixture_session!=s.fixture || t.operation.revision!=1 || t.operation.kind!=.InitialLocator || t.operation.wire!=cp(raw){return handoff_bad_observation(mut s)}
+    if !complete_proposed_owned_raw(mut s,before,.Out,raw.len(),now){return handoff_bad_observation(mut s)}
+    let ProposedFirstLocatorToken{operation,..}=move t
+    if !meter_tick(mut s.meter,now){handoff_poison(mut s,.Clock);return false}
+    let prior=std.mem.replace<Option<Guard>>(mut s.guard,.None)
+    let .Some(g)=prior else{return handoff_bad_observation(mut s)}
+    if !record_sent(mut g,move operation,raw,now/HANDOFF_NS_PER_MS).is_ok(){return handoff_bad_observation(mut s)}
+    s.guard=.Some(move g);true
+}

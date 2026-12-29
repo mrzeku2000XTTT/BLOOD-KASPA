@@ -1,0 +1,127 @@
+// UNRUN private synthetic transcript test seam ONLY. It has no socket owner,
+// live authority, exported handoff, or use in bind_local_h2_phase. Exact
+// operation Guard stays unchanged; its only constructor is an offline fixture.
+namespace kaspa.captureguard
+const OFFLINE_VERSION_WAIT_MS:u64=4000
+const OFFLINE_READY_WAIT_MS:u64=8000
+priv struct OfflineHandshakeFrame{priv outbound:bool,priv at_ms:u64,priv raw:Vec<u8>}
+priv fn offline_handshake_id()->Vec<u8>{Vec.filled(16,222u8)}
+priv fn offline_peer_version(protocol:u32,peer:[u8],network:[u8])->Vec<u8>{
+    let .Some(w)=kaspa.peerhandshake.encode_version(kaspa.peerhandshake.VersionInfo{
+        protocol_version:protocol,services:0,timestamp_bits:0,address:.None,peer_id:cp(peer),
+        user_agent:cp(b"/BloodOfflineCaptureFixture/"),disable_relay_tx:true,subnetwork_id:.None,network:cp(network)})else{return []}
+    move w
+}
+priv fn offline_local_version()->Vec<u8>{offline_peer_version(11,offline_handshake_id(),kaspa.peerhandshake.tn10_name())}
+priv fn offline_control(outbound:bool,at:u64,raw:[u8])->OfflineHandshakeFrame{
+    OfflineHandshakeFrame{outbound:outbound,at_ms:at,raw:cp(raw)}
+}
+// Exactly six authored raw default-route envelopes, no arbitrary outbound
+// builder. Upstream send/receive Version+Verack flows can cross; reuse the
+// pinned typed event evaluator/gate rather than recreate its order rules.
+// This strictly bounded fixture additionally refuses v10 (proof needs v11),
+// any non-handshake data/control here, extra events, and delays at cutoff.
+// Caller times are authored test data, never real metered I/O or permission.
+priv fn offline_handshake_then_fixture_guard(session:[u8],start:u64,frames:[OfflineHandshakeFrame],second:bool,final_check:bool)->Option<Guard>{
+    if frames.len()!=6{return .None}
+    let events:Vec<kaspa.peerhandshake.TranscriptEvent>=[]
+    let last=start;let ready_from=start
+    for i in 0..6{
+        let f=frames[i]
+        if f.at_ms<last || f.at_ms<start || f.at_ms-start>=ABSOLUTE_MS{return .None}
+        if i<4{if f.at_ms-start>=OFFLINE_VERSION_WAIT_MS{return .None}}
+        else if f.at_ms-ready_from>=OFFLINE_READY_WAIT_MS{return .None}
+        if f.raw.len()==0 || f.raw.len()>kaspa.peerhandshake.MAX_WIRE{return .None}
+        let .Some(m)=kaspa.peerhandshake.decode_message(f.raw)else{return .None}
+        if m is .Version(v){
+            if f.outbound{
+                if f.raw!=offline_local_version(){return .None}
+                events.push(.LocalVersion)
+            }else{events.push(.PeerVersion(v.clone()))}
+        }else if m is .Verack{
+            if f.outbound{events.push(.LocalVerack)}else{events.push(.PeerVerack)}
+        }else if m is .Ready{
+            if f.outbound{events.push(.LocalReady)}else{events.push(.PeerReady)}
+        }else{return .None}
+        let checked=kaspa.peerhandshake.evaluate_transcript(events,offline_handshake_id(),[127,0,0,1],[])
+        if i<5{if !(checked is .Incomplete){return .None}}
+        else if !(checked is .Complete(11)){return .None}
+        if i==3{ready_from=f.at_ms}
+        last=f.at_ms
+    }
+    // Do not reset absolute time at Ready; old guard retains original start.
+    // This is solely a test fixture transition, not a sealed socket witness.
+    start_for_fixture(session,start,last,second,final_check)
+}
+priv fn offline_control_frames(start:u64,peer_protocol:u32,peer:[u8],network:[u8])->Vec<OfflineHandshakeFrame>{[
+    offline_control(true,start,offline_local_version()),
+    offline_control(false,start+1,offline_peer_version(peer_protocol,peer,network)),
+    offline_control(true,start+2,kaspa.peerhandshake.encode_verack()),
+    offline_control(false,start+3,kaspa.peerhandshake.encode_verack()),
+    offline_control(true,start+4,kaspa.peerhandshake.encode_ready()),
+    offline_control(false,start+5,kaspa.peerhandshake.encode_ready())
+]}
+priv fn offline_standard_controls(start:u64)->Vec<OfflineHandshakeFrame>{offline_control_frames(start,11,Vec.filled(16,223u8),kaspa.peerhandshake.tn10_name())}
+test "offline handshake exact default route prefix feeds old private locator range proof route only"{
+    let frames=offline_standard_controls(100)
+    let .Some(g)=offline_handshake_then_fixture_guard(fixture_id(7),100,frames,false,false)else{assert false;return}
+    assert g.start_ms==100 && g.last_ms==105 && g.stage==.InitialLocatorSend && g.bytes==0 && g.sent==0 && g.received==0
+    assert fixture_send(mut g,fixture_frame(53,[],0,0),106)
+    assert receive_wire(mut g,fixture_frame(54,fixture_locator_payload(),0,0),107).is_ok()
+    let .Some(l)=decode_locator(fixture_locator_payload())else{assert false;return}
+    assert fixture_send(mut g,fixture_frame(45,pair(l[1],l[0]),0,0),108)
+    assert receive_wire(mut g,fixture_frame(41,first_range_body(),0,0),109).is_ok()
+    assert fixture_send(mut g,fixture_frame(42,[],0,0),110)
+    assert receive_wire(mut g,fixture_frame(43,[],0,0),111).is_ok()
+    assert fixture_send(mut g,fixture_frame(48,[],71,0),112)
+    assert g.stage==.ProofRead && g.ranges_done==1 && g.sent==4 && g.received==3
+    assert receive_wire(mut g,fixture_frame(65,[],0,70),113) is .Err(.Route)
+    assert g.stage==.Failed && review(g).is_none() && issue_next(mut g,114) is .Err(.Terminal)
+}
+test "offline handshake accepts crossed raw exchange and selected v11 not v10 proof route"{
+    let frames=offline_control_frames(200,12,Vec.filled(16,223u8),kaspa.peerhandshake.tn10_name())
+    frames.swap(1,3);frames[1].at_ms=201;frames[3].at_ms=203
+    // Crossed valid flow: peer ack after local version, then peer version,
+    // then local ack; reorder both Ready actions too.
+    frames.swap(2,3);frames[2].at_ms=202;frames[3].at_ms=203
+    frames.swap(4,5);frames[4].at_ms=204;frames[5].at_ms=205
+    assert offline_handshake_then_fixture_guard(fixture_id(7),200,frames,false,false).is_some()
+    let v10=offline_control_frames(200,10,Vec.filled(16,223u8),kaspa.peerhandshake.tn10_name())
+    assert offline_handshake_then_fixture_guard(fixture_id(7),200,v10,false,false).is_none()
+}
+test "offline handshake rejects wrong network self identity unsupported version and local mismatch"{
+    let wrong=offline_control_frames(0,11,Vec.filled(16,223u8),cp(b"kaspa-mainnet"))
+    assert offline_handshake_then_fixture_guard(fixture_id(7),0,wrong,false,false).is_none()
+    let self_peer=offline_control_frames(0,11,offline_handshake_id(),kaspa.peerhandshake.tn10_name())
+    assert offline_handshake_then_fixture_guard(fixture_id(7),0,self_peer,false,false).is_none()
+    let old=offline_control_frames(0,9,Vec.filled(16,223u8),kaspa.peerhandshake.tn10_name())
+    assert offline_handshake_then_fixture_guard(fixture_id(7),0,old,false,false).is_none()
+    let modified=offline_standard_controls(0);modified[0].raw=offline_peer_version(11,Vec.filled(16,17u8),kaspa.peerhandshake.tn10_name())
+    assert offline_handshake_then_fixture_guard(fixture_id(7),0,modified,false,false).is_none()
+}
+test "offline handshake refuses premature or extra operations duplicate Ready and routed controls"{
+    let early=offline_standard_controls(0);early[1].raw=fixture_frame(54,fixture_locator_payload(),0,0)
+    assert offline_handshake_then_fixture_guard(fixture_id(7),0,early,false,false).is_none()
+    let duplicate=offline_standard_controls(0);duplicate[5].outbound=true
+    assert offline_handshake_then_fixture_guard(fixture_id(7),0,duplicate,false,false).is_none()
+    let routed=offline_standard_controls(0);routed[3].raw=fixture_frame(19,[],1,0)
+    assert offline_handshake_then_fixture_guard(fixture_id(7),0,routed,false,false).is_none()
+    let extra=offline_standard_controls(0);extra.push(offline_control(true,6,fixture_frame(53,[],0,0)))
+    assert offline_handshake_then_fixture_guard(fixture_id(7),0,extra,false,false).is_none()
+    let short=offline_standard_controls(0)
+    assert offline_handshake_then_fixture_guard(fixture_id(7),0,short[0..5],false,false).is_none()
+    let oversized=offline_standard_controls(0);oversized[1].raw=Vec.filled(513,0u8)
+    assert offline_handshake_then_fixture_guard(fixture_id(7),0,oversized,false,false).is_none()
+}
+test "offline handshake cutoff and original guard absolute deadline are not renewed"{
+    let late=offline_standard_controls(10);late[3].at_ms=4010;late[4].at_ms=4011;late[5].at_ms=4012
+    assert offline_handshake_then_fixture_guard(fixture_id(7),10,late,false,false).is_none()
+    let ready=offline_standard_controls(10);ready[5].at_ms=8013
+    assert offline_handshake_then_fixture_guard(fixture_id(7),10,ready,false,false).is_none()
+    let back=offline_standard_controls(10);back[3].at_ms=11
+    assert offline_handshake_then_fixture_guard(fixture_id(7),10,back,false,false).is_none()
+    let good=offline_standard_controls(10)
+    let .Some(g)=offline_handshake_then_fixture_guard(fixture_id(7),10,good,false,false)else{assert false;return}
+    assert issue_next(mut g,10+ABSOLUTE_MS) is .Err(.Elapsed)
+    assert g.stage==.Failed && review(g).is_none()
+}

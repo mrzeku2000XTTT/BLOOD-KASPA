@@ -1,0 +1,137 @@
+// All new declarations / source-parametric acceptance cases UNRUN.
+// No raw original bytes are embedded here, no synthetic Block/POW/Session,
+// no socket/transport or generated historical/current authority.
+namespace kaspa.dual_node
+
+test "local relay claimed work order is bounded fixed big endian numeric not status" {
+    let zero=Vec.filled(24,0u8)
+    let one=zero.clone();one[23]=1
+    let low=zero.clone();low[23]=255;low[22]=255
+    let high=zero.clone();high[21]=1
+    let max=Vec.filled(24,255u8)
+    assert compare_claimed_work24(zero,zero)==.Some(.Equal)
+    assert compare_claimed_work24(zero,one)==.Some(.Less)
+    assert compare_claimed_work24(one,zero)==.Some(.Greater)
+    assert compare_claimed_work24(low,high)==.Some(.Less)
+    assert compare_claimed_work24(high,low)==.Some(.Greater)
+    assert compare_claimed_work24(high,max)==.Some(.Less)
+    assert compare_claimed_work24(max,max)==.Some(.Equal)
+    assert compare_claimed_work24([],max).is_none()
+    assert compare_claimed_work24(max,Vec.filled(23,0u8)).is_none()
+    assert compare_claimed_work24(Vec.filled(25,0u8),max).is_none()
+}
+priv fn lexical_local_claim_probe(mut lane:NormalLocalRelayLane)->bool{
+    if !try_local_fixture_review(mut lane){return false}
+    defer finish_local_fixture_review(mut lane)
+    if !lane.local_review_busy||try_local_fixture_review(mut lane){return false}
+    // Clearing the owner does not release the currently held claim.
+    clear_normal_local_relay(mut lane)
+    lane.local_review_busy&&!try_local_fixture_review(mut lane)
+}
+test "local fixture claim rejects nested acquisition and restores on lexical exit" {
+    let lane=normal_local_relay_lane()
+    assert !lane.local_review_busy && lane.source.is_none() && lane.pending.is_none()
+    assert lexical_local_claim_probe(mut lane)
+    assert !lane.local_review_busy && lane.source.is_none() && lane.pending.is_none()
+    assert lexical_local_claim_probe(mut lane)
+    assert !lane.local_review_busy
+}
+test "local relay source remains absent for prehandshake wrong call and unrelated owner" {
+    let .Some(h)=fixture_normal_peer(11) else{assert false;return}
+    let c=fixture_normal_call(1,PEER_PATH)
+    let foreign=fixture_normal_call(3,PEER_PATH)
+    let wrong=fixture_normal_call(1,RPC_PATH)
+    assert offer_normal_local_relay(mut h,c,[]) is .Err(.Peer(.WrongStream))
+    assert drain_normal_local_relay(mut h,wrong) is .Err(.WrongPath)
+    assert fixture_normal_ready(mut h,mut c,11,false)
+    assert offer_normal_local_relay(mut h,c,[]) is .Err(.Peer(.HandshakeIncomplete))
+    assert drain_normal_local_relay(mut h,foreign) is .Err(.Peer(.WrongStream))
+    assert h.local_relay.source.is_none() && h.local_relay.pending.is_none() && h.local_relay.plan_pin.len()==0
+    assert !h.local_relay.local_review_busy
+    assert fixture_normal_message(mut h,mut c,ping(true,150)).is_ok()
+    assert offer_normal_local_relay(mut h,c,[]) is .Err(.NoScope)
+    assert drain_normal_local_relay(mut h,c) is .Err(.NoScope)
+    assert h.local_relay.source.is_none() && !h.incarnation.retired && h.calls==0
+}
+test "local relay retirement preserves old owner closure and never produces a scope" {
+    let .Some(f)=fixture_normal_active(11) else{assert false;return}
+    let NormalCallbackFixture{handler:h,call:c}=move f
+    let wrong=fixture_normal_call(3,PEER_PATH)
+    h.cancel(mut wrong,.ProtocolError)
+    assert !h.incarnation.retired && h.roster.closures==0
+    assert drain_normal_local_relay(mut h,c) is .Err(.NoScope)
+    h.cancel(mut c,.ProtocolError)
+    assert offer_normal_local_relay(mut h,c,[]) is .Err(.Peer(.Retired))
+    assert drain_normal_local_relay(mut h,c) is .Err(.Peer(.Retired))
+    assert h.incarnation.retired && h.roster.closures==1
+    assert h.local_relay.source.is_none() && h.local_relay.pending.is_none() && h.local_relay.plan_pin.len()==0
+}
+// Conditional named acceptance: genuine prior pinned start8/good7 style
+// input must already be supplied by separate qualified setup. No constructor
+// for a false Session or full Block, no claim this reproduces that fixture.
+priv fn conditional_local_single_and_replay(mut h:PeerHandler,c:grpc.ServerCall,move source:kaspa.tn10_relay_intake.Session,wire:[u8],expected_route:u32,expected_id:[u8])->bool {
+    if expected_id.len()!=32||expected_route==0{return false}
+    let requested=kaspa.tn10_relay_intake.outstanding(source)
+    if requested.len()!=1||requested[0].request_id!=expected_route||requested[0].id!=expected_id||
+        !(requested[0].state is .Awaiting){return false}
+    if bind_normal_local_relay(mut h,c,move source).is_err(){return false}
+    if !(offer_normal_local_relay(mut h,c,wire) is .Ok(.FirstRetained)){return false}
+    let .Some(p)=h.local_relay.pending else{return false}
+    let r=kaspa.tn10_relay_intake.local_full_report(p)
+    if r.id!=expected_id||r.request_id!=expected_route||!r.declared_target_passed||!r.body_root_matched||r.transaction_count==0{return false}
+    if r.normal_peer_origin_authenticated||r.contextual_work_authenticated||r.body_status_issued||r.ibd_task_issued||r.current_admission_allowed{return false}
+    // Same sealed Session must still know it staged this exact outstanding
+    // response. Same response in this known single-request route is closed.
+    if !(offer_normal_local_relay(mut h,c,wire) is .Err(.Evidence(.RouteClosed))){return false}
+    let result=drain_normal_local_relay(mut h,c)
+    let .Ok(.HeldMissingNormalOriginAndCommonPhysicalOwner(q))=result else{return false}
+    if q.id!=r.id||q.response_sha256!=r.response_sha256||q.plan_pin!=r.plan_pin||
+        q.normal_peer_origin_authenticated||q.contextual_work_authenticated||q.body_status_issued||
+        q.ibd_task_issued||q.current_admission_allowed{return false}
+    h.local_relay.pending.is_none()&&!h.local_relay.local_review_busy&&
+        (drain_normal_local_relay(mut h,c) is .Err(.Empty))
+}
+// Conditional busy case must start with a real local full candidate in a
+// genuinely bound previous Session. Uses same exact lexical review claim,
+// not an arbitrary fixture-authored busy flag; skip consumes pending.
+priv fn conditional_local_busy_skip(mut h:PeerHandler,c:grpc.ServerCall)->bool{
+    if h.local_relay.pending.is_none(){return false}
+    let .Some(source)=h.local_relay.source else{return false}
+    let count=kaspa.tn10_relay_intake.staged(source).len()
+    if count==0||!try_local_fixture_review(mut h.local_relay){return false}
+    defer finish_local_fixture_review(mut h.local_relay)
+    if !(drain_normal_local_relay(mut h,c) is .Ok(.BusySkippedLocalFixture)){return false}
+    let .Some(after)=h.local_relay.source else{return false}
+    if kaspa.tn10_relay_intake.staged(after).len()!=count{return false}
+    h.local_relay.local_review_busy&&h.local_relay.pending.is_none()&&
+        (drain_normal_local_relay(mut h,c) is .Err(.Empty))
+}
+// Separate actual fixture for multiple VALID distinct outstanding full
+// responses in one same local plan is NOT presently established. Expected
+// lower/equal/greater ordering is based on supplied decoded work, never
+// fabricated Block or altered nonce. A qualified caller must supply both
+// exact previously observed rows and independently computed relationship.
+priv fn conditional_local_sequential_order(mut h:PeerHandler,c:grpc.ServerCall,first:[u8],second:[u8],expected_second:[u8],expected_order:ClaimedWorkOrder)->bool{
+    if expected_second.len()!=32||h.local_relay.pending.is_some(){return false}
+    let .Some(source)=h.local_relay.source else{return false}
+    let base=kaspa.tn10_relay_intake.staged(source).len()
+    if !(offer_normal_local_relay(mut h,c,first) is .Ok(.FirstRetained)){return false}
+    let .Some(p)=h.local_relay.pending else{return false}
+    let a=kaspa.tn10_relay_intake.local_full_report(p)
+    let d=offer_normal_local_relay(mut h,c,second)
+    let expected=if expected_order is .Greater{LocalRelayOffer.GreaterOldRetained}else{LocalRelayOffer.NotLowerNewRetained}
+    let .Ok(g)=d else{return false}
+    if g!=expected{return false}
+    let .Some(after)=h.local_relay.source else{return false}
+    let staged=kaspa.tn10_relay_intake.staged(after)
+    if staged.len()!=base+2||staged[base].id!=a.id||staged[base+1].id!=expected_second||expected_second==a.id{return false}
+    let .Some(q)=h.local_relay.pending else{return false}
+    let b=kaspa.tn10_relay_intake.local_full_report(q)
+    if expected_order is .Greater{
+        // Old remains; the second valid receipt remains staged in the same
+        // source even though it was not retained as pending.
+        return a.id==b.id && a.response_sha256==b.response_sha256
+    }
+    a.id!=b.id && b.id==expected_second && a.plan_pin==b.plan_pin &&
+        compare_claimed_work24(a.claimed_work_be,b.claimed_work_be)==.Some(expected_order)
+}

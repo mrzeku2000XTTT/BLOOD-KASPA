@@ -1,0 +1,314 @@
+// ALL UNRUN; authored positive counts through existing pure meter APIs.
+// No socket/actual count, clock, H2 or original proof is observed here.
+namespace kaspa.captureguard
+priv fn handoff_fixture_start()->u64{1234567}
+priv fn handoff_new_fixture(generation:u64)->Option<ProposedMeteredHandshake>{
+    let id=fixture_id(7);let start=handoff_fixture_start()
+    let .Some(m)=meter_fresh(handoff_epoch(id),start)else{return .None}
+    if meter_claim(mut m,start).is_none(){return .None}
+    // SYNTHETIC opening control count, not actual H2 frame observation.
+    if !meter_control_flush(mut m,32,start){return .None}
+    let .Some(t)=meter_begin(mut m,.Out,32,start)else{return .None}
+    if !meter_settle(mut m,move t,.Positive(32),start,false){return .None}
+    new_proposed_metered_handshake(id,generation,move m)
+}
+// Drive exact existing meter state, with authored synthetic count only.
+// n+14 is fixture transport framing budget, not proof of H2 bytes.
+priv fn handoff_fixture_meter_raw(mut m:CaptureMeter,d:MeterDir,n:u64,now:u64)->bool{
+    let .Some(t)=meter_reserve_raw(mut m,d,n,now)else{return false}
+    if d is .Out{if !meter_app_flush(mut m,t,n+14,now){return false}}
+    let .Some(io)=meter_begin(mut m,d,n+14,now)else{return false}
+    if !meter_settle(mut m,move io,.Positive(n+14),now,false){return false}
+    meter_complete_raw(mut m,move t,n,now)
+}
+// Owner has already reserved ONE token. Fixture drives counts only, never
+// closes that raw reservation. The owner alone settles it with exact key.
+priv fn handoff_fixture_pending_transport(mut s:ProposedMeteredHandshake,d:MeterDir,n:u64,now:u64)->bool{
+    if d is .Out{if !proposed_owned_app_flush(mut s,n+14,now){return false}}
+    let .Some(io)=meter_begin(mut s.meter,d,n+14,now)else{return false}
+    meter_settle(mut s.meter,move io,.Positive(n+14),now,false)
+}
+priv fn handoff_fixture_event(mut s:ProposedMeteredHandshake,kind:LocalControlKind,raw:[u8],now:u64)->bool{
+    let .Some(t)=issue_proposed_handshake_control(mut s,kind,now)else{return false}
+    if !proposed_control_raw_preflight(mut s,t,raw.len(),now){return false}
+    if !handoff_fixture_pending_transport(mut s,if kind is .Inbound{.In}else{.Out},raw.len(),now){return false}
+    settle_proposed_handshake_control(mut s,move t,raw,now)
+}
+priv fn handoff_fixture_controls(mut s:ProposedMeteredHandshake,protocol:u32,crossed:bool)->bool{
+    let base=s.origin_start
+    let own=offline_local_version();let ver=offline_peer_version(protocol,Vec.filled(16,223u8),kaspa.peerhandshake.tn10_name())
+    let ack=kaspa.peerhandshake.encode_verack();let ready=kaspa.peerhandshake.encode_ready()
+    if !handoff_fixture_event(mut s,.Version,own,base+1){return false}
+    if crossed{
+        if !handoff_fixture_event(mut s,.Inbound,ack,base+2){return false}
+        if !handoff_fixture_event(mut s,.Inbound,ver,base+3){return false}
+        if !handoff_fixture_event(mut s,.Verack,ack,base+4){return false}
+        if !handoff_fixture_event(mut s,.Inbound,ready,base+5){return false}
+        return handoff_fixture_event(mut s,.Ready,ready,base+6)
+    }
+    if !handoff_fixture_event(mut s,.Inbound,ver,base+2){return false}
+    if !handoff_fixture_event(mut s,.Verack,ack,base+3){return false}
+    if !handoff_fixture_event(mut s,.Inbound,ack,base+4){return false}
+    if !handoff_fixture_event(mut s,.Ready,ready,base+5){return false}
+    handoff_fixture_event(mut s,.Inbound,ready,base+6)
+}
+priv fn handoff_fixture_boundary()->HandoffFixtureBoundary{
+    HandoffFixtureBoundary{stream:1,operation_revision:0,identity_head:true,raw_ticket_pending:false,partial_prefix:false,partial_body:false,unread_data:false,pending_output:false,queued_h2_output:false}
+}
+priv fn handoff_ready_fixture(generation:u64)->Option<ProposedMeteredHandshake>{
+    let .Some(s)=handoff_new_fixture(generation)else{return .None}
+    if !handoff_fixture_controls(mut s,11,false){return .None}
+    .Some(move s)
+}
+test "metered fixture one-way Ready handoff preserves original counter origin and first locator revision"{
+    let .Some(s)=handoff_new_fixture(91)else{assert false;return}
+    let start=s.origin_start;assert s.meter.tout==32 && s.meter.cin==0 && s.meter.cout==0
+    assert handoff_fixture_controls(mut s,11,false)
+    let before=handoff_meter_pin(s.meter)
+    assert s.phase==.Ready && s.serial==6 && s.inbound==3 && s.outbound==3 && s.negotiated==11
+    assert before.rin==offline_peer_version(11,Vec.filled(16,223u8),kaspa.peerhandshake.tn10_name()).len()+6
+    assert before.rout==offline_local_version().len()+6 && before.tin==before.rin+42 && before.tout==before.rout+42+32
+    assert bind_proposed_metered_capture(mut s,handoff_fixture_boundary(),start+7,true,true)
+    let .Some(base)=s.baseline else{assert false;return}
+    assert base.start==start && base.revision==before.revision && base.cin==before.cin && base.cout==before.cout && base.tin==before.tin && base.tout==before.tout
+    assert s.meter.claimed && s.meter.start==start && s.phase==.Guarded
+    let .Some(t)=issue_proposed_first_locator(mut s,start+8)else{assert false;return}
+    let raw=t.operation.wire.clone();assert raw==fixture_frame(53,[],0,0) && t.operation.revision==1 && t.generation==91
+    assert s.owned_raw.is_some() && s.meter.rout==base.rout+raw.len() && s.meter.cout==base.cout
+    assert handoff_fixture_pending_transport(mut s,.Out,raw.len(),start+9)
+    assert s.meter.raw.is_some() && s.meter.cout==base.cout
+    assert settle_proposed_first_locator(mut s,move t,raw,start+10)
+    let .Some(g)=s.guard else{assert false;return}
+    assert g.stage==.InitialLocatorRead && g.start_ms==start/HANDOFF_NS_PER_MS && g.bytes==raw.len() && g.sent==1 && g.received==0
+    assert s.meter.cout==base.cout+raw.len() && s.meter.rout==base.rout+raw.len() && s.meter.tout==base.tout+raw.len()+14
+    assert s.meter.cin==base.cin && s.meter.rin==base.rin && review(g).is_none()
+}
+test "metered fixture crossed control order and exact v11 selection only"{
+    let .Some(a)=handoff_new_fixture(91)else{assert false;return}
+    assert handoff_fixture_controls(mut a,12,true) && a.negotiated==11 && a.phase==.Ready
+    let now_a_79=a.origin_start
+    assert bind_proposed_metered_capture(mut a,handoff_fixture_boundary(),now_a_79+7,false,false)
+    let .Some(b)=handoff_new_fixture(92)else{assert false;return}
+    assert !handoff_fixture_controls(mut b,10,false) && b.phase==.Failed && b.baseline.is_none() && b.guard.is_none()
+    assert b.meter.cin>0 && b.meter.cout>0 && b.meter.stop.is_some()
+}
+test "metered fixture unplanned control and prefix above 512 refuse before reservation"{
+    let .Some(a)=handoff_new_fixture(91)else{assert false;return}
+    let now_a_87=a.origin_start
+    assert issue_proposed_handshake_control(mut a,.Ready,now_a_87+1).is_none() && a.phase==.Failed
+    let .Some(b)=handoff_new_fixture(92)else{assert false;return}
+    let now_b_90=b.origin_start
+    let .Some(t)=issue_proposed_handshake_control(mut b,.Inbound,now_b_90+1)else{assert false;return}
+    let now_b_92=b.origin_start
+    assert !proposed_control_raw_preflight(mut b,t,513,now_b_92+1) && b.phase==.Failed
+    assert b.meter.rin==0 && b.meter.cin==0 && b.meter.raw.is_none() && b.pending.is_none()
+    let now_b_95=b.origin_start
+    assert issue_proposed_handshake_control(mut b,.Inbound,now_b_95+2).is_none()
+    let .Some(c)=handoff_new_fixture(93)else{assert false;return}
+    let now_c_98=c.origin_start
+    let .Some(u)=issue_proposed_handshake_control(mut c,.Version,now_c_98+1)else{assert false;return}
+    let now_c_100=c.origin_start
+    assert proposed_control_raw_preflight(mut c,u,u.wire.len(),now_c_100+1)
+    let now_c_102=c.origin_start
+    assert !proposed_control_raw_preflight(mut c,u,u.wire.len(),now_c_102+1) && c.phase==.Failed && c.meter.cout==0
+}
+test "metered fixture foreign generation cannot complete identical control token"{
+    let .Some(a)=handoff_new_fixture(91)else{assert false;return}
+    let .Some(b)=handoff_new_fixture(92)else{assert false;return}
+    let now_a_108=a.origin_start
+    let .Some(ta)=issue_proposed_handshake_control(mut a,.Version,now_a_108+1)else{assert false;return}
+    let now_b_110=b.origin_start
+    let .Some(tb)=issue_proposed_handshake_control(mut b,.Version,now_b_110+1)else{assert false;return}
+    let raw=tb.wire.clone();assert raw==ta.wire && a.fixture==b.fixture && ta.before==tb.before
+    let now_b_113=b.origin_start
+    assert proposed_control_raw_preflight(mut b,tb,raw.len(),now_b_113+1)
+    let now_b_115=b.origin_start
+    assert handoff_fixture_pending_transport(mut b,.Out,raw.len(),now_b_115+1)
+    let taken=b.meter.rout;let carried=b.meter.tout;let completed=b.meter.cout
+    let now_b_118=b.origin_start
+    assert !settle_proposed_handshake_control(mut b,move ta,raw,now_b_118+1) && b.phase==.Failed
+    assert b.meter.cout==completed && completed==0 && b.meter.rout==taken && taken==raw.len() && b.meter.tout==carried && b.events.len()==0 && b.pending.is_none() && b.owned_raw.is_none()
+    let now_b_121=b.origin_start
+    assert !settle_proposed_handshake_control(mut b,move tb,raw,now_b_121+2)
+}
+test "metered fixture incomplete control and coalesced extra completed raw cannot bind"{
+    let .Some(a)=handoff_new_fixture(91)else{assert false;return}
+    let now_a_126=a.origin_start
+    let .Some(t)=issue_proposed_handshake_control(mut a,.Version,now_a_126+1)else{assert false;return}
+    let now_a_128=a.origin_start
+    let raw=t.wire.clone();assert proposed_control_raw_preflight(mut a,t,raw.len(),now_a_128+1)
+    // Authored incomplete pending OWNED reservation; no full-send completion.
+    assert a.owned_raw.is_some() && a.meter.raw.is_some()
+    let now_a_133=a.origin_start
+    assert !settle_proposed_handshake_control(mut a,move t,raw,now_a_133+1) && a.phase==.Failed
+    assert a.meter.rout==raw.len() && a.meter.cout==0 && a.guard.is_none()
+    assert a.owned_raw.is_none() && a.meter.raw.is_some()
+    let now_a_136=a.origin_start
+    assert !proposed_owned_app_flush(mut a,raw.len()+14,now_a_136+2)
+    let .Some(b)=handoff_ready_fixture(92)else{assert false;return}
+    let extra=kaspa.peerhandshake.encode_ready()
+    let now_b_140=b.origin_start
+    assert handoff_fixture_meter_raw(mut b.meter,.In,extra.len(),now_b_140+7)
+    let now_b_142=b.origin_start
+    let taken=b.meter.cin;assert !bind_proposed_metered_capture(mut b,handoff_fixture_boundary(),now_b_142+8,false,false)
+    assert b.phase==.Failed && b.meter.cin==taken && b.guard.is_none()
+}
+test "metered fixture every modeled dirty lower boundary and repeat bind deny permanently"{
+    for i in 0..9{
+        let .Some(s)=handoff_ready_fixture(91+i)else{assert false;return}
+        let b=handoff_fixture_boundary()
+        if i==0{b.stream=3}else if i==1{b.operation_revision=1}else if i==2{b.identity_head=false}
+        else if i==3{b.raw_ticket_pending=true}else if i==4{b.partial_prefix=true}else if i==5{b.partial_body=true}
+        else if i==6{b.unread_data=true}else if i==7{b.pending_output=true}else{b.queued_h2_output=true}
+        let pin=handoff_meter_pin(s.meter)
+        let now_s_154=s.origin_start
+        assert !bind_proposed_metered_capture(mut s,b,now_s_154+7,false,false) && s.phase==.Failed
+        assert s.meter.cin==pin.cin && s.meter.cout==pin.cout && s.guard.is_none()
+    }
+    let .Some(s)=handoff_ready_fixture(101)else{assert false;return}
+    let now_s_159=s.origin_start
+    assert bind_proposed_metered_capture(mut s,handoff_fixture_boundary(),now_s_159+7,false,false)
+    let now_s_161=s.origin_start
+    assert !bind_proposed_metered_capture(mut s,handoff_fixture_boundary(),now_s_161+8,false,false) && s.phase==.Failed
+    let now_s_163=s.origin_start
+    assert issue_proposed_first_locator(mut s,now_s_163+9).is_none() && s.guard.is_none()
+}
+test "metered fixture previous transport spend and original deadline block first operation without reset"{
+    let .Some(a)=handoff_ready_fixture(91)else{assert false;return}
+    let now_a_168=a.origin_start
+    assert bind_proposed_metered_capture(mut a,handoff_fixture_boundary(),now_a_168+7,false,false)
+    // INJECTED pure near-cap transport observation, not a large socket run.
+    a.meter.tout=METER_CAP-a.meter.tin-1;a.meter.rev+=1
+    let before=a.meter.tout
+    let now_a_173=a.origin_start
+    assert issue_proposed_first_locator(mut a,now_a_173+8).is_none() && a.phase==.Failed && a.meter.stop==.Some(.Cap)
+    assert a.meter.tout==before && a.meter.cout>0 && a.guard.is_none()
+    let .Some(b)=handoff_ready_fixture(92)else{assert false;return}
+    let now_b_177=b.origin_start
+    assert bind_proposed_metered_capture(mut b,handoff_fixture_boundary(),now_b_177+7,false,false)
+    let now_b_179=b.origin_start
+    assert issue_proposed_first_locator(mut b,now_b_179+METER_TOTAL_NS).is_none() && b.phase==.Failed && b.meter.stop==.Some(.Clock)
+    let .Some(c)=handoff_new_fixture(93)else{assert false;return}
+    let now_c_182=c.origin_start
+    assert issue_proposed_handshake_control(mut c,.Version,now_c_182+HANDOFF_VERSION_NS).is_none() && c.phase==.Failed
+}
+test "metered fixture generation binds first locator token and refuses replay across identical sessions"{
+    let .Some(a)=handoff_ready_fixture(91)else{assert false;return}
+    let .Some(b)=handoff_ready_fixture(92)else{assert false;return}
+    let now_a_188=a.origin_start
+    assert bind_proposed_metered_capture(mut a,handoff_fixture_boundary(),now_a_188+7,false,false)
+    let now_b_190=b.origin_start
+    assert bind_proposed_metered_capture(mut b,handoff_fixture_boundary(),now_b_190+7,false,false)
+    let now_a_192=a.origin_start
+    let .Some(ta)=issue_proposed_first_locator(mut a,now_a_192+8)else{assert false;return}
+    let now_b_194=b.origin_start
+    let .Some(tb)=issue_proposed_first_locator(mut b,now_b_194+8)else{assert false;return}
+    let raw=tb.operation.wire.clone();assert ta.operation.wire==raw && ta.before==tb.before
+    let now_b_197=b.origin_start
+    assert handoff_fixture_pending_transport(mut b,.Out,raw.len(),now_b_197+9)
+    let spent=b.meter.rout;let completed=b.meter.cout;let carried=b.meter.tout
+    let now_b_200=b.origin_start
+    assert !settle_proposed_first_locator(mut b,move ta,raw,now_b_200+10) && b.phase==.Failed && b.guard.is_none()
+    assert b.meter.cout==completed && b.meter.rout==spent && spent==completed+raw.len() && b.meter.tout==carried && b.first_send_before.is_none() && b.owned_raw.is_none()
+    let now_b_203=b.origin_start
+    assert !settle_proposed_first_locator(mut b,move tb,raw,now_b_203+11)
+}
+test "metered fixture premature operation and wrong-route control retain attempted raw charges then stop"{
+    let .Some(a)=handoff_new_fixture(91)else{assert false;return}
+    let start=a.origin_start;let wrong=fixture_frame(54,fixture_locator_payload(),0,0)
+    assert wrong.len()<=kaspa.peerhandshake.MAX_WIRE
+    assert !handoff_fixture_event(mut a,.Inbound,wrong,start+1) && a.phase==.Failed
+    assert a.meter.cin==wrong.len() && a.meter.rin==wrong.len() && a.guard.is_none()
+    let .Some(b)=handoff_new_fixture(92)else{assert false;return}
+    let base=b.origin_start;let own=offline_local_version()
+    assert handoff_fixture_event(mut b,.Version,own,base+1)
+    let routed=fixture_frame(19,[],0,1)
+    assert !handoff_fixture_event(mut b,.Inbound,routed,base+2) && b.phase==.Failed
+    assert b.meter.cin==routed.len() && b.meter.cout==own.len() && b.pending.is_none() && b.guard.is_none()
+}
+test "metered fixture exact Ready cutoff and cancelled settled count refuse without rewind"{
+    let .Some(a)=handoff_new_fixture(91)else{assert false;return}
+    let start=a.origin_start;let ver=offline_peer_version(11,Vec.filled(16,223u8),kaspa.peerhandshake.tn10_name());let ack=kaspa.peerhandshake.encode_verack()
+    assert handoff_fixture_event(mut a,.Version,offline_local_version(),start+1)
+    assert handoff_fixture_event(mut a,.Inbound,ver,start+2)
+    assert handoff_fixture_event(mut a,.Verack,ack,start+3)
+    assert handoff_fixture_event(mut a,.Inbound,ack,start+4)
+    assert a.ready_from==start+4 && a.negotiated==11
+    assert issue_proposed_handshake_control(mut a,.Ready,start+4+HANDOFF_READY_NS).is_none() && a.phase==.Failed
+    let .Some(b)=handoff_new_fixture(92)else{assert false;return}
+    let now=b.origin_start+1
+    let .Some(t)=issue_proposed_handshake_control(mut b,.Version,now)else{assert false;return}
+    let raw=t.wire.clone();assert proposed_control_raw_preflight(mut b,t,raw.len(),now)
+    assert b.owned_raw.is_some() && b.meter.raw.is_some()
+    assert proposed_owned_app_flush(mut b,raw.len()+14,now)
+    let .Some(io)=meter_begin(mut b.meter,.Out,raw.len()+14,now)else{assert false;return}
+    assert !meter_settle(mut b.meter,move io,.Positive(raw.len()+14),now,true)
+    let count=b.meter.tout
+    assert !settle_proposed_handshake_control(mut b,move t,raw,now) && b.phase==.Failed
+    assert b.meter.stop==.Some(.Cancelled) && b.meter.tout==count && b.meter.cout==0 && b.meter.rout==raw.len()
+    assert b.owned_raw.is_none() && b.meter.raw.is_some()
+    assert !proposed_owned_app_flush(mut b,raw.len()+14,now)
+}
+
+// Regression against original aggregate-only acceptance: attempted split
+// reservation while the owner has its exact declared one is terminal. No
+// two completed raw lengths may stand in for one Version envelope.
+test "metered fixture denies split Version raw reservation before either submessage completes"{
+    let .Some(s)=handoff_new_fixture(91)else{assert false;return}
+    let now=s.origin_start+1
+    let .Some(t)=issue_proposed_handshake_control(mut s,.Version,now)else{assert false;return}
+    let raw=t.wire.clone();let n=raw.len();assert n>1
+    assert proposed_control_raw_preflight(mut s,t,n,now)
+    let .Some(key)=s.meter.raw else{assert false;return}
+    assert key.direction==.Out && key.len==n && s.owned_raw.is_some()
+    assert meter_reserve_raw(mut s.meter,.Out,1,now).is_none()
+    assert s.meter.raw==.Some(key) && s.meter.rout==n && s.meter.cout==0
+    assert meter_reserve_raw(mut s.meter,.Out,n-1,now).is_none()
+    assert !settle_proposed_handshake_control(mut s,move t,raw,now) && s.phase==.Failed
+    assert s.meter.rout==n && s.meter.cout==0 && s.meter.tout==32 && s.owned_raw.is_none() && s.events.len()==0
+}
+// Opposite seam: exact first locator reserved at issue, and no synthetic
+// split aggregation may stand in for its one expected full transport flush.
+test "metered fixture denies split first locator reservations without guard progress"{
+    let .Some(s)=handoff_ready_fixture(91)else{assert false;return}
+    let now=s.origin_start+7;assert bind_proposed_metered_capture(mut s,handoff_fixture_boundary(),now,false,false)
+    let .Some(base)=s.baseline else{assert false;return}
+    let .Some(t)=issue_proposed_first_locator(mut s,now+1)else{assert false;return}
+    let raw=t.operation.wire.clone();let n=raw.len();assert n>1
+    let .Some(key)=s.meter.raw else{assert false;return}
+    assert key.direction==.Out && key.len==n && s.owned_raw.is_some()
+    assert meter_reserve_raw(mut s.meter,.Out,1,now+1).is_none()
+    assert meter_reserve_raw(mut s.meter,.Out,n-1,now+1).is_none()
+    assert !settle_proposed_first_locator(mut s,move t,raw,now+1)
+    assert s.phase==.Failed && s.guard.is_none() && s.owned_raw.is_none() && s.meter.raw==.Some(key)
+    assert s.meter.rout==base.rout+n && s.meter.cout==base.cout && s.meter.tout==base.tout
+}
+// A deliberately authored corrupt state demonstrates that even the exact
+// earlier aggregate-only predicate can be true yet no pending key exists.
+// This is NOT real I/O or a possible valid private-owner method sequence.
+test "metered fixture refuses already completed split aggregates despite matching old delta"{
+    let .Some(a)=handoff_new_fixture(91)else{assert false;return}
+    let now=a.origin_start+1
+    let .Some(t)=issue_proposed_handshake_control(mut a,.Version,now)else{assert false;return}
+    let raw=t.wire.clone();let n=raw.len();assert n>1
+    let before=t.before;assert proposed_control_raw_preflight(mut a,t,n,now)
+    a.meter.raw=.None;a.meter.rout-=n
+    assert handoff_fixture_meter_raw(mut a.meter,.Out,1,now)
+    assert handoff_fixture_meter_raw(mut a.meter,.Out,n-1,now)
+    assert handoff_exact_raw_delta(before,a.meter,false,n) && a.owned_raw.is_some()
+    let after=handoff_meter_pin(a.meter)
+    assert !settle_proposed_handshake_control(mut a,move t,raw,now) && a.phase==.Failed && a.events.len()==0
+    assert handoff_meter_pin(a.meter)==after && a.owned_raw.is_none()
+    let .Some(b)=handoff_ready_fixture(92)else{assert false;return}
+    let later=b.origin_start+7;assert bind_proposed_metered_capture(mut b,handoff_fixture_boundary(),later,false,false)
+    let .Some(u)=issue_proposed_first_locator(mut b,later+1)else{assert false;return}
+    let wire=u.operation.wire.clone();let m=wire.len();assert m>1
+    let pin=u.before
+    b.meter.raw=.None;b.meter.rout-=m
+    assert handoff_fixture_meter_raw(mut b.meter,.Out,1,later+1)
+    assert handoff_fixture_meter_raw(mut b.meter,.Out,m-1,later+1)
+    assert handoff_exact_raw_delta(pin,b.meter,false,m) && b.owned_raw.is_some()
+    let after_b=handoff_meter_pin(b.meter)
+    assert !settle_proposed_first_locator(mut b,move u,wire,later+1)
+    assert b.phase==.Failed && b.guard.is_none() && handoff_meter_pin(b.meter)==after_b && b.owned_raw.is_none()
+}

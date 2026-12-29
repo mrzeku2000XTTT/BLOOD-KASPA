@@ -1,0 +1,121 @@
+// Source-only proposed configured P2P owner seam, not a capture transport.
+// The private incarnation stays inside its one real ServerConnection handler.
+// An ordinal is local to one accept-loop invocation, NEVER a durable/global
+// identifier, authentication proof, graph generation, task, or exported token.
+namespace kaspa.dual_node
+
+priv struct NormalAcceptSlot {priv issued:bool}
+priv struct NormalPeerIncarnation {
+    priv accept_ordinal:u64,priv accepted_tick:u64,
+    priv stream:Option<u32>,priv peer_identity:Vec<u8>,priv protocol:u32,
+    priv retired:bool
+}
+priv fn normal_accept_slot()->NormalAcceptSlot {NormalAcceptSlot{issued:false}}
+
+// Called only after the actual listener accept and old roster accept succeed;
+// before fd moves into H2Socket and handler moves into ServerConnection.
+// This verified service has exactly one accepted peer; a second claim from
+// this same event-loop slot cannot issue another owner, even after close.
+priv fn normal_claim_once(mut s:NormalAcceptSlot,r:Roster)->Option<NormalPeerIncarnation> {
+    if s.issued || !(r.phase is .Handshaking) || r.accepted_at==0 ||
+        r.versions!=0 || r.ready!=0 || r.pongs!=0 || r.closures!=0 ||
+        r.identity.len()!=0 || r.negotiated!=0{return .None}
+    s.issued=true
+    .Some(NormalPeerIncarnation{accept_ordinal:1,accepted_tick:r.accepted_at,
+        stream:.None,peer_identity:[],protocol:0,retired:false})
+}
+
+priv fn normal_base_matches(n:NormalPeerIncarnation,r:Roster)->bool {
+    !n.retired && n.accept_ordinal==1 && n.accepted_tick!=0 &&
+    n.accepted_tick==r.accepted_at && !(r.phase is .Idle) &&
+    !(r.phase is .Closed) && r.closures==0
+}
+priv fn normal_stream_matches(n:NormalPeerIncarnation,sid:u32)->bool {
+    !n.retired && n.stream==.Some(sid)
+}
+priv fn normal_bind_stream(mut n:NormalPeerIncarnation,r:Roster,sid:u32)->bool {
+    // H2 client stream identifiers are nonzero odd 31-bit values. The
+    // actual ServerCall.id is supplied by the owning handler start hook.
+    if !normal_base_matches(n,r) || n.stream.is_some() || n.protocol!=0 ||
+        n.peer_identity.len()!=0 || !(r.phase is .Handshaking) ||
+        r.versions!=0 || r.ready!=0 || r.pongs!=0 || r.negotiated!=0 ||
+        r.identity.len()!=0 || sid==0 || sid>2147483647 || (sid&1)==0{return false}
+    n.stream=.Some(sid);true
+}
+// Pin the negotiated fields AFTER the actual existing note_version succeeds.
+// Remote UUID is advertised peer identity, not a globally unique incarnation.
+priv fn normal_pin_version(mut n:NormalPeerIncarnation,r:Roster,sid:u32)->bool {
+    if !normal_base_matches(n,r) || !normal_stream_matches(n,sid) ||
+        n.protocol!=0 || n.peer_identity.len()!=0 || !(r.phase is .Handshaking) ||
+        r.versions!=1 || r.ready!=0 || r.pongs!=0 || r.identity.len()!=16 ||
+        (r.negotiated!=10 && r.negotiated!=11){return false}
+    n.peer_identity=r.identity.clone();n.protocol=r.negotiated;true
+}
+priv fn normal_continuous(n:NormalPeerIncarnation,r:Roster,sid:u32)->bool {
+    if !normal_base_matches(n,r) || !normal_stream_matches(n,sid){return false}
+    if n.protocol==0 {
+        return n.peer_identity.len()==0 && r.versions==0 &&
+            r.identity.len()==0 && r.negotiated==0 && (r.phase is .Handshaking)
+    }
+    (n.protocol==10 || n.protocol==11) && n.peer_identity.len()==16 &&
+    r.versions==1 && r.negotiated==n.protocol && r.identity==n.peer_identity
+}
+priv fn retire_peer(mut h:PeerHandler) {
+    // Never reset to another owner or free an exported task/lease: none
+    // is issued. This scope is retired permanently and old roster closes.
+    h.incarnation.retired=true
+    clear_normal_local_relay(mut h.local_relay)
+    close_peer(mut h.roster)
+}
+
+// The actual event-loop-wide singleton ordinary IBD slot is still held:
+// there is NO acquired/running/authorized variant or constructor. In the
+// original, a relay job + shared FlowContext guard + actual consensus
+// session underpin IBD. Active transport alone is not that guard. This
+// private owner only distinguishes eligibility to reach the missing gate.
+@derive(Copy,Eq)
+priv enum OrdinaryIbdHold {
+    Retired,
+    WrongStream,
+    OwnerMismatch,
+    HandshakeIncomplete,
+    MissingCommonPhysicalTaskOwner
+}
+priv fn ordinary_ibd_hold(h:PeerHandler,sid:u32)->OrdinaryIbdHold {
+    if h.incarnation.retired{return .Retired}
+    if !normal_stream_matches(h.incarnation,sid){return .WrongStream}
+    if !normal_continuous(h.incarnation,h.roster,sid){return .OwnerMismatch}
+    if !h.started || !h.got_version || !h.got_ack || !h.sent_ready ||
+        !h.ready || !h.pong_seen || !(h.roster.phase is .Active) ||
+        h.roster.versions!=1 || h.roster.ready!=1 || h.roster.pongs!=1 ||
+        h.incarnation.protocol==0{return .HandshakeIncomplete}
+    .MissingCommonPhysicalTaskOwner
+}
+
+// Exact incoming response family subscribed by the pinned original IbdFlow
+// (v10, also v11 with chunks). InvRelayBlock is separately the relay-trigger
+// input, never itself a relay Block/job. Do not classify serving requests as
+// received bodies, confuse field57 with field51, or assign a Kaspa route ID.
+priv fn ordinary_ibd_input(field:u32)->bool {
+    match field {
+        25 | 27 | 34 | 37 | 41 | 43 | 47 | 49 | 51 | 52 | 54 | 57 |
+        60 | 61 | 64 | 65 | 66 | 67 | 14 => true,
+        _ => false
+    }
+}
+
+// Called inside the inbound callback after original handshake/pre-Pong rule
+// and lifetime cap, not from outer loop's PEER ACTIVE print. Keep exactly
+// the original genesis-service error for covered complete envelopes:
+// nonzero response_id was always Malformed, default response_id Unsupported.
+// Malformed/other envelopes and every legacy serving request remain on the
+// existing read-only dispatcher. No ordinary dispatch or raw task export.
+priv fn ordinary_ingress_status(h:PeerHandler,sid:u32,wire:[u8])->Option<grpc.Status> {
+    let .Some(w)=kaspa.peerstream.decode_envelope(wire,MAX_PEER) else{return .None}
+    if !ordinary_ibd_input(w.payload_field){return .None}
+    if w.response_id!=0{return .Some(grpc.Status.invalid_argument("malformed P2P request"))}
+    match ordinary_ibd_hold(h,sid) {
+        .MissingCommonPhysicalTaskOwner=>.Some(grpc.Status.unimplemented("read-only peer service")),
+        _=>.Some(grpc.Status.failed_precondition("peer owner stream"))
+    }
+}

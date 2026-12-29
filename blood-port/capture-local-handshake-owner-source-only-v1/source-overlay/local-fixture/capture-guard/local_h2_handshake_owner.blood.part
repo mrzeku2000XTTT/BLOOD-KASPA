@@ -1,0 +1,151 @@
+// SOURCE-ONLY UNRUN: private move-only local synthetic pair controller. No
+// endpoint/peer args; no new Net syscall, no public capability or real peer
+// authentication. It does not consume source58 authored meter/DTO evidence.
+namespace kaspa.captureguard
+priv const LOCAL_HANDSHAKE_VERSION_NS:u64=4000000000
+priv const LOCAL_HANDSHAKE_READY_NS:u64=8000000000
+priv struct LocalHandshakeOwner{
+    priv lower:Option<LocalH2Owner>,priv events:Vec<kaspa.peerhandshake.TranscriptEvent>=[],
+    priv original_start:u64,priv fixture_session:Vec<u8>,priv peer_id:Vec<u8>=[],
+    priv ready_from:u64=0,priv selected:u32=0,priv inbound:u64=0,priv outbound:u64=0,
+    priv complete:bool=false,priv closed:bool=false
+}
+@derive(Copy) priv struct LocalHandshakePin{rev:u64,tin:u64,tout:u64,rin:u64,rout:u64,cin:u64,cout:u64}
+priv fn local_handshake_pin(o:LocalH2Owner)->LocalHandshakePin{
+    LocalHandshakePin{rev:o.meter.rev,tin:o.meter.tin,tout:o.meter.tout,rin:o.meter.rin,rout:o.meter.rout,cin:o.meter.cin,cout:o.meter.cout}
+}
+// The lexical move-only actual private socket+H2 owner (not a caller or
+// reused fixture generation integer) is the identity in this local model.
+// No external receipt/handle is exported or accepted. A globally unique
+// production generation or common chain owner is still absent.
+priv fn local_handshake_meter_epoch(id:[u8])->u64{
+    if id.len()!=32{return 0};let epoch:u64=0;for i in 0..8{epoch=(epoch<<8)|id[i].to_u64()};epoch
+}
+priv fn locally_owned_handshake_lower(p:LocalHandshakeOwner,o:LocalH2Owner)->bool{
+    !p.closed && o.application_phase==.Handshake && o.stream==1 && o.revision==0 && o.fixture_session==p.fixture_session &&
+    o.meter.session!=0 && o.meter.session==local_handshake_meter_epoch(p.fixture_session) && o.meter.start==p.original_start && o.meter.claimed && !o.poisoned &&
+    o.meter.stop.is_none() && !o.meter.uncertain && o.meter.io.is_none() && o.meter.raw.is_none() &&
+    o.meter.flush_left==0 && o.meter.flush_raw.is_none() && !o.meter.app_flush_done &&
+    o.raw_ticket.is_none() && o.prefix_len==0 && o.remain==0 && !grpc.Deframer.is_pending(o.decoder) &&
+    o.meter.cin==o.meter.rin && o.meter.cout==o.meter.rout && o.meter.cin<=o.meter.tin && o.meter.cout<=o.meter.tout &&
+    meter_rr(o.meter).is_some() && meter_tr(o.meter).is_some()
+}
+priv fn open_local_handshake_owner(move o:LocalH2Owner)->Option<LocalHandshakeOwner>
+    needs {std.sys.Net,std.sys.Poll,std.sys.Clock}{
+    let id=o.fixture_session.clone();let start=o.meter.start;let now=h2_local_now()
+    if std.tasks.scope_cancelled() || start>std.u64.MAX-METER_TOTAL_NS || now<start || now-start>=LOCAL_HANDSHAKE_VERSION_NS ||
+       now<o.meter.last || o.application_phase!=.LegacyFixture || !local_owner_clean(o,id,1) || id.len()!=32 ||
+       o.meter.session!=local_handshake_meter_epoch(id) || o.revision!=0 || o.head || o.meter.rin!=0 || o.meter.rout!=0 || o.raw_ticket.is_some() || o.remain!=0 ||
+       o.prefix_len!=0 || grpc.Deframer.is_pending(o.decoder) || o.data_at!=o.data.len() || o.output.len()!=0 ||
+       http.H2Conn.queued_out(o.conn,o.stream)!=0{h2_abort_fixture(move o);return .None}
+    o.application_phase=.Handshake
+    if !h2_gate_actual(mut o,start+LOCAL_HANDSHAKE_VERSION_NS){h2_abort_fixture(move o);return .None}
+    .Some(LocalHandshakeOwner{lower:.Some(move o),original_start:start,fixture_session:move id})
+}
+priv fn abort_local_handshake_owner(mut p:LocalHandshakeOwner)
+    needs {std.sys.Net,std.sys.Poll,std.sys.Clock}{
+    p.closed=true
+    let prev=std.mem.replace<Option<LocalH2Owner>>(mut p.lower,.None)
+    if prev is .Some(o){h2_abort_fixture(move o)}
+}
+priv fn local_handshake_deadline(p:LocalHandshakeOwner)->Option<u64>{
+    if p.closed || p.original_start>std.u64.MAX-METER_TOTAL_NS{return .None}
+    let absolute=p.original_start+METER_TOTAL_NS
+    if p.events.len()<4{return .Some(p.original_start+LOCAL_HANDSHAKE_VERSION_NS)}
+    if p.selected!=11 || p.ready_from<p.original_start || p.ready_from>=absolute || p.ready_from>std.u64.MAX-LOCAL_HANDSHAKE_READY_NS{return .None}
+    let ready=p.ready_from+LOCAL_HANDSHAKE_READY_NS
+    .Some(if ready<absolute{ready}else{absolute})
+}
+// Lower's one true raw-token completion call site, owned per-syscall
+// receipts and exact frame/decoder are prerequisites in this actual path;
+// this aggregate observation below is a redundant postcondition only.
+priv fn local_handshake_step_accounted(before:LocalHandshakePin,o:LocalH2Owner,inbound:bool,n:u64)->bool{
+    if n==0 || n>kaspa.peerhandshake.MAX_WIRE || o.meter.rev<=before.rev || o.meter.tin<before.tin || o.meter.tout<before.tout ||
+       o.meter.rin<before.rin || o.meter.rout<before.rout || o.meter.cin<before.cin || o.meter.cout<before.cout{return false}
+    if inbound{return o.meter.rin-before.rin==n && o.meter.cin-before.cin==n && o.meter.rout==before.rout && o.meter.cout==before.cout}
+    o.meter.rout-before.rout==n && o.meter.cout-before.cout==n && o.meter.rin==before.rin && o.meter.cin==before.cin && o.meter.tout-before.tout>=n+14
+}
+priv fn local_handshake_prediction_valid(events:Vec<kaspa.peerhandshake.TranscriptEvent>)->bool{
+    let observed=kaspa.peerhandshake.evaluate_transcript(events,local_h2_handshake_id(),[127,0,0,1],[])
+    if events.len()<6{return observed is .Incomplete}
+    events.len()==6 && observed is .Complete(11)
+}
+priv fn local_handshake_selected_11(events:[kaspa.peerhandshake.TranscriptEvent])->bool{
+    for e in events{
+        if e is .PeerVersion(v){return kaspa.peerhandshake.gate(v,local_h2_handshake_id(),[127,0,0,1],[]) is .Accepted(11)}
+    };false
+}
+priv fn local_handshake_record(mut p:LocalHandshakeOwner,events:Vec<kaspa.peerhandshake.TranscriptEvent>,prior_count:u64,inbound:bool,now:u64)->bool{
+    if p.closed || p.complete || p.events.len()!=0 || events.len()!=prior_count+1 || !local_handshake_prediction_valid(events){return false}
+    if events.len()>=4 && !local_handshake_selected_11(events){return false}
+    if events.len()==4{p.selected=11;p.ready_from=now}
+    if inbound{p.inbound+=1}else{p.outbound+=1}
+    if events.len()==6{
+        if p.inbound!=3 || p.outbound!=3 || p.selected!=11 || p.peer_id.len()!=16{return false}
+        p.complete=true
+    }
+    p.events=move events;true
+}
+// No raw argument or caller timestamp. Pure predicted next event rejects an
+// illegal send before any actual application frame. Private lower generates
+// exact Version/Verack/Ready bytes, meters one owned message and seals output.
+priv fn send_local_handshake(mut p:LocalHandshakeOwner,kind:LocalH2HandshakeSend)->bool
+    needs {std.sys.Net,std.sys.Poll,std.sys.Clock}{
+    if p.closed || p.complete || p.lower.is_none() || std.tasks.scope_cancelled(){abort_local_handshake_owner(mut p);return false}
+    let .Some(deadline)=local_handshake_deadline(p)else{abort_local_handshake_owner(mut p);return false}
+    let prior_count=p.events.len()
+    let events=std.mem.replace<Vec<kaspa.peerhandshake.TranscriptEvent>>(mut p.events,[])
+    if kind is .Version{events.push(.LocalVersion)}else if kind is .Verack{events.push(.LocalVerack)}else{events.push(.LocalReady)}
+    if !local_handshake_prediction_valid(events) || (events.len()>=4 && !local_handshake_selected_11(events)){abort_local_handshake_owner(mut p);return false}
+    let old=std.mem.replace<Option<LocalH2Owner>>(mut p.lower,.None)
+    let .Some(o)=old else{abort_local_handshake_owner(mut p);return false}
+    if !locally_owned_handshake_lower(p,o) || !h2_gate_actual(mut o,deadline){h2_abort_fixture(move o);abort_local_handshake_owner(mut p);return false}
+    let before=local_handshake_pin(o)
+    let .Some(w)=h2_send_handshake_control(mut o,kind,deadline)else{h2_abort_fixture(move o);abort_local_handshake_owner(mut p);return false}
+    if !locally_owned_handshake_lower(p,o) || !h2_gate_actual(mut o,deadline) || !local_handshake_step_accounted(before,o,false,w.len()) ||
+       !local_handshake_record(mut p,move events,prior_count,false,h2_local_now()) || !h2_gate_actual(mut o,deadline){h2_abort_fixture(move o);abort_local_handshake_owner(mut p);return false}
+    p.lower=.Some(move o);true
+}
+priv fn receive_local_handshake(mut p:LocalHandshakeOwner)->bool
+    needs {std.sys.Net,std.sys.Poll,std.sys.Clock}{
+    if p.closed || p.complete || p.lower.is_none() || std.tasks.scope_cancelled(){abort_local_handshake_owner(mut p);return false}
+    let .Some(deadline)=local_handshake_deadline(p)else{abort_local_handshake_owner(mut p);return false}
+    let old=std.mem.replace<Option<LocalH2Owner>>(mut p.lower,.None)
+    let .Some(o)=old else{abort_local_handshake_owner(mut p);return false}
+    if !locally_owned_handshake_lower(p,o) || !h2_gate_actual(mut o,deadline){h2_abort_fixture(move o);abort_local_handshake_owner(mut p);return false}
+    let before=local_handshake_pin(o)
+    let .Some(r)=h2_read_handshake(mut o,deadline)else{h2_abort_fixture(move o);abort_local_handshake_owner(mut p);return false}
+    if r.fixture_session!=p.fixture_session || r.stream!=1 || !locally_owned_handshake_lower(p,o) || !h2_gate_actual(mut o,deadline) ||
+       !local_handshake_step_accounted(before,o,true,r.wire.len()){h2_abort_fixture(move o);abort_local_handshake_owner(mut p);return false}
+    let .Some(msg)=kaspa.peerhandshake.decode_message(r.wire)else{h2_abort_fixture(move o);abort_local_handshake_owner(mut p);return false}
+    let prior_count=p.events.len()
+    let events=std.mem.replace<Vec<kaspa.peerhandshake.TranscriptEvent>>(mut p.events,[])
+    if msg is .Version(v){
+        if p.peer_id.len()!=0{h2_abort_fixture(move o);abort_local_handshake_owner(mut p);return false}
+        p.peer_id=v.peer_id.clone();events.push(.PeerVersion(v.clone()))
+    }else if msg is .Verack{events.push(.PeerVerack)}else if msg is .Ready{events.push(.PeerReady)}
+    else{h2_abort_fixture(move o);abort_local_handshake_owner(mut p);return false}
+    if !local_handshake_record(mut p,move events,prior_count,true,h2_local_now()) || !h2_gate_actual(mut o,deadline){h2_abort_fixture(move o);abort_local_handshake_owner(mut p);return false}
+    p.lower=.Some(move o);true
+}
+// No source58 fixture DTO, no generation/timestamp/ready bool from caller.
+// OWNED same lower is consumed once only on its actual clean H2 boundary.
+// The source-only legacy guard constructor remains for prior local tests.
+priv fn finish_local_handshake_owner(move p:LocalHandshakeOwner,second:bool,final_check:bool)->Option<GuardedLocalH2>
+    needs {std.sys.Net,std.sys.Poll,std.sys.Clock}{
+    if !p.complete || p.closed || p.selected!=11 || p.events.len()!=6 || p.inbound!=3 || p.outbound!=3 ||
+       !(kaspa.peerhandshake.evaluate_transcript(p.events,local_h2_handshake_id(),[127,0,0,1],[]) is .Complete(11)){
+        abort_local_handshake_owner(mut p);return .None
+    }
+    let .Some(deadline)=local_handshake_deadline(p)else{abort_local_handshake_owner(mut p);return .None}
+    let prior=std.mem.replace<Option<LocalH2Owner>>(mut p.lower,.None)
+    let .Some(o)=prior else{return .None}
+    if !locally_owned_handshake_lower(p,o) || !o.head || o.data_at!=o.data.len() || o.output.len()!=0 ||
+       http.H2Conn.queued_out(o.conn,o.stream)!=0 || !h2_gate_actual(mut o,deadline){h2_abort_fixture(move o);return .None}
+    let id=p.fixture_session.clone();let stream=o.stream
+    let .Some(g)=start_for_fixture(id,p.original_start/LOCAL_NS_PER_MS,h2_local_now()/LOCAL_NS_PER_MS,second,final_check)else{h2_abort_fixture(move o);return .None}
+    if !h2_gate_actual(mut o,deadline){h2_abort_fixture(move o);return .None}
+    o.application_phase=.Guarded
+    if !local_owner_clean(o,id,stream){h2_abort_fixture(move o);return .None}
+    .Some(GuardedLocalH2{guard:move g,lower:.Some(move o),fixture_session:move id,stream:stream,closed:false})
+}

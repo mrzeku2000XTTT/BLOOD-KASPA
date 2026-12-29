@@ -1,0 +1,58 @@
+// SOURCE-ONLY transport-level actual local future tests. These are NOT original
+// proof completion, or any authority. Phase glue separately tests exact Guard.
+namespace kaspa.captureguard
+priv fn lower_send_first(mut o:LocalH2Owner,mut p:SyntheticH2Peer,cutoff:u64)->Option<u64>
+    needs {std.sys.Net,std.sys.Poll,std.sys.Clock}{
+    let start=o.meter.start/1000000
+    let .Some(g)=start_for_fixture(o.fixture_session,start,h2_local_now()/1000000,false,false) else{return .None}
+    let .Ok(t)=issue_next(mut g,h2_local_now()/1000000) else{return .None}
+    let .Some(w)=h2_send_operation(mut o,t,cutoff) else{return .None}
+    let .Some(raw)=h2_fixture_peer_receive(mut p,cutoff) else{return .None}
+    if raw!=t.wire || raw!=w.wire || w.transport_delta!=raw.len()+14{return .None}
+    if !record_sent(mut g,move t,w.wire,h2_local_now()/1000000).is_ok(){return .None}
+    .Some(raw.len())
+}
+priv fn lower_accounting_exchange(mut o:LocalH2Owner,mut p:SyntheticH2Peer,cutoff:u64)->bool
+    needs {std.sys.Net,std.sys.Poll,std.sys.Clock}{
+    let .Some(sent)=lower_send_first(mut o,mut p,cutoff) else{return false}
+    if !h2_fixture_peer_ping(mut p,cutoff){return false}
+    let reply=fixture_frame(54,fixture_locator_payload(),0,0)
+    let encoded:Option<Vec<u8>>=try{.Some(grpc.frame_message(reply,.Identity,h2_limits())?)}catch{_=>.None}
+    let .Some(f)=encoded else{return false}
+    if !h2_fixture_peer_send_fragment(mut p,f[0..3],cutoff) ||
+       !h2_fixture_peer_send_fragment(mut p,f[3..f.len()],cutoff){return false}
+    let .Some(r)=h2_read_operation(mut o,cutoff) else{return false}
+    r.wire==reply && r.fixture_session==o.fixture_session && r.stream==1 &&
+    o.meter.cout==sent && o.meter.rout==sent && o.meter.cin==reply.len() &&
+    o.meter.rin==reply.len() && o.meter.tin==p.actual_out && o.meter.tout>sent &&
+    o.meter.tin>reply.len() && !o.poisoned
+}
+priv fn lower_accounting_fixture()->bool needs {std.sys.Net,std.sys.Poll,std.sys.Clock}{
+    let .Ok((o,p))=h2_local_pair_fixture([17u8;32]) else{return false}
+    let cutoff=h2_fixture_cutoff()
+    if !lower_accounting_exchange(mut o,mut p,cutoff){h2_abort_fixture(move o);h2_abort_peer_fixture(move p);return false}
+    let before=o.meter.tout;let incoming=o.meter.tin
+    // Deliberate transport-only close; this does NOT complete guard or issue review.
+    let closed=h2_close_fixture(move o,cutoff)
+    let observed=h2_fixture_peer_observe_half_close(mut p,cutoff)
+    let exact=closed.is_some() && observed && p.actual_in==before+9 && p.actual_out==incoming &&
+        p.settings_acks==1 && p.ping_acks==1 && p.stream_updates>=2
+    h2_abort_peer_fixture(move p);exact
+}
+test "local exact H2 control ACK and window updates charged; split gRPC prefix and end fully accounted"{
+    provide{std.sys.Net.Live,std.sys.Poll.Live,std.sys.Clock.Live}{assert lower_accounting_fixture()}
+}
+priv fn lower_refusal_fixture(mode:u8)->bool needs {std.sys.Net,std.sys.Poll,std.sys.Clock}{
+    let .Ok((o,p))=h2_local_pair_fixture([19u8;32]) else{return false}
+    let cutoff=h2_fixture_cutoff()
+    if lower_send_first(mut o,mut p,cutoff).is_none(){h2_abort_fixture(move o);h2_abort_peer_fixture(move p);return false}
+    // Illegal prefix length >2MiB, or full forbidden transaction tag3.
+    let sent=if mode==0{h2_fixture_peer_send_fragment(mut p,[0u8,0u8,32u8,0u8,1u8],cutoff)}
+        else{h2_fixture_peer_send(mut p,fixture_frame(3,[],0,0),cutoff)}
+    let hit=sent && h2_read_operation(mut o,cutoff).is_none() && o.poisoned &&
+        (if mode==0{o.meter.rin==0 && o.meter.cin==0}else{o.meter.rin>0 && o.meter.rin==o.meter.cin})
+    h2_abort_fixture(move o);h2_abort_peer_fixture(move p);hit
+}
+test "local H2 oversized raw prefix refuses before raw reserve; forbidden app tag no returned envelope"{
+    provide{std.sys.Net.Live,std.sys.Poll.Live,std.sys.Clock.Live}{assert lower_refusal_fixture(0);assert lower_refusal_fixture(1)}
+}

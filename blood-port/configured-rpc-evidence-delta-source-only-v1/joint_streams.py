@@ -242,19 +242,7 @@ ORDINARY_FIXED = (
     ('subnetwork_unimplemented', 'a8060c9a402a0a2830303030303030303030303030303030303030303030303030303030303030303030303030303030', 'a8060ca24014c23e110a0f4e6f7420696d706c656d656e746564'),
 )
 
-PREFLIGHT_12 = (
-    "missing", "missing-rpc", "wildcard", "public-rpc", "ipv6", "localhost",
-    "privileged", "same-port", "overflow", "extra-option", "swapped-options", "no-stop-authorization",
-)
-LEGACY_7 = (
-    ("exchange", "11", None),
-    ("exchange", "10", "recover"),
-    ("exchange", "11", None),
-    ("exchange", "11", "client-10"),
-    ("exchange", "10", "client-11"),
-    ("prepeer-probe", "11", None),
-    ("prepeer-deny", "10", None),
-)
+
 
 
 def grpc_frame(payload):
@@ -284,12 +272,19 @@ def grpc_frames(body):
 
 
 def status_artifact(headers, body, code):
-    """One status field beside the body. Curl dump line order is not arrival time."""
+    """One status value beside the body. A grpc-message line may follow it.
+
+    Curl dump line order is not arrival time. chronology() stays HOLD.
+    """
     headers = as_bytes(headers)
     body = as_bytes(body)
     if b"grpc-status" in body.lower():
         raise AssertionError("status inside frames")
     one_status(headers, code)
+
+
+def chronology(_witness=None):
+    raise RuntimeError("HOLD: no actual ordering witness; curl header bytes are not a timeline")
 
 
 def bind_query_receipt(receipt, status):
@@ -389,33 +384,48 @@ def service_plan(contract):
     return serve_ordered(contract)
 
 
-def _lifecycle(observation, protocol):
-    if observation is None:
-        raise RuntimeError("HOLD: lifecycle was not observed")
-    slots = observation.get("slots")
-    if not isinstance(slots, list) or len(slots) != 2 or observation.get("third_slot") is not False:
-        raise AssertionError("third RPC slot")
-    if observation.get("slot2_opened_after_slot1_closed") is not True:
-        raise AssertionError("slot transition")
-    if str(observation.get("protocol")) != str(protocol):
-        raise AssertionError("protocol")
-    server_pid = observation.get("server_pid")
-    if not isinstance(server_pid, int) or isinstance(server_pid, bool) or server_pid <= 0:
+def _owner_order(kind, protocol):
+    active = r"PEER ACTIVE protocol=%s pong=1 PID (\d+)" % protocol
+    closed = r"PEER CLOSED protocol=%s pong=1 PID (\d+)" % protocol
+    node = r"NODE CLOSED unchanged_checkpoint=true PID (\d+)"
+    if kind == "prepeer-then-active":
+        return (
+            r"RPC PREPEER CLOSED PID (\d+)",
+            active,
+            r"RPC ACTIVE CLOSED PID (\d+)",
+            closed,
+            node,
+        )
+    if kind in ("active-then-post-empty", "peer-first"):
+        return (
+            active,
+            r"RPC FIRST CLOSED PID (\d+)",
+            closed,
+            node,
+        )
+    raise AssertionError("kind")
+
+
+def _lifecycle(observation, spec):
+    if not isinstance(observation, dict):
+        raise RuntimeError("HOLD: owner lines were not observed")
+    lines = observation.get("owner_lines")
+    if not isinstance(lines, (list, tuple)) or not all(isinstance(line, str) for line in lines):
+        raise RuntimeError("HOLD: ordered owner lines are absent")
+    patterns = _owner_order(spec["kind"], str(spec["protocol"]))
+    if len(lines) != len(patterns):
+        raise AssertionError("owner line order")
+    pids = []
+    for line, pattern in zip(lines, patterns):
+        match = re.fullmatch(pattern, line)
+        if match is None:
+            raise AssertionError("owner line")
+        pids.append(match.group(1))
+    if len(set(pids)) != 1 or pids[0] == "0":
         raise AssertionError("server pid")
-    markers = observation.get("markers")
-    if not isinstance(markers, (list, tuple)):
-        raise AssertionError("markers")
-    pid = str(server_pid)
-    needed = (
-        "PEER ACTIVE protocol=%s pong=1 PID %s" % (protocol, pid),
-        "PEER CLOSED protocol=%s pong=1 PID %s" % (protocol, pid),
-        "NODE CLOSED unchanged_checkpoint=true PID %s" % pid,
-    )
-    for line in needed:
-        if line not in markers:
-            raise AssertionError("lifecycle")
-    if observation.get("checkpoint_unchanged") is not True:
-        raise AssertionError("checkpoint")
+    slots = observation.get("slots")
+    if not isinstance(slots, list) or len(slots) != 2:
+        raise AssertionError("two slots")
     return slots
 
 
@@ -473,7 +483,7 @@ def check_encounter(contract, spec, observation, inspect_peer=None, protoc=None)
     contract = bind_contract(contract)
     if spec.get("slots") != 2 or len(spec.get("slot_roles", ())) != 2:
         raise AssertionError("two slots")
-    slots = _lifecycle(observation, spec["protocol"])
+    slots = _lifecycle(observation, spec)
     kind = spec["kind"]
     if kind == "prepeer-then-active":
         if spec["name"] == "prepeer-retained-1102":
@@ -493,70 +503,23 @@ def check_encounter(contract, spec, observation, inspect_peer=None, protoc=None)
         raise AssertionError("kind")
 
 
-def observe_prior(contract, observed):
-    contract = bind_contract(contract)
-    if not isinstance(observed, dict):
-        raise RuntimeError("HOLD: old 35 services, 12 preflight, and cleanup were not observed")
-    legacy = observed.get("legacy")
-    timing = observed.get("timing")
-    missing = observed.get("missing_method")
-    daa = observed.get("daa")
-    preflight = observed.get("preflight")
-    cleanup = observed.get("cleanup")
-    if not all(isinstance(item, list) for item in (legacy, timing, missing, daa, preflight)):
-        raise AssertionError("old rows")
-    if len(legacy) != 7 or [ (row.get("kind"), str(row.get("protocol")), row.get("mode")) for row in legacy ] != [(a, b, c) for a, b, c in LEGACY_7]:
-        raise AssertionError("legacy 7")
-    for row in legacy:
-        if row.get("pong") is not True or row.get("third_rpc_opened") is not False or not isinstance(row.get("pid"), int):
-            raise AssertionError("legacy observation")
-    if len(timing) != 2 or [(row.get("case"), str(row.get("protocol"))) for row in timing] != [("partial-preface-stall", "11"), ("paused-late-peer", "10")]:
-        raise AssertionError("timing")
-    for row in timing:
-        if row.get("failed_stopped_clean") is not True or row.get("third_rpc_opened") is not False or row.get("peer_protocol_bytes") != 0:
-            raise AssertionError("timing observation")
-    labels = contract["preserved_regression"]["missing_method_labels"]
-    expected_missing = [(protocol, phase, label) for protocol in ("10", "11") for phase in ("prepeer", "active") for label in labels]
-    got_missing = [(str(row.get("protocol")), row.get("phase"), row.get("label")) for row in missing]
-    if got_missing != expected_missing:
-        raise AssertionError("missing method")
-    for row in missing:
-        if row.get("grpc_status") != 3 or row.get("frames") not in ([], b"") or row.get("third_rpc_opened") is not False:
-            raise AssertionError("missing status")
-        if "headers" in row:
-            one_status(row["headers"], 3)
-    if len(daa) != 18:
-        raise AssertionError("daa 18")
-    for row in daa:
-        if row.get("malformed") is True and row.get("grpc_status") != 3:
-            raise AssertionError("daa malformed")
-        if not isinstance(row.get("pid"), int) or row.get("third_rpc_opened") is not False:
-            raise AssertionError("daa observation")
-    if len(preflight) != 12 or [row.get("name") for row in preflight] != list(PREFLIGHT_12):
-        raise AssertionError("preflight 12")
-    for row in preflight:
-        if row.get("returncode") != 2 or row.get("stdout") not in ("", b""):
-            raise AssertionError("preflight observation")
-    if not isinstance(cleanup, dict) or [key for key in CLEANUP if cleanup.get(key) is not True]:
-        raise AssertionError("cleanup")
-    if contract["receipt_requirements"]["cleanup"] != CLEANUP:
-        raise AssertionError("cleanup keys")
-    return {"checked": True, "executed_by_package": False, "runtime": "HOLD"}
+INVENTED_PRIOR_KEYS = ("legacy", "daa", "timing", "missing_method", "preflight", "cleanup")
+
+
+def same_binary_prerequisite(_contract, witness):
+    """evidence39 verify.py L257 and runner41 run_once.py L263-349 stay the old checks.
+
+    This package does not rebuild that receipt. A historical binary is not
+    the successor candidate. Missing qualified artifacts stay HOLD.
+    """
+    if isinstance(witness, dict) and INVENTED_PRIOR_KEYS and any(key in witness for key in INVENTED_PRIOR_KEYS):
+        raise AssertionError("invented receipt schema")
+    raise RuntimeError("HOLD: same new candidate-binary receipt is not qualified")
 
 
 def old_regression(contract, observed=None):
-    contract = bind_contract(contract)
-    reg = contract["preserved_regression"]
-    counts = contract["service_counts"]["previous_breakdown"]
-    if reg["legacy_service_runs"] != 7 or reg["daa_service_runs"] != 18 or sum(counts.values()) != 35:
-        raise AssertionError("old 35")
-    if counts != {"legacy": 7, "timing": 2, "missing_method": 8, "daa": 18}:
-        raise AssertionError("old breakdown")
-    if contract["service_counts"]["preflight_refusals"] != 12:
-        raise AssertionError("preflight")
-    if observed is None:
-        raise RuntimeError("HOLD: old 35 services, 12 preflight, and cleanup were not observed")
-    return observe_prior(contract, observed)
+    bind_contract(contract)
+    return same_binary_prerequisite(contract, observed)
 
 
 def attach(contract, observation, inspect_peer=None, protoc=None):
@@ -572,10 +535,7 @@ def attach(contract, observation, inspect_peer=None, protoc=None):
         if item.get("name") != spec["name"] or str(item.get("protocol")) != str(spec["protocol"]):
             raise AssertionError("encounter order")
         check_encounter(contract, spec, item, inspect_peer, protoc)
-    if "prior" not in observation:
-        raise RuntimeError("HOLD: old 35 services, 12 preflight, and cleanup were not observed")
-    observe_prior(contract, observation["prior"])
-    return {"checked": len(plan), "slots_each": 2, "executed_by_package": False, "runtime": "HOLD"}
+    same_binary_prerequisite(contract, observation.get("prior"))
 
 
 def review_surface(contract):
@@ -585,5 +545,5 @@ def review_surface(contract):
     plan = serve_ordered(contract)
     if len(plan) != 36 or any(row["slots"] != 2 for row in plan):
         raise AssertionError("two slots")
-    return {"services": len(plan), "slots_each": 2, "regression": "HOLD", "launch": False}
+    return {"services": len(plan), "slots_each": 2, "prerequisite": "HOLD", "chronology": "HOLD", "launch": False}
 

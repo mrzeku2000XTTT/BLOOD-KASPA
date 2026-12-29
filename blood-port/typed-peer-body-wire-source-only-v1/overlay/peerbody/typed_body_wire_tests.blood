@@ -1,0 +1,88 @@
+namespace kaspa.peerblockbody
+
+priv fn typed_test_binding(byte:u8)->Vec<u8>{
+    let b:Vec<u8>=[8,0,18,34,10,32]
+    for _ in 0..32{b.push(byte)}
+    move b
+}
+priv fn typed_test_tx(version:Option<u8>,binding:Option<Vec<u8>>)->Vec<u8>{
+    // Synthetic ordinary transaction: one placeholder input, output OP_TRUE.
+    // Version intentionally LAST; omitted version is original v0 default.
+    let out:Vec<u8>=[8,1,18,3,10,1,0x51]
+    if binding is .Some(b){
+        out.push(26);typed_put_varint(mut out,b.len());out.push_bytes(b)
+    }
+    let t:Vec<u8>=[18,38,10,36,10,34,10,32]
+    t.push_bytes([3u8;32])
+    t.push(26);typed_put_varint(mut t,out.len());t.push_bytes(out)
+    t.push_bytes([42,22,10,20]);t.push_bytes([0u8;20])
+    if version is .Some(v){t.push(8);t.push(v)}
+    move t
+}
+priv fn typed_test_body(tx:[u8])->Vec<u8>{
+    let cb:Vec<u8>=[42,22,10,20,1]
+    cb.push_bytes([0u8;19])
+    let b:Vec<u8>=[10]
+    typed_put_varint(mut b,cb.len());b.push_bytes(cb)
+    b.push(10);typed_put_varint(mut b,tx.len());b.push_bytes(tx)
+    move b
+}
+test "typed body wire original version gated covenant conversion and bound body isolation"{
+    let good=typed_test_binding(7)
+    let invalid:Vec<u8>=[8,255,255,255,255,15]
+    let missing:Vec<u8>=[8,0]
+    let short:Vec<u8>=[18,3,10,1,7]
+    let malformed:Vec<u8>=[18,2,10]
+    let clean0=typed_test_tx(.Some(0),.None)
+    let .Some(old0)=decode_transaction(clean0) else{assert false;return}
+    assert typed_wire_transaction(clean0)==.Some(old0.canonical.clone())
+    for b in [good.clone(),invalid.clone(),missing.clone(),short.clone()]{
+        assert typed_wire_transaction(typed_test_tx(.Some(0),.Some(b.clone())))==.Some(old0.canonical.clone())
+        assert typed_wire_transaction(typed_test_tx(.None,.Some(b.clone())))==.Some(old0.canonical.clone())
+    }
+    for b in [invalid,missing,short]{
+        assert typed_wire_transaction(typed_test_tx(.Some(1),.Some(b))).is_none()
+    }
+    assert typed_wire_transaction(typed_test_tx(.Some(0),.Some(malformed.clone()))).is_none()
+    assert typed_wire_transaction(typed_test_tx(.Some(1),.Some(malformed))).is_none()
+    let w=typed_test_tx(.Some(1),.Some(good))
+    assert decode_transaction(w).is_none()
+    let .Some(actual)=typed_wire_transaction(w) else{assert false;return}
+    // Derive the expected bytes directly from the typed original fields,
+    // not from the normalized legacy witness or from the new conversion.
+    let expect=kaspa.validation.Tx{version:1,inputs:[kaspa.validation.Input{transaction_id:[3u8;32],index:0,signature_script:[],sequence:0,commit:.Budget(0)}],
+        outputs:[kaspa.validation.Output{value:1,script_version:0,script:[0x51],covenant:.Some(kaspa.validation.Covenant{authorizing_input:0,id:[7u8;32]})}],
+        lock_time:0,subnet:[0u8;20],gas:0,payload:[],storage_mass:0}
+    assert kaspa.tx_acceptance.canonical_preimage(expect,true)==.Some(actual.clone())
+    let .Some(with_binding)=kaspa.tx_acceptance.identity(expect) else{assert false;return}
+    let .Some(without)=decode_transaction(typed_test_tx(.Some(1),.None)) else{assert false;return}
+    assert typed_wire_transaction(typed_test_tx(.Some(1),.None))==.Some(without.canonical.clone())
+    assert cp(with_binding.full_hash)!=without.full_hash&&cp(with_binding.id)!=without.id
+    // Mixed output positions and nonzero authorizer in conversion-only case.
+    let mixed=typed_test_tx(.Some(1),.None)
+    let second:Vec<u8>=[8,2,18,3,10,1,0x51]
+    let b=typed_test_binding(9);b[1]=7
+    second.push(26);typed_put_varint(mut second,b.len());second.push_bytes(b)
+    mixed.push(26);typed_put_varint(mut mixed,second.len());mixed.push_bytes(second)
+    let .Some(mixed_canonical)=typed_wire_transaction(mixed) else{assert false;return}
+    let .Some(mixed_tx)=kaspa.covenant_lane_body.parse_full_typed(mixed_canonical) else{assert false;return}
+    assert mixed_tx.outputs.len()==2&&mixed_tx.outputs[0].value==1&&mixed_tx.outputs[0].covenant.is_none()&&mixed_tx.outputs[1].value==2
+    let .Some(second_binding)=mixed_tx.outputs[1].covenant else{assert false;return}
+    assert second_binding.authorizing_input==7&&second_binding.id==[9u8;32]
+    let cb=kaspa.validation.Tx{version:0,inputs:[],outputs:[],lock_time:0,subnet:[1u8,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],gas:0,payload:[],storage_mass:0}
+    let .Some(cb_identity)=kaspa.tx_acceptance.identity(cb) else{assert false;return}
+    let leaves=cp(cb_identity.full_hash);leaves.push_bytes(with_binding.full_hash)
+    let .Some(root)=kaspa.merkle.root(leaves) else{assert false;return}
+    let h=kaspa.header.Header{version:1,level_counts:[],parents:[],hash_merkle_root:root,accepted_id_merkle_root:Vec.filled(32,0u8),utxo_commitment:Vec.filled(32,0u8),
+        timestamp:0,bits:0,nonce:0,daa_score:0,blue_score:0,blue_work_be:Vec.filled(24,0u8),pruning_point:Vec.filled(32,0u8)}
+    let .Some(header)=kaspa.header.preimage(h) else{assert false;return}
+    let .Some(id)=kaspa.hash.header_hash(h) else{assert false;return}
+    let body=typed_test_body(w)
+    let .Ok(bound)=bind_typed_body_wire(header,id,body,kaspa.covenant_lane_body.default_limits()) else{assert false;return}
+    let report=kaspa.header_bound_lane.summary(bound)
+    assert report.body.count==2&&report.body.body_isolated&&report.header_hash_verified&&!report.pow_verified&&!report.topology_verified&&!report.accepted_past_authenticated&&!report.current_authority
+    let wrong=id.clone();wrong[0]^=1
+    assert bind_typed_body_wire(header,wrong,body,kaspa.covenant_lane_body.default_limits()) is .Err(.Bound(.HeaderIdentity))
+    let changed=typed_test_body(typed_test_tx(.Some(1),.Some(typed_test_binding(8))))
+    assert bind_typed_body_wire(header,id,changed,kaspa.covenant_lane_body.default_limits()) is .Err(.Bound(.Body(.Rejected(.BadMerkleRoot(_,_)))))
+}

@@ -12,7 +12,7 @@ Do not apply this file to `runner41/run_once.py`. That file stays immutable. Thi
 
 ## Successor asserts, still unrun
 
-A later qualified runner, not this package, would pin the 478/479 ledgers and the two byte budgets, then expect `picked=13` and `picked=14` from `blood test dual`. It would not add a `rpc-lab` compiler lane: those two groups are selected by `rpc-lab/*_tests.blood` and stay outside the dual count.
+A later qualified runner, not this package, would pin the 478/479 ledgers and the two byte budgets. It keeps `blood test dual` at `picked=13` on the VM stage and `picked=14` on the native stage, and it keeps every old check and lint path for `rpc-lab`, `dual`, and `native-node`, plus the native-only dual check and lint. It also runs separate `rpc-lab` VM and native lanes. Each must record `picked=2 executed=2 passed=2 failed=0 skipped=0 refused=0` and an explicit `cache=0`, for the two named groups only. Those two groups are not inside the dual 13/14 counts. No input pin is treated as present unless its exact runner path was hashed.
 
 The same binary would still run the previous 35 services (7 legacy, 2 timing, 8 missing-method status 3, 18 DAA) and 12 preflight refusals. New work is 36 services: per protocol, 17 terminal services plus one active/post encounter, on both v10 and v11. The active stream is 15 frames then one status 0, with the roster frame checked by existing `dual.inspect_peer`. The post-peer stream is 12 frames then one status 0. A terminal stream is either two reply frames then one status 12, or zero frames then one status. No per-message trailers. Cap 16, two slots, no third slot, no fake profile, and no UTXO index.
 

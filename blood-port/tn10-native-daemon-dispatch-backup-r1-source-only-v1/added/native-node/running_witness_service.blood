@@ -1,0 +1,84 @@
+// One actual process and one open startup epoch, receive true isolated
+// witnesses, commit/refresh each generation, expand then bind and serve
+// existing read-only local genesis P2P/RPC. No public network/accepted state.
+namespace kaspa.tn10_native_node
+priv fn active_chosen(x:kaspa.tn10_native_acquisition.BatchReceipt,w:WitnessRequest)->bool{
+ let s=kaspa.tn10_native_node.summary(x.native.snapshot)
+ if s.lifecycle.clean_shutdown||s.lifecycle.synced||s.lifecycle.current_admission_allowed||s.lifecycle.current_active_utxo{return false}
+ let .Some(q)=x.multi else{return false}
+ if q.current_admission||q.active_utxo||q.actual_history_authorized||q.action.transmission_allowed{return false}
+ q.action.route==.Some(w.route)&&q.action.id==w.id
+}
+priv fn fetch_running(mut c:grpc.Channel,mut active:kaspa.tn10_native_acquisition.ActiveWitness,requests:[WitnessRequest])->bool
+ needs {std.sys.Fs,std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Stdio,std.sys.Process} fails {grpc.Status}{
+ let pair=grpc.Channel.bidi_stream(mut c,WITNESS_PATH,grpc.CallOptions.default().with_timeout_ms(60000))?
+ let tx=pair.0;let rx=pair.1
+ if !witness_handshake(mut c,tx,rx)?{return false}
+ if emit("{\"event\":\"running-witness-handshake\",\"pid\":${std.sys.Process.pid()},\"localOnly\":true,\"protocol\":11,\"transmissionAllowed\":false}")!=0{return false}
+ for w in requests{
+  let .Ok(prior)=kaspa.tn10_native_acquisition.running_inspect(active) else{return false}
+  if !active_chosen(prior,w){return false}
+  grpc.Channel.send(mut c,tx,w.request)?
+  let wire=msg(mut c,rx)?
+  if wire.len()>WITNESS_CAP||wsha(wire)!=w.response_sha{std.sys.Stdio.eprintln("Received witness digest mismatch");return false}
+  let .Some(e)=kaspa.peerstream.decode_envelope(wire,WITNESS_CAP) else{return false}
+  if e.request_id!=0||e.response_id!=w.route||e.payload_field!=2{return false}
+  let .Ok(now)=kaspa.tn10_native_acquisition.running_inspect(active) else{return false}
+  if !active_chosen(now,w)||!same_prior(prior,now){return false}
+  let .Ok(n)=kaspa.tn10_native_acquisition.running_apply(mut active,.Receive(wire)) else{return false}
+  let .Some(a)=n.multi else{return false};let .Some(b)=prior.multi else{return false}
+  let p=kaspa.tn10_native_node.summary(prior.native.snapshot);let q=kaspa.tn10_native_node.summary(n.native.snapshot)
+  if a.staged_count!=b.staged_count+1||a.events!=b.events+1||a.closure_pin!=b.closure_pin||a.current_admission||
+   a.actual_history_authorized||a.active_utxo||a.action.transmission_allowed||q.lifecycle.clean_shutdown||q.lifecycle.epoch!=p.lifecycle.epoch{return false}
+  if kaspa.tn10_native_acquisition.emit_witness_receipt(n)!=0{return false}
+ }
+ grpc.Channel.half_close(mut c,tx)?
+ let end=grpc.Channel.recv(mut c,rx)?;grpc.Channel.release(mut c,rx);end.is_none()
+}
+priv fn run_witness_service_command()->u8 needs {std.sys.Fs,std.sys.Env,std.sys.Stdio,std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Random,http.HostLookup,std.sys.Process}{
+ // --offline-acquire PREFIX ROSTER SHA run-witness-service REF PORT PLAN SHA EXPANDED_PIN NEXT_ROUTE --isolated-loopback-witness
+ let .Some(prefix)=std.sys.Env.arg(1) else{return err("Private prefix required")}
+ let .Some(roster)=std.sys.Env.arg(2) else{return err("Independent roster required")}
+ let .Some(pin)=std.sys.Env.arg(3) else{return err("Roster SHA required")}
+ let .Some(look)=std.sys.Env.arg(5) else{return err("Independent lookahead pin required")}
+ let .Some(ps)=std.sys.Env.arg(6) else{return err("Explicit local witness producer port required")}
+ let .Some(file)=std.sys.Env.arg(7) else{return err("Pinned request-only witness plan required")}
+ let .Some(h)=std.sys.Env.arg(8) else{return err("Independent request plan hash required")}
+ let .Some(es)=std.sys.Env.arg(9) else{return err("Independent expanded source pin required")}
+ let .Some(ns)=std.sys.Env.arg(10) else{return err("Explicit fresh expansion route required")}
+ if std.sys.Env.arg(11)!=.Some("--isolated-loopback-witness")||std.sys.Env.arg(12).is_some(){return err("Explicit isolated witness-only approval required")}
+ let .Some(port)=number(ps,65535) else{return err("Invalid witness port")};if port<1024{return err("Invalid witness port")}
+ let .Some(ref)=whash(look) else{return err("Invalid lookahead pin")}
+ let .Some(expected)=whash(h) else{return err("Invalid plan SHA")}
+ let .Some(expanded)=whash(es) else{return err("Invalid expanded source pin")}
+ let .Some(next_route)=number(ns,std.u32.MAX.to_u64()) else{return err("Invalid expansion route")}
+ let .Ok(raw)=kaspa.tn10_native_acquisition.read_pinned(file,65536,expected) else{return err("Pinned request plan refused")}
+ let .Some(requests)=witness_plan(raw) else{return err("Witness request plan malformed")}
+ let .Ok(x)=kaspa.tn10_native_acquisition.runtime_source(prefix,roster,pin) else{return err("Runtime roster refused")}
+ let .Ok(prior)=kaspa.tn10_native_acquisition.batch_status(x,ref) else{return err("Durable prior source refused")}
+ if !chosen(prior,requests[0]){return err("Wrong current captured dependency; no lifecycle or socket opened")}
+ let .Some(v)=prior.multi else{return err("Current candidate progress absent")}
+ if next_route<=v.high_water.to_u64(){return err("Stale expansion route")}
+ let .Ok(active)=kaspa.tn10_native_acquisition.running_open(x,ref,expanded) else{return err("Opening actual running lifecycle refused")}
+ let .Ok(opened)=kaspa.tn10_native_acquisition.running_inspect(active) else{return err("Opened marker preserved; source binding refused")}
+ if emit("{\"event\":\"witness-lifecycle-open\",\"pid\":${std.sys.Process.pid()}}")!=0{return 1}
+ if kaspa.tn10_native_acquisition.emit_witness_receipt(opened)!=0{return 1}
+ let c:grpc.Channel=try{
+  let cfg=grpc.ChannelConfig.cleartext("127.0.0.1",port.to_u16())?.with_private_ips().with_connect_timeout_ms(2000)
+    .with_default_timeout_ms(60000).with_envelope_limits(grpc.EnvelopeLimits{max_recv_message_bytes:WITNESS_CAP,max_send_message_bytes:WITNESS_CAP}).with_queue_limits(16,131072)
+  grpc.Channel.open(move cfg)?
+ }catch{e=>{std.sys.Stdio.eprintln("Isolated witness connection refused; open marker preserved: $e");return 2}}
+ let ok=try{fetch_running(mut c,mut active,requests)?}catch{e=>{std.sys.Stdio.eprintln("Running witness exchange failed: $e");false}}
+ grpc.Channel.close(move c)
+ if !ok{return err("Captured witness exchange refused; open marker and verified receipts preserved for explicit prior-process-stopped recovery")}
+ let .Ok(done)=kaspa.tn10_native_acquisition.running_apply(mut active,.Expand(expanded,next_route.to_u32())) else{return err("Independent expansion refused; preserve open marker and staged receipts")}
+ if kaspa.tn10_native_acquisition.emit_witness_receipt(done)!=0{return 1}
+ let h=kaspa.tn10_native_acquisition.running_handle(active)
+ let p=kaspa.tn10_native_acquisition.source_paths(x);let cfg=kaspa.tn10_native_acquisition.source_config(x);let ss=kaspa.tn10_native_acquisition.source_sets(x)
+ if show_running(h,"witness-expanded-serving")!=0{return 1}
+ let code=try{kaspa.dual_node.serve_authenticated(h,p,cfg,ss,11)?}catch{e=>{std.sys.Stdio.eprintln("Local read-only service refused: $e");2}}
+ let .Ok(closed)=kaspa.tn10_native_acquisition.running_close(active) else{return err("Final lifecycle close refused; preserve marker")}
+ if emit("{\"event\":\"witness-service-closed\",\"pid\":${std.sys.Process.pid()}}")!=0{return 1}
+ let rc=kaspa.tn10_native_acquisition.emit_witness_receipt(closed)
+ if rc!=0{return rc};code
+}

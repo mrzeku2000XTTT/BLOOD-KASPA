@@ -1,0 +1,140 @@
+namespace kaspa.getblock_full_header
+
+fn ascii_bytes(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..s.len() { out.push(s.byte(i)) }
+    move out
+}
+fn contains(hay: [u8], needle: [u8]) -> bool {
+    if needle.len() == 0 || needle.len() > hay.len() { return false }
+    let last = hay.len() - needle.len()
+    for i in 0..last + 1 {
+        let ok = true
+        for j in 0..needle.len() {
+            if hay[i + j] != needle[j] { ok = false }
+        }
+        if ok { return true }
+    }
+    false
+}
+fn must_request(hex: str) -> Vec<u8> {
+    let .Some(body) = unhex(hex) else { assert false; return [] }
+    move body
+}
+fn message_is(reply: Reply, hex: str) -> bool {
+    let .Message(body) = reply else { return false }
+    let .Some(expected) = unhex(hex) else { return false }
+    body == expected
+}
+fn adapt_ok(header_hex: str, id_hex: str, levels: u64, direct: u64) -> bool {
+    let report = kaspa.rpc_header_adapter.adapt_protobuf_hex(header_hex)
+    if !(report.kind is .Match) { return false }
+    if report.supplied_levels != levels || report.direct_parents != direct { return false }
+    if report.parents_inferred || report.higher_levels_added != 0 { return false }
+    let .Some(id) = unhex(id_hex) else { return false }
+    if report.recomputed.len() != id.len() { return false }
+    for i in 0..id.len() {
+        if report.recomputed[i] != id[i] { return false }
+    }
+    true
+}
+
+test "adoption and live sync stay closed" {
+    assert !current_adoption_allowed()
+    assert !live_sync_enabled()
+    assert partials_stay_refused()
+    assert !kaspa.rpc_header_adapter.current_adoption_allowed()
+}
+
+test "control full header matches the reference and the adapter" {
+    let .Some(preimage) = unhex(control_preimage_hex()) else { assert false; return }
+    let .Some(claimed) = unhex(control_id_hex()) else { assert false; return }
+    let .Some(encoded) = encode_matching_preimage(preimage, claimed) else { assert false; return }
+    let .Some(expect) = unhex(control_header_hex()) else { assert false; return }
+    assert encoded == expect
+    assert adapt_ok(control_header_hex(), control_id_hex(), 61, 2)
+    let .Some(archive) = open_archive() else { assert false; return }
+    assert message_is(dispatch(archive, must_request(control_request_hex())), control_response_hex())
+}
+
+test "corpus full header matches the reference and the adapter" {
+    let .Some(preimage) = unhex(corpus_preimage_hex()) else { assert false; return }
+    let .Some(claimed) = unhex(corpus_id_hex()) else { assert false; return }
+    let .Some(encoded) = encode_matching_preimage(preimage, claimed) else { assert false; return }
+    let .Some(expect) = unhex(corpus_header_hex()) else { assert false; return }
+    assert encoded == expect
+    assert adapt_ok(corpus_header_hex(), corpus_id_hex(), 61, 3)
+    let .Some(archive) = open_archive() else { assert false; return }
+    assert message_is(dispatch(archive, must_request(corpus_request_hex())), corpus_response_hex())
+}
+
+test "one-level point and parent ids are refused" {
+    let .Some(point_pre) = unhex(point_preimage_hex()) else { assert false; return }
+    let .Some(point_id) = unhex(point_declared_hex()) else { assert false; return }
+    assert encode_matching_preimage(point_pre, point_id).is_none()
+    let .Some(parent_pre) = unhex(parent_preimage_hex()) else { assert false; return }
+    let .Some(parent_id) = unhex(parent_declared_hex()) else { assert false; return }
+    assert encode_matching_preimage(parent_pre, parent_id).is_none()
+    let .Some(archive) = open_archive() else { assert false; return }
+    assert message_is(dispatch(archive, must_request(point_request_hex())), point_response_hex())
+    assert message_is(dispatch(archive, must_request(parent_request_hex())), parent_response_hex())
+    assert message_is(dispatch(archive, must_request(point_lock_request_hex())), point_lock_response_hex())
+    assert message_is(dispatch(archive, must_request(parent_lock_request_hex())), parent_lock_response_hex())
+}
+
+test "dropped higher parent level does not keep the control id" {
+    let .Some(preimage) = unhex(dropped_preimage_hex()) else { assert false; return }
+    let .Some(control) = unhex(control_id_hex()) else { assert false; return }
+    let .Some(true_id) = unhex(dropped_true_hex()) else { assert false; return }
+    assert encode_matching_preimage(preimage, control).is_none()
+    assert encode_matching_preimage(preimage, true_id).is_some()
+    let .Some(archive) = open_archive() else { assert false; return }
+    assert message_is(dispatch(archive, must_request(dropped_request_hex())), dropped_response_hex())
+}
+
+test "missing id and transaction projection are refused" {
+    let .Some(archive) = open_archive() else { assert false; return }
+    assert message_is(dispatch(archive, must_request(missing_request_hex())), missing_response_hex())
+    assert message_is(dispatch(archive, must_request(tx_request_hex())), tx_response_hex())
+}
+
+test "malformed and unsupported requests never return a header" {
+    let .Some(archive) = open_archive() else { assert false; return }
+    let empty: Vec<u8> = []
+    assert dispatch(archive, empty) is .Malformed
+    let short: Vec<u8> = [10u8, 3, 97, 98, 99]
+    assert dispatch(archive, envelope(1, 1025, short)) is .Malformed
+    let upper: Vec<u8> = []
+    for _ in 0..64 { upper.push(65) }
+    let payload: Vec<u8> = []
+    bytes_field(mut payload, 1, upper)
+    assert dispatch(archive, envelope(1, 1025, payload)) is .Malformed
+    let raw = ascii_bytes(control_id_hex())
+    let duplicate: Vec<u8> = []
+    bytes_field(mut duplicate, 1, raw)
+    bytes_field(mut duplicate, 1, raw)
+    assert dispatch(archive, envelope(1, 1025, duplicate)) is .Malformed
+    let none: Vec<u8> = []
+    assert dispatch(archive, envelope(1, 1001, none)) is .Unsupported
+    assert dispatch(archive, envelope(1, 1031, none)) is .Unsupported
+}
+
+test "explicit false transaction flag still returns the control header" {
+    let .Some(archive) = open_archive() else { assert false; return }
+    let raw = ascii_bytes(control_id_hex())
+    let payload: Vec<u8> = []
+    bytes_field(mut payload, 1, raw)
+    put_var(mut payload, 24)
+    put_var(mut payload, 0)
+    let .Message(body) = dispatch(archive, envelope(11, 1025, payload)) else { assert false; return }
+    let .Some(header) = unhex(control_header_hex()) else { assert false; return }
+    assert contains(body, header)
+}
+
+test "full responses exceed the genesis laboratory cap" {
+    let .Some(control) = unhex(control_response_hex()) else { assert false; return }
+    let .Some(corpus) = unhex(corpus_response_hex()) else { assert false; return }
+    assert control.len() > 4096 && control.len() <= 16384
+    assert corpus.len() > 4096 && corpus.len() <= 16384
+    assert control != corpus
+}

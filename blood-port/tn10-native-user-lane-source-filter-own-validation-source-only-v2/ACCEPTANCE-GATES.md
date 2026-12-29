@@ -1,0 +1,9 @@
+# Additional supported-lane tests and feature gates: UNRUN
+
+Three source-only tests reuse existing qualified-headerbound immutable diagnostic fixtures. They do not assemble new bodies, introduce a source authority, or replace actual current sync. Earlier PR268 six test definitions remain unchanged and unrun.
+
+1. Existing `budget1_own_source` typed Bound, same original `supplied()` view converted field-for-field to bounded UTXO rows (including covenant). Legacy native-only entry refuses user lane as before. New supported path executes actual existing `review_lane` implementation with no supplied sequence accessor; retain actual runtime and static-estimate receipt. Existing diagnostic expects one input, 10000 used script units, fee 1,000,000,000 and storage mass 0. Shared typed fee/mass/output/identity fields must match. Grouped effects apply once to the same diagnostic view; replay refuses; prior root unchanged. All source/current flags false.
+2. Existing `budget0_own_source` diagnostic source and same view: existing runtime exceeded committed script units (10000 used, 9999 allowed) must be a local whole-source HOLD with no accepted partial results or change to prior.
+3. Existing `budget1_own_source` declared diagnostic UTXO root is not the supplied diagnostic view: the own-body supported wrapper must refuse rather than rewrite declaration or apply own effects. Existing `time_lock_missing_median` Bound remains a mandatory no-PMT refusal.
+
+Actual current sequence access, parent/body/coinbase context, genuine selected-parent status and expected original source ordering, current full script/lane parity, and matching genuine complete own-body prestate are absent. Positive actual complete source/own tests remain held. All source and fixture review is scope-only. No compiler/lint, stage, original or Blood test, peer connection, funds action or state update has occurred.

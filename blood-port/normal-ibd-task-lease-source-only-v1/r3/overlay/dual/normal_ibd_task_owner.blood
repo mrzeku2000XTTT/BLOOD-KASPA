@@ -1,0 +1,244 @@
+// Private scheduling-only lifecycle, one owner retained by the node event loop.
+// No consensus generation, proof source, block admission or validated completion.
+// Only a future actual received full-relay callback may construct NormalIbdRelayJob;
+// there is deliberately no constructor from local fixture, inventory, Pong or report.
+namespace kaspa.dual_node
+priv struct NormalIbdInboundKey {
+    priv ordinal:u64,priv tick:u64,priv stream:u32,priv identity:Vec<u8>,priv protocol:u32
+}
+priv enum NormalIbdPeerKey { Inbound(NormalIbdInboundKey), Outbound(NormalOutboundBinding) }
+priv struct NormalIbdTaskIdentity {
+    priv peer:NormalIbdPeerKey,priv serial:u64,priv relay_id:Vec<u8>,priv relay_route:u32
+}
+priv struct NormalIbdRelayJob {
+    priv peer:NormalIbdPeerKey,priv relay_route:u32,priv expected_id:Vec<u8>,priv block:kaspa.peerblockbody.BlockWitness
+}
+priv struct NormalIbdSlot {
+    priv high_water:u64,priv active:Option<NormalIbdTaskIdentity>
+}
+priv struct NormalIbdTaskOwner {
+    priv slot:NormalIbdSlot,priv job:Option<NormalIbdRelayJob>
+}
+@derive(Copy,Eq) priv enum NormalIbdTaskError {
+    WrongPeer,WrongTask,WrongRoute,MalformedJob,TypedBodyRequired,Busy,Exhausted,MissingPhysicalOwner,MissingValidatedCompletion
+}
+priv fn normal_ibd_task_owner()->NormalIbdTaskOwner {
+    NormalIbdTaskOwner{slot:NormalIbdSlot{high_water:0,active:.None},job:.None}
+}
+priv fn normal_ibd_peer_key(n:NormalPeerIncarnation)->Option<NormalIbdPeerKey> {
+    if n.retired||n.accept_ordinal!=1||n.accepted_tick==0||n.peer_identity.len()!=16||
+        (n.protocol!=10&&n.protocol!=11){return .None}
+    let .Some(s)=n.stream else{return .None}
+    if s==0||s>2147483647||(s&1)==0{return .None}
+    .Some(.Inbound(NormalIbdInboundKey{ordinal:n.accept_ordinal,tick:n.accepted_tick,stream:s,
+        identity:n.peer_identity.clone(),protocol:n.protocol}))
+}
+priv fn normal_ibd_peer_matches(a:NormalIbdPeerKey,b:NormalIbdPeerKey)->bool {
+    match (a,b){
+        (.Inbound(x),.Inbound(y))=>x.ordinal==y.ordinal&&x.tick==y.tick&&x.stream==y.stream&&x.identity==y.identity&&x.protocol==y.protocol,
+        (.Outbound(x),.Outbound(y))=>normal_outbound_same(x,y),
+        _=>false
+    }
+}
+priv fn normal_ibd_identity_matches(a:NormalIbdTaskIdentity,b:NormalIbdTaskIdentity)->bool {
+    normal_ibd_peer_matches(a.peer,b.peer)&&a.serial==b.serial&&a.relay_id==b.relay_id&&a.relay_route==b.relay_route
+}
+priv fn normal_ibd_slot_matches(s:NormalIbdSlot,t:NormalIbdTaskIdentity)->bool {
+    let .Some(a)=s.active else{return false}
+    a.serial!=0&&a.serial==s.high_water&&normal_ibd_identity_matches(a,t)
+}
+// Pure private scheduling policy; only the real typed acquire below may
+// install an identity in the event-loop-owned holder. A slot is not a task.
+priv fn normal_ibd_slot_claim(mut s:NormalIbdSlot,p:NormalIbdPeerKey,id:[u8],route:u32)->Result<NormalIbdTaskIdentity,NormalIbdTaskError>{
+    if route==0{return .Err(.WrongRoute)}
+    if id.len()!=32||id==Vec.filled(32,0u8)||id==Vec.filled(32,254u8){return .Err(.MalformedJob)}
+    if s.active.is_some(){return .Err(.Busy)}
+    if s.high_water==std.u64.MAX{return .Err(.Exhausted)}
+    let serial=s.high_water+1
+    let t=NormalIbdTaskIdentity{peer:p.clone(),serial:serial,relay_id:copy_bytes(id),relay_route:route}
+    s.high_water=serial;s.active=.Some(t.clone())
+    .Ok(move t)
+}
+priv fn normal_ibd_slot_release(mut s:NormalIbdSlot,t:NormalIbdTaskIdentity)->bool {
+    if !normal_ibd_slot_matches(s,t){return false}
+    s.active=.None;true
+}
+priv fn normal_ibd_slot_retire(mut s:NormalIbdSlot,p:NormalIbdPeerKey)->bool {
+    let .Some(a)=s.active else{return false}
+    if !normal_ibd_peer_matches(a.peer,p){return false}
+    s.active=.None;true
+}
+// One outer event-loop holder, borrowed by the existing inbound loop and
+// the prospective outbound caller. No owning handle is placed in a
+// discardable ServerHandler and no second slot is created per peer.
+// Outbound retirement may inspect its actual consumed owner even after a
+// deadline; this correlation-only key must not authorize acquisition.
+priv fn normal_ibd_outbound_retirement_key(p:NormalOutboundPeer)->Option<NormalIbdPeerKey>{
+    let s=p.binding.stream
+    if s==0||s>2147483647||(s&1)==0||s!=grpc.CallSender.stream_id(p.tx)||
+        s!=grpc.CallReceiver.stream_id(p.rx)||p.binding.peer!=p.remote.peer_id||
+        p.binding.ip.len()!=4||p.binding.port==0||p.binding.local.len()!=16||p.binding.peer.len()!=16||
+        p.binding.epoch.len()!=16||p.binding.epoch==Vec.filled(16,0u8)||
+        (p.binding.protocol!=10&&p.binding.protocol!=11){return .None}
+    .Some(.Outbound(normal_outbound_copy_binding(p.binding)))
+}
+priv fn normal_ibd_outbound_peer_key(p:NormalOutboundPeer)->Option<NormalIbdPeerKey> needs {std.sys.Clock}{
+    if !grpc.Channel.normal_owned_call_live(p.ch,p.tx,p.rx){return .None}
+    normal_ibd_outbound_retirement_key(p)
+}
+// Only actual typed job entry points below call this owner mutator. The
+// normal relay producer is not in either draft; do not derive a job from Inv.
+priv fn normal_ibd_owner_acquire(mut o:NormalIbdTaskOwner,p:NormalIbdPeerKey,move job:NormalIbdRelayJob)->Result<NormalIbdTaskIdentity,NormalIbdTaskError>{
+    if !normal_ibd_peer_matches(p,job.peer){return .Err(.WrongPeer)}
+    if job.relay_route==0{return .Err(.WrongRoute)}
+    if job.block.body.transactions.len()==0||job.expected_id.len()!=32||job.expected_id!=job.block.header.hash{return .Err(.MalformedJob)}
+    // The existing legacy wire-body witness is not the v1 typed Bound.
+    for tx in job.block.body.transactions{if tx.tx.version!=0{return .Err(.TypedBodyRequired)}}
+    if o.job.is_some(){return .Err(.Busy)}
+    let t=normal_ibd_slot_claim(mut o.slot,p,job.block.header.hash,job.relay_route)?
+    o.job=.Some(move job)
+    .Ok(move t)
+}
+priv fn normal_ibd_task_acquire(mut o:NormalIbdTaskOwner,mut h:PeerHandler,c:grpc.ServerCall,move job:NormalIbdRelayJob)->Result<NormalIbdTaskIdentity,NormalIbdTaskError>{
+    if local_relay_gate(h,c).is_err(){return .Err(.WrongPeer)}
+    if h.ibd_task.is_some()||h.ibd_retired.is_some(){return .Err(.Busy)}
+    let .Some(p)=normal_ibd_peer_key(h.incarnation) else{return .Err(.WrongPeer)}
+    let t=normal_ibd_owner_acquire(mut o,p,move job)?
+    h.ibd_task=.Some(t.clone())
+    h.ibd_hub_unfinished=true
+    .Ok(move t)
+}
+priv fn normal_ibd_outbound_task_acquire(mut o:NormalIbdTaskOwner,p:NormalOutboundPeer,move job:NormalIbdRelayJob)->Result<NormalIbdTaskIdentity,NormalIbdTaskError> needs {std.sys.Clock}{
+    let .Some(key)=normal_ibd_outbound_peer_key(p) else{return .Err(.WrongPeer)}
+    normal_ibd_owner_acquire(mut o,key,move job)
+}
+priv fn normal_ibd_owner_matches(o:NormalIbdTaskOwner,p:NormalIbdPeerKey,t:NormalIbdTaskIdentity)->bool{
+    let .Some(j)=o.job else{return false}
+    normal_ibd_peer_matches(p,t.peer)&&normal_ibd_peer_matches(j.peer,t.peer)&&
+        j.relay_route==t.relay_route&&j.expected_id==t.relay_id&&j.block.header.hash==t.relay_id&&normal_ibd_slot_matches(o.slot,t)
+}
+priv fn normal_ibd_task_matches(o:NormalIbdTaskOwner,h:PeerHandler,c:grpc.ServerCall,t:NormalIbdTaskIdentity)->bool{
+    if local_relay_gate(h,c).is_err(){return false}
+    let .Some(p)=normal_ibd_peer_key(h.incarnation) else{return false}
+    let .Some(mark)=h.ibd_task else{return false}
+    normal_ibd_identity_matches(mark,t)&&normal_ibd_owner_matches(o,p,t)
+}
+priv fn normal_ibd_outbound_task_matches(o:NormalIbdTaskOwner,p:NormalOutboundPeer,t:NormalIbdTaskIdentity)->bool needs {std.sys.Clock}{
+    let .Some(key)=normal_ibd_outbound_peer_key(p) else{return false}
+    normal_ibd_owner_matches(o,key,t)
+}
+priv fn normal_ibd_task_revalidate(o:NormalIbdTaskOwner,h:PeerHandler,c:grpc.ServerCall,t:NormalIbdTaskIdentity)->Result<(),NormalIbdTaskError>{
+    if !normal_ibd_task_matches(o,h,c,t){return .Err(.WrongTask)}
+    .Err(.MissingPhysicalOwner)
+}
+priv fn normal_ibd_task_complete(o:NormalIbdTaskOwner,h:PeerHandler,c:grpc.ServerCall,t:NormalIbdTaskIdentity)->Result<(),NormalIbdTaskError>{
+    if !normal_ibd_task_matches(o,h,c,t){return .Err(.WrongTask)}
+    .Err(.MissingValidatedCompletion)
+}
+priv fn normal_ibd_outbound_task_revalidate(o:NormalIbdTaskOwner,p:NormalOutboundPeer,t:NormalIbdTaskIdentity)->Result<(),NormalIbdTaskError> needs {std.sys.Clock}{
+    if !normal_ibd_outbound_task_matches(o,p,t){return .Err(.WrongTask)}
+    .Err(.MissingPhysicalOwner)
+}
+priv fn normal_ibd_outbound_task_complete(o:NormalIbdTaskOwner,p:NormalOutboundPeer,t:NormalIbdTaskIdentity)->Result<(),NormalIbdTaskError> needs {std.sys.Clock}{
+    if !normal_ibd_outbound_task_matches(o,p,t){return .Err(.WrongTask)}
+    .Err(.MissingValidatedCompletion)
+}
+priv fn normal_ibd_owner_release(mut o:NormalIbdTaskOwner,t:NormalIbdTaskIdentity)->bool{
+    if o.job is .Some(j){
+        if !normal_ibd_peer_matches(j.peer,t.peer)||j.relay_route!=t.relay_route||
+            j.expected_id!=t.relay_id||j.block.header.hash!=t.relay_id{return false}
+    }
+    if !normal_ibd_slot_release(mut o.slot,t){return false}
+    o.job=.None;true
+}
+priv fn normal_ibd_task_cancel(mut o:NormalIbdTaskOwner,mut h:PeerHandler,c:grpc.ServerCall,t:NormalIbdTaskIdentity)->bool{
+    // Actual semantic proof owner absent; never release an armed window.
+    if h.proof_receive.is_some()||!normal_ibd_task_matches(o,h,c,t){return false}
+    if !normal_ibd_owner_release(mut o,t){return false}
+    h.ibd_task=.None;h.ibd_hub_unfinished=false;true
+}
+// A negative-only diagnostic sampled from the real outer owner before
+// each existing inbound poll. Never used to grant acquisition or validation.
+// It preserves fail-closed half-close if local marker is inconsistent.
+priv fn normal_ibd_sample_unfinished(o:NormalIbdTaskOwner,mut h:PeerHandler){
+    h.ibd_hub_unfinished=false
+    let .Some(p)=normal_ibd_peer_key(h.incarnation) else{return}
+    if o.slot.active is .Some(t){
+        if normal_ibd_peer_matches(p,t.peer){h.ibd_hub_unfinished=true}
+    }
+    if o.job is .Some(j){
+        if normal_ibd_peer_matches(p,j.peer){h.ibd_hub_unfinished=true}
+    }
+}
+// Actual owning handler retires its exact local marker before old peer
+// retirement. Outer event loop drains this one-way handoff after callback.
+// A copied marker is never an acquire or validated-completion capability.
+priv fn normal_ibd_retire_incarnation(mut h:PeerHandler){
+    let .Some(p)=normal_ibd_peer_key(h.incarnation) else{return}
+    let .Some(t)=h.ibd_task else{return}
+    if !normal_ibd_peer_matches(t.peer,p)||h.ibd_retired.is_some(){return}
+    h.ibd_retired=.Some(t.clone())
+    h.ibd_task=.None
+}
+priv fn normal_ibd_drain_retirement(mut o:NormalIbdTaskOwner,mut h:PeerHandler){
+    let pending:Option<NormalIbdTaskIdentity>=std.mem.replace(mut h.ibd_retired,Option.None)
+    let .Some(t)=move pending else{return}
+    if normal_ibd_owner_release(mut o,t){h.ibd_hub_unfinished=false;return}
+    // A coherent newer serial for this peer is not the retired task.
+    if o.slot.active is .Some(a){
+        if normal_ibd_peer_matches(a.peer,t.peer)&&a.serial>t.serial&&normal_ibd_slot_matches(o.slot,a)&&
+            (o.job.is_none()||normal_ibd_owner_matches(o,a.peer,a)){
+            h.ibd_hub_unfinished=false;return
+        }
+    }
+    // Preserve an unresolved same-peer slot/job without clearing any
+    // outer state. Obsolete or foreign markers never release a newer slot.
+    let unresolved=false
+    if o.slot.active is .Some(a){if normal_ibd_peer_matches(a.peer,t.peer){unresolved=true}}
+    if o.job is .Some(j){if normal_ibd_peer_matches(j.peer,t.peer){unresolved=true}}
+    if unresolved{h.ibd_retired=.Some(move t);h.ibd_hub_unfinished=true;return}
+    h.ibd_hub_unfinished=false
+}
+// Explicit owning shutdown drains before the existing consuming close,
+// which does not return its ServerHandler. No new socket/transport path.
+priv fn normal_ibd_close_inbound(mut o:NormalIbdTaskOwner,move c:grpc.ServerConnection<PeerHandler>)
+    needs {std.sys.Net,std.sys.Poll,std.sys.Clock}{
+    c.dual_update<PeerHandler>(|mut h:PeerHandler| {normal_ibd_retire_incarnation(mut h);normal_ibd_drain_retirement(mut o,mut h)})
+    c.close()
+}
+// Snapshot the matching exact current task serial before the actual owned
+// outbound call is consumed; retirement cannot release another peer or a
+// later serial. No I/O runs under a new lock. Existing Channel owner does I/O.
+priv fn normal_ibd_outbound_retire_marker(o:NormalIbdTaskOwner,p:NormalOutboundPeer)->Option<NormalIbdTaskIdentity>{
+    let .Some(key)=normal_ibd_outbound_retirement_key(p) else{return .None}
+    let .Some(t)=o.slot.active else{return .None}
+    if !normal_ibd_peer_matches(t.peer,key)||!normal_ibd_slot_matches(o.slot,t){return .None}
+    .Some(t.clone())
+}
+// Prospective owner-facing wrappers. No caller or live relay producer yet,
+// no duplicate Channel logic, no current authority.
+priv fn normal_ibd_outbound_next(mut o:NormalIbdTaskOwner,move p:NormalOutboundPeer)->Result<(NormalOutboundPeer,NormalOutboundEvent),NormalOutboundError>
+    needs {std.sys.Net,std.sys.Poll,std.sys.Clock}{
+    let marker=normal_ibd_outbound_retire_marker(o,p)
+    let event=normal_outbound_next(move p)
+    match move event{
+        .Ok(x)=>.Ok(move x),
+        .Err(e)=>{if marker is .Some(t){let _=normal_ibd_owner_release(mut o,t)};.Err(e)}
+    }
+}
+priv fn normal_ibd_outbound_close(mut o:NormalIbdTaskOwner,move p:NormalOutboundPeer)
+    needs {std.sys.Net,std.sys.Poll,std.sys.Clock}{
+    let marker=normal_ibd_outbound_retire_marker(o,p)
+    normal_outbound_close(move p)
+    if marker is .Some(t){let _=normal_ibd_owner_release(mut o,t)}
+}
+// Retained local scheduling or framing is unfinished, even if descriptor
+// and job disagree. Capture this before the owning half-close retires them.
+// Future real #254 session/Done geometry also needs owned disposal; neither
+// exists in this packet, so we cannot report semantic proof retirement.
+priv fn normal_ibd_owner_unfinished(o:NormalIbdTaskOwner)->bool {
+    o.slot.active.is_some()||o.job.is_some()
+}
+priv fn normal_ibd_unfinished(h:PeerHandler)->bool {
+    h.proof_receive.is_some()||h.ibd_task.is_some()||h.ibd_retired.is_some()||h.ibd_hub_unfinished
+}

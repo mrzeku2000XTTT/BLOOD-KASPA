@@ -1,0 +1,223 @@
+// TN10 normal outbound transport: new initial bounded call owner only.
+// No command, launch/connection policy, consensus task, or public caller.
+// No archived identity, witness route, or inbound ServerCall reuse.
+namespace kaspa.dual_node
+priv const NORMAL_OUTBOUND_CAP:u64=512
+priv const NORMAL_OUTBOUND_STEPS:u64=16
+priv const NORMAL_OUTBOUND_PENDING:u64=12
+priv const NORMAL_OUTBOUND_CALL_MS:u64=12000
+
+@derive(Copy)
+priv enum NormalOutboundError{Endpoint,Identity,PeerGate,Protocol,Bounds,Transport,Retired}
+
+priv struct NormalOutboundVersionExchange{
+ priv remote:Option<kaspa.peerhandshake.VersionInfo>=.None,
+ priv negotiated:u32=0,
+ priv ack:bool=false
+}
+priv fn normal_outbound_version_step(mut s:NormalOutboundVersionExchange,move m:kaspa.peerhandshake.HandshakeMessage,
+ local:[u8],ip:[u8],existing:Vec<kaspa.peerhandshake.PeerKey>)->Result<bool,NormalOutboundError>{
+ match move m{
+  .Version(v)=>{
+   if s.remote.is_some(){return .Err(.Protocol)}
+   let .Accepted(p)=kaspa.peerhandshake.gate(v,local,ip,existing) else{return .Err(.PeerGate)}
+   s.remote=.Some(move v);s.negotiated=p
+   // Caller sends Verack on this exact channel only after this gate.
+   .Ok(true)
+  },
+  .Verack=>{if s.ack{return .Err(.Protocol)};s.ack=true;.Ok(false)},
+  .Ready=>.Err(.Protocol)
+ }
+}
+priv fn normal_outbound_version_complete(s:NormalOutboundVersionExchange)->bool{
+ s.remote.is_some()&&s.ack&&(s.negotiated==10||s.negotiated==11)
+}
+
+priv fn normal_outbound_bytes(b:[u8])->Vec<u8>{let out:Vec<u8>=[];for x in b{out.push(x)};move out}
+priv struct NormalOutboundEndpoint{priv host:str,priv ip:Vec<u8>,priv port:u16}
+priv fn normal_outbound_endpoint(host:str,port:u16)->Option<NormalOutboundEndpoint>{
+ // Exact origin literal; existing underlying dialer supports IPv4 only.
+ // No DNS, advertised-address substitution, loopback/private allowance,
+ // arbitrary service URI, or fallback endpoint.
+ if port==0||http.is_private(host){return .None}
+ let .Some(http.Ip.V4{addr})=http.parse_ip(host) else{return .None}
+ .Some(NormalOutboundEndpoint{host:host.clone(),port:port,
+  ip:[(addr>>24).to_u8(),((addr>>16)&255).to_u8(),((addr>>8)&255).to_u8(),(addr&255).to_u8()]})
+}
+priv struct NormalOutboundBinding{
+ priv ip:Vec<u8>,priv port:u16,priv local:Vec<u8>,priv peer:Vec<u8>,
+ priv epoch:Vec<u8>,priv stream:u32,priv protocol:u32,priv connected_at:u64
+}
+priv fn normal_outbound_copy_binding(b:NormalOutboundBinding)->NormalOutboundBinding{
+ NormalOutboundBinding{ip:b.ip.clone(),port:b.port,local:b.local.clone(),peer:b.peer.clone(),
+  epoch:b.epoch.clone(),stream:b.stream,protocol:b.protocol,connected_at:b.connected_at}
+}
+priv fn normal_outbound_same(a:NormalOutboundBinding,b:NormalOutboundBinding)->bool{
+ a.ip==b.ip&&a.port==b.port&&a.local==b.local&&a.peer==b.peer&&a.epoch==b.epoch&&
+ a.stream==b.stream&&a.protocol==b.protocol&&a.connected_at==b.connected_at
+}
+// This is correlation with one actual cleartext channel, NOT a cryptographic
+// peer identity or a consensus/task/lease permit.
+priv struct NormalOutboundPeer{
+ priv ch:grpc.Channel,priv tx:grpc.CallSender,priv rx:grpc.CallReceiver,
+ priv binding:NormalOutboundBinding,priv remote:kaspa.peerhandshake.VersionInfo,
+ priv pending:Vec<Vec<u8>>,priv pending_at:u64=0
+}
+priv struct NormalOutboundHandshake{priv remote:kaspa.peerhandshake.VersionInfo,priv protocol:u32,priv pending:Vec<Vec<u8>>}
+priv fn normal_outbound_keepalive(pong:bool,nonce:u64)->Vec<u8>{
+ kaspa.p2pcodec.encode_keepalive(kaspa.p2pcodec.Keepalive{pong:pong,nonce:nonce})
+}
+priv fn normal_outbound_read(mut c:grpc.Channel,rx:grpc.CallReceiver)->Vec<u8>
+ needs {std.sys.Net,std.sys.Poll,std.sys.Clock} fails {grpc.Status}{
+ let .Some(b)=grpc.Channel.recv(mut c,rx)? else{fail grpc.Status.unavailable("normal peer ended")}
+ if b.len()>NORMAL_OUTBOUND_CAP{fail grpc.Status.resource_exhausted("normal intake bound")}
+ move b
+}
+priv fn normal_outbound_handshake(mut c:grpc.Channel,tx:grpc.CallSender,rx:grpc.CallReceiver,
+ local:[u8],endpoint:NormalOutboundEndpoint,existing:Vec<kaspa.peerhandshake.PeerKey>,nonce:u64)
+ ->Result<NormalOutboundHandshake,NormalOutboundError>
+ needs {std.sys.Net,std.sys.Poll,std.sys.Clock} fails {grpc.Status}{
+ let wall=std.sys.Clock.wall().ns/1000000
+ let .Some(v)=kaspa.peerhandshake.encode_version(kaspa.peerhandshake.VersionInfo{
+  protocol_version:11,services:0,timestamp_bits:std.i64.cast_unsigned(wall),address:.None,
+  peer_id:normal_outbound_bytes(local),user_agent:bytes("/BloodKaspa:0.0.22/"),
+  disable_relay_tx:true,subnetwork_id:.None,network:kaspa.peerhandshake.tn10_name()}) else{return .Err(.Identity)}
+ grpc.Channel.send(mut c,tx,v)?
+ let x=NormalOutboundVersionExchange{}
+ for _ in 0..2{
+  let .Some(m)=kaspa.peerhandshake.decode_message(normal_outbound_read(mut c,rx)?) else{return .Err(.Protocol)}
+  match normal_outbound_version_step(mut x,move m,local,endpoint.ip,existing){
+   .Ok(true)=>{grpc.Channel.send(mut c,tx,kaspa.peerhandshake.encode_verack())?},
+   .Ok(false)=>(),
+   .Err(e)=>return .Err(e)
+  }
+ }
+ if !normal_outbound_version_complete(x){return .Err(.Protocol)}
+ // Original v2.3.0 sends Ready BEFORE waiting for remote Ready.
+ grpc.Channel.send(mut c,tx,kaspa.peerhandshake.encode_ready())?
+ if !(kaspa.peerhandshake.decode_message(normal_outbound_read(mut c,rx)?) is .Some(.Ready)){return .Err(.Protocol)}
+ grpc.Channel.send(mut c,tx,normal_outbound_keepalive(false,nonce))?
+ let pending:Vec<Vec<u8>>=[]
+ // Valid routed messages may race the first Pong; preserve their exact
+ // bytes in a bounded queue rather than silently discarding or executing.
+ for _ in 0..NORMAL_OUTBOUND_STEPS{
+  let wire=normal_outbound_read(mut c,rx)?
+  let .Some(en)=kaspa.peerstream.decode_envelope(wire,NORMAL_OUTBOUND_CAP) else{return .Err(.Protocol)}
+  let .Some(kind)=kaspa.peerstream.classify(move en) else{return .Err(.Protocol)}
+  match kind{
+   .Keepalive(k)=>{
+    if k.pong{
+     if k.nonce!=nonce||!grpc.Channel.normal_owned_call_live(c,tx,rx){return .Err(.Protocol)}
+     let negotiated=x.negotiated
+     let .Some(rv)=move x.remote else{return .Err(.Protocol)}
+     return .Ok(NormalOutboundHandshake{remote:move rv,protocol:negotiated,pending:move pending})
+    }
+    grpc.Channel.send(mut c,tx,normal_outbound_keepalive(true,k.nonce))?
+   },
+   .Routed{..}=>{if pending.len()>=NORMAL_OUTBOUND_PENDING{return .Err(.Bounds)};pending.push(move wire)},
+   _=>return .Err(.Protocol)
+  }
+ }
+ .Err(.Bounds)
+}
+
+// Uncalled future native owner seam. Caller must provide the real stable
+// local node identity and live hub roster under the node's own policy.
+// Explicit literal resolver means the successful socket destination is
+// the checked endpoint; generic H2/Channel code and its private-IP denial
+// remain untouched. No command or active caller is added by this packet.
+priv fn normal_outbound_open(host:str,port:u16,local:[u8],existing:Vec<kaspa.peerhandshake.PeerKey>)
+ ->Result<NormalOutboundPeer,NormalOutboundError>
+ needs {std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Random}{
+ let .Some(ep)=normal_outbound_endpoint(host,port) else{return .Err(.Endpoint)}
+ if local.len()!=16||local==Vec.filled(16,0u8){return .Err(.Identity)}
+ let entropy:Vec<u8>=try{std.sys.Random.bytes(24)?}catch{_=>{return .Err(.Transport)}}
+ if entropy.len()!=24{return .Err(.Transport)}
+ let epoch:Vec<u8>=[];for i in 0..16{epoch.push(entropy[i])}
+ if epoch==Vec.filled(16,0u8){return .Err(.Transport)}
+ let nonce:u64=0;for i in 16..24{nonce=(nonce<<8)|entropy[i].to_u64()}
+ let c:grpc.Channel=try{
+  let cfg=grpc.ChannelConfig.cleartext(ep.host,ep.port)?
+   .with_connect_timeout_ms(2000).with_default_timeout_ms(NORMAL_OUTBOUND_CALL_MS)
+   .with_envelope_limits(grpc.EnvelopeLimits{max_recv_message_bytes:NORMAL_OUTBOUND_CAP,max_send_message_bytes:NORMAL_OUTBOUND_CAP})
+   .with_queue_limits(NORMAL_OUTBOUND_STEPS,NORMAL_OUTBOUND_STEPS*NORMAL_OUTBOUND_CAP)
+  provide {http.LiteralLookup}{grpc.Channel.open(move cfg)?}
+ }catch{_=>{return .Err(.Transport)}}
+ let connected=std.sys.Clock.now()
+ let pair=try{grpc.Channel.bidi_stream(mut c,PEER_PATH,grpc.CallOptions.default().with_timeout_ms(NORMAL_OUTBOUND_CALL_MS))?}
+ catch{_=>{grpc.Channel.close(move c);return .Err(.Transport)}}
+ let tx=pair.0;let rx=pair.1;let sid=grpc.CallSender.stream_id(tx)
+ if sid==0||sid&1==0||sid!=grpc.CallReceiver.stream_id(rx){
+  grpc.Channel.release(mut c,rx);grpc.Channel.close(move c);return .Err(.Protocol)
+ }
+ let handshake=try{normal_outbound_handshake(mut c,tx,rx,local,ep,existing,nonce)?}
+ catch{_=>{.Err(.Transport)}}
+ match move handshake{
+  .Err(e)=>{grpc.Channel.release(mut c,rx);grpc.Channel.close(move c);.Err(e)},
+  .Ok(h)=>{
+   let binding=NormalOutboundBinding{ip:ep.ip.clone(),port:ep.port,local:normal_outbound_bytes(local),
+    peer:h.remote.peer_id.clone(),epoch:move epoch,stream:sid,protocol:h.protocol,connected_at:connected}
+   .Ok(NormalOutboundPeer{ch:move c,tx:tx,rx:rx,binding:move binding,remote:move h.remote,pending:move h.pending})
+  }
+ }
+}
+
+// Actual InvRelayBlockMessage is field14 with one nested Hash. Reuse the
+// existing canonical field10 single-hash-list payload parser, then require
+// exactly one element (the original inv schema), and no route IDs.
+priv fn normal_outbound_inv_id(e:kaspa.peerstream.Envelope)->Option<Vec<u8>>{
+ if e.payload_field!=14||e.request_id!=0||e.response_id!=0{return .None}
+ let .Some(payload)=kaspa.peersync.decode_payload(10,e.payload) else{return .None}
+ let .RequestRelayBlocks(ids)=move payload else{return .None}
+ if ids.len()!=1{return .None};.Some(ids[0].clone())
+}
+priv struct NormalOutboundInv{priv binding:NormalOutboundBinding,priv requested_id:Vec<u8>,priv wire:Vec<u8>}
+priv struct NormalOutboundRouted{priv binding:NormalOutboundBinding,priv envelope:kaspa.peerstream.Envelope,priv wire:Vec<u8>}
+priv enum NormalOutboundEvent{PingAnswered,RelayInv(NormalOutboundInv),Routed(NormalOutboundRouted)}
+priv fn normal_outbound_inv_same(p:NormalOutboundPeer,i:NormalOutboundInv)->bool needs {std.sys.Clock}{
+ if !normal_outbound_same(p.binding,i.binding)||!grpc.Channel.normal_owned_call_live(p.ch,p.tx,p.rx){return false}
+ let .Some(e)=kaspa.peerstream.decode_envelope(i.wire,NORMAL_OUTBOUND_CAP) else{return false}
+ normal_outbound_inv_id(e)==.Some(i.requested_id.clone())
+}
+priv fn normal_outbound_one(mut p:NormalOutboundPeer)->Result<NormalOutboundEvent,NormalOutboundError>
+ needs {std.sys.Net,std.sys.Poll,std.sys.Clock} fails {grpc.Status}{
+ if !grpc.Channel.normal_owned_call_live(p.ch,p.tx,p.rx){return .Err(.Retired)}
+ let wire:Vec<u8>=if p.pending_at<p.pending.len(){
+  let b=p.pending[p.pending_at].clone();p.pending_at+=1
+  if p.pending_at==p.pending.len(){p.pending=[];p.pending_at=0};move b
+ }else{normal_outbound_read(mut p.ch,p.rx)?}
+ if !grpc.Channel.normal_owned_call_live(p.ch,p.tx,p.rx){return .Err(.Retired)}
+ let .Some(en)=kaspa.peerstream.decode_envelope(wire,NORMAL_OUTBOUND_CAP) else{return .Err(.Protocol)}
+ let .Some(kind)=kaspa.peerstream.classify(move en) else{return .Err(.Protocol)}
+ match move kind{
+  .Keepalive(k)=>{
+   if k.pong{return .Err(.Protocol)}
+   grpc.Channel.send(mut p.ch,p.tx,normal_outbound_keepalive(true,k.nonce))?
+   .Ok(.PingAnswered)
+  },
+  .Routed{route:_,envelope:e}=>{
+   let b=normal_outbound_copy_binding(p.binding)
+   if e.payload_field==14{
+    let .Some(id)=normal_outbound_inv_id(e) else{return .Err(.Protocol)}
+    // Evidence of announcement only. No body request, task or consensus
+    // claim. Real shared scheduler must reserve exact block/route/owner.
+    .Ok(.RelayInv(NormalOutboundInv{binding:move b,requested_id:move id,wire:move wire}))
+   }else{.Ok(.Routed(NormalOutboundRouted{binding:move b,envelope:move e,wire:move wire}))}
+  },
+  _=>.Err(.Protocol)
+ }
+}
+priv fn normal_outbound_close(move p:NormalOutboundPeer) needs {std.sys.Net,std.sys.Poll,std.sys.Clock}{
+ let NormalOutboundPeer{ch,rx,..}=move p
+ grpc.Channel.release(mut ch,rx);grpc.Channel.close(move ch)
+}
+// Transfer a single event only with the same still-owned channel. A failed
+// or ended call is consumed/closed; no stale peer can authorize a new task.
+priv fn normal_outbound_next(move p:NormalOutboundPeer)->Result<(NormalOutboundPeer,NormalOutboundEvent),NormalOutboundError>
+ needs {std.sys.Net,std.sys.Poll,std.sys.Clock}{
+ let event=try{normal_outbound_one(mut p)?}catch{_=>{.Err(.Transport)}}
+ match move event{
+  .Ok(e)=>.Ok((move p,move e)),
+  .Err(e)=>{normal_outbound_close(move p);.Err(e)}
+ }
+}

@@ -1,0 +1,81 @@
+// SOURCE ONLY. Test the explicit one-record mode on disposable fixture files.
+// Test request hashes come from existing source74 generated sink response.
+namespace kaspa.archive_fixture_rpc
+priv fn held_test_block_request(hash_ascii:[u8],full:bool)->Vec<u8>{
+ let raw:Vec<u8>=[138,64,if full{68u8}else{66u8},10,64]
+ for b in hash_ascii{raw.push(b)}
+ if full{raw.push(24);raw.push(1)}
+ notify_native_record(raw)
+}
+priv fn held_test_stats_exact(o:kaspa.archiveindex.OriginalTipStatsOwner,row:u64)->bool needs {std.sys.Fs}{
+ for k in 0..12{
+  let .Some(c)=tip_stats_front_expected(row,k) else{return false}
+  let input=notify_native_record(c.request)
+  let .Message(out)=kaspa.rpc_parity.dispatch_original_held_rpc_record(o,input) else{return false}
+  let .Message(old)=kaspa.rpc_parity.dispatch_original_tip_stats_record(o,input) else{return false}
+  if out!=notify_native_record(c.response)||old!=out||!kaspa.archiveindex.original_tip_stats_owner_active(o){return false}
+ }
+ true
+}
+test "native explicit local held sink or block records preserve old mode and reject physical rotation"{
+ provide{std.sys.Host}{
+  let dir=std.test.TempDir.new()?
+  defer std.test.TempDir.close_quiet(move dir)
+  let cat=dir.join("qualified.idx")?;let cp=dir.join("active.cp")?;let wal=dir.join("active.wal")?
+  let replacement=dir.join("replacement.idx")?
+  let .Ok(s)=kaspa.archiveindex.notify_test_fixture(cat,cp,wal) else{assert false;return}
+  let e=kaspa.archiveindex.read_identity(s)
+  let route:kaspa.rpc_parity.ScopeRoute=.Archive(e.pin.clone())
+  let .Ok(o)=kaspa.archiveindex.open_original_tip_stats_owner(cat,cp,wal,e.pin) else{assert false;return}
+  let cat0=std.sys.Fs.read(cat)?;let cp0=std.sys.Fs.read(cp)?;let wal0=std.sys.Fs.read(wal)?
+  assert held_test_stats_exact(o,220)
+  let .Some(c)=tip_stats_front_expected(220,0) else{assert false;return}
+  assert c.response.len()==69&&c.response[3]==10&&c.response[4]==64
+  let header=held_test_block_request(c.response[5..69],false)
+  let full=held_test_block_request(c.response[5..69],true)
+  let absent=held_test_block_request(Vec.filled(64,102u8),true)
+  for req in [header.clone(),full.clone(),absent.clone()]{
+   let .Message(old)=kaspa.rpc_parity.dispatch_archive_record_batch(route,s.clone(),cat,cp,wal,req) else{assert false;return}
+   let .Message(out)=kaspa.rpc_parity.dispatch_original_held_rpc_record(o,req) else{assert false;return}
+   assert out==old
+   assert kaspa.rpc_parity.dispatch_original_tip_stats_record(o,req) is .Unsupported
+  }
+  let stats=notify_native_record(c.request)
+  let compound=stats.clone();for b in full{compound.push(b)}
+  assert kaspa.rpc_parity.dispatch_original_held_rpc_record(o,compound) is .Malformed
+  let trail=header.clone();trail.push(0)
+  assert kaspa.rpc_parity.dispatch_original_held_rpc_record(o,trail) is .Malformed
+  let compressed=header.clone();compressed[0]=1
+  assert kaspa.rpc_parity.dispatch_original_held_rpc_record(o,compressed) is .Malformed
+  assert kaspa.rpc_parity.dispatch_original_held_rpc_record(o,header[0..header.len()-1]) is .Malformed
+  assert kaspa.rpc_parity.dispatch_original_held_rpc_record(o,[]) is .Malformed
+  assert kaspa.rpc_parity.dispatch_original_held_rpc_record(o,Vec.filled(65617,0u8)) is .Malformed
+  assert kaspa.rpc_parity.dispatch_original_held_rpc_record(o,notify_native_record([138,64,0])) is .Malformed
+  assert kaspa.rpc_parity.dispatch_original_held_rpc_record(o,notify_native_record([186,64,0])) is .Unsupported
+  assert kaspa.rpc_parity.dispatch_original_held_rpc_record(o,notify_native_record([202,64,2,8,1])) is .Malformed
+  assert std.sys.Fs.read(cat)?==cat0&&std.sys.Fs.read(cp)?==cp0&&std.sys.Fs.read(wal)?==wal0
+  // Physical same-byte replacement invalidates old prepared message.
+  let .Message(prepared)=kaspa.rpc_parity.dispatch_original_held_rpc_record(o,header) else{assert false;return}
+  std.sys.Fs.write(replacement,cat0.clone())?
+  let old=std.sys.Fs.lstat(cat)?;let new=std.sys.Fs.lstat(replacement)?
+  assert old.file_id().is_some()&&new.file_id().is_some()&&old.file_id()!=new.file_id()
+  std.sys.Fs.rename(replacement,cat)?
+  assert !kaspa.archiveindex.original_tip_stats_owner_active(o)
+  for req in [header.clone(),absent.clone(),stats.clone()]{
+   assert kaspa.rpc_parity.dispatch_original_held_rpc_record(o,req) is .Unsupported
+  }
+  let .Ok(fresh)=kaspa.archiveindex.open_original_tip_stats_owner(cat,cp,wal,e.pin) else{assert false;return}
+  let .Message(reopened)=kaspa.rpc_parity.dispatch_original_held_rpc_record(fresh,header) else{assert false;return}
+  assert prepared==reopened&&held_test_stats_exact(fresh,220)
+  assert std.sys.Fs.read(cat)?==cat0&&std.sys.Fs.read(cp)?==cp0&&std.sys.Fs.read(wal)?==wal0
+  assert kaspa.archiveindex.notify_test_unpaired_commit(cat,cp,wal,s,222) is .Ok(_)
+  let .Ok(next)=kaspa.archiveindex.notify_test_reopen(cat,cp,wal,s) else{assert false;return}
+  let after=kaspa.archiveindex.read_identity(next)
+  let cp1=std.sys.Fs.read(cp)?;let wal1=std.sys.Fs.read(wal)?
+  assert !kaspa.archiveindex.original_tip_stats_owner_active(fresh)
+  assert kaspa.rpc_parity.dispatch_original_held_rpc_record(fresh,header) is .Unsupported
+  let .Ok(last)=kaspa.archiveindex.open_original_tip_stats_owner(cat,cp,wal,after.pin) else{assert false;return}
+  assert held_test_stats_exact(last,222)
+  assert std.sys.Fs.read(cat)?==cat0&&std.sys.Fs.read(cp)?==cp1&&std.sys.Fs.read(wal)?==wal1
+ }
+}

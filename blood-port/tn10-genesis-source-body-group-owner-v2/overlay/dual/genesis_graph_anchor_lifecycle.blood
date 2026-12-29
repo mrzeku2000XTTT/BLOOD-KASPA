@@ -1,0 +1,88 @@
+// SOURCE ONLY, UNCOMPILED. A private, local graph-lab lifecycle adapter
+// over the already sealed GraphRunning owner and private Anchor binder.
+// The Anchor is NOT serialized, retained or promoted across generations.
+// No new owner writer, transport/service entry, ordinary IBD or authority.
+namespace kaspa.dual_node
+
+struct LocalGraphRecordMode {priv schema_version:Option<u8>,priv generation:Option<u64>,priv table_pin:Option<Vec<u8>>}
+struct GraphAnchorLifecycle {
+    priv owner:kaspa.tn10_node_startup.GraphRunning,
+    priv wrapper_digest:Vec<u8>,priv graph_digest:Vec<u8>,priv epoch:u64,
+    priv genesis:Vec<u8>,priv checkpoint:Vec<u8>,priv checkpoint_pin:Vec<u8>,priv local_records:LocalGraphRecordMode
+}
+
+// Report is descriptive. Only call this after the source53 private binder
+// has reopened the actual owner, never use report as an independent permit.
+priv fn graph_anchor_lab_report(r:kaspa.tn10_node_startup.GenesisGraphReport)->bool {
+    r.local_graph_lab_only&&!r.original_physical_parity&&!r.current_authority&&!r.current_admission_allowed&&
+    r.genesis_body_known&&!r.origin_status_present&&r.known_local_status_rows==1&&r.graph_rows==2&&
+    r.genesis.len()==32&&r.checkpoint_pin.len()==32&&r.graph_digest.len()==32&&r.graph_lifecycle_digest.len()==32&&
+    r.graph_lifecycle_digest!=r.legacy_marker_digest&&r.selected_tip==r.genesis&&r.selected_work==Vec.filled(24,0u8)
+}
+
+// Only actual same-owner fresh read (or actual returned close snapshot)
+// may supply this descriptive local version comparison. No original
+// physical lease, record-write permit or current network authority.
+priv fn graph_anchor_record_mode(local:Option<kaspa.tn10_node_startup.GenesisRecordStoreReport>,r:kaspa.tn10_node_startup.GenesisGraphReport)->Option<LocalGraphRecordMode>{
+    let .Some(v)=local else{return .Some(LocalGraphRecordMode{schema_version:.None,generation:.None,table_pin:.None})}
+    if v.generation!=1||v.local_table_pin.len()!=32||
+        (v.schema_version!=1&&v.schema_version!=2)||(v.schema_version==1&&(v.stored_rows!=25||v.unavailable_original_selectors!=8))||
+        (v.schema_version==2&&(v.stored_rows!=26||v.unavailable_original_selectors!=7))||
+        v.owner_wrapper_pin!=r.graph_lifecycle_digest||v.graph_pin!=r.graph_digest||v.checkpoint_pin!=r.checkpoint_pin||v.boot_epoch!=r.epoch||
+        v.original_record_parity||v.actual_original_owner||v.current_admission_allowed{return .None}
+    .Some(LocalGraphRecordMode{schema_version:.Some(v.schema_version),generation:.Some(v.generation),table_pin:.Some(v.local_table_pin.clone())})
+}
+priv fn graph_anchor_record_mode_same(a:LocalGraphRecordMode,b:LocalGraphRecordMode)->bool{a.schema_version==b.schema_version&&a.generation==b.generation&&a.table_pin==b.table_pin}
+
+// No caller Paths/report/Anchor. The actual GraphRunning first supplies
+// a freshly validated same-owner Anchor. Retain comparison bytes, NOT
+// the Anchor or an exported graph/proof permission.
+priv fn open_graph_anchor_lifecycle(h:kaspa.tn10_node_startup.GraphRunning,ss:[kaspa.tn10_sync_progress.Source])->Option<GraphAnchorLifecycle> needs {std.sys.Fs}{
+    let .Some(a)=bind_genesis_graph_lifecycle(h,ss) else{return .None}
+    let r=kaspa.tn10_node_startup.genesis_graph_report(kaspa.tn10_node_startup.graph_running_snapshot(h))
+    let .Some(image)=checkpoint_image(a) else{return .None}
+    if !graph_anchor_lab_report(r)||r.clean||r.epoch==0||trusted_hash(a)!=r.genesis||copy_bytes(std.crypto.sha256(image))!=r.checkpoint_pin{return .None}
+    let .Ok(local)=kaspa.tn10_node_startup.inspect_genesis_source_records(h,ss) else{return .None}
+    let .Some(mode)=graph_anchor_record_mode(local,r) else{return .None}
+    .Some(GraphAnchorLifecycle{owner:h.clone(),wrapper_digest:r.graph_lifecycle_digest.clone(),graph_digest:r.graph_digest.clone(),epoch:r.epoch,
+        genesis:r.genesis.clone(),checkpoint:move image,checkpoint_pin:r.checkpoint_pin.clone(),local_records:move mode})
+}
+
+// Old comparison pins are never enough to return an Anchor. Reopen
+// the REAL privately owned graph every time; then compare fresh result.
+// No cached Anchor is available to bypass a stale/clean/wrong owner.
+priv fn reopen_graph_anchor_lifecycle(h:GraphAnchorLifecycle,ss:[kaspa.tn10_sync_progress.Source])->Option<Anchor> needs {std.sys.Fs}{
+    let .Some(a)=bind_genesis_graph_lifecycle(h.owner,ss) else{return .None}
+    let r=kaspa.tn10_node_startup.genesis_graph_report(kaspa.tn10_node_startup.graph_running_snapshot(h.owner))
+    let .Some(image)=checkpoint_image(a) else{return .None}
+    if !graph_anchor_lab_report(r)||r.clean||r.epoch!=h.epoch||r.graph_lifecycle_digest!=h.wrapper_digest||r.graph_digest!=h.graph_digest||
+        r.genesis!=h.genesis||trusted_hash(a)!=h.genesis||image!=h.checkpoint||r.checkpoint_pin!=h.checkpoint_pin||
+        copy_bytes(std.crypto.sha256(image))!=h.checkpoint_pin{return .None}
+    let .Ok(local)=kaspa.tn10_node_startup.inspect_genesis_source_records(h.owner,ss) else{return .None}
+    let .Some(mode)=graph_anchor_record_mode(local,r) else{return .None}
+    if !graph_anchor_record_mode_same(mode,h.local_records){return .None}
+    .Some(move a)
+}
+
+// Explicit local teardown only; use the actual existing GraphRunning
+// owner for the single stable marker write. If fresh binding refuses,
+// there is no shutdown attempt or repair. Under existing serialized
+// private writer contract the owner's shutdown rechecks full raw bytes.
+// Never return the dirty Anchor alongside the clean marker.
+priv fn shutdown_graph_anchor_lifecycle(h:GraphAnchorLifecycle,ss:[kaspa.tn10_sync_progress.Source])->Result<kaspa.tn10_node_startup.GraphSnapshot,kaspa.tn10_node_startup.Error> needs {std.sys.Fs}{
+    if reopen_graph_anchor_lifecycle(h,ss).is_none(){return .Err(.Binding)}
+    let saved=if h.local_records.schema_version==.Some(2u8){kaspa.tn10_node_startup.shutdown_genesis_graph_source_body_records(h.owner,ss)?}
+        else if h.local_records.schema_version==.Some(1u8){kaspa.tn10_node_startup.shutdown_genesis_graph_source_records(h.owner,ss)?}
+        else{kaspa.tn10_node_startup.shutdown_genesis_graph_lab(h.owner,ss)?}
+    let r=kaspa.tn10_node_startup.genesis_graph_report(saved)
+    let v=kaspa.tn10_node_startup.graph_startup_view(saved)
+    let .Some(image)=kaspa.checkpoint.image(kaspa.tn10_node_startup.local_checkpoint(v)) else{return .Err(.CommitUnknown)}
+    // After an owner write any unexpected result is uncertain, not a
+    // refusal promising no mutation. Preserve the owner's actual files.
+    if !graph_anchor_lab_report(r)||!r.clean||r.epoch!=h.epoch||r.graph_lifecycle_digest==h.wrapper_digest||
+        r.graph_digest!=h.graph_digest||r.genesis!=h.genesis||r.checkpoint_pin!=h.checkpoint_pin||
+        image!=h.checkpoint||copy_bytes(std.crypto.sha256(image))!=h.checkpoint_pin{return .Err(.CommitUnknown)}
+    let .Some(mode)=graph_anchor_record_mode(kaspa.tn10_node_startup.genesis_source_record_snapshot(saved),r) else{return .Err(.CommitUnknown)}
+    if !graph_anchor_record_mode_same(mode,h.local_records){return .Err(.CommitUnknown)}
+    .Ok(move saved)
+}

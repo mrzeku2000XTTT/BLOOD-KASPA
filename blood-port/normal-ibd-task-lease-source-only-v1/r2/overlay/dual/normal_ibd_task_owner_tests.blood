@@ -1,0 +1,151 @@
+// Source-only scheduling tests, all UNRUN. The diagnostic identity values
+// below exercise only the private slot policy, never a real relay or owner.
+// No synthetic BlockWitness, physical generation, ProofSession or completion.
+namespace kaspa.dual_node
+priv fn diagnostic_ibd_key(tick:u64,stream:u32,tag:u8)->NormalIbdPeerKey{
+    .Inbound(NormalIbdInboundKey{ordinal:1,tick:tick,stream:stream,identity:Vec.filled(16,tag),protocol:11})
+}
+test "normal IBD scheduling slot refuses serial overflow and invalid relay route"{
+    let p=diagnostic_ibd_key(10,1,11)
+    let s=NormalIbdSlot{high_water:std.u64.MAX-1,active:.None}
+    let id=Vec.filled(32,3u8)
+    assert normal_ibd_slot_claim(mut s,p,id,0) is .Err(.WrongRoute)
+    assert s.high_water==std.u64.MAX-1&&s.active.is_none()
+    assert normal_ibd_slot_claim(mut s,p,Vec.filled(32,0u8),1) is .Err(.MalformedJob)
+    let .Ok(t)=normal_ibd_slot_claim(mut s,p,id,1) else{assert false;return}
+    assert t.serial==std.u64.MAX&&s.high_water==std.u64.MAX
+    assert normal_ibd_slot_release(mut s,t)&&s.active.is_none()
+    assert normal_ibd_slot_claim(mut s,p,id,1) is .Err(.Exhausted)
+    assert s.high_water==std.u64.MAX&&s.active.is_none()
+}
+test "normal IBD diagnostic scheduling identities isolate competing descriptors and stale release"{
+    let p=diagnostic_ibd_key(10,1,11)
+    let q=diagnostic_ibd_key(11,3,12)
+    let s=NormalIbdSlot{high_water:0,active:.None}
+    let id=Vec.filled(32,4u8)
+    let .Ok(t)=normal_ibd_slot_claim(mut s,p,id,9) else{assert false;return}
+    assert t.serial==1&&normal_ibd_slot_matches(s,t)
+    // Explicit corrupt diagnostic counter/identity disagreement, not physical state.
+    let inconsistent=NormalIbdSlot{high_water:2,active:.Some(t.clone())}
+    assert !normal_ibd_slot_matches(inconsistent,t)
+    assert normal_ibd_slot_claim(mut s,q,id,10) is .Err(.Busy)
+    let wrong=t.clone();wrong.peer=q.clone()
+    assert !normal_ibd_slot_release(mut s,wrong)&&normal_ibd_slot_matches(s,t)
+    let wrong_route=t.clone();wrong_route.relay_route=10
+    assert !normal_ibd_slot_release(mut s,wrong_route)&&normal_ibd_slot_matches(s,t)
+    let wrong_hash=t.clone();wrong_hash.relay_id=Vec.filled(32,5u8)
+    assert !normal_ibd_slot_release(mut s,wrong_hash)&&normal_ibd_slot_matches(s,t)
+    assert !normal_ibd_slot_retire(mut s,q)&&normal_ibd_slot_matches(s,t)
+    assert normal_ibd_slot_retire(mut s,p)&&s.active.is_none()&&s.high_water==1
+    assert !normal_ibd_slot_retire(mut s,p)
+    let .Ok(next)=normal_ibd_slot_claim(mut s,p,id,9) else{assert false;return}
+    assert next.serial==2&&s.high_water==2&&!normal_ibd_slot_matches(s,t)
+    assert !normal_ibd_slot_release(mut s,t)&&normal_ibd_slot_matches(s,next)
+    assert normal_ibd_slot_release(mut s,next)&&s.active.is_none()&&s.high_water==2
+}
+test "normal IBD local handshake retains no genuine scheduled job or authority"{
+    let .Some(f)=fixture_normal_active(11) else{assert false;return}
+    let NormalCallbackFixture{handler:h,call:c}=move f
+    let o=normal_ibd_task_owner()
+    assert h.ibd_task.is_none()&&h.ibd_retired.is_none()
+    let .Some(p)=normal_ibd_peer_key(h.incarnation) else{assert false;return}
+    let t=NormalIbdTaskIdentity{peer:p,serial:1,relay_id:Vec.filled(32,4u8),relay_route:9}
+    assert !normal_ibd_task_matches(o,h,c,t)
+    assert normal_ibd_task_revalidate(o,h,c,t) is .Err(.WrongTask)
+    assert normal_ibd_task_complete(o,h,c,t) is .Err(.WrongTask)
+    assert !normal_ibd_task_cancel(mut o,mut h,c,t)
+    h.cancel(mut c,.ConnectionClosed)
+    normal_ibd_drain_retirement(mut o,mut h)
+    assert h.incarnation.retired&&h.proof_receive.is_none()
+    assert o.job.is_none()&&o.slot.active.is_none()&&o.slot.high_water==0
+}
+test "normal IBD empty owner preserves old half-close and scoped retirement"{
+    let .Some(f)=fixture_normal_active(11) else{assert false;return}
+    let NormalCallbackFixture{handler:h,call:c}=move f
+    let o=normal_ibd_task_owner()
+    normal_ibd_sample_unfinished(o,mut h)
+    assert !normal_ibd_unfinished(h)
+    assert fixture_normal_end(mut h,mut c).is_ok()
+    normal_ibd_drain_retirement(mut o,mut h)
+    assert h.incarnation.retired&&h.proof_receive.is_none()&&h.roster.closures==1
+    h.cancel(mut c,.ConnectionClosed)
+    normal_ibd_drain_retirement(mut o,mut h)
+    assert h.roster.closures==1&&o.slot.active.is_none()&&o.job.is_none()&&o.slot.high_water==0
+}
+test "normal IBD diagnostic incomplete descriptor refuses owning half-close"{
+    let .Some(f)=fixture_normal_active(11) else{assert false;return}
+    let NormalCallbackFixture{handler:h,call:c}=move f
+    let .Some(p)=normal_ibd_peer_key(h.incarnation) else{assert false;return}
+    let o=normal_ibd_task_owner()
+    // Diagnostic descriptor ONLY, no genuine relay job or proof session.
+    let .Ok(t)=normal_ibd_slot_claim(mut o.slot,p,Vec.filled(32,4u8),9) else{assert false;return}
+    h.ibd_task=.Some(t.clone())
+    normal_ibd_sample_unfinished(o,mut h)
+    assert normal_ibd_owner_unfinished(o)&&normal_ibd_unfinished(h)
+    assert fixture_normal_end(mut h,mut c)==grpc.Status.failed_precondition("unfinished IBD task or proof receive")
+    assert h.incarnation.retired&&h.roster.closures==1&&h.proof_receive.is_none()
+    assert h.ibd_task.is_none()&&h.ibd_retired.is_some()&&normal_ibd_slot_matches(o.slot,t)
+    normal_ibd_drain_retirement(mut o,mut h)
+    assert h.ibd_retired.is_none()&&o.slot.active.is_none()&&o.job.is_none()&&o.slot.high_water==t.serial
+    normal_ibd_drain_retirement(mut o,mut h)
+    assert o.slot.high_water==t.serial
+}
+priv fn diagnostic_ibd_outbound()->NormalOutboundBinding{
+    NormalOutboundBinding{ip:[192u8,0,2,1],port:16111,local:Vec.filled(16,7u8),peer:Vec.filled(16,11u8),
+        epoch:Vec.filled(16,5u8),stream:1,protocol:11,connected_at:10}
+}
+test "normal IBD shared scheduler rejects cross-kind competing diagnostic descriptors"{
+    // One actual scheduling metadata holder in this diagnostic test, no
+    // Channel, ServerCall, full job, physical generation or positive acquire.
+    let p=diagnostic_ibd_key(10,1,11)
+    let b=diagnostic_ibd_outbound()
+    let q:NormalIbdPeerKey=.Outbound(b.clone())
+    assert !normal_ibd_peer_matches(p,q)
+    let o=normal_ibd_task_owner()
+    let id=Vec.filled(32,4u8)
+    let .Ok(first)=normal_ibd_slot_claim(mut o.slot,p,id,9) else{assert false;return}
+    assert normal_ibd_slot_claim(mut o.slot,q,id,9) is .Err(.Busy)
+    assert o.job.is_none()&&normal_ibd_slot_matches(o.slot,first)&&o.slot.high_water==1
+    let foreign=first.clone();foreign.peer=q.clone()
+    assert !normal_ibd_owner_release(mut o,foreign)&&normal_ibd_slot_matches(o.slot,first)
+    assert normal_ibd_owner_release(mut o,first)
+    let .Ok(next)=normal_ibd_slot_claim(mut o.slot,q,id,9) else{assert false;return}
+    assert next.serial==2&&!normal_ibd_owner_release(mut o,first)
+    let changed=b.clone();changed.epoch=Vec.filled(16,6u8)
+    let stale=next.clone();stale.peer=.Outbound(changed)
+    assert !normal_ibd_owner_release(mut o,stale)&&normal_ibd_slot_matches(o.slot,next)
+    let changed=b.clone();changed.ip=[192u8,0,2,2]
+    assert !normal_ibd_peer_matches(q,.Outbound(changed))
+    let changed=b.clone();changed.port=16112
+    assert !normal_ibd_peer_matches(q,.Outbound(changed))
+    let changed=b.clone();changed.local=Vec.filled(16,8u8)
+    assert !normal_ibd_peer_matches(q,.Outbound(changed))
+    let changed=b.clone();changed.peer=Vec.filled(16,12u8)
+    assert !normal_ibd_peer_matches(q,.Outbound(changed))
+    let changed=b.clone();changed.stream=3
+    assert !normal_ibd_peer_matches(q,.Outbound(changed))
+    let changed=b.clone();changed.protocol=10
+    assert !normal_ibd_peer_matches(q,.Outbound(changed))
+    let changed=b.clone();changed.connected_at=11
+    assert !normal_ibd_peer_matches(q,.Outbound(changed))
+    assert normal_ibd_owner_release(mut o,next)&&o.slot.high_water==2&&o.slot.active.is_none()
+}
+test "normal IBD shared diagnostic hub ignores stale retirement across peer kinds"{
+    let .Some(f)=fixture_normal_active(11) else{assert false;return}
+    let NormalCallbackFixture{handler:h,call:c}=move f
+    let .Some(p)=normal_ibd_peer_key(h.incarnation) else{assert false;return}
+    let o=normal_ibd_task_owner()
+    let id=Vec.filled(32,5u8)
+    let .Ok(first)=normal_ibd_slot_claim(mut o.slot,p,id,9) else{assert false;return}
+    h.ibd_task=.Some(first.clone())
+    normal_ibd_sample_unfinished(o,mut h)
+    h.cancel(mut c,.ConnectionClosed)
+    assert h.ibd_retired.is_some()
+    // Simulate a delayed old diagnostic handoff, not an actual concurrent job.
+    assert normal_ibd_owner_release(mut o,first)
+    let q:NormalIbdPeerKey=.Outbound(diagnostic_ibd_outbound())
+    let .Ok(second)=normal_ibd_slot_claim(mut o.slot,q,id,9) else{assert false;return}
+    normal_ibd_drain_retirement(mut o,mut h)
+    assert h.ibd_retired.is_none()&&normal_ibd_slot_matches(o.slot,second)&&o.slot.high_water==2
+    assert normal_ibd_owner_release(mut o,second)
+}

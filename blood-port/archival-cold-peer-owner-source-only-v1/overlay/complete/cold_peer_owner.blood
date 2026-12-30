@@ -1,0 +1,145 @@
+// Proposed private conditional cold issuer for EXACT already observed
+// Custom450 p206/high320 archive, no new capture, producer, writer or CLI.
+// Caller must already have authorized retained exact packed transcript and
+// independent source inputs. The durable prefixes alone are insufficient.
+namespace kaspa.archive_complete
+
+priv struct ColdSmtReplay{
+ review:kaspa.archive_smt_complete.Review,
+ projection:Vec<u8>
+}
+priv fn cold_peer_paths_ok(paths:LivePaths)->bool{
+ if paths.proof.len()==0||paths.state.len()==0||paths.proof==paths.state||
+    paths.proof.len()>1800||paths.state.len()>1800{return false}
+ for i in 0..paths.proof.len(){if paths.proof.byte(i)==0{return false}}
+ for i in 0..paths.state.len(){if paths.state.byte(i)==0{return false}}
+ true
+}
+// Exact sizes from independently retained public PR119 receipt. No copies
+// or hashes of arbitrary-length inputs before the shape preflight. Existing
+// prepare and open_whole/project_smt still verify independent full SHA pins.
+priv fn cold_peer_input_shape(source:[u8],plan:[u8],local:[u8],headers:[u8],metadata:[u8],packed:[u8])->bool{
+ source.len()==1856474&&plan.len()==5256&&local.len()==750830&&
+ headers.len()==708426&&metadata.len()==78514&&packed.len()==342069
+}
+
+// Replay only the EXACT already recorded direction-tagged KBAWHSM1 bytes.
+// No generated incoming message, transcript reconstruction or producer.
+// For each recorded outbound event the original consumer must have exactly
+// one pending typed request, whose canonical encoding is byte-identical.
+// Existing consumer's receipt/hash/crypto/order/terminal guards remain.
+// Logical ticks are offline order only, never observed transport timing.
+priv fn replay_exact_cold_peer(source:[u8],plan:[u8],local:[u8],headers:[u8],metadata:[u8],packed:[u8])->Result<ColdSmtReplay,Error>{
+ if !cold_peer_input_shape(source,plan,local,headers,metadata,packed)||!live_local_ok(local){return .Err(.Input)}
+ // Original project_smt independently checks full 459-frame packed
+ // SHA41e4..., sizes, exact SMT boundary and projected456 SHA52cc...
+ let .Some(projection)=project_smt(packed) else{return .Err(.Input)}
+ let .Ok(prepared)=kaspa.archive_smt_complete.prepare(source,plan,headers,metadata) else{return .Err(.Binding)}
+ let a=kaspa.archive_smt_complete.start(prepared,0)
+ let state=a.state
+ let pending:Option<kaspa.peerstream.Envelope>=.Some(a.request)
+ let pos:u64=12;let total:u64=0;let sent:u64=0;let received:u64=0
+ for i in 0..459{
+  if pos>packed.len()||packed.len()-pos<5{return .Err(.Input)}
+  let direction=packed[pos]
+  let .Some(n)=read_uint(packed,pos+1,4) else{return .Err(.Input)}
+  pos+=5
+  if direction>1||n==0||n>kaspa.archive_smt_complete.LIMIT||n>packed.len()-pos{return .Err(.Input)}
+  let end=pos+n
+  if n>=kaspa.archive_smt_complete.MAX_TOTAL-total{return .Err(.Input)}
+  total+=n
+  if direction==0{
+   let .Some(q)=pending else{return .Err(.Binding)}
+   let .Some(expected)=kaspa.archive_smt_complete.encode(q) else{return .Err(.Binding)}
+   if expected!=packed[pos..end]{return .Err(.Binding)}
+   pending=.None;sent+=1
+  }else{
+   if pending.is_some(){return .Err(.Binding)}
+   let .Ok(next)=kaspa.archive_smt_complete.consume(mut state,packed[pos..end],i+1) else{return .Err(.Binding)}
+   pending=move next;received+=1
+  }
+  pos=end
+  // Preserve the exact historical order; current Rust IBD has a
+  // different live SMT/UTXO authority order and is NOT implemented here.
+  let phase=kaspa.archive_smt_complete.phase(state)
+  if i<316&&!(phase is .Pruning){return .Err(.Binding)}
+  if i>=316&&i<319&&!(phase is .Smt){return .Err(.Binding)}
+  if i>=319&&i<458&&!(phase is .Ordinary){return .Err(.Binding)}
+  if i==458&&!(phase is .Done){return .Err(.Binding)}
+ }
+ if pos!=packed.len()||total!=339762||sent!=17||received!=442||pending.is_some()||
+    !(kaspa.archive_smt_complete.phase(state) is .Done){return .Err(.Binding)}
+ let .Some(review)=kaspa.archive_smt_complete.review(state) else{return .Err(.Binding)}
+ checked_smt_review(review,source)?
+ .Ok(ColdSmtReplay{review:move review,projection:move projection})
+}
+
+// Pin the precise already published active archive owner generation, not
+// an arbitrary equivalent root, later reappended generation or old report.
+// These are comparisons AFTER real read-backed verification, never mint
+// from a caller's supplied boolean, digest or report.
+priv fn cold_exact_proof(v:kaspa.archive_bundle_durable.View)->bool{
+ let p=kaspa.archive_bundle_durable.report(v)
+ p.pointer_bound&&p.revision==3&&p.phase==3&&p.proof_complete&&p.trusted_complete&&p.utxo_complete&&
+ p.archival_only&&!p.current_admission_allowed&&!p.active_current_state_write_allowed&&p.archived_rows==198&&
+ p.stage_counts==[257u64,57u64,3u64]&&
+ eqhex(p.digest,b"0ed618585c7ea575034347c8fb74154d94bfd8d4958fe08e60f091da399aec1d")
+}
+priv fn cold_exact_state(d:kaspa.archive_shards.IbdStatus)->bool{
+ d.marker.scope==3&&d.marker.revision==1&&d.marker.row==320&&d.canonical_rows==422&&
+ d.archival_only&&!d.current_admission_allowed&&!d.active_current_state_write_allowed&&
+ eqhex(d.digest,b"47d72db892206c7ed9bc18c1543fcd296582a346462f2883b4854ab0a5a0a29c")&&
+ eqhex(d.marker.root,b"7524f943ed2312e2395236e0b86ce33a59ba7b225a71650a554f0e2f6ea693c1")&&
+ eqhex(d.marker.sequence,b"3e49d1335e17301a0e36d3400a1818b18920f9664f0fe11950a0d7381094067d")&&
+ d.verified_disk_root==d.marker.root
+}
+priv fn cold_exact_peer(s:ArchivePeerService)->bool{
+ let q=s.view.report.clone();let c=report(s.complete)
+ q.archival_only&&!q.current_admission&&q.rows==116&&q.point==206&&q.high==320&&q.state_rows==422&&
+ c.verified_archive_only&&!c.current_admission_allowed&&!c.active_current_state_write_allowed&&
+ c.proof_revision==3&&c.whole_events==456&&c.whole_raw_bytes==339510&&c.proof_events==317&&
+ c.ordinary_events==139&&c.ordinary_bodies==115&&c.trusted_bodies==7&&c.exact_snapshot_rows==198&&
+ !c.gd.consensus_status_issued&&(request_current(s.complete) is .Err(.CurrentUnavailable))&&
+ eqhex(c.whole_pin,b"52ccba6f950f16f8afd91b7a57f4d39faf1c4354e1c7f596b2355cf9a3350e3a")&&
+ eqhex(q.identity,b"de3ac3085990084ee893028a8a03fa568cb4cc876ea64dd8ad937c07553d4778")&&
+ eqhex(q.proof_generation,b"0ed618585c7ea575034347c8fb74154d94bfd8d4958fe08e60f091da399aec1d")&&
+ eqhex(q.state_generation,b"47d72db892206c7ed9bc18c1543fcd296582a346462f2883b4854ab0a5a0a29c")&&
+ eqhex(q.depth,b"3ac667e5c0ddd00a0faa80e4857a4dc0b43444063a0bfc4c34773a8d91c454f4")&&
+ eqhex(q.root,b"7524f943ed2312e2395236e0b86ce33a59ba7b225a71650a554f0e2f6ea693c1")&&
+ eqhex(q.sequence,b"3e49d1335e17301a0e36d3400a1818b18920f9664f0fe11950a0d7381094067d")&&
+ c.identity==q.identity&&c.proof_generation==q.proof_generation
+}
+
+// New PRIVATE same-package entry for Ivy's conditional fixture integration.
+// Supplied exact historical bytes, not raw packet file handles or transport.
+// No install_proofs, run_state, initialize, advance, seed, commit, socket or
+// live capture. Existing prefix read contracts are serialized private
+// readers; sequential rechecks are NOT same physical inode/ABA/multi-store
+// snapshot or current/task authority. Missing/corrupt/stale refuses.
+priv fn reopen_exact_historical_peer(source:[u8],plan:[u8],local:[u8],headers:[u8],metadata:[u8],packed:[u8],paths:LivePaths)->Result<ArchivePeerService,Error> needs {std.sys.Fs}{
+ if !cold_peer_paths_ok(paths){return .Err(.Input)}
+ let replay=replay_exact_cold_peer(source,plan,local,headers,metadata,packed)?
+ let prior=kaspa.archive_smt_complete.prior_review(replay.review)
+ let input=checked_live_input(prior,replay.projection,source,plan,local,paths)?
+ let CheckedLiveInput{whole,anchor}=move input
+ let v=proof_open(paths.proof,anchor)?
+ if !cold_exact_proof(v){return .Err(.Binding)}
+ let context=checked_live_context(prior,whole,v,source,local)?
+ let CheckedLiveContext{complete:c,depth,sink}=move context
+ let s=reopen(paths.state,c,1)?
+ if !cold_exact_state(s){return .Err(.Storage)}
+ let d=reopen(paths.state,c,1)?
+ if !checked_live_state(s,d)||!cold_exact_state(d){return .Err(.Storage)}
+ // Distinct descriptive barrier and depth report; do not reuse the live
+ // writer-oriented "proofAndBodyStateBoundBeforeWrite" JSON wording.
+ let dr=kaspa.scalable_proof.range_depth_report(depth.checked)
+ let cold_depth="{\"scope\":\"cold-read-only archived depth replay\",\"rangeDepthPin\":${q(dr.digest)},\"point\":${dr.point},\"high\":${dr.high},\"received\":${dr.received},\"selectedPathLength\":${dr.selected_path.len()},\"actualValidStatus\":false,\"currentAdmissionAllowed\":false,\"newStateWrite\":false,\"liveTransport\":false}"
+ let result=LiveDepthResult{state:json_state(c,state_json(d),"cold-read-only"),depth:cold_depth,sink:sink}
+ let a=LivePeerApplied{complete:move c,anchor:anchor,depth:depth.checked,state:move d,result:move result}
+ let service=seal_archive_peer_service(move a,paths)?
+ if !cold_exact_peer(service){return .Err(.Binding)}
+ // Re-run actual existing owner guard AFTER coherent reconstruction.
+ // No service can escape with a different current proof or high state.
+ peer_service_still_active(service)?
+ .Ok(move service)
+}

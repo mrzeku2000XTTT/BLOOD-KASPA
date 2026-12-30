@@ -1,0 +1,125 @@
+// SOURCE ONLY / UNRUN. Exact bounded original VirtualState MuHash parts.
+// Arithmetic/content projection only: source grouping, acceptance, actual
+// selected-parent and virtual state authority remain sealed upstream inputs.
+// Original calculate_utxo_state starts with the selected-parent stored
+// NORMALIZED multiset, hashes selected-parent coinbase directly, and combines
+// one MuHash per actually accepted transaction in each merged block.
+// A net UTXO diff alone cannot recover these raw numerator/denominator bytes.
+namespace kaspa.utxocommitment
+
+pub const MAX_VIRTUAL_RAW_SOURCES:u64=64
+pub const MAX_VIRTUAL_RAW_TXS:u64=128
+pub const MAX_VIRTUAL_RAW_ROWS:u64=1024
+@derive(Copy,Eq)
+pub enum VirtualRawError{Bounds,Row,ParentRecord,State,Root,Element,NoncanonicalElement}
+pub struct VirtualRawParts{priv numerator:Vec<u8>,priv denominator:Vec<u8>}
+pub fn virtual_raw_numerator(p:VirtualRawParts)->Vec<u8>{p.numerator.clone()}
+pub fn virtual_raw_denominator(p:VirtualRawParts)->Vec<u8>{p.denominator.clone()}
+
+priv fn virtual_raw_row_bound(r:kaspa.utxostate.Record,mut count:u64,mut bytes:u64)->bool{
+    if count>=MAX_VIRTUAL_RAW_ROWS || r.tx_id.len()!=32 || r.script.len()>kaspa.utxostate.MAX_SCRIPT_BYTES{return false}
+    let cov:u64=0
+    if r.covenant_id is .Some(x){if x.len()!=32{return false};cov=32}
+    // Real consensus preimage, same as existing utxo_bytes.
+    let n=63+r.script.len()+cov
+    if n>kaspa.utxostate.MAX_STATE_PAYLOAD-bytes{return false}
+    count+=1;bytes+=n;true
+}
+priv fn virtual_raw_tx_bound(d:kaspa.utxostate.Diff,coinbase:bool,pov:u64,mut count:u64,mut bytes:u64)->bool{
+    if d.remove.len()>kaspa.utxostate.MAX_SIDE_ROWS||d.add.len()>kaspa.utxostate.MAX_SIDE_ROWS{return false}
+    if coinbase{if d.remove.len()!=0{return false}}else{if d.remove.len()==0{return false}}
+    for r in d.remove{if !virtual_raw_row_bound(r,mut count,mut bytes){return false}}
+    for i in 0..d.add.len(){
+        let r=d.add[i]
+        if !virtual_raw_row_bound(r,mut count,mut bytes){return false}
+        // Every TX supplies its complete ordered output set, not a net
+        // cancellation subrange. At least one actual source group is required.
+        if r.coinbase!=coinbase||r.daa_score!=pov||r.index!=i.to_u32()||r.tx_id!=d.add[0].tx_id{return false}
+    }
+    true
+}
+priv fn virtual_raw_source_intersects(g:[kaspa.utxostate.Diff],coinbase_outputs:[kaspa.utxostate.Record])->bool{
+    for d in g{for r in d.remove{
+        for a in coinbase_outputs{if r.tx_id==a.tx_id&&r.index==a.index{return true}}
+        for other in g{for a in other.add{if r.tx_id==a.tx_id&&r.index==a.index{return true}}}
+    }}
+    false
+}
+
+priv fn virtual_raw_factor(m:MuHash,r:kaspa.utxostate.Record,removal:bool)->Result<MuHash,VirtualRawError>{
+    let .Some(data)=utxo_bytes(r) else{return .Err(.Row)}
+    let .Some(raw)=element_bytes(data) else{return .Err(.Element)}
+    let n=from_le(raw)
+    // U3072::mul short-circuits raw LHS == 1. Consequently a raw
+    // noncanonical element may survive some Rayon reduction trees, but
+    // canonical operands cannot. Refuse that rare representation case
+    // instead of normalizing it and claiming exact ORIGINAL raw bytes.
+    if n>=prime(){return .Err(.NoncanonicalElement)}
+    if removal{return .Ok(MuHash{numerator:m.numerator.clone(),denominator:product(m.denominator,n)})}
+    .Ok(MuHash{numerator:product(m.numerator,n),denominator:m.denominator.clone()})
+}
+priv fn virtual_raw_tx(m:MuHash,d:kaspa.utxostate.Diff)->Result<MuHash,VirtualRawError>{
+    let acc=m.clone()
+    // consensus/core/src/muhash.rs add_transaction: actual populated inputs
+    // in transaction order, then actual created outputs in output order.
+    for r in d.remove{acc=virtual_raw_factor(acc,r,true)?}
+    for r in d.add{acc=virtual_raw_factor(acc,r,false)?}
+    .Ok(move acc)
+}
+
+// Invoked by the future real validated virtual-context owner with each
+// source's accepted transaction-level effects in original source order.
+// groups[0] is the selected-parent NON-coinbase acceptance list; that
+// parent's single coinbase is separate. Other groups contain no coinbases.
+// These public arithmetic inputs do NOT certify acceptance or group identity.
+pub fn original_virtual_raw_parts(parent:Committed,stored_parent_multiset:[u8],selected_coinbase:kaspa.utxostate.Diff,
+    groups:[Vec<kaspa.utxostate.Diff>],pov:u64,expected_virtual:Committed)->Result<VirtualRawParts,VirtualRawError>{
+    if groups.len()==0||groups.len()>MAX_VIRTUAL_RAW_SOURCES{return .Err(.Bounds)}
+    if stored_parent_multiset.len()!=ELEMENT_BYTES{return .Err(.ParentRecord)}
+    let .Some(parent_normalized)=serialize(parent.accumulator) else{return .Err(.ParentRecord)}
+    if parent_normalized!=stored_parent_multiset{return .Err(.ParentRecord)}
+    let n=from_le(stored_parent_multiset)
+    if n>=prime(){return .Err(.ParentRecord)}
+    let count:u64=0;let bytes:u64=0;let txs:u64=0
+    if !virtual_raw_tx_bound(selected_coinbase,true,pov,mut count,mut bytes){return .Err(.Bounds)}
+    // Check all caps before hashing/enlarging any per-group row vectors.
+    for g in groups{
+        if g.len()>MAX_VIRTUAL_RAW_TXS-txs{return .Err(.Bounds)};txs+=g.len()
+        let adds:u64=0;let removes:u64=0
+        for d in g{
+            if d.add.len()>kaspa.utxostate.MAX_SIDE_ROWS-adds||d.remove.len()>kaspa.utxostate.MAX_SIDE_ROWS-removes{return .Err(.Bounds)}
+            adds+=d.add.len();removes+=d.remove.len()
+            if !virtual_raw_tx_bound(d,false,pov,mut count,mut bytes){return .Err(.Bounds)}
+        }
+    }
+    if virtual_raw_source_intersects(groups[0],selected_coinbase.add){return .Err(.State)}
+    let no_coinbase:Vec<kaspa.utxostate.Record>=[]
+    for i in 1..groups.len(){if virtual_raw_source_intersects(groups[i],no_coinbase){return .Err(.State)}}
+    let acc=MuHash{numerator:move n,denominator:std.bigint.BigInt.one()}
+    acc=virtual_raw_tx(acc,selected_coinbase)?
+    let .Ok(first)=kaspa.utxostate.apply(parent.state,selected_coinbase) else{return .Err(.State)}
+    let state=move first
+    for g in groups{
+        let inner=empty()
+        let add:Vec<kaspa.utxostate.Record>=[];let remove:Vec<kaspa.utxostate.Record>=[]
+        // Exact per-source input/output disjointness was checked before hashing;
+        // grouped application checks duplicate spends and immutable base consistency.
+        for d in g{
+            let per_tx=virtual_raw_tx(empty(),d)?
+            inner=combine(inner,per_tx)
+            for r in d.remove{remove.push(r.clone())}
+            for r in d.add{add.push(r.clone())}
+        }
+        let .Ok(next)=kaspa.utxostate.apply(state,kaspa.utxostate.Diff{add:move add,remove:move remove}) else{return .Err(.State)}
+        state=move next
+        acc=combine(acc,inner)
+    }
+    if !kaspa.utxostate.equal(state,expected_virtual.state){return .Err(.State)}
+    let .Some(calculated)=serialize(acc) else{return .Err(.Root)}
+    let .Some(expected)=serialize(expected_virtual.accumulator) else{return .Err(.Root)}
+    if calculated!=expected{return .Err(.Root)}
+    // serialize() in the existing Blood arithmetic normalizes a COPY.
+    // Keep the untouched, pre-normalization numerator/denominator for
+    // original fixed-int U3072 Serde in the current VirtualState record.
+    .Ok(VirtualRawParts{numerator:to_le(acc.numerator),denominator:to_le(acc.denominator)})
+}

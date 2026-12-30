@@ -1,0 +1,110 @@
+// SOURCE ONLY: bounded local historical scan page, not a live wallet or
+// notification registration. Use one existing sealed FullIndex, its exact
+// selector and captured DAA, and the original bounded scan reducer.
+namespace kaspa.archive_address_index
+
+pub const MAX_SCAN_WATCHES:u64=32
+pub const MAX_SCAN_PAGE:u64=128
+@derive(Copy,Eq)
+pub enum ScanClass{Pending,Confirmed}
+pub struct ScanDiscovery{pub class:ScanClass,pub tx_id:Vec<u8>,pub outpoints:Vec<Vec<u8>>}
+pub struct ScanPageReview{
+    pub row:u64,pub root:Vec<u8>,pub generation:Vec<u8>,pub captured_daa:u64,
+    pub watches:Vec<DisplayWatch>,pub total:DisplayBalance,pub discovery:Vec<ScanDiscovery>,
+    pub inserted:u64,pub repeat_ignored:u64,pub next_token:Option<str>,
+    pub complete_full_watch:bool,pub historical_only:bool,pub current_authority:bool
+}
+priv fn scan_error(e:kaspa.wallet_notify.Error)->Error{
+    match e{.Bounds=>.Bounds,.Malformed=>.MalformedRow,.Conflict=>.DuplicateKey,.Overflow=>.Amount,.NeedsResnapshot=>.WrongAnchor}
+}
+priv fn scan_summary_same(s:kaspa.wallet_notify.Summary,total:DisplayBalance,daa:u64)->bool{
+    s.daa==daa&&!s.current_authority&&s.classifier_disagrees==0&&
+    s.mature==total.mature&&s.pending==total.pending&&s.stasis_diagnostic==total.stasis_amount_diagnostic&&
+    s.mature_count==total.mature_utxo_count&&s.pending_count==total.pending_utxo_count&&
+    s.stasis_count==total.stasis_utxo_count&&total.outgoing==0
+}
+// Check each record, including DAA, not just aggregate class sums.
+priv fn scan_row_same(s:kaspa.wallet_notify.State,n:kaspa.wallet_notify.Notice,daa:u64)->bool{
+    let .Some(w)=n.watch else{return false}
+    let r=n.record
+    let .Some(t)=kaspa.wallet_notify.lookup(s,r.tx_id,r.index) else{return false}
+    let v=t.record
+    if t.watch!=w||v.tx_id!=r.tx_id||v.index!=r.index||v.amount!=r.amount||
+       v.script_version!=r.script_version||v.script!=r.script||v.coinbase!=r.coinbase||
+       v.covenant_id!=r.covenant_id||v.daa_score!=r.daa_score{return false}
+    let .Ok(m)=display_maturity(display_defaults(),daa,r.daa_score,r.coinbase) else{return false}
+    match m{.Stasis=>t.bucket is .Stasis,.Pending=>t.bucket is .Pending,.Confirmed=>t.bucket is .Confirmed}
+}
+// No caller-supplied row, slot, DAA, or post-scan State enters this helper.
+// The sole public caller passes its private sealed index and generation.
+// Synthetic mechanics tests invoke this private helper, not a forged seal.
+priv fn scan_page_book(i:Index,generation:[u8],addresses:[str],from:u64,to:u64,limit:u64,cursor:Option<str>)->Result<ScanPageReview,Error>{
+    if generation.len()!=32{return .Err(.WrongAnchor)}
+    if addresses.len()==0||addresses.len()>MAX_SCAN_WATCHES||limit==0||limit>MAX_SCAN_PAGE{return .Err(.Bounds)}
+    let selected=page(i,addresses,from,to,limit,cursor)?
+    scan_page_selected(i,generation,addresses,from,to,cursor,selected)
+}
+// Shared PRIVATE selector result owner. Both existing raw diagnostic and
+// new epoch composition pass exactly one actual page() result.
+priv fn scan_page_selected(i:Index,generation:[u8],addresses:[str],from:u64,to:u64,cursor:Option<str>,selected:Page)->Result<ScanPageReview,Error>{
+    if generation.len()!=32||addresses.len()==0||addresses.len()>MAX_SCAN_WATCHES||selected.entries.len()>MAX_SCAN_PAGE{return .Err(.Bounds)}
+    let slots:Vec<u64>=[];let sums:Vec<DisplayBalance>=[]
+    for slot in 0..addresses.len(){slots.push(slot);sums.push(display_zero())}
+    let rows:Vec<kaspa.wallet_notify.Notice>=[]
+    let params=display_defaults()
+    for e in selected.entries{
+        let found:Option<u64>=.None
+        for slot in 0..addresses.len(){if addresses[slot]==e.address{found=.Some(slot)}}
+        let .Some(slot)=found else{return .Err(.WrongAnchor)}
+        if e.record.daa_score>i.daa{return .Err(.MalformedRow)}
+        let b=sums[slot]
+        display_increment(mut b,params,i.daa,e.record)?
+        sums[slot]=b
+        rows.push(kaspa.wallet_notify.Notice{watch:.Some(slot),record:e.record.clone()})
+    }
+    let watches:Vec<DisplayWatch>=[];let total=display_zero()
+    for slot in 0..addresses.len(){
+        let b=sums[slot]
+        total=display_sum(total,b)?
+        watches.push(DisplayWatch{address:addresses[slot].clone(),balance:b})
+    }
+    // Register all requested watch slots before the captured response and
+    // use the existing vacant-only scan lifecycle. No external State.
+    let start=kaspa.wallet_notify.start(.Devnet,i.daa,slots)
+    let .Ok(s)=start else{if start is .Err(e){return .Err(scan_error(e))};return .Err(.WrongAnchor)}
+    let first=kaspa.wallet_notify.extend_scan(s,i.daa,rows)
+    let .Ok(a)=first else{if first is .Err(e){return .Err(scan_error(e))};return .Err(.WrongAnchor)}
+    let .Ok(one)=kaspa.wallet_notify.summary(a.state) else{return .Err(.WrongAnchor)}
+    if a.inserted!=rows.len()||a.ignored!=0||a.captured_daa!=i.daa||!scan_summary_same(one,total,i.daa){return .Err(.WrongAnchor)}
+    for n in rows{if !scan_row_same(a.state,n,i.daa){return .Err(.WrongAnchor)}}
+    let repeat=kaspa.wallet_notify.extend_scan(a.state,i.daa,rows)
+    let .Ok(b)=repeat else{if repeat is .Err(e){return .Err(scan_error(e))};return .Err(.WrongAnchor)}
+    let .Ok(two)=kaspa.wallet_notify.summary(b.state) else{return .Err(.WrongAnchor)}
+    if b.inserted!=0||b.ignored!=rows.len()||b.captured_daa!=i.daa||b.discovery.len()!=0||two!=one{return .Err(.WrongAnchor)}
+    for n in rows{if !scan_row_same(b.state,n,i.daa){return .Err(.WrongAnchor)}}
+    let discovery:Vec<ScanDiscovery>=[]
+    // Reuse the reducer's exact deterministic pending-then-mature
+    // grouping; never present stasis as a newly discovered transaction.
+    for d in a.discovery{
+        let class:ScanClass=match d.bucket{.Pending=>.Pending,.Confirmed=>.Confirmed,.Stasis=>return .Err(.WrongAnchor)}
+        discovery.push(ScanDiscovery{class:class,tx_id:d.tx_id.clone(),outpoints:d.outpoints.clone()})
+    }
+    // Only a full range starting at the beginning and ending with no
+    // continuation is complete. No cross-page dedup or global scan claim.
+    let complete=from==0&&to==std.u64.MAX&&cursor.is_none()&&selected.next_token.is_none()
+    if complete{
+        let all=display_balances(i,addresses)?
+        if all.total!=total||all.watches.len()!=watches.len(){return .Err(.WrongAnchor)}
+        for j in 0..watches.len(){
+            if all.watches[j].address!=watches[j].address||all.watches[j].balance!=watches[j].balance{return .Err(.WrongAnchor)}
+        }
+    }
+    .Ok(ScanPageReview{row:i.row,root:i.root.clone(),generation:generation.to_vec(),captured_daa:i.daa,
+        watches:move watches,total:total,discovery:move discovery,inserted:a.inserted,repeat_ignored:b.ignored,
+        next_token:selected.next_token.clone(),complete_full_watch:complete,historical_only:true,current_authority:false})
+}
+// Sealed immutable historical input; the resulting diagnostic cannot be
+// used as a wallet balance authority, mutable State or transaction source.
+pub fn full_scan_page(i:FullIndex,addresses:[str],from:u64,to:u64,limit:u64,cursor:Option<str>)->Result<ScanPageReview,Error>{
+    scan_page_book(i.index,i.generation,addresses,from,to,limit,cursor)
+}

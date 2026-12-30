@@ -1,0 +1,119 @@
+// SOURCE ONLY: private immutable original archive page epoch and exact
+// original RpcUtxosByAddressesEntry / V2 cursor structural projection.
+// No wire serialization, transport, planner eligibility, keys or spending.
+namespace kaspa.archive_address_index
+
+@derive(Eq)
+pub struct ScanEpochIdentity{
+    pub row:u64,pub root:Vec<u8>,pub block_id:[u8;32],pub captured_daa:u64,pub count:u64,
+    pub source:Vec<u8>,pub sequence:Vec<u8>,pub state_digest:Vec<u8>,pub generation:Vec<u8>,
+    pub revision:u64,pub active_pointer_checked:bool
+}
+@derive(Eq)
+pub struct ScanEpochRpcOutpoint{pub transaction_id:[u8;32],pub index:u32}
+@derive(Eq)
+pub struct ScanEpochRpcScript{pub version:u16,pub script:Vec<u8>}
+@derive(Eq)
+pub struct ScanEpochRpcUtxo{
+    pub amount:u64,pub script_public_key:ScanEpochRpcScript,pub block_daa_score:u64,
+    pub is_coinbase:bool,pub covenant_id:Option<Vec<u8>>
+}
+@derive(Eq)
+pub struct ScanEpochRpcRow{
+    pub address:Option<str>,pub outpoint:ScanEpochRpcOutpoint,pub utxo_entry:ScanEpochRpcUtxo
+}
+@derive(Eq)
+pub struct ScanEpochRpcCursor{
+    pub start_address:Option<str>,pub start_daa_score:u64,pub start_outpoint:Option<ScanEpochRpcOutpoint>
+}
+// Opaque. No raw RPC cursor/token input to this continuation path, so the
+// matching root+query legacy KBI1 token cannot cross archive generations.
+// No persistent cursor service/revocation or exclusive exactly-once use.
+pub struct ScanEpochContinuation{
+    priv epoch:ScanEpochIdentity,priv addresses:Vec<str>,priv from:u64,priv to:u64,
+    priv token:str,priv rpc_cursor:ScanEpochRpcCursor
+}
+@derive(Copy,Eq)
+pub enum ScanPlannerGate{DistinctRootedOwnerRequired}
+pub struct ScanEpochPage{
+    pub epoch:ScanEpochIdentity,pub scan:ScanPageReview,pub entries:Vec<ScanEpochRpcRow>,
+    pub next_rpc_cursor:Option<ScanEpochRpcCursor>,pub continuation:Option<ScanEpochContinuation>,
+    pub planner_gate:ScanPlannerGate,pub historical_only:bool,pub current_authority:bool,pub planner_authority:bool
+}
+priv fn scan_epoch_of(i:FullIndex)->ScanEpochIdentity{
+    ScanEpochIdentity{row:i.index.row,root:i.index.root.clone(),block_id:i.index.block,captured_daa:i.index.daa,count:i.index.rows.len(),
+        source:i.source.clone(),sequence:i.sequence.clone(),state_digest:i.state_digest.clone(),generation:i.generation.clone(),
+        revision:i.revision,active_pointer_checked:i.active_pointer_checked}
+}
+priv fn scan_epoch_valid(i:Index,e:ScanEpochIdentity)->bool{
+    e.row==i.row&&e.root==i.root&&e.block_id==i.block&&e.captured_daa==i.daa&&e.count==i.rows.len()&&
+    e.root.len()==32&&e.source.len()==32&&e.sequence.len()==32&&e.state_digest.len()==32&&e.generation.len()==32
+}
+priv fn scan_epoch_query_same(c:ScanEpochContinuation,e:ScanEpochIdentity,addresses:[str],from:u64,to:u64)->bool{
+    if c.epoch!=e||c.addresses.len()!=addresses.len()||c.from!=from||c.to!=to{return false}
+    for slot in 0..addresses.len(){if c.addresses[slot]!=addresses[slot]{return false}}
+    true
+}
+priv fn scan_rpc_row(e:Entry)->Result<ScanEpochRpcRow,Error>{
+    let r=e.record
+    let .Some(id)=as32(r.tx_id) else{return .Err(.MalformedRow)}
+    if r.amount==0||r.script.len()>8192{return .Err(.MalformedRow)}
+    if r.covenant_id is .Some(c){if c.len()!=32{return .Err(.MalformedRow)}}
+    // The existing page selector determined address from the same canonical
+    // requested script; compare again before projecting typed RPC fields.
+    let script=script_for_address(e.address)?
+    if script.version!=r.script_version||script.script!=r.script{return .Err(.MalformedRow)}
+    .Ok(ScanEpochRpcRow{address:.Some(e.address.clone()),outpoint:ScanEpochRpcOutpoint{transaction_id:id,index:r.index},
+        utxo_entry:ScanEpochRpcUtxo{amount:r.amount,script_public_key:ScanEpochRpcScript{version:r.script_version,script:r.script.clone()},
+            block_daa_score:r.daa_score,is_coinbase:r.coinbase,covenant_id:r.covenant_id.clone()}})
+}
+priv fn scan_rpc_start(e:ScanEpochRpcRow)->ScanEpochRpcCursor{
+    ScanEpochRpcCursor{start_address:e.address.clone(),start_daa_score:e.utxo_entry.block_daa_score,start_outpoint:.Some(e.outpoint.clone())}
+}
+priv fn scan_epoch_next(i:Index,e:ScanEpochIdentity,addresses:[str],from:u64,to:u64,p:Page)->Result<Option<ScanEpochContinuation>,Error>{
+    if p.next_token.is_none()&&p.next_entry.is_none(){return .Ok(.None)}
+    let .Some(t)=p.next_token else{return .Err(.WrongAnchor)}
+    let .Some(first)=p.next_entry else{return .Err(.WrongAnchor)}
+    let c=decode_cursor(t)?
+    let projected=scan_rpc_row(first)?
+    if encode_cursor(c)!=t||c.row!=i.row||c.root!=i.root||c.query!=query_hash(addresses,from,to)||
+       c.slot>=addresses.len()||addresses[c.slot]!=first.address||c.daa<from||c.daa>to||
+       c.daa!=projected.utxo_entry.block_daa_score||c.id!=projected.outpoint.transaction_id||c.index!=projected.outpoint.index{return .Err(.Cursor)}
+    let copied:Vec<str>=[]
+    for addr in addresses{copied.push(addr.clone())}
+    .Ok(.Some(ScanEpochContinuation{epoch:e.clone(),addresses:move copied,from:from,to:to,token:t.clone(),rpc_cursor:scan_rpc_start(projected)}))
+}
+// One canonical Page used both by SDK scan reducer and RPC typed mapping.
+// Only public sealed FullIndex caller and private synthetic mechanics tests.
+// Strict same opened snapshot scope, not a claim the pointer stays active.
+priv fn scan_epoch_page_book(i:Index,e:ScanEpochIdentity,addresses:[str],from:u64,to:u64,limit:u64,cursor:Option<ScanEpochContinuation>)->Result<ScanEpochPage,Error>{
+    if !scan_epoch_valid(i,e){return .Err(.WrongAnchor)}
+    if addresses.len()==0||addresses.len()>MAX_SCAN_WATCHES||limit==0||limit>MAX_SCAN_PAGE||from>to{return .Err(.Bounds)}
+    let raw:Option<str>=.None
+    if cursor is .Some(prior){
+        if !scan_epoch_query_same(prior,e,addresses,from,to){return .Err(.Cursor)}
+        raw=.Some(prior.token.clone())
+    }
+    let p=page(i,addresses,from,to,limit,raw)?
+    let projected:Vec<ScanEpochRpcRow>=[]
+    for r in p.entries{projected.push(scan_rpc_row(r)?)}
+    // First returned entry must be exactly the first unreturned entry
+    // authenticated by the previous owner-issued continuation.
+    if cursor is .Some(prior){
+        if projected.len()==0||scan_rpc_start(projected[0])!=prior.rpc_cursor{return .Err(.Cursor)}
+    }
+    let next=scan_epoch_next(i,e,addresses,from,to,p)?
+    let next_rpc:Option<ScanEpochRpcCursor>=if next is .Some(n){.Some(n.rpc_cursor.clone())}else{.None}
+    let summary=scan_page_selected(i,e.generation,addresses,from,to,raw,p)?
+    if summary.inserted!=projected.len()||summary.next_token.is_some()!=next.is_some()||
+       summary.row!=e.row||summary.root!=e.root||summary.generation!=e.generation||summary.captured_daa!=e.captured_daa{return .Err(.WrongAnchor)}
+    // SDK display/scan is not planner eligibility. In particular mature
+    // displayed coinbase may still fail the rooted planner's independent
+    // consensus 200-DAA/unsupported-script/covenant checks. No Eligible,
+    // Bound, FullState, transaction source or new proof is issued here.
+    .Ok(ScanEpochPage{epoch:e.clone(),scan:move summary,entries:move projected,next_rpc_cursor:move next_rpc,
+        continuation:move next,planner_gate:.DistinctRootedOwnerRequired,historical_only:true,current_authority:false,planner_authority:false})
+}
+pub fn full_scan_epoch_page(i:FullIndex,addresses:[str],from:u64,to:u64,limit:u64,cursor:Option<ScanEpochContinuation>)->Result<ScanEpochPage,Error>{
+    scan_epoch_page_book(i.index,scan_epoch_of(i),addresses,from,to,limit,cursor)
+}

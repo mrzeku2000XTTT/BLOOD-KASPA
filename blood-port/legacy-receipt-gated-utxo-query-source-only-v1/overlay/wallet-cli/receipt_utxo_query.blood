@@ -1,0 +1,127 @@
+// Source-only read-only legacy receipt-gated GetUtxosByAddresses response.
+// Existing sealed archive event reader/receipt gate and typed entry wire
+// primitives remain the only owners. No listener, transaction or state write.
+namespace kaspa.wallet_cli
+priv const RECEIPT_UTXO_MAX:u64=128
+priv const RECEIPT_UTXO_WIRE_MAX:u64=65536
+priv const RECEIPT_UTXO_JSON_MAX:u64=196608
+priv const RECEIPT_UTXO_FILE_MAX:u64=196609
+
+priv fn receipt_utxo_watches(addresses:[str])->Result<std.BTreeMap<str,bool>,Error>{
+    if addresses.len()==0||addresses.len()>14{return .Err(.Usage)}
+    let watches:std.BTreeMap<str,bool>=std.BTreeMap.new()
+    for a in addresses{
+        let .Ok(s)=kaspa.wallet_readonly.script_for_address(.Devnet,a) else{return .Err(.Watch)}
+        let .Ok(c)=kaspa.wallet_readonly.address_for_script(.Devnet,s.version,s.script) else{return .Err(.Watch)}
+        if a!=c||watches.contains(a){return .Err(.Watch)}
+        watches.insert(c.clone(),true)
+    };.Ok(move watches)
+}
+priv fn receipt_utxo_wire(rows:[WatchRow],addresses:[str])->Result<Vec<u8>,Error>{
+    let watches=receipt_utxo_watches(addresses)?
+    if rows.len()>RECEIPT_UTXO_MAX{return .Err(.Usage)}
+    let out:Vec<u8>=[]
+    for i in 0..rows.len(){
+        let r=rows[i]
+        if !watches.contains(r.address)||r.record.tx_id.len()!=32{return .Err(.Binding)}
+        // Local deterministic exact outpoint order; upstream legacy query
+        // is not ordered by request addresses. Empty set encodes zero bytes.
+        if i!=0&&outpoint_cmp(rows[i-1],r)!=.Less{return .Err(.Binding)}
+        notify_msg(mut out,1,notify_entry(r)?)
+        if out.len()>RECEIPT_UTXO_WIRE_MAX{return .Err(.Usage)}
+    };.Ok(move out)
+}
+priv fn receipt_utxo_count_checked(rows:std.BTreeMap<Vec<u8>,WatchRow>,addresses:[str],watches:[kaspa.wallet_readonly.WatchBalance])->Result<u64,Error>{
+    // Use the existing balance cross-check against this same exact snapshot,
+    // then check the mature/pending/stasis counts, not amount alone.
+    if rows.len()>RECEIPT_UTXO_MAX{return .Err(.Usage)}
+    let b=query_sums(rows,addresses,watches)?
+    if b.len()!=watches.len(){return .Err(.Binding)}
+    let classified:std.BTreeMap<str,kaspa.wallet_readonly.Balance>=std.BTreeMap.new()
+    for w in watches{classified.insert(w.address.clone(),kaspa.wallet_readonly.zero())}
+    for kv in rows.entries_cloned(){
+        let w=kv.1
+        let .Some(sum)=classified.get_cloned(w.address) else{return .Err(.Binding)}
+        adjust(mut sum,w,true)?
+        classified.insert(w.address.clone(),sum)
+    }
+    for w in watches{
+        let .Some(sum)=classified.get_cloned(w.address) else{return .Err(.Binding)}
+        if sum!=w.balance{return .Err(.Binding)}
+    }
+    .Ok(rows.len())
+}
+priv fn receipt_utxo_query_export(path:str,old:EventSnapshot,now:EventSnapshot,addresses:[str])->Result<str,Error> needs {std.sys.Fs}{
+    let verified=verified_export_file(path,old,now,addresses)?
+    let rows=event_rows(kaspa.utxo_availability.full_rows(now.root.state),addresses,kaspa.wallet_readonly.snapshot_daa(now.snapshot))?
+    let count=receipt_utxo_count_checked(rows,addresses,kaspa.wallet_readonly.per_address(now.snapshot))?
+    let ordered:Vec<WatchRow>=[]
+    for kv in rows.entries_cloned(){ordered.push(kv.1.clone())}
+    ordered.sort_by(outpoint_cmp)
+    if ordered.len()!=count{return .Err(.Binding)}
+    let raw=receipt_utxo_wire(ordered,addresses)?
+    let out="{\"mode\":\"historical-notification-receipt-utxo-query\",\"receiptSha256\":\"${verified.digest}\",\"canonicalEnvelopeVerified\":true,\"exactSealedArchiveProvenanceVerified\":true,\"source\":${source_json(now)},\"resultSemantics\":\"CompleteBoundedWatchedUtxoSetNotSpendability\",\"queryOrder\":\"CanonicalOutpointOrderNotOriginalRpcOrder\",\"responseStatus\":\"VerifiedHistoricalProjection\",\"entryCount\":${count},\"rpcResponse\":${payload_json("protowire.GetUtxosByAddressesResponseMessage",raw)},\"historicalOnly\":true,\"currentAuthority\":false,\"liveBalanceAvailable\":false,\"actualRpcExchange\":false,\"subscriptionEstablished\":false,\"notificationsApplied\":false,\"ownershipVerified\":false,\"persistentWrites\":false}"
+    if out.len()>RECEIPT_UTXO_JSON_MAX{return .Err(.Usage)};.Ok(out)
+}
+priv fn decode_receipt_utxo_wire(raw:[u8],addresses:[str])->Result<u64,Error>{
+    if raw.len()>RECEIPT_UTXO_WIRE_MAX{return .Err(.NotificationMalformed)}
+    let watches=receipt_utxo_watches(addresses)?
+    // The shared primitive parser supports 256 fields; shape() limits
+    // every repeated field to 64, so apply the existing notification
+    // list style's explicit count/type check for this 128-row subset.
+    let f=pfields(raw)?
+    if f.len()>RECEIPT_UTXO_MAX{return .Err(.NotificationMalformed)}
+    let rows:Vec<WatchRow>=[]
+    for item in f{
+        if item.number!=1||item.wire!=2{return .Err(.NotificationMalformed)}
+        let w=decode_entry(item.data)?
+        if !watches.contains(w.address){return .Err(.NotificationProvenance)}
+        if rows.len()!=0&&outpoint_cmp(rows[rows.len()-1],w)!=.Less{return .Err(.NotificationMalformed)}
+        rows.push(w.clone())
+    }
+    // Reuse canonical existing typed entry encoder and require exact raw
+    // response bytes, including nested defaults, covenant and field order.
+    let .Ok(expected)=receipt_utxo_wire(rows,addresses) else{return .Err(.NotificationMalformed)}
+    if expected!=raw{return .Err(.NotificationMalformed)}
+    .Ok(rows.len())
+}
+priv struct ParsedReceiptUtxoQuery{receipt_digest:str,payload_digest:str,count:u64}
+priv fn inspect_receipt_utxo_query(raw:[u8],addresses:[str])->Result<ParsedReceiptUtxoQuery,Error>{
+    if raw.len()==0||raw.len()>RECEIPT_UTXO_JSON_MAX||addresses.len()>13{return .Err(.NotificationMalformed)}
+    let v=try{std.json.decode_value_bytes(raw,20)?}catch{std.json.Bad{..}=>return .Err(.NotificationMalformed)}
+    if im_string(v,"mode")?!="historical-notification-receipt-utxo-query"||
+       im_string(v,"responseStatus")?!="VerifiedHistoricalProjection"||
+       im_string(v,"resultSemantics")?!="CompleteBoundedWatchedUtxoSetNotSpendability"||
+       im_string(v,"queryOrder")?!="CanonicalOutpointOrderNotOriginalRpcOrder"||!im_bool(v,"historicalOnly")?||
+       !im_bool(v,"canonicalEnvelopeVerified")?||!im_bool(v,"exactSealedArchiveProvenanceVerified")?{
+       return .Err(.NotificationScope)
+    }
+    for k in ["currentAuthority","liveBalanceAvailable","actualRpcExchange","subscriptionEstablished","notificationsApplied","ownershipVerified","persistentWrites"]{
+        if im_bool(v,k)?{return .Err(.NotificationScope)}
+    }
+    if im_string(im_get(v,"source")?,"scope")?!="AuthenticatedHistoricalFixtureRoot"{return .Err(.NotificationScope)}
+    let digest=im_string(v,"receiptSha256")?
+    if unhex_str(digest,32)?.len()!=32{return .Err(.NotificationMalformed)}
+    let response=im_get(v,"rpcResponse")?
+    if im_string(response,"messageType")?!="protowire.GetUtxosByAddressesResponseMessage"{return .Err(.NotificationScope)}
+    let b=unhex_str(im_string(response,"payloadHex")?,RECEIPT_UTXO_WIRE_MAX)?
+    let pd=im_string(response,"sha256")?
+    if pd!=hex(std.crypto.sha256(b)){return .Err(.NotificationMalformed)}
+    let count=decode_receipt_utxo_wire(b,addresses)?
+    if im_num(v,"entryCount")?!=count{return .Err(.NotificationProvenance)}
+    .Ok(ParsedReceiptUtxoQuery{receipt_digest:move digest,payload_digest:move pd,count:count})
+}
+priv fn verify_receipt_utxo_query_file(receipt_path:str,query_path:str,old:EventSnapshot,now:EventSnapshot,addresses:[str])->Result<str,Error> needs {std.sys.Fs}{
+    if query_path.len()==0||query_path.len()>2048{return .Err(.NotificationMalformed)}
+    let .Ok(f)=try std.sys.Fs.read_regular_bounded_nofollow(query_path,RECEIPT_UTXO_FILE_MAX) else{return .Err(.NotificationMalformed)}
+    let raw=f.view_of();if raw.len()==0{return .Err(.NotificationMalformed)}
+    let end=raw.len();if raw[end-1]==10{end-=1}
+    if end==0||end>RECEIPT_UTXO_JSON_MAX{return .Err(.NotificationMalformed)}
+    let b=raw[0..end];let p=inspect_receipt_utxo_query(b,addresses)?
+    // Never trust the supplied UTXO records even if canonical, rehashed
+    // and internally consistent. Regenerate from both sealed source roots
+    // and the exact original verified receipt, then compare every byte.
+    let expected=receipt_utxo_query_export(receipt_path,old,now,addresses)?
+    if b!=std.bytes.of_str(expected){return .Err(.NotificationProvenance)}
+    .Ok("{\"mode\":\"historical-notification-receipt-utxo-query-verification\",\"receiptSha256\":\"${p.receipt_digest}\",\"rpcPayloadSha256\":\"${p.payload_digest}\",\"entryCount\":${p.count},\"canonicalQueryEnvelopeVerified\":true,\"canonicalTypedResponseRoundtripped\":true,\"exactSealedArchiveProvenanceVerified\":true,\"exactReceiptBindingVerified\":true,\"localCanonicalOutpointOrderVerified\":true,\"historicalOnly\":true,\"currentAuthority\":false,\"liveBalanceAvailable\":false,\"actualRpcExchange\":false,\"subscriptionEstablished\":false,\"notificationsApplied\":false,\"ownershipVerified\":false,\"persistentWrites\":false}")
+}

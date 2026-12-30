@@ -12,7 +12,8 @@ node-genesis-dual-service. This package replaces neither.
 
 draw_process_peer_id asks std.sys.Random.bytes for 16 bytes and stamps
 version nibble 4 and variant bits 10. A short read or a random failure
-returns None. There is no zero id and no public seed. peer_id_bytes gives
+returns None. There is no zero id and no public seed. HeldPeer.body is
+private, so another package cannot build a chosen id. peer_id_bytes gives
 the same HeldPeer back with a copy of its bytes. This package has no
 daemon root, so it does not claim once-per-process ownership. No socket,
 entry, or scheduler.

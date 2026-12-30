@@ -1,0 +1,47 @@
+// BK-IVY-003 isolated negative handshake test driver. Never sends archive requests.
+// Fixed localhost address, finite synthetic inputs, no keys or current authority.
+namespace kaspa.archive_dynamic_negative
+
+priv fn nport(s:str)->Option<u16>{if s.len()==0||s.len()>5{return .None};let n:u64=0;for i in 0..s.len(){let c=s.byte(i);if c<48||c>57{return .None};n=n*10+(c-48).to_u64()};if n<1024||n>65535{return .None};.Some(n.to_u16())}
+priv fn nc(s:[u8])->Vec<u8>{let b:Vec<u8>=[];b.push_bytes(s);move b}
+priv fn wrong(mode:str)->Option<Vec<u8>>{
+ let p=if mode=="p0"{0u32}else if mode=="p9"{9u32}else if mode=="p12"{12u32}else if mode=="duplicate"{11u32}else{10u32}
+ kaspa.peerhandshake.encode_version(kaspa.peerhandshake.VersionInfo{
+ protocol_version:p,services:0,timestamp_bits:123456789,address:.None,
+ peer_id:Vec.filled(16,if mode=="wrong-id"{19u8}else{17u8}),
+ user_agent:if mode=="wrong-agent"{nc(b"/SyntheticWrongAgent:0/")}else{nc(b"/BloodIndependentArchiveRequester:0.0.22/")},
+ disable_relay_tx:true,subnetwork_id:.None,
+ network:if mode=="wrong-network"{nc(b"kaspa-devnet-other-lab")}else{nc(b"kaspa-devnet-bound-archive-reader-lab")}
+ })
+}
+priv fn receipt(mut ch:grpc.Channel,mode:str)->bool needs {std.sys.Net,std.sys.Poll,std.sys.Clock} fails {grpc.Status}{
+ let pair=grpc.Channel.bidi_stream(mut ch,kaspa.archive_on_demand.PATH,grpc.CallOptions.default().with_timeout_ms(15000))?
+ let tx=pair.0;let rx=pair.1
+ if mode=="duplicate"{
+  let .Some(ok)=kaspa.archive_on_demand.version_for(false,123456789i64,10)else{return false}
+  grpc.Channel.send(mut ch,tx,ok)?
+  let .Some(a)=grpc.Channel.recv(mut ch,rx)? else{return false}
+  let .Some(b)=grpc.Channel.recv(mut ch,rx)? else{return false}
+  let .Some(.Version(v))=kaspa.peerhandshake.decode_message(a) else{return false}
+  if !kaspa.archive_on_demand.gate_for(v,true,10)||!(kaspa.peerhandshake.decode_message(b) is .Some(.Verack)){return false}
+ }
+ let .Some(w)=wrong(mode)else{return false}
+ grpc.Channel.send(mut ch,tx,w)?
+ let er:Option<grpc.Status>=try{let _=grpc.Channel.recv(mut ch,rx)?;.None}catch{e=>.Some(e)}
+ grpc.Channel.release(mut ch,rx)
+ let .Some(x)=er else{return false};x.code==.InvalidArgument
+}
+priv fn run(p:u16,mode:str)->u8 needs {std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Random,http.HostLookup,std.sys.Stdio,std.sys.Process} fails {grpc.Status,std.sys.IoError}{
+ let cfg=grpc.ChannelConfig.cleartext("127.0.0.1",p)?.with_private_ips().with_connect_timeout_ms(2000).with_default_timeout_ms(15000).with_envelope_limits(grpc.EnvelopeLimits{max_send_message_bytes:kaspa.archive_on_demand.LIMIT,max_recv_message_bytes:kaspa.archive_on_demand.LIMIT}).with_queue_limits(16,8192)
+ let ch=grpc.Channel.open(move cfg)?
+ let ok=try{receipt(mut ch,mode)?}catch{_=>false}
+ grpc.Channel.close(move ch)
+ if !ok{return 1}
+ std.sys.Stdio.write_out("NEGATIVE VERSION REFUSED mode=${mode} code=3 archivalFrames=0\n")?
+ 0
+}
+pub fn main()->u8 needs {std.sys.Env}{
+ let .Some(p)=std.sys.Env.arg(0)else{return 3};let .Some(mode)=std.sys.Env.arg(1)else{return 3};
+ if std.sys.Env.arg(2).is_some()||(mode!="p0"&&mode!="p9"&&mode!="p12"&&mode!="wrong-network"&&mode!="wrong-id"&&mode!="wrong-agent"&&mode!="duplicate"){return 3}
+ let .Some(n)=nport(p)else{return 3};provide{http.LiteralLookup,std.sys.Host}{try{run(n,mode)?}catch{_=>1}}
+}

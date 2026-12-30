@@ -1,0 +1,7 @@
+# Original virtual source guard R2 (source only)
+
+Parent #262 exact e4bf2932e95b0c2610c32368725615a6c1caba50. Preserve all nine parent files. The versioned R2 overlay replaces only commitment/original_virtual_raw.blood in the prospective 12-row production selection. A separate prospective 13-row test selection adds commitment/original_virtual_raw_source_guard_tests.blood. No actual stage constructed; dependencies, workspace, package manifests and capabilities unchanged.
+
+Original Kaspa v2.3.0 2607c4629fe3eddad4e957247c6955358fc96e04 body_validation_in_isolation.rs Git 9280229dc182255257b261c48d75383fe253ea7a L136-149 refuses same-block input/output intersection by outpoint (transaction ID/index). Existing Blood utxo-state/state.blood Git bf5bb468a45ea0476fa180eabc19e1706d2372b2 permits exact old-row remove/add for contextual DAA changes. Guard the source groups after existing cap preflight, before effect hashing and application. Only group 0 includes the separated selected-parent coinbase outputs; later source groups do not. Cross-source spends remain representable. With at most 1024 total effect rows, at most 262144 key-pair comparisons. No copied row sets or additional capabilities.
+
+The three proposed tests exercise this diagnostic predicate only and remain UNRUN. This is not full body isolation: rejected or unrepresented transactions are absent. No actual current accepted state, physical generation, validated completion, public launch or runtime claim.

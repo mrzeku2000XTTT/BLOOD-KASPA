@@ -1,0 +1,214 @@
+// SOURCE ONLY / UNRUN. Actual per-source native UTXO validation/filtering
+// mechanics, reusing the exact contextual owner's private process. This
+// is a bounded content result, NOT original history membership, task,
+// status, physical-generation authority or a current accepted-source token.
+namespace kaspa.tx_acceptance
+
+pub const MAX_MERGE_SOURCE_INPUTS:u64=256
+@derive(Copy,Eq)
+pub enum MergeDecline{MissingOutpoint,ImmatureCoinbase,InputAmountOverflow,InputAmountTooHigh,SpendTooHigh}
+@derive(Copy)
+pub enum MergeFilterError{Bounds,SourceShape,Identity(u64),UnsupportedSource(u64),MissingMedianTime(u64),InvalidSourceBody(u64),IncompleteIsolation(u64),
+    IncompleteValidation(u64,Error),InvalidOwnTransactions(u64,u64),GroupEffects,DeclaredUtxoRoot,PriorFullValidationUnavailable}
+pub struct MergeDeclined{pub ordinal:u64,pub id:[u8;32],pub reason:MergeDecline}
+pub struct MergeAccepted{pub ordinal:u64,pub id:[u8;32],pub full_hash:[u8;32],pub fee:u64,pub storage:u64,pub compute:u64,pub transient:u64}
+pub struct MergeSourceReport{pub source:[u8;32],pub source_daa:u64,pub pov_daa:u64,
+    pub accepted:Vec<MergeAccepted>,pub declined:Vec<MergeDeclined>,pub fees:u64,pub prior_count:u64,pub next_count:u64,
+    pub prior_root:Vec<u8>,pub next_root:Vec<u8>,pub source_order_authenticated:bool,pub prior_full_validation_authenticated:bool,
+    pub coinbase_body_context_verified:bool,pub parent_body_status_verified:bool,
+    pub actual_status_written:bool,pub current_authority:bool}
+pub struct MergeSourceRows{
+    priv source:[u8;32],priv source_daa:u64,priv pov_daa:u64,
+    priv before:kaspa.utxocommitment.Committed,priv after:kaspa.utxocommitment.Committed,
+    priv prior_root:Vec<u8>,priv next_root:Vec<u8>,
+    priv accepted:Vec<TxReceipt>,priv declined:Vec<MergeDeclined>,priv grouped:kaspa.utxostate.Diff,priv fees:u64
+}
+priv struct MergeInputKey{id:[u8;32],index:u32}
+priv fn merge_is_coinbase(t:kaspa.validation.Tx)->bool{
+    if t.subnet[0]!=1{return false}
+    for i in 1..20{if t.subnet[i]!=0{return false}}
+    true
+}
+priv fn merge_is_native(t:kaspa.validation.Tx)->bool{t.subnet==[0u8;20]}
+
+// Only direct original populate/maturity/amount failures may be skipped.
+// The inherited local script ABI has no proven exact current parity; ALL
+// its errors (even apparent false/verify failures), plus any mass/sequence/
+// covenant/context/resource failure, hold the ENTIRE source. Do not silently
+// turn local unsupported script behavior into an original invalid spend.
+priv fn merge_decline(e:Error)->Option<MergeDecline>{
+    if e is .MissingInput(_,_) {return .Some(.MissingOutpoint)}
+    if e is .ImmatureInput(_,_) {return .Some(.ImmatureCoinbase)}
+    if e is .InputAmountOverflow(_) {return .Some(.InputAmountOverflow)}
+    if e is .InputAmountTooHigh(_) {return .Some(.InputAmountTooHigh)}
+    if e is .Amount(_) {return .Some(.SpendTooHigh)}
+    .None
+}
+
+// Exact selected-parent coinbase CONTENT projection from the actual typed
+// first-transaction body value, matching MuHashExtensions::add_transaction.
+// A real prior UTXOValid/full-script-validation owner must authenticate
+// that source before applying these rows; no acceptance is claimed here.
+pub fn project_merge_coinbase_content(t:kaspa.validation.Tx,pov:u64)->Result<kaspa.utxostate.Diff,MergeFilterError>{
+    if pov>MAX_DAA||!merge_is_coinbase(t)||t.inputs.len()!=0||t.outputs.len()>kaspa.utxostate.MAX_SIDE_ROWS{return .Err(.SourceShape)}
+    let iso=kaspa.validation.validate(t,kaspa.validation.default_limits())
+    if iso is .Err{return .Err(.IncompleteIsolation(0))}
+    let .Some(id)=identity(t) else{return .Err(.Identity(0))}
+    let add:Vec<kaspa.utxostate.Record>=[]
+    let bytes:u64=0
+    for i in 0..t.outputs.len(){
+        let o=t.outputs[i]
+        let cov:Option<Vec<u8>>=if o.covenant is .Some(c){.Some(vbytes(c.id))}else{.None}
+        let r=kaspa.utxostate.Record{tx_id:vbytes(id.id),index:i.to_u32(),amount:o.value,
+            script_version:o.script_version,script:o.script.clone(),daa_score:pov,coinbase:true,covenant_id:cov}
+        let .Some(raw)=kaspa.utxocommitment.utxo_bytes(r) else{return .Err(.Bounds)}
+        if raw.len()>kaspa.utxostate.MAX_STATE_PAYLOAD-bytes{return .Err(.Bounds)};bytes+=raw.len()
+        add.push(move r)
+    }
+    .Ok(kaspa.utxostate.Diff{add:move add,remove:[]})
+}
+
+// Called by the content-bound source-body adapter, not by the currently
+// unavailable original-generation issuer. First transaction is the actual
+// source coinbase, ALWAYS excluded in this common full-validation path.
+// ALL supported ordinary source transactions are evaluated against ONE
+// unchanged composed pre-source UTXO view; no caller accepted order, fee,
+// verdict, or script-skip flag. Native, bounded scope only.
+priv struct CheckedNativeGroup{
+    source:[u8;32],source_daa:u64,pov_daa:u64,accepted:Vec<TxReceipt>,declined:Vec<MergeDeclined>,
+    grouped:kaspa.utxostate.Diff,fees:u64
+}
+priv fn check_native_source_group(source_id:[u8],source_daa:u64,pov:u64,
+    txs:[kaspa.validation.Tx],base:kaspa.utxocommitment.Committed)->Result<CheckedNativeGroup,MergeFilterError>{
+    let .Some(sid)=a32(source_id) else{return .Err(.SourceShape)}
+    if source_daa>MAX_DAA||pov>MAX_DAA||txs.len()==0||txs.len()>MAX_TX+1{return .Err(.Bounds)}
+    if !merge_is_coinbase(txs[0])||txs[0].inputs.len()!=0{return .Err(.SourceShape)}
+    let prior=kaspa.utxocommitment.current(base)
+    if kaspa.utxostate.count(prior)>MAX_ROWS{return .Err(.Bounds)}
+    let ids:Vec<Identity>=[]
+    let seen:Vec<MergeInputKey>=[]
+    let size:u64=0
+    // Bound and check complete source body before any script execution.
+    for j in 0..txs.len(){
+        let t=txs[j]
+        if j>0 {
+            if merge_is_coinbase(t){return .Err(.InvalidSourceBody(j))}
+            if !merge_is_native(t)||t.version>1{return .Err(.UnsupportedSource(j))}
+        }
+        // Original header-context lookup is mandatory for time-lock
+        // even with maxed sequences or a no-input coinbase. A valid
+        // source body must pass DAA finality before any tx can be declined.
+        if t.lock_time>=500000000000{return .Err(.MissingMedianTime(j))}
+        if t.lock_time!=0&&t.lock_time>=source_daa{
+            for x in t.inputs{if x.sequence!=std.u64.MAX{return .Err(.InvalidSourceBody(j))}}
+        }
+        let iso=kaspa.validation.validate(t,kaspa.validation.default_limits())
+        if iso is .Err{return .Err(.IncompleteIsolation(j))}
+        let .Some(id)=identity(t) else{return .Err(.Identity(j))}
+        if id.canonical_bytes>MAX_CANONICAL_BYTES-size{return .Err(.Bounds)};size+=id.canonical_bytes
+        for p in ids{if p.id==id.id{return .Err(.InvalidSourceBody(j))}}
+        ids.push(move id)
+        if t.inputs.len()>MAX_MERGE_SOURCE_INPUTS-seen.len(){return .Err(.Bounds)}
+        for x in t.inputs{
+            for y in seen{if y.id==x.transaction_id&&y.index==x.index{return .Err(.InvalidSourceBody(j))}}
+            seen.push(MergeInputKey{id:x.transaction_id,index:x.index})
+        }
+    }
+    // Original body isolation disallows transactions referring to in-source
+    // outputs. This includes transactions later filtered as unaccepted.
+    for j in 1..txs.len(){for x in txs[j].inputs{for k in 0..txs.len(){
+        if x.transaction_id==ids[k].id&&x.index.to_u64()<txs[k].outputs.len(){return .Err(.InvalidSourceBody(j))}
+    }}}
+    // All time-lock inputs refused above. Zero is an unused median field,
+    // never a claimed PMT. Original v2.3.0 uses the post-Toccata rules.
+    let source=Source{hash:sid,header_daa:source_daa,median_ms:0}
+    let accepted:Vec<TxReceipt>=[];let declined:Vec<MergeDeclined>=[]
+    let adds:Vec<kaspa.utxostate.Record>=[];let removes:Vec<kaspa.utxostate.Record>=[]
+    let payload:u64=0;let fees:u64=0
+    for j in 1..txs.len(){
+        let id=ids[j]
+        let r=AcceptedRef{source:0,ordinal:j,id:id.id,full_hash:id.full_hash}
+        let one=process(prior,txs[j],source,r,pov,j)
+        if one is .Err(e){
+            let .Some(reason)=merge_decline(e) else{return .Err(.IncompleteValidation(j,e))}
+            declined.push(MergeDeclined{ordinal:j,id:id.id,reason:reason})
+            continue
+        }
+        let .Ok(receipt)=move one else{return .Err(.GroupEffects)}
+        if receipt.diff.add.len()>kaspa.utxostate.MAX_SIDE_ROWS-adds.len()||receipt.diff.remove.len()>kaspa.utxostate.MAX_SIDE_ROWS-removes.len(){return .Err(.Bounds)}
+        for r in receipt.diff.remove{
+            let .Some(raw)=kaspa.utxocommitment.utxo_bytes(r) else{return .Err(.GroupEffects)}
+            if raw.len()>kaspa.utxostate.MAX_STATE_PAYLOAD-payload{return .Err(.Bounds)};payload+=raw.len()
+            removes.push(r.clone())
+        }
+        for r in receipt.diff.add{
+            let .Some(raw)=kaspa.utxocommitment.utxo_bytes(r) else{return .Err(.GroupEffects)}
+            if raw.len()>kaspa.utxostate.MAX_STATE_PAYLOAD-payload{return .Err(.Bounds)};payload+=raw.len()
+            adds.push(r.clone())
+        }
+        if receipt.fee>std.u64.MAX-fees{return .Err(.Bounds)};fees+=receipt.fee
+        accepted.push(move receipt)
+    }
+    .Ok(CheckedNativeGroup{source:sid,source_daa:source_daa,pov_daa:pov,
+        accepted:move accepted,declined:move declined,grouped:kaspa.utxostate.Diff{add:move adds,remove:move removes},fees:fees})
+}
+// Apply actual accepted-past source effects exactly once after a complete
+// source validation sweep. Never use this function for own-body acceptance.
+pub fn review_nonselected_native_source_content(source_id:[u8],source_daa:u64,pov:u64,
+    txs:[kaspa.validation.Tx],base:kaspa.utxocommitment.Committed)->Result<MergeSourceRows,MergeFilterError>{
+    let g=check_native_source_group(source_id,source_daa,pov,txs,base)?
+    let .Ok(after)=kaspa.utxocommitment.apply(base,g.grouped) else{return .Err(.GroupEffects)}
+    if kaspa.utxostate.count(kaspa.utxocommitment.current(after))>MAX_ROWS{return .Err(.Bounds)}
+    let .Some(before_root)=kaspa.utxocommitment.root(base) else{return .Err(.GroupEffects)}
+    let .Some(after_root)=kaspa.utxocommitment.root(after) else{return .Err(.GroupEffects)}
+    .Ok(MergeSourceRows{source:g.source,source_daa:g.source_daa,pov_daa:g.pov_daa,before:move base,after:move after,prior_root:move before_root,next_root:move after_root,
+        accepted:g.accepted.clone(),declined:g.declined.clone(),grouped:g.grouped.clone(),fees:g.fees})
+}
+pub fn merge_source_report(v:MergeSourceRows)->MergeSourceReport{
+    let a:Vec<MergeAccepted>=[]
+    for r in v.accepted{a.push(MergeAccepted{ordinal:r.ordinal,id:r.id,full_hash:r.full_hash,fee:r.fee,storage:r.storage,compute:r.compute,transient:r.transient})}
+    MergeSourceReport{source:v.source,source_daa:v.source_daa,pov_daa:v.pov_daa,accepted:move a,declined:v.declined.clone(),fees:v.fees,
+        prior_count:kaspa.utxostate.count(kaspa.utxocommitment.current(v.before)),next_count:kaspa.utxostate.count(kaspa.utxocommitment.current(v.after)),
+        prior_root:v.prior_root.clone(),next_root:v.next_root.clone(),source_order_authenticated:false,prior_full_validation_authenticated:false,
+        coinbase_body_context_verified:false,parent_body_status_verified:false,actual_status_written:false,current_authority:false}
+}
+// Copy-only content for the next source and original raw multiset arithmetic.
+// No state owner/epoch/task authorization accepted or issued by this API.
+pub fn merge_source_next(v:MergeSourceRows)->kaspa.utxocommitment.Committed{v.after.clone()}
+pub fn merge_source_grouped_diff(v:MergeSourceRows)->kaspa.utxostate.Diff{v.grouped.clone()}
+pub fn merge_source_transaction_diffs(v:MergeSourceRows)->Vec<kaspa.utxostate.Diff>{
+    let out:Vec<kaspa.utxostate.Diff>=[];for r in v.accepted{out.push(r.diff.clone())};move out
+}
+
+// Actual own-block full validation content. Original verify_expected_utxo_state
+// checks all own noncoinbase txs against the already computed accepted-past
+// view but does NOT apply any of them to that view. The actual expected
+// pruning/sequence/coinbase-rewards/status/physical gates are external.
+pub struct OwnNativeFullReport{pub source:[u8;32],pub header_daa:u64,pub accepted_past_root:Vec<u8>,pub accepted_past_count:u64,
+    pub full_checks:Vec<MergeAccepted>,pub accepted_past_unchanged:bool,pub coinbase_body_context_verified:bool,pub parent_body_status_verified:bool,
+    pub original_status_verified:bool,pub script_skip_permit:bool,pub current_authority:bool}
+pub struct OwnNativeFullContent{
+    priv source:[u8;32],priv header_daa:u64,priv accepted_past_root:Vec<u8>,priv accepted_past_count:u64,priv own:Vec<TxReceipt>
+}
+pub fn review_own_native_source_content(source_id:[u8],header_daa:u64,txs:[kaspa.validation.Tx],
+    accepted_past:kaspa.utxocommitment.Committed,declared_utxo_root:[u8])->Result<OwnNativeFullContent,MergeFilterError>{
+    if declared_utxo_root.len()!=32{return .Err(.DeclaredUtxoRoot)}
+    let .Some(root)=kaspa.utxocommitment.root(accepted_past) else{return .Err(.GroupEffects)}
+    if root!=declared_utxo_root{return .Err(.DeclaredUtxoRoot)}
+    // Own block DAA is both block and POV DAA. The caller cannot choose a
+    // richer context or script-skip flag. Actual current seq context absent:
+    // an accessor-dependent or unsupported script aborts instead of declining.
+    let g=check_native_source_group(source_id,header_daa,header_daa,txs,accepted_past)?
+    if g.declined.len()!=0{return .Err(.InvalidOwnTransactions(g.declined.len(),txs.len()-1))}
+    if g.accepted.len()!=txs.len()-1{return .Err(.GroupEffects)}
+    // No state/diff application, new Committed state or accepted-past update.
+    .Ok(OwnNativeFullContent{source:g.source,header_daa:header_daa,accepted_past_root:move root,
+        accepted_past_count:kaspa.utxostate.count(kaspa.utxocommitment.current(accepted_past)),own:g.accepted.clone()})
+}
+pub fn own_native_full_report(v:OwnNativeFullContent)->OwnNativeFullReport{
+    let a:Vec<MergeAccepted>=[]
+    for r in v.own{a.push(MergeAccepted{ordinal:r.ordinal,id:r.id,full_hash:r.full_hash,fee:r.fee,storage:r.storage,compute:r.compute,transient:r.transient})}
+    OwnNativeFullReport{source:v.source,header_daa:v.header_daa,accepted_past_root:v.accepted_past_root.clone(),accepted_past_count:v.accepted_past_count,
+        full_checks:move a,accepted_past_unchanged:true,coinbase_body_context_verified:false,parent_body_status_verified:false,
+        original_status_verified:false,script_skip_permit:false,current_authority:false}
+}

@@ -1,0 +1,84 @@
+// TEST-ONLY / UNRUN. Reuse the existing header-bound budget1/budget0
+// diagnostic bodies and existing supplied view exactly. These are local
+// content controls, not actual original selected sources or current status.
+namespace kaspa.header_bound_lane
+
+priv fn lane_fixture_cp(b:[u8])->Vec<u8>{let x:Vec<u8>=[];x.push_bytes(b);move x}
+priv fn lane_fixture_committed()->Option<kaspa.utxocommitment.Committed>{
+    let rows:Vec<kaspa.utxostate.Record>=[]
+    for x in supplied(){
+        if !x.unspent{return .None}
+        let cov:Option<Vec<u8>>=if x.covenant_id is .Some(c){.Some(lane_fixture_cp(c))}else{.None}
+        rows.push(kaspa.utxostate.Record{tx_id:lane_fixture_cp(x.transaction_id),index:x.index,amount:x.amount,
+            script_version:x.script_version,script:x.script.clone(),daa_score:x.block_daa_score,
+            coinbase:x.is_coinbase,covenant_id:cov})
+    }
+    let .Ok(base)=kaspa.utxocommitment.from_rows(rows) else{return .None}
+    .Some(move base)
+}
+
+test "existing budget1 bound user-lane executes actual input and grouped content once"{
+    let .Some(c)=named("budget1_own_source") else{assert false;return}
+    let .Ok(b)=bind_case(c) else{assert false;return}
+    let .Some(base)=lane_fixture_committed() else{assert false;return}
+    let before=kaspa.utxocommitment.root(base)
+    let .Ok(txs)=merged_bound_transactions(b) else{assert false;return}
+    assert txs.len()==2&&txs[1].inputs.len()==1&&txs[1].outputs.len()==1
+    // Legacy explicit native-only content path remains unchanged.
+    assert kaspa.tx_acceptance.review_nonselected_native_source_content(b.id,b.header.daa_score,b.header.daa_score,txs,base) is .Err(.UnsupportedSource(1))
+    let .Some(identity)=kaspa.tx_acceptance.identity(txs[1]) else{assert false;return}
+    let .Ok(group)=kaspa.tx_acceptance.review_nonselected_supported_source_content(b.id,b.header.daa_score,b.header.daa_score,txs,base) else{assert false;return}
+    let r=kaspa.tx_acceptance.merge_source_report(group)
+    assert r.accepted.len()==1&&r.declined.len()==0&&r.fees==1000000000
+    let a=r.accepted[0]
+    assert a.id==identity.id&&a.full_hash==identity.full_hash&&a.ordinal==1&&a.script_kind==.UserLane
+    assert a.checked_inputs==1&&a.static_estimates==1&&a.fee==1000000000&&a.storage==0
+    let .Some(l)=kaspa.tx_acceptance.merge_source_lane_review(group,1) else{assert false;return}
+    assert l.runtime.len()==1&&l.estimates.len()==1&&l.runtime[0].used_script_units==10000
+    assert l.subnet==txs[1].subnet&&l.gas==txs[1].gas&&l.payload_bytes==txs[1].payload.len()
+    assert l.fee==a.fee&&l.storage==a.storage&&l.compute==a.compute&&l.transient==a.transient
+    assert !l.root_authenticated&&!l.block_lane_occupancy_verified&&!l.current_authority
+    assert kaspa.tx_acceptance.merge_source_lane_review(group,0).is_none()
+    let d=kaspa.tx_acceptance.merge_source_grouped_diff(group)
+    assert d.remove.len()==1&&d.add.len()==1&&kaspa.tx_acceptance.merge_source_transaction_diffs(group).len()==1
+    let prior=kaspa.utxocommitment.current(base)
+    let input=txs[1].inputs[0]
+    let .Some(old)=kaspa.utxostate.get(prior,input.transaction_id,input.index) else{assert false;return}
+    assert kaspa.utxocommitment.utxo_bytes(d.remove[0])==kaspa.utxocommitment.utxo_bytes(old)
+    let next=kaspa.tx_acceptance.merge_source_next(group)
+    let state=kaspa.utxocommitment.current(next)
+    assert kaspa.utxostate.get(state,input.transaction_id,input.index).is_none()
+    let .Some(created)=kaspa.utxostate.get(state,identity.id,0) else{assert false;return}
+    let output=txs[1].outputs[0]
+    let cov:Option<Vec<u8>>=if output.covenant is .Some(cov_id){.Some(lane_fixture_cp(cov_id.id))}else{.None}
+    assert created.amount==output.value&&created.script_version==output.script_version&&created.script==output.script&&created.covenant_id==cov
+    assert created.daa_score==b.header.daa_score&&!created.coinbase
+    assert kaspa.utxocommitment.utxo_bytes(created)==kaspa.utxocommitment.utxo_bytes(d.add[0])
+    assert r.prior_count==1&&r.next_count==1&&kaspa.utxocommitment.root(next)==.Some(r.next_root.clone())
+    assert kaspa.utxocommitment.apply(next,d) is .Err(_)&&kaspa.utxocommitment.root(base)==before
+    assert !r.source_order_authenticated&&!r.prior_full_validation_authenticated&&!r.coinbase_body_context_verified&&!r.parent_body_status_verified&&!r.actual_status_written&&!r.current_authority
+}
+
+test "existing budget0 bound user-lane error holds whole source and leaves prior untouched"{
+    let .Some(c)=named("budget0_own_source") else{assert false;return}
+    let .Ok(b)=bind_case(c) else{assert false;return}
+    let .Some(base)=lane_fixture_committed() else{assert false;return}
+    let before=kaspa.utxocommitment.root(base)
+    let .Ok(txs)=merged_bound_transactions(b) else{assert false;return}
+    assert kaspa.tx_acceptance.review_nonselected_supported_source_content(b.id,b.header.daa_score,b.header.daa_score,txs,base) is .Err(.IncompleteValidation(1,.LaneScript(1,.Script(0,.ExceededCommittedScriptUnits(10000,9999)))))
+    assert kaspa.utxocommitment.root(base)==before
+}
+
+test "existing lane bound own declared root refusal and time-lock hold preserve prior"{
+    let .Some(c)=named("budget1_own_source") else{assert false;return}
+    let .Ok(b)=bind_case(c) else{assert false;return}
+    let .Some(base)=lane_fixture_committed() else{assert false;return}
+    let before=kaspa.utxocommitment.root(base)
+    // Existing diagnostic header root is not the supplied diagnostic view.
+    // Never change its declaration or fabricate a current own proof.
+    assert review_own_bound_supported_full_content(b,base) is .Err(.Filter(.DeclaredUtxoRoot))
+    let .Some(time)=named("time_lock_missing_median") else{assert false;return}
+    let .Ok(t)=bind_case(time) else{assert false;return}
+    assert review_own_bound_supported_full_content(t,base) is .Err(.SourceFinality(.MissingMedianTime(1,_)))
+    assert kaspa.utxocommitment.root(base)==before
+}

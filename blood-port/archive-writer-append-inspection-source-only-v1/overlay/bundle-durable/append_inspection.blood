@@ -1,0 +1,62 @@
+// SOURCE ONLY / ALL TARGET CASES UNRUN. Inspect one explicit interrupted
+// archival append without publishing, staging, repairing, locking or retrying.
+// Private quiescent archive prefix required: authenticated samples, not an
+// atomic snapshot, hostile mutation/ABA protection or durability guarantee.
+namespace kaspa.archive_bundle_durable
+@derive(Copy,Eq) pub enum AppendInspection{Prepared,Published,Conflict,Missing}
+
+priv fn inspect_same_active(prefix:str,a:Anchor,old:View)->Result<(),Error> needs {std.sys.Fs}{
+ let fresh=reopen(prefix,a)?
+ if !fresh.active||fresh.bytes!=old.bytes||fresh.blobs!=old.blobs{return .Err(.Stale)}
+ .Ok(())
+}
+pub fn inspect_staged_append(prefix:str,before_id:[u8],pending_id:[u8],a:Anchor)->Result<AppendInspection,Error> needs {std.sys.Fs}{
+ if !id_ok(before_id)||!id_ok(pending_id)||before_id==pending_id{return .Err(.Binding)}
+ let old=reopen(prefix,a)?
+ let old_id=sha(old.bytes)
+ // Only report a published append with an actual active direct successor.
+ // The full loader authenticates its history and rejects replacement stages.
+ if old_id==pending_id{
+  if old.marker.previous!=before_id||old.marker.revision==0{
+   inspect_same_active(prefix,a,old)?
+   return .Ok(.Conflict)
+  }
+  let prior=load(prefix,before_id,a)?
+  if prior.active||sha(prior.bytes)!=before_id||!transition(prior.marker,before_id,old.marker){return .Err(.Binding)}
+  let again=load(prefix,before_id,a)?
+  if again.active||again.bytes!=prior.bytes||again.blobs!=prior.blobs{return .Err(.Stale)}
+  inspect_same_active(prefix,a,old)?
+  // A valid rollback is not a published append.
+  if old.marker.phase!=prior.marker.phase+1{return .Ok(.Conflict)}
+  return .Ok(.Published)
+ }
+ // No caller-directed orphan probing if another generation is active.
+ if old_id!=before_id{
+  inspect_same_active(prefix,a,old)?
+  return .Ok(.Conflict)
+ }
+ if old.marker.phase>=3||old.marker.revision>=MAX_REV{return .Err(.Bounds)}
+ let .Some(mpath)=path(prefix,"manifest-",pending_id) else{return .Err(.Path)}
+ // exists is the existing lstat helper: only NotFound becomes false.
+ // Two absence observations, bracketed/rechecked against validated active.
+ // Errors from base, manifest, stage, or replay are never relabeled Missing.
+ if !exists(mpath)?{
+  inspect_same_active(prefix,a,old)?
+  if exists(mpath)?{return .Err(.Stale)}
+  inspect_same_active(prefix,a,old)?
+  return .Ok(.Missing)
+ }
+ let next=frozen(prefix,pending_id)?
+ if next.m.previous!=before_id||next.m.revision!=old.marker.revision+1{return .Err(.Stale)}
+ if next.m.phase!=old.marker.phase+1||!transition(old.marker,before_id,next.m){return .Err(.Binding)}
+ let raw=stage_bytes(prefix,next.m.refs[old.marker.phase.to_u64()],next.m.phase)?
+ let plan=prepare_append(old,raw)?
+ if sha(plan.bytes)!=pending_id||plan.bytes!=next.bytes{return .Err(.Binding)}
+ let candidate=load(prefix,pending_id,a)?
+ if candidate.active||candidate.bytes!=plan.bytes||candidate.blobs!=plan.blobs{return .Err(.Binding)}
+ inspect_same_active(prefix,a,old)?
+ let again=load(prefix,pending_id,a)?
+ if again.active||again.bytes!=candidate.bytes||again.blobs!=candidate.blobs{return .Err(.Stale)}
+ inspect_same_active(prefix,a,old)?
+ .Ok(.Prepared)
+}

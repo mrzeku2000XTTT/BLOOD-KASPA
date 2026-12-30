@@ -1,0 +1,119 @@
+// BK-GROK-019-R2. Immutable snapshot diagnostic only. This is not active
+// freshness and not a sibling-transition check. An old ReadSession whose pin
+// still matches stays accepted here after a later sibling commit.
+// The pre/post indexed_guard and indexed_chain that would see that transition
+// are private in Bob draft PR 182 head b461b19b9febc04128c9b36da6df72129b669954,
+// packet manifest 8fa4d41ae534a4ea91dd0d8c0c917bb13ba2a3eae2b20be453783d5a93727b4f,
+// file blood-port/qualified-archive-lease-rpc-source63/indexed-query/overlay/qualified-index/lease_indexed_query.blood.
+// They are not called and not copied. External bytes cannot mint a path.
+// The id cap is the committed kaspa.archiveindex.LAST plus one, not a literal.
+// This is not GetBlocks and not qblocks. current_authority stays false.
+namespace kaspa.sealed_dag_evidence
+
+pub enum DagQuery{SelectedPath,Mergeset,Antipast}
+pub enum DagStatus{SelectedPath,MissingEvidence,Stale}
+pub struct DagProjection{pub status:DagStatus,pub ids:Vec<Vec<u8>>,pub current_authority:bool}
+
+priv fn cp(data:[u8])->Vec<u8>{let a:Vec<u8>=[];for b in data{a.push(b)};move a}
+priv fn put(mut a:Vec<u8>,data:[u8]){for b in data{a.push(b)}}
+priv fn le(mut a:Vec<u8>,n:u64,w:u64){for i in 0..w{a.push(((n>>(8*i))&255).to_u8())}}
+priv fn same(a:[u8],b:[u8])->bool{
+ if a.len()!=b.len(){return false}
+ for i in 0..a.len(){if a[i]!=b[i]{return false}}
+ true
+}
+priv fn none(status:DagStatus)->DagProjection{
+ let ids:Vec<Vec<u8>>=[]
+ DagProjection{status:status,ids:move ids,current_authority:false}
+}
+// Committed archive-persistent-chain-index LAST is 221. The receipt stage
+// rewrites a separate copy to 222. This file does not run that stage.
+priv fn path_cap()->u64{kaspa.archiveindex.LAST+1}
+
+priv fn selected_path_digest(ids:[Vec<u8>])->Option<Vec<u8>>{
+ if ids.len()==0||ids.len()>path_cap(){return .None}
+ for i in 0..ids.len(){if ids[i].len()!=32{return .None}}
+ let raw=cp(b"KBAPATH1");le(mut raw,ids.len(),4)
+ let seen:Vec<Vec<u8>>=[]
+ for id in ids{
+  for j in 0..seen.len(){if seen[j]==id{return .None}}
+  seen.push(id.clone());put(mut raw,id)
+ }
+ .Some(cp(std.crypto.sha256(raw)))
+}
+
+// Caller bytes never become a selected path. Count is bounded before any copy.
+pub fn refuse_unowned_dag(pin:[u8],path_digest:[u8],anchor:[u8],genesis:[u8],ids:[Vec<u8>])->DagProjection{
+ if ids.len()>path_cap(){return none(.MissingEvidence)}
+ for i in 0..ids.len(){if ids[i].len()!=32{return none(.MissingEvidence)}}
+ if pin.len()!=32||path_digest.len()!=32||anchor.len()!=32||genesis.len()!=32{return none(.MissingEvidence)}
+ if ids.len()>0&&(!same(ids[0],genesis)||!same(ids[ids.len()-1],anchor)){return none(.MissingEvidence)}
+ none(.MissingEvidence)
+}
+
+// Reads one immutable get_chain_state snapshot. Pin mismatch means the caller
+// named a different snapshot pin. It does not observe a later sibling commit.
+pub fn project_immutable_snapshot_dag(s:kaspa.archiveindex.ReadSession,expected_pin:[u8],query:DagQuery)->DagProjection{
+ let .Ok(chain)=kaspa.archiveindex.get_chain_state(s) else{return none(.MissingEvidence)}
+ if expected_pin.len()!=32||chain.identity.pin.len()!=32||chain.identity.path.len()!=32||chain.identity.hash.len()!=32{
+  return none(.MissingEvidence)
+ }
+ if !same(expected_pin,chain.identity.pin){return none(.Stale)}
+ let n=chain.path_ids.len()
+ if n==0||n>path_cap(){return none(.MissingEvidence)}
+ for i in 0..n{if chain.path_ids[i].len()!=32{return none(.MissingEvidence)}}
+ if !same(chain.path_ids[n-1],chain.identity.hash){return none(.MissingEvidence)}
+ let .Some(got)=selected_path_digest(chain.path_ids.clone()) else{return none(.MissingEvidence)}
+ if !same(got,chain.identity.path){return none(.MissingEvidence)}
+ if query==.Mergeset||query==.Antipast{return none(.MissingEvidence)}
+ let out:Vec<Vec<u8>>=[]
+ for id in chain.path_ids{out.push(id.clone())}
+ DagProjection{status:.SelectedPath,ids:move out,current_authority:false}
+}
+
+priv fn id_byte(n:u8)->Vec<u8>{let a:Vec<u8>=[];for i in 0..32{if i<32{a.push(n)}};move a}
+priv fn sample_ids()->Vec<Vec<u8>>{
+ let ids:Vec<Vec<u8>>=[]
+ ids.push(id_byte(9));ids.push(id_byte(2));ids.push(id_byte(1));move ids
+}
+
+test "arbitrary recomputed digest and pin do not mint a selected path"{
+ let ids=sample_ids()
+ let .Some(d)=selected_path_digest(sample_ids()) else{assert false;return}
+ let p=refuse_unowned_dag(id_byte(4),d,id_byte(1),id_byte(9),ids)
+ assert p.status==.MissingEvidence&&p.ids.len()==0&&p.current_authority==false
+}
+
+test "wrong genesis or anchor does not mint a selected path"{
+ let .Some(d)=selected_path_digest(sample_ids()) else{assert false;return}
+ let g=refuse_unowned_dag(id_byte(4),d,id_byte(1),id_byte(7),sample_ids())
+ assert g.status==.MissingEvidence&&g.ids.len()==0&&g.current_authority==false
+ let .Some(d2)=selected_path_digest(sample_ids()) else{assert false;return}
+ let a=refuse_unowned_dag(id_byte(4),d2,id_byte(3),id_byte(9),sample_ids())
+ assert a.status==.MissingEvidence&&a.ids.len()==0&&a.current_authority==false
+}
+
+test "over-bound id list and wrong id length refuse before copy"{
+ let cap=path_cap()
+ let wide:Vec<Vec<u8>>=[]
+ for n in 0..cap+1{if n<=cap{wide.push(id_byte(1))}}
+ assert wide.len()==cap+1
+ let w=refuse_unowned_dag(id_byte(4),id_byte(4),id_byte(1),id_byte(1),wide)
+ assert w.status==.MissingEvidence&&w.ids.len()==0&&w.current_authority==false
+ let short:Vec<Vec<u8>>=[]
+ let one:Vec<u8>=[];one.push(1u8)
+ short.push(one)
+ let s=refuse_unowned_dag(id_byte(4),id_byte(4),id_byte(1),id_byte(1),short)
+ assert s.status==.MissingEvidence&&s.ids.len()==0&&s.current_authority==false
+}
+
+test "path cap follows the committed owner LAST"{
+ assert kaspa.archiveindex.LAST==221
+ assert path_cap()==kaspa.archiveindex.LAST+1
+}
+
+test "unowned bytes cannot establish mergeset or antipast"{
+ let .Some(d)=selected_path_digest(sample_ids()) else{assert false;return}
+ let p=refuse_unowned_dag(id_byte(4),d,id_byte(1),id_byte(9),sample_ids())
+ assert p.status==.MissingEvidence&&p.status!=.SelectedPath&&p.ids.len()==0&&p.current_authority==false
+}
